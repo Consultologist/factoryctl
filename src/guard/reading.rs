@@ -44,8 +44,8 @@ enum Words {
 }
 
 /// Stands in a word for a blank or an operator that is part of it. It is a control character, so
-/// no rule's pattern names it, and not a letter or `_`, so a name next to it still starts or ends
-/// there (`query={ mergePullRequest }`).
+/// no command has it, and not a letter or `_`, so a name next to it still starts or ends there
+/// (`query={ mergePullRequest }`). The rules' patterns write it `\x01`.
 pub const INNER: char = '\u{1}';
 
 /// How much of bash's quoting a scan follows.
@@ -135,7 +135,7 @@ impl Reading {
     pub fn words(&self) -> impl Iterator<Item = Token> + '_ {
         self.texts.iter().flat_map(|text| {
             Pieces::new(text, self.how)
-                .flat_map(|piece| tokens(text, &piece))
+                .flat_map(|piece| tokens(text, &piece, self.how))
                 .chain([Token::End])
         })
     }
@@ -186,39 +186,39 @@ fn insides(text: &str, how: How) -> Vec<String> {
 }
 
 /// What `piece` of `text` is to a [`Reading`]'s words.
-fn tokens(text: &str, piece: &Piece) -> Vec<Token> {
-    let token = |start: usize, end: usize, unreadable: bool, cut: bool| Token::Word {
-        text: text
-            .get(start..end)
-            .unwrap_or_default()
-            .replace("\\\n", "")
-            .replace(['\'', '"', '\\'], ""),
-        unreadable,
-        cut,
-    };
+fn tokens(text: &str, piece: &Piece, how: How) -> Vec<Token> {
     let word = match &piece.kind {
         Kind::Word(word) => word,
-        Kind::Redirection { cut: true } => return vec![token(piece.start, piece.end, true, true)],
+        Kind::Redirection { cut: true } => {
+            return vec![Token::Word {
+                text: text
+                    .get(piece.start..piece.end)
+                    .unwrap_or_default()
+                    .to_string(),
+                unreadable: true,
+                cut: true,
+            }];
+        }
         Kind::Operator | Kind::Unread => return vec![Token::End],
         Kind::Redirection { cut: false } | Kind::Gap | Kind::Comment => return Vec::new(),
     };
-    match brace_parts(word, piece.start) {
-        Some(parts) => parts
-            .into_iter()
-            .enumerate()
-            .map(|(n, (start, end))| {
-                let part = text.get(start..end).unwrap_or_default();
-                let unreadable = n == 0 || part.contains(['$', '`', '{']);
-                token(start, end, unreadable, word.cut)
-            })
-            .collect(),
-        None => vec![token(
-            piece.start,
-            piece.end,
-            word.expansion || word.has_brace_list(text),
-            word.cut,
-        )],
-    }
+    let token = |text: &str, start: usize, word: &Word, unreadable: bool| Token::Word {
+        text: unquoted(text, start, word).map(|(_, c)| c).collect(),
+        unreadable: unreadable || word.expansion || word.escapes || word.has_brace_list(text),
+        cut: word.cut,
+    };
+    let Some(parts) = brace_parts(word, piece.start) else {
+        return vec![token(text, piece.start, word, false)];
+    };
+    parts
+        .into_iter()
+        .enumerate()
+        .filter_map(|(n, (start, end))| {
+            let part = text.get(start..end)?;
+            let word = scan_word(part.as_bytes(), 0, how)?;
+            Some(token(part, 0, &word, n == 0))
+        })
+        .collect()
 }
 
 /// `text` as [`simplified`] describes, with its words as `words` says.
@@ -277,23 +277,49 @@ fn write_simplified(
 /// Writes `word`, which starts at `start` in `text`, as `words` says, without its line
 /// continuations.
 fn push_word(out: &mut String, text: &str, start: usize, word: &Word, words: Words) -> Option<()> {
-    let mut push = |piece: &str| match words {
-        Words::AsWritten => out.push_str(piece),
-        Words::Whole => out.extend(piece.chars().filter_map(|c| match c {
-            '\'' | '"' | '\\' => None,
-            ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`' => Some(INNER),
-            // Every blank of the patterns' `\s`, which are more than the shell's.
-            c if c.is_whitespace() => Some(INNER),
-            c => Some(c),
-        })),
-    };
+    if words == Words::Whole {
+        let mut ticks = word.ticks.iter().copied().peekable();
+        for (at, c) in unquoted(text, start, word) {
+            // Backticks read as `$(…)`, so a pattern can tell them from a quoted blank.
+            if ticks.next_if_eq(&at).is_some() {
+                out.push('$');
+            }
+            out.push(match c {
+                ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`' => INNER,
+                // Every blank of the patterns' `\s`, which are more than the shell's.
+                c if c.is_whitespace() => INNER,
+                c => c,
+            });
+        }
+        return Some(());
+    }
     let mut from = start;
     for &at in &word.continuations {
-        push(text.get(from..at)?);
+        out.push_str(text.get(from..at)?);
         from = at + 2;
     }
-    push(text.get(from..word.end)?);
+    out.push_str(text.get(from..word.end)?);
     Some(())
+}
+
+/// The characters of `word`, which starts at `start` in `text`, and where each is, without its
+/// line continuations, quotes and backslashes, and without the `$` of `$'…'` and `$"…"`.
+fn unquoted<'a>(
+    text: &'a str,
+    start: usize,
+    word: &'a Word,
+) -> impl Iterator<Item = (usize, char)> + 'a {
+    // A continuation's newline, and that `$`. Both lists are in order, and so are the characters.
+    let mut newlines = word.continuations.iter().map(|at| at + 1).peekable();
+    let mut dollars = word.quote_dollars.iter().copied().peekable();
+    text.get(start..word.end)
+        .unwrap_or_default()
+        .char_indices()
+        .filter_map(move |(i, c)| {
+            let at = start + i;
+            let dropped = newlines.next_if_eq(&at).is_some() || dollars.next_if_eq(&at).is_some();
+            (!dropped && !matches!(c, '\'' | '"' | '\\')).then_some((at, c))
+        })
 }
 
 /// Where something starts and ends in a text.
@@ -392,8 +418,9 @@ fn piece(text: &[u8], at: usize, how: How) -> Option<Piece> {
 }
 
 /// Where the redirection at `at` ends, its target included, whether that is cut, and the insides
-/// of the expansions in it; `Some(None)` when there is none here, and `None` when it does not balance. `at` must not be
-/// inside a word: a descriptor (`2>`, `{fd}>`) is one only as a word of its own.
+/// of the expansions in it; `Some(None)` when there is none here, and `None` when it does not
+/// balance. `at` must not be inside a word: a descriptor (`2>`, `{fd}>`) is one only as a word of
+/// its own.
 fn redirection(text: &[u8], at: usize, how: How) -> Option<Option<(usize, bool, Vec<Span>)>> {
     let (descriptor, mut insides) = descriptor_end(text, at, how);
     let operator = match redirection_operator(text, descriptor) {
@@ -408,9 +435,21 @@ fn redirection(text: &[u8], at: usize, how: How) -> Option<Option<(usize, bool, 
     let target = scan_word(text, start, how)?;
     insides.extend(target.insides);
     // No target at all: a stray backtick before it was paired with the one that starts it, or it is
-    // a process substitution, which the flat scan takes for operators.
-    let cut = target.cut || (how != How::Careful && target.end == start);
+    // a process substitution, which the flat scan takes for operators. Or it is the end of a
+    // `<command>` in ordinary text, which hides nothing.
+    let no_target = how != How::Careful && target.end == start && !closes_bracket(text, at);
+    let cut = target.cut || no_target;
     Some(Some((target.end, cut, insides)))
+}
+
+/// At `at` is the `>` of a `<word>`.
+fn closes_bracket(text: &[u8], at: usize) -> bool {
+    let before = text.get(..at).unwrap_or_default();
+    let end = before
+        .iter()
+        .rposition(|b| b.is_ascii_whitespace() || matches!(b, b'<' | b'>' | b';' | b'&' | b'|'));
+    text.get(at) == Some(&b'>')
+        && end.is_some_and(|end| end + 1 < at && before.get(end) == Some(&b'<'))
 }
 
 /// The end of a redirection operator that starts with `<` or `>`. `<(` and `>(` are process
@@ -515,6 +554,12 @@ struct Word {
     text_after_braces: bool,
     /// Where each line continuation is (a backslash and its newline), outside single quotes.
     continuations: Vec<usize>,
+    /// Where each `$` of `$'…'` and `$"…"` is. It is part of the quotes.
+    quote_dollars: Vec<usize>,
+    /// Where each backtick that opens an expansion is.
+    ticks: Vec<usize>,
+    /// It has a `$'…'` of its own with a backslash in it, which can stand for any character.
+    escapes: bool,
     /// The inside of each expansion, an inner one before the one it is in. Of `${…}` it is what
     /// follows the variable's name. Empty ones are left out.
     insides: Vec<Span>,
@@ -595,7 +640,10 @@ fn scan_word(text: &[u8], at: usize, how: How) -> Option<Word> {
                 (1, false)
             }
             (Some(Open::Single), _) => (1, true),
-            (Some(Open::Ansi), b'\\') => (2, true),
+            (Some(Open::Ansi), b'\\') => {
+                word.escapes |= own;
+                (2, true)
+            }
             (Some(Open::Ansi), _) => (1, true),
             (_, b'\\') if next == Some(b'\n') => {
                 word.continuations.push(i);
@@ -615,6 +663,7 @@ fn scan_word(text: &[u8], at: usize, how: How) -> Option<Word> {
             }
             (_, b'`') => {
                 word.expansion = true;
+                word.ticks.push(i);
                 open.push((Open::Tick, i + 1));
                 (1, false)
             }
@@ -630,7 +679,11 @@ fn scan_word(text: &[u8], at: usize, how: How) -> Option<Word> {
                     (1, true)
                 }
                 Dollar::Opens(what) => {
-                    word.expansion |= matches!(what, Open::Paren | Open::Param);
+                    if matches!(what, Open::Paren | Open::Param) {
+                        word.expansion = true;
+                    } else {
+                        word.quote_dollars.push(i);
+                    }
                     open.push((what, i + 2));
                     begun = false;
                     (2, false)

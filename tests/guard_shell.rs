@@ -1059,3 +1059,153 @@ fn options_with_a_value_before_an_unreadable_subcommand() {
         ("factoryctl --help \"status\"", true),
     ]);
 }
+
+/// `$'…'` and `$"…"` are quotes, so the `$` before them is no part of the word.
+#[test]
+fn a_word_in_dollar_quotes_is_read() {
+    let mut cmds = Vec::new();
+    for (program, value, rest, subcommand) in [
+        ("git", "-C \"my dir\"", "--force", "push"),
+        ("gh pr", "-b \"a b\"", "1", "merge"),
+        ("factoryctl", "--color \"a b\"", "background x", "run"),
+    ] {
+        let (first, others) = subcommand.split_at(1);
+        let hex = format!("\\x{:02x}{others}", first.as_bytes()[0]);
+        for word in [
+            format!("$'{subcommand}'"),
+            format!("$\"{subcommand}\""),
+            format!("$'{first}'{others}"),
+            format!("{first}$'{others}'"),
+            format!("$'{hex}'"),
+        ] {
+            cmds.push(format!("{program} {word} {rest}"));
+            cmds.push(format!("{program} {value} {word} {rest}"));
+            cmds.push(format!("{program} 2>\"a b\" {word} {rest}"));
+        }
+    }
+    cmds.extend(
+        [
+            "git -C \"my dir\" add $'CLAUDE.md'",
+            "git -C \"my dir\" push $'--force'",
+            "git -C \"my dir\" push origin $'main'",
+            "gh -H \"a: b\" pr $'merge' 1",
+            "\"git\" 2>\"a b\" $'push' --force",
+        ]
+        .map(str::to_string),
+    );
+    all_refused(&cmds);
+    check_all(&[
+        ("git -C \"my dir\" $'status'", true),
+        ("git commit -m $'a\\n\\nb'", true),
+        ("git -c $'user.name=a\\tb' log", true),
+        ("printf $'a\\n' | sort", true),
+    ]);
+}
+
+/// The character that stands for a blank or an operator inside a word ends a name, as they do.
+#[test]
+fn a_name_beside_an_operator_inside_a_word_is_found() {
+    check_all(&[
+        ("git -C \"a b\" add \":(top)CLAUDE.md\"", false),
+        ("eval \"git\" 2>\"a b\" add \"x CLAUDE.md y\"", false),
+        ("eval \"git\" 2>\"a b\" push \"origin main\"", false),
+        ("bash -c \"case x in x)az login;; esac\"", false),
+        ("bash -c \"case x in x) az>a;; esac\"", false),
+    ]);
+}
+
+/// Before its subcommand, gh skips the word after any option that is not its own.
+#[test]
+fn gh_takes_the_word_after_another_commands_option() {
+    let mut cmds: Vec<String> = [
+        "-w",
+        "--web",
+        "--admin",
+        "--auto",
+        "--disable-auto",
+        "-d",
+        "--delete-branch",
+        "-m",
+        "--merge",
+        "-r",
+        "--rebase",
+        "-s",
+        "--squash",
+    ]
+    .iter()
+    .map(|option| format!("gh pr {option} 1 $(echo merge)"))
+    .collect();
+    for option in [
+        "-i",
+        "--include",
+        "--paginate",
+        "--silent",
+        "--slurp",
+        "--verbose",
+    ] {
+        cmds.push(format!(
+            "gh {option} x $(echo api) -X DELETE repos/o/r/git/refs/heads/x"
+        ));
+    }
+    // A value that names a program does not end the wait for the first one's subcommand.
+    cmds.push("gh --foo git pr $(echo merge) 1".to_string());
+    cmds.push("git --foo gh pr $(echo merge) 1".to_string());
+    all_refused(&cmds);
+    check_all(&[
+        ("gh pr view --web 1", true),
+        ("gh pr checks \"$n\"", true),
+        ("gh pr view --web \"$n\"", true),
+        ("gh api --silent \"repos/$r\"", true),
+        ("gh --version", true),
+    ]);
+}
+
+#[test]
+fn ordinary_text_with_angle_brackets_is_allowed() {
+    check_all(&[
+        ("git commit -m \"docs: explain git <command>\"", true),
+        (
+            "git commit -m \"Thanks to git <git@vger.kernel.org>\"",
+            true,
+        ),
+        ("echo \"usage: factoryctl <command>\"", true),
+        ("echo \"usage: git <command> <args>\"", true),
+        ("echo \"usage: git -C <dir> <command>\"", true),
+        ("gh pr create --title x --body \"see gh <command>\"", true),
+        (
+            "cat <<'E' > a.md\n- `gh <command>`: x\n- git <command>\nE",
+            true,
+        ),
+        ("echo \"a <b>git</b> <c>\"", true),
+        // Still a redirection whose target a stray backtick took.
+        (
+            "cat <<'E'\na ` b\nE\ngit >`echo /dev/null` push --force origin x",
+            false,
+        ),
+    ]);
+}
+
+/// Rule 3's paths end at a blank, also inside a quoted text, but not at one in an expansion.
+#[test]
+fn a_merge_path_does_not_go_on_over_a_blank() {
+    check_all(&[
+        (
+            "gh pr create --body \"Reads repos/o/r/pulls, and handles rebases/merges\"",
+            true,
+        ),
+        ("git commit -m \"pulls/1 is open, now/merge\"", true),
+        ("gh api -X PUT repos/o/r/pulls/12/merge", false),
+        (
+            "gh api -X PUT \"repos/o/r/pulls/$(gh pr view --json number)/merge\"",
+            false,
+        ),
+        (
+            "gh api -X PUT \"repos/o/r/pulls/`gh pr view --json number`/merge\"",
+            false,
+        ),
+        (
+            "gh api -X POST \"repos/$(gh repo view --json name)/merges\"",
+            false,
+        ),
+    ]);
+}

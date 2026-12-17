@@ -26,11 +26,15 @@ use std::path::PathBuf;
 
 /// What may stand before a path named in shell text: start, `/`, whitespace, a
 /// quote, `=`, `:`, the end of a `$` expansion (`}`, `)`), or a shell
-/// separator, a redirection or a brace expansion.
-const BEFORE: &str = r#"(?:^|[/\s"'=:}){;&|(<>`,])"#;
+/// separator, a redirection or a brace expansion. Here and in [`AFTER`], `\x01` is a
+/// blank or an operator inside a word, as a [`Reading`] writes it.
+const BEFORE: &str = r#"(?:^|[/\s"'=:}){;&|(<>`,\x01])"#;
 /// What may follow a path named in shell text: end, `/`, whitespace, a quote, a
 /// shell separator, a redirection, or the end of a brace expansion.
-const AFTER: &str = r#"(?:$|[/\s"';|&)<>`},])"#;
+const AFTER: &str = r#"(?:$|[/\s"';|&)<>`},\x01])"#;
+/// An expansion in a path, its blanks and slashes included, as a [`Reading`] writes it
+/// inside a word.
+const EXPANSION: &str = r"\$\x01\S*\x01";
 /// Options before a subcommand: `-C dir`, `-c k=v`, `--no-pager`, `-R o/r`, `--color never`.
 const OPTS: &str = r"(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
 /// A long option of a git command (`--git-dir`, `--work-tree`).
@@ -137,30 +141,9 @@ const PROGRAMS: [Program; 3] = [
             "-p",
             "--preview",
         ],
-        flags: &[
-            "-h",
-            "--help",
-            "--version",
-            "-w",
-            "--web",
-            "-i",
-            "--include",
-            "--paginate",
-            "--silent",
-            "--slurp",
-            "--verbose",
-            "--admin",
-            "--auto",
-            "--disable-auto",
-            "-d",
-            "--delete-branch",
-            "-m",
-            "--merge",
-            "-r",
-            "--rebase",
-            "-s",
-            "--squash",
-        ],
+        // Before the subcommand gh skips the word after any option but these, also after
+        // a flag of `gh pr merge` or `gh api`.
+        flags: &["-h", "--help", "--version"],
         group: Some("pr"),
     },
     Program {
@@ -395,7 +378,7 @@ impl ShellRules {
         ] {
             for b in list {
                 let r = re(&format!(
-                    r#"(?:[\s:'"]|heads/){}(?:$|[^\w./-])"#,
+                    r#"(?:^|[\s:'"\x01]|heads/){}(?:$|[^\w./-])"#,
                     regex::escape(b)
                 ))?;
                 branches.push((format!("{b} {says}"), r));
@@ -405,7 +388,7 @@ impl ShellRules {
         let mut forbid = Vec::new();
         for c in forbid_commands {
             let r = re(&format!(
-                r"(?:^|[\s/;&|(`]){}(?:$|[\s;&|)])",
+                r"(?:^|[\s/;&|(`\x01]){}(?:$|[\s;&|)\x01])",
                 regex::escape(c)
             ))?;
             forbid.push((c.clone(), r));
@@ -420,7 +403,7 @@ impl ShellRules {
                 r"(?s)\b(?:tee|mv|cp|rm|truncate|chmod|patch|touch|ln|install|dd|rsync|unlink|mkdir)\b|\bsed\b.*\s(?:-[A-Za-z0-9]*i|--in-place\b)|\bperl\b.*\s-[A-Za-z0-9]*i|{GIT}(?:add|mv|rm|checkout|restore|apply|am|reset|stash)\b"
             ))?,
             merge: re(&format!(
-                r"\bgh{OPTS}pr{OPTS}merge\b|pulls/[^/\s]+/merge\b|repos/\S*/merges\b"
+                r"\bgh{OPTS}pr{OPTS}merge\b|pulls/(?:[^/\s\x01]|{EXPANSION})+/merge\b|repos/(?:[^\s\x01]|{EXPANSION})*/merges\b"
             ))?,
             tag: re(&format!(r"{GIT}tag\b|\bgh{OPTS}release\b"))?,
             push: re(&format!(r"{GIT}push\b"))?,
@@ -438,12 +421,12 @@ impl ShellRules {
             graphql_merge: re(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b")?,
             graphql_refs: re(r"\b(?:updateRefs?|createRef|deleteRef)\b")?,
             // git takes a unique prefix of a long option (`--tag`, `--del`, `--mirr`).
-            push_tags: re(r"\s--ta[\w-]*|\s--fol[\w-]*|refs/tags/")?,
+            push_tags: re(r"(?:^|\s)(?:--ta[\w-]*|--fol[\w-]*)|refs/tags/")?,
             push_force: re(
-                r#"\s--for[\w-]*|\s-[A-Za-z0-9]*f[A-Za-z0-9]*(?:[^A-Za-z0-9]|$)|\s['"]?\+\S"#,
+                r#"(?:^|\s)(?:--for[\w-]*|-[A-Za-z0-9]*f[A-Za-z0-9]*(?:[^A-Za-z0-9]|$)|['"]?\+\S)"#,
             )?,
             push_delete: re(
-                r#"\s--de[\w-]*|\s-[A-Za-z0-9]*d[A-Za-z0-9]*(?:[^A-Za-z0-9]|$)|\s--m[\w-]*|\s--pru[\w-]*|\s['"]?:\S"#,
+                r#"(?:^|\s)(?:--de[\w-]*|-[A-Za-z0-9]*d[A-Za-z0-9]*(?:[^A-Za-z0-9]|$)|--m[\w-]*|--pru[\w-]*|['"]?:\S)"#,
             )?,
             branches,
             api_refs: re(&format!(
@@ -472,13 +455,13 @@ impl ShellRules {
         None
     }
 
-    /// The arguments of every `git push` in `cmd`, each with a leading space and
-    /// cut at the end of its own command.
-    fn push_args(&self, cmd: &str) -> Vec<String> {
+    /// The arguments of every `git push` in `cmd`, each cut at the end of its own command.
+    /// They are slices, found one at a time: each can be as long as `cmd`, so copies of
+    /// them all could use up the memory before the guard's deadline.
+    fn push_args<'a>(&'a self, cmd: &'a str) -> impl Iterator<Item = &'a str> {
         self.push
             .find_iter(cmd)
-            .map(|m| format!(" {}", own_command(&cmd[m.end()..])))
-            .collect()
+            .map(move |m| own_command(cmd.get(m.end()..).unwrap_or_default()))
     }
 }
 
@@ -488,45 +471,63 @@ impl ShellRules {
 /// closes an enclosing subshell is. When the quotes or expansions do not balance,
 /// the whole rest is kept (fail closed).
 fn own_command(rest: &str) -> &str {
-    let c: Vec<(usize, char)> = rest.char_indices().collect();
-    let at = |k: usize| c.get(k).map(|&(_, ch)| ch);
+    // Only ASCII characters matter here, and no byte of another character is one.
+    let bytes = rest.as_bytes();
+    let at = |k: usize| bytes.get(k).copied();
     // Open quotes and expansions, innermost last: '\'', '"', '(' or '`'.
-    let mut open: Vec<char> = Vec::new();
+    let mut open: Vec<u8> = Vec::new();
     let mut k = 0;
-    while let Some(&(i, ch)) = c.get(k) {
+    while let Some(b) = at(k) {
         let prev = k.checked_sub(1).and_then(at);
         let next = at(k + 1);
-        match (open.last().copied(), ch) {
-            (Some('\''), '\'') => {
+        let ends = match (open.last().copied(), b) {
+            (Some(b'\''), b'\'') => {
                 open.pop();
+                false
             }
-            (Some('\''), _) => {}
-            (_, '\\') => k += 1,
-            (Some('"'), '"') => {
-                open.pop();
-            }
-            (_, '$') if next == Some('(') => {
-                open.push('(');
+            (Some(b'\''), _) => false,
+            (_, b'\\') => {
                 k += 1;
+                false
             }
-            (Some('`'), '`') => {
+            (Some(b'"'), b'"') => {
                 open.pop();
+                false
             }
-            (_, '`') => open.push('`'),
-            (Some('"'), _) => {}
-            (_, '\'' | '"') => open.push(ch),
-            (Some('(') | None, '(') => open.push('('),
-            (Some('('), ')') => {
+            (_, b'$') if next == Some(b'(') => {
+                open.push(b'(');
+                k += 1;
+                false
+            }
+            (Some(b'`'), b'`') => {
                 open.pop();
+                false
             }
-            (Some(_), _) => {}
-            (None, ';' | '\n' | ')') => return &rest[..i],
-            (None, '&') if next == Some('&') => return &rest[..i],
-            (None, '&') if prev == Some('>') || next == Some('>') => {}
-            (None, '&') => return &rest[..i],
-            (None, '|') if prev == Some('>') => {}
-            (None, '|') => return &rest[..i],
-            (None, _) => {}
+            (_, b'`') => {
+                open.push(b'`');
+                false
+            }
+            (Some(b'"'), _) => false,
+            (_, b'\'' | b'"') => {
+                open.push(b);
+                false
+            }
+            (Some(b'(') | None, b'(') => {
+                open.push(b'(');
+                false
+            }
+            (Some(b'('), b')') => {
+                open.pop();
+                false
+            }
+            (Some(_), _) => false,
+            (None, b';' | b'\n' | b')') => true,
+            (None, b'&') => next == Some(b'&') || !(prev == Some(b'>') || next == Some(b'>')),
+            (None, b'|') => prev != Some(b'>'),
+            (None, _) => false,
+        };
+        if ends {
+            return rest.get(..k).unwrap_or(rest);
         }
         k += 1;
     }
@@ -642,7 +643,7 @@ fn merging(re: &ShellRules, cmd: &str) -> Option<String> {
 
 /// Rule 4: `git tag`, pushing tags, `git update-ref` on a tag, `gh release`.
 fn tags_and_releases(re: &ShellRules, cmd: &str) -> Option<String> {
-    let push_tags = re.push_args(cmd).iter().any(|a| re.push_tags.is_match(a));
+    let push_tags = re.push_args(cmd).any(|a| re.push_tags.is_match(a));
     let update_tag = re.update_ref.is_match(cmd) && cmd.contains("refs/tags/");
     (re.tag.is_match(cmd) || push_tags || update_tag)
         .then(|| "tags and releases are the owner's".to_string())
@@ -651,7 +652,6 @@ fn tags_and_releases(re: &ShellRules, cmd: &str) -> Option<String> {
 /// Rule 5: a forced push, by flag or by a `+` refspec.
 fn force_pushes(re: &ShellRules, cmd: &str) -> Option<String> {
     re.push_args(cmd)
-        .iter()
         .any(|a| re.push_force.is_match(a))
         .then(|| "force-pushing rewrites shared history".to_string())
 }
@@ -659,7 +659,6 @@ fn force_pushes(re: &ShellRules, cmd: &str) -> Option<String> {
 /// Rule 6: a push that deletes branches.
 fn deleting_branches(re: &ShellRules, cmd: &str) -> Option<String> {
     re.push_args(cmd)
-        .iter()
         .any(|a| re.push_delete.is_match(a))
         .then(|| "deleting branches is refused".to_string())
 }
@@ -667,13 +666,12 @@ fn deleting_branches(re: &ShellRules, cmd: &str) -> Option<String> {
 /// Rule 7: a push, or `git update-ref`, naming a base or an integration branch.
 /// `update-ref` is read over the whole text (it can take its refs on `--stdin`).
 fn base_and_integration_branches(re: &ShellRules, cmd: &str) -> Option<String> {
-    let mut texts = re.push_args(cmd);
-    if re.update_ref.is_match(cmd) {
-        texts.push(format!(" {cmd}"));
-    }
+    let update_ref = re.update_ref.is_match(cmd);
     re.branches
         .iter()
-        .find(|(_, r)| texts.iter().any(|t| r.is_match(t)))
+        .find(|(_, r)| {
+            (update_ref && r.is_match(cmd)) || re.push_args(cmd).any(|args| r.is_match(args))
+        })
         .map(|(reason, _)| reason.clone())
 }
 
@@ -740,7 +738,8 @@ fn git_aliases_and_push_settings(re: &ShellRules, cmd: &str) -> Option<String> {
 /// command inside quotes (`bash -c 'git $c'`), and after anything that misleads the
 /// careful one. The simplified texts have already lost what this rule looks for.
 fn unreadable_subcommand(reading: &Reading) -> Option<String> {
-    let mut before: Option<Subcommand> = None;
+    // One for each program, so that a program's name as an option's value ends no other's.
+    let mut waiting: [Option<Subcommand>; PROGRAMS.len()] = Default::default();
     for token in reading.words() {
         let Token::Word {
             text,
@@ -748,30 +747,34 @@ fn unreadable_subcommand(reading: &Reading) -> Option<String> {
             cut,
         } = token
         else {
-            before = None;
+            waiting = Default::default();
             continue;
         };
-        if let Some(mut expected) = before.take() {
-            let program = expected.program;
-            if cut || expected.reads_unreadable(&text, unreadable) {
-                return Some(format!(
-                    "the guard cannot read which {} command this is: write the subcommand out as a plain word",
-                    program.name
-                ));
-            }
-            let is_value = expected.only_a_value();
-            expected.read(&text);
-            before = expected.is_open().then_some(expected);
-            if is_value {
-                continue;
-            }
+        let unreadable_to =
+            |expected: &&Subcommand| cut || expected.reads_unreadable(&text, unreadable);
+        if let Some(expected) = waiting.iter().flatten().find(unreadable_to) {
+            return Some(format!(
+                "the guard cannot read which {} command this is: write the subcommand out as a plain word",
+                expected.program.name
+            ));
         }
-        if let Some(program) = named_program(&text) {
-            before = Some(Subcommand {
-                program,
-                own: Some(Next::Word),
-                of_group: None,
-            });
+        let mut waited_for = waiting.iter().flatten().peekable();
+        let is_value = waited_for.peek().is_some() && waited_for.all(Subcommand::only_a_value);
+        for slot in &mut waiting {
+            *slot = slot.take().and_then(|expected| expected.after(&text));
+        }
+        if is_value {
+            continue;
+        }
+        for (program, slot) in PROGRAMS.iter().zip(&mut waiting) {
+            if program.is_named_by(&text) {
+                let expected = slot.get_or_insert(Subcommand {
+                    program,
+                    own: None,
+                    of_group: None,
+                });
+                expected.own = Next::or_word(expected.own);
+            }
         }
     }
     None
@@ -788,6 +791,16 @@ enum Next {
     Either,
 }
 
+impl Next {
+    /// What `next` allows, or a word.
+    fn or_word(next: Option<Next>) -> Option<Next> {
+        match next {
+            None | Some(Next::Word) => Some(Next::Word),
+            Some(Next::Value | Next::Either) => Some(Next::Either),
+        }
+    }
+}
+
 /// The subcommand that rule 12 waits for after a program. An unknown option leaves two
 /// readings of what follows, so the program's own subcommand and its group's can be
 /// waited for at once.
@@ -799,10 +812,6 @@ struct Subcommand {
 }
 
 impl Subcommand {
-    fn is_open(&self) -> bool {
-        self.own.is_some() || self.of_group.is_some()
-    }
-
     /// The next word is an option's value in every reading.
     fn only_a_value(&self) -> bool {
         [self.own, self.of_group]
@@ -816,20 +825,21 @@ impl Subcommand {
         unreadable && !word.starts_with('-') && !self.only_a_value()
     }
 
-    /// Goes on past `word`, in every reading.
-    fn read(&mut self, word: &str) {
+    /// What is waited for after `word`, in every reading; `None` when nothing is.
+    fn after(self, word: &str) -> Option<Subcommand> {
+        let program = self.program;
         let names_group =
-            self.program.group == Some(word) && matches!(self.own, Some(Next::Word | Next::Either));
-        self.own = self.own.and_then(|next| self.program.after(next, word));
-        self.of_group = self
-            .of_group
-            .and_then(|next| self.program.after(next, word));
+            program.group == Some(word) && matches!(self.own, Some(Next::Word | Next::Either));
+        let own = self.own.and_then(|next| program.after(next, word));
+        let mut of_group = self.of_group.and_then(|next| program.after(next, word));
         if names_group {
-            self.of_group = match self.of_group {
-                None | Some(Next::Word) => Some(Next::Word),
-                Some(_) => Some(Next::Either),
-            };
+            of_group = Next::or_word(of_group);
         }
+        (own.is_some() || of_group.is_some()).then_some(Subcommand {
+            program,
+            own,
+            of_group,
+        })
     }
 }
 
@@ -863,14 +873,12 @@ impl Program {
             Next::Either
         }
     }
-}
 
-/// The program that `word` names at its end: `git`, `/usr/bin/git` and `x=git`, but not
-/// `x.git`, `git-foo` or the variable `$git`.
-fn named_program(word: &str) -> Option<&'static Program> {
-    PROGRAMS.iter().find(|program| {
-        word.strip_suffix(program.name).is_some_and(|before| {
+    /// `word` names this program at its end: `git`, `/usr/bin/git` and `x=git`, but not
+    /// `x.git`, `git-foo` or the variable `$git`.
+    fn is_named_by(&self, word: &str) -> bool {
+        word.strip_suffix(self.name).is_some_and(|before| {
             !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'))
         })
-    })
+    }
 }
