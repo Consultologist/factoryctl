@@ -17,14 +17,13 @@ use serde::{Deserialize, Serialize};
 use crate::config::{BuildConfig, load_build};
 use crate::doctor::drop::{clean_command, driver_account, drop_to, own_exe};
 use crate::doctor::sys::{BoundedGh, SystemUsers, UserInfo, Users, drain, end_group, still_runs};
-use crate::driver::{NotRead, file_in};
 use crate::github::Gh;
 use crate::guard::CONFIG_DIR;
 use crate::protected::Pattern;
 use crate::service::escape_controls;
 use crate::session::{MAX_BODY, json_len};
 use crate::state::{RunLock, StateError, lock};
-use crate::tamper::{branch_head, head_commit, head_tree, is_commit};
+use crate::tamper::{NotRead, branch_head, file_in, head_commit, head_tree, is_commit};
 
 /// How long root waits for the child's answer.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);

@@ -18,7 +18,6 @@ pub use area::{Next, area_pass};
 pub use failed::{QUICK, failed_checks, fallback_minutes, reset_wait};
 pub use login::{LoginVerdict, ORGANISATION_POLICY, expected_rows, judge_login};
 pub use plan::check_plan_commits;
-pub(crate) use plan::{NotRead, file_in};
 pub use preflight::{
     ConfigMeta, FileFacts, FileKind, Lstat, Named, Preflight, READ_ONLY_CHECKS, Refusal,
     SystemLstat, SystemMeta, preflight, read_only_checks,
@@ -833,16 +832,11 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // which plan a counted session had.
     let was = match &plan {
         None => None,
-        Some(p) => match plan::give(d.paths, area, &p.sent.sha256) {
+        Some(p) => match plan::give(d, area, p, next_session)? {
             Ok(was) => Some(was),
-            Err(e) => {
+            Err(why) => {
                 unsaved(d.paths);
-                return owner(
-                    d,
-                    area,
-                    OwnerReason::Config,
-                    format!("the plan given to the session cannot be recorded: {e}"),
-                );
+                return owner(d, area, OwnerReason::Config, why);
             }
         },
     };
@@ -873,21 +867,6 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
             return owner(d, area, OwnerReason::Config, e.to_string());
         }
     };
-    // Once for each replacement: from here on the plan given is the config's.
-    if let Some(Approved {
-        sent,
-        replaced: Some(replaced),
-    }) = &plan
-    {
-        emit(
-            d,
-            Event::PlanChanged {
-                area: area.to_string(),
-                from: replaced.from.clone(),
-                to: sent.sha256.clone(),
-            },
-        )?;
-    }
     // The file holds the session's own number, once it is taken.
     after.session = n;
     if let Err(e) = after::save(d.paths, &after) {
@@ -1118,7 +1097,7 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
         Err(Before::Stop(reason)) => return Ok(Retry::Stop(reason)),
         Err(Before::Outage(detail)) => return Ok(Retry::Outage(detail)),
     }
-    if let Err((reason, why)) = plan_again(d, run) {
+    if let Err((reason, why)) = plan_again(d, run)? {
         return Ok(Retry::Owner((area, reason, why)));
     }
     match look_all(d, &area)? {
@@ -1144,23 +1123,21 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
     }
 }
 
-/// The approved plan for the retry, read and checked as before the first try. That try reached no
-/// session, so one that replaced another is still said to have.
-fn plan_again(d: &Driver, run: &mut Run) -> Result<(), (OwnerReason, String)> {
-    let told = run.plan.as_ref().is_some_and(|p| p.sent.changed);
-    let mut plan = plan::approved(d, run.area)?;
-    if let Some(p) = &mut plan {
-        p.sent.changed |= told;
-        plan::give(d.paths, run.area, &p.sent.sha256).map_err(|e| {
-            (
-                OwnerReason::Config,
-                format!("the plan given to the session cannot be recorded: {e}"),
-            )
-        })?;
+/// The approved plan for the retry, read, checked and recorded as before the first try, for the same
+/// session.
+fn plan_again(d: &Driver, run: &mut Run) -> Step<Result<(), (OwnerReason, String)>> {
+    let plan = match plan::approved(d, run.area) {
+        Ok(plan) => plan,
+        Err(stop) => return Ok(Err(stop)),
+    };
+    if let Some(p) = &plan
+        && let Err(why) = plan::give(d, run.area, p, run.n)?
+    {
+        return Ok(Err((OwnerReason::Config, why)));
     }
     run.after.plan = plan.as_ref().map(Approved::given);
     run.plan = plan;
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Session `n` of `area`, counted and announced: the call (and its one retry), the accept

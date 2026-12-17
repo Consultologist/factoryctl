@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::github::{Gh, GhError, Method, enc};
+use super::{SUBMODULE, SYMLINK, git_blob_sha};
+use crate::github::{Gh, GhError, Method, base64_decode, enc};
 
 /// One file (or submodule) in a git tree: `mode` as git gives it (`100644`, `100755`,
 /// `120000`, `160000`) and the object's SHA-1.
@@ -176,4 +177,74 @@ pub fn commit_tree(
             )
         })?;
     tree_of(gh, repo, tree_sha, commit)
+}
+
+/// Why a file could not be taken from a tree on GitHub.
+pub(crate) enum NotRead {
+    /// The tree has no such path.
+    Absent,
+    /// Why, and whether it is an outage, waited out.
+    Why(String, bool),
+}
+
+/// The bytes of the plain file `path` in `files`, the whole tree of `on` (a branch or a commit, as
+/// messages name it). The tree tells a file from a link, which GitHub's contents endpoint does not.
+pub(crate) fn file_in(
+    gh: &dyn Gh,
+    repo: &str,
+    files: &BTreeMap<String, Entry>,
+    path: &str,
+    on: &str,
+) -> Result<Vec<u8>, NotRead> {
+    let why = |text: String| NotRead::Why(text, false);
+    let Some(entry) = files.get(path) else {
+        let under = format!("{path}/");
+        return Err(if files.keys().any(|f| f.starts_with(&under)) {
+            why(format!("{path} is a folder on {on}; name the plan's file"))
+        } else {
+            NotRead::Absent
+        });
+    };
+    match entry.mode.as_str() {
+        "100644" | "100755" => {}
+        SYMLINK => {
+            return Err(why(format!(
+                "{path} is a symbolic link on {on}; name the file it leads to"
+            )));
+        }
+        SUBMODULE => {
+            return Err(why(format!(
+                "{path} is a submodule on {on}; a plan is a file of the build's repository"
+            )));
+        }
+        other => {
+            return Err(why(format!(
+                "{path} has the unknown mode {other} on {on}; a plan is a plain file"
+            )));
+        }
+    }
+    let blob = gh
+        .call(
+            Method::Get,
+            &format!("repos/{repo}/git/blobs/{}", enc(&entry.sha)),
+            &[],
+        )
+        .map_err(|e| NotRead::Why(format!("cannot read {path} on {on}: {e}"), e.kind.waits()))?;
+    let bytes = (blob.get("encoding").and_then(Value::as_str) == Some("base64"))
+        .then(|| blob.get("content").and_then(Value::as_str))
+        .flatten()
+        .and_then(base64_decode)
+        .ok_or_else(|| {
+            why(format!(
+                "GitHub gave no readable content for {path} on {on} (a file may be too large for \
+                 it); make the plan shorter, or try again"
+            ))
+        })?;
+    if git_blob_sha(&bytes) != entry.sha {
+        return Err(why(format!(
+            "what GitHub gave for {path} is not the file {on} names (its git hash differs); try \
+             again"
+        )));
+    }
+    Ok(bytes)
 }

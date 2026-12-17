@@ -20,7 +20,7 @@ use disk::Root;
 pub use disk::{Disk, LinkTarget, disk_entries, git_blob_sha};
 pub use head::head_hint;
 pub use tree::{Entry, branch_tree};
-pub(crate) use tree::{branch_head, head_commit, head_tree, is_commit};
+pub(crate) use tree::{NotRead, branch_head, file_in, head_commit, head_tree, is_commit};
 pub use tree::{commit_tree, tree_of};
 pub use worktree::{Worktree, check_worktree};
 

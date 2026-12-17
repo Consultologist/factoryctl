@@ -436,6 +436,8 @@ fn plans_record_round_trip() {
             given: Some(PLAN_A.into()),
             read: None,
             accepted: Some(PLAN_B.into()),
+            replaced: true,
+            session: 3,
         },
     );
     record.save(&p).unwrap();
@@ -449,7 +451,8 @@ fn plans_record_round_trip() {
         json,
         serde_json::json!({
             "format": 1,
-            "areas": { "07": { "given": PLAN_A, "accepted": PLAN_B } }
+            "areas": { "07": {
+                "given": PLAN_A, "accepted": PLAN_B, "replaced": true, "session": 3 } }
         })
     );
 }
@@ -491,28 +494,37 @@ fn plan_replaced_table() {
             accepted,
         })
     };
-    // (given, accepted, sessions counted, what the config's plan B is)
-    for (given, accepted, sessions, want) in [
-        (None, None, 0, None),
-        (b, None, 3, None),
-        (b, a, 3, None),
-        (a, None, 3, yes(a, false)),
-        (a, a, 3, yes(a, false)),
-        (a, b, 3, yes(a, true)),
-        // Given, and the session then not counted: it may have read the plan all the same.
-        (a, None, 0, yes(a, false)),
-        (None, None, 1, yes(None, false)),
-        (None, b, 1, yes(None, true)),
+    // (given, accepted, the session it was given to, sessions counted, what the config's plan B is)
+    for (given, accepted, session, sessions, want) in [
+        (None, None, 0, 0, None),
+        (b, None, 3, 3, None),
+        (b, a, 3, 3, None),
+        (a, None, 3, 3, yes(a, false)),
+        (a, a, 3, 3, yes(a, false)),
+        (a, b, 3, 3, yes(a, true)),
+        // That session was given back, after an earlier one.
+        (b, None, 3, 2, None),
+        (a, None, 3, 2, yes(a, false)),
+        // No session is counted: none was given a plan that counts.
+        (a, None, 1, 0, None),
+        (None, None, 0, 1, yes(None, false)),
+        (None, b, 0, 1, yes(None, true)),
+        // Sessions ran since without an approved plan.
+        (b, None, 3, 4, yes(None, false)),
+        (a, None, 3, 4, yes(None, false)),
+        (b, b, 3, 4, yes(None, true)),
     ] {
         let record = AreaPlans {
             given: given.map(str::to_string),
             read: None,
             accepted: accepted.map(str::to_string),
+            replaced: false,
+            session,
         };
         assert_eq!(
             record.replaced_by(PLAN_B, sessions),
             want,
-            "given {given:?}, accepted {accepted:?}, {sessions} sessions"
+            "given {given:?} to {session}, accepted {accepted:?}, {sessions} sessions"
         );
     }
 }

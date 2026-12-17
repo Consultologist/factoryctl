@@ -199,10 +199,10 @@ impl OwnerReason {
                  (`sudo factoryctl add plan <build> <area> <path>`), then run the build again."
             }
             OwnerReason::PlanMismatch => {
-                "The plan on the base branch is not the one the config approves: one was changed \
-                 without the other. Read the file on the base branch and correct it there if it is \
-                 wrong; then, with no build running, approve it (`sudo factoryctl add plan <build> \
-                 <area> <path>`) and run the build again."
+                "The base branch does not hold the plan the config approves: one was changed \
+                 without the other. Put right on the base branch what the detail names; then, with no \
+                 build running, approve the plan there if its text is not the approved one (`sudo \
+                 factoryctl add plan <build> <area> <path>`), and run the build again."
             }
             OwnerReason::PlanChanged => {
                 "The area's plan was replaced after its sessions began, and stop_on_plan_change is \
@@ -389,8 +389,9 @@ pub enum Event {
     /// as the build user's side said: a hint, which the tamper check after it does not rely on.
     CheckoutUpdated { from: String, to: String },
     /// The owner replaced the area's approved plan after its sessions began, and a session is now
-    /// given the new one (0.3.0, #63): the plans' SHA-256, `from` left out when no record says which
-    /// plan the earlier sessions had. Once for each replacement.
+    /// given the new one (0.3.0, #63): the plans' SHA-256, `from` left out when which plan the earlier
+    /// sessions had is not known. At least once for each replacement: again when the driver died, or
+    /// its state could not be saved, before that session was counted.
     PlanChanged {
         area: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -770,7 +771,7 @@ pub fn render_text(e: &Envelope) -> String {
         ),
         Event::PlanChanged { area, to, .. } => format!(
             "area {area}: its approved plan may have been replaced (which one its earlier sessions \
-             had is not recorded), and the next session is told: SHA-256 {to} now"
+             had is not known), and the next session is told: SHA-256 {to} now"
         ),
         Event::CommentsUpdated { area, ids } => format!(
             "area {area}: you edited comment{} {}: unread until a session reads {}",

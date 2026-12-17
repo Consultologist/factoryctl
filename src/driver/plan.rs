@@ -15,25 +15,24 @@ use std::path::Path;
 
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
-use serde_json::Value;
 
-use super::Driver;
-use crate::commands::add::AddCommand;
+use super::{Driver, Step, emit};
 use crate::config::{ApprovedPlan, BuildConfig, Plans};
-use crate::doctor::github::base64_decode;
-use crate::events::OwnerReason;
+use crate::events::{Event, OwnerReason};
 use crate::fingerprint::sha256_hex;
-use crate::github::{Gh, Method, enc};
+use crate::github::Gh;
 use crate::session::{MAX_BODY, SentPlan};
+use crate::setup::shell::add_line;
 use crate::state::after::GivenPlan;
 use crate::state::plans::{AreaPlans, PlansRecord, Replaced};
 use crate::state::{Counts, StateError, StatePaths};
-use crate::tamper::{Entry, SUBMODULE, SYMLINK, commit_tree, git_blob_sha};
+use crate::tamper::{NotRead, commit_tree, file_in};
 
 /// An area's approved plan, checked: what its next session is handed.
 pub(super) struct Approved {
     pub(super) sent: SentPlan,
-    /// The plan it replaces, when the area's earlier sessions had another, or may have had.
+    /// The plan it replaces with this session, when the area's earlier ones had another, or may have
+    /// had.
     pub(super) replaced: Option<Replaced>,
 }
 
@@ -86,7 +85,7 @@ pub(super) fn approved(d: &Driver, area: &str) -> Result<Option<Approved>, Stop>
     {
         let earlier = match &r.from {
             Some(from) => format!("its sessions were given SHA-256 {from}"),
-            None => "which plan its earlier sessions were given is not recorded".to_string(),
+            None => "which plan its earlier sessions had is not known".to_string(),
         };
         return Err((
             OwnerReason::PlanChanged,
@@ -102,7 +101,7 @@ pub(super) fn approved(d: &Driver, area: &str) -> Result<Option<Approved>, Stop>
             path: plan.path.clone(),
             sha256: plan.sha256.clone(),
             text,
-            changed: replaced.is_some(),
+            changed: record.replaced || replaced.is_some(),
         },
         replaced,
     }))
@@ -112,26 +111,14 @@ pub(super) fn approved(d: &Driver, area: &str) -> Result<Option<Approved>, Stop>
 fn read_approved(cfg: &BuildConfig, area: &str, plan: &ApprovedPlan) -> Result<String, Stop> {
     let shown = cfg.checkout.join(&plan.path);
     let what = format!("area {area}'s plan {}", shown.display());
-    let approve = AddCommand::Plan {
-        build: cfg.name.clone(),
-        area: area.to_string(),
-        path: plan.path.clone(),
-    }
-    .line();
-    let mismatch = |why: String| {
-        (
-            OwnerReason::PlanMismatch,
-            format!(
-                "{what} {why}. To approve it as it is on {}: `{approve}`",
-                cfg.base_branch
-            ),
-        )
-    };
+    let base = &cfg.base_branch;
+    let mismatch = |why: String| (OwnerReason::PlanMismatch, format!("{what} {why}"));
     let bytes = match read_plain(&cfg.checkout, &plan.path) {
         Ok(Plain::Bytes(bytes)) => bytes,
         Ok(Plain::Not(why)) => {
             return Err(mismatch(format!(
-                "{why}; the config approves SHA-256 {}",
+                "{why}; the config approves SHA-256 {}. Put the plan there on {base} first, as a \
+                 plain file with no link on the way to it",
                 plan.sha256
             )));
         }
@@ -149,14 +136,16 @@ fn read_approved(cfg: &BuildConfig, area: &str, plan: &ApprovedPlan) -> Result<S
     let found = sha256_hex(&bytes);
     if found != plan.sha256 {
         return Err(mismatch(format!(
-            "has SHA-256 {found}, and the config approves {}",
-            plan.sha256
+            "has SHA-256 {found}, and the config approves {}. To approve it as it is on {base}: \
+             `{}`",
+            plan.sha256,
+            add_line("add plan", &cfg.name, &[area, &plan.path])
         )));
     }
     String::from_utf8(bytes).map_err(|_| {
         mismatch(format!(
-            "(SHA-256 {found}, as the config approves) is not UTF-8; save it as UTF-8 text on the \
-             base branch first"
+            "(SHA-256 {found}, as the config approves) is not UTF-8. Save it as UTF-8 text on \
+             {base} first, then approve that"
         ))
     })
 }
@@ -233,20 +222,39 @@ fn read_plain(root: &Path, path: &str) -> io::Result<Plain> {
     Ok(Plain::Bytes(bytes))
 }
 
-/// Records `sha256` as the plan last given to `area`, before its session is counted: the area's
-/// record as it was, for [`put_back`].
-pub(super) fn give(paths: &StatePaths, area: &str, sha256: &str) -> Result<AreaPlans, StateError> {
-    let mut record = PlansRecord::load(paths)?;
-    let was = record.area(area);
-    if was.given.as_deref() != Some(sha256) {
-        let now = AreaPlans {
-            given: Some(sha256.to_string()),
-            ..was.clone()
-        };
-        record.areas.insert(area.to_string(), now);
-        record.save(paths)?;
+/// Records that session number `session` of `area` is given `plan`, before that session is counted: the
+/// area's record as it was, for [`put_back`], or why it could not be recorded.
+///
+/// A replacement's `plan_changed` is written first. Once recorded, nothing tells a later run that the
+/// event is still owed, so a driver that dies in between writes it again: at least once for each
+/// replacement.
+pub(super) fn give(
+    d: &Driver,
+    area: &str,
+    plan: &Approved,
+    session: u32,
+) -> Step<Result<AreaPlans, String>> {
+    if let Some(replaced) = &plan.replaced {
+        emit(
+            d,
+            Event::PlanChanged {
+                area: area.to_string(),
+                from: replaced.from.clone(),
+                to: plan.sent.sha256.clone(),
+            },
+        )?;
     }
-    Ok(was)
+    let record = || -> Result<AreaPlans, StateError> {
+        let mut record = PlansRecord::load(d.paths)?;
+        let was = record.area(area);
+        let now = was.after_giving(&plan.sent.sha256, plan.replaced.is_some(), session);
+        if now != was {
+            record.areas.insert(area.to_string(), now);
+            record.save(d.paths)?;
+        }
+        Ok(was)
+    };
+    Ok(record().map_err(|e| format!("the plan given to the session cannot be recorded: {e}")))
 }
 
 /// Puts back `area`'s record as [`give`] found it, for a session that is not counted after all: the
@@ -265,76 +273,6 @@ pub(super) fn put_back(paths: &StatePaths, area: &str, was: AreaPlans) {
     if let Err(e) = put() {
         eprintln!("factoryctl: {e}");
     }
-}
-
-/// Why a file could not be taken from a tree on GitHub.
-pub(crate) enum NotRead {
-    /// The tree has no such path.
-    Absent,
-    /// Why, and whether it is an outage, waited out.
-    Why(String, bool),
-}
-
-/// The bytes of the plain file `path` in `files`, the whole tree of `on` (a branch or a commit, as
-/// messages name it). The tree tells a file from a link, which GitHub's contents endpoint does not.
-pub(crate) fn file_in(
-    gh: &dyn Gh,
-    repo: &str,
-    files: &BTreeMap<String, Entry>,
-    path: &str,
-    on: &str,
-) -> Result<Vec<u8>, NotRead> {
-    let why = |text: String| NotRead::Why(text, false);
-    let Some(entry) = files.get(path) else {
-        let under = format!("{path}/");
-        return Err(if files.keys().any(|f| f.starts_with(&under)) {
-            why(format!("{path} is a folder on {on}; name the plan's file"))
-        } else {
-            NotRead::Absent
-        });
-    };
-    match entry.mode.as_str() {
-        "100644" | "100755" => {}
-        SYMLINK => {
-            return Err(why(format!(
-                "{path} is a symbolic link on {on}; name the file it leads to"
-            )));
-        }
-        SUBMODULE => {
-            return Err(why(format!(
-                "{path} is a submodule on {on}; a plan is a file of the build's repository"
-            )));
-        }
-        other => {
-            return Err(why(format!(
-                "{path} has the unknown mode {other} on {on}; a plan is a plain file"
-            )));
-        }
-    }
-    let blob = gh
-        .call(
-            Method::Get,
-            &format!("repos/{repo}/git/blobs/{}", enc(&entry.sha)),
-            &[],
-        )
-        .map_err(|e| NotRead::Why(format!("cannot read {path} on {on}: {e}"), e.kind.waits()))?;
-    let bytes = (blob.get("encoding").and_then(Value::as_str) == Some("base64"))
-        .then(|| blob.get("content").and_then(Value::as_str))
-        .flatten()
-        .and_then(base64_decode)
-        .ok_or_else(|| {
-            why(format!(
-                "GitHub gave no readable content for {path} on {on} (a file may be too large for \
-                 it); make the plan shorter, or try again"
-            ))
-        })?;
-    if git_blob_sha(&bytes) != entry.sha {
-        return Err(why(format!(
-            "what GitHub gave for {path} is not the file {on} names (its git hash differs); try \
-             again"
-        )));
-    }
-    Ok(bytes)
 }
 
 /// Each entry of `[areas.plans]` that names a commit, when the file there is not the one its SHA-256
@@ -368,12 +306,7 @@ pub fn check_plan_commits(gh: &dyn Gh, cfg: &BuildConfig) -> Vec<(String, bool)>
             Ok(bytes) => {
                 let found = sha256_hex(&bytes);
                 if found != plan.sha256 {
-                    let approve = AddCommand::Plan {
-                        build: cfg.name.clone(),
-                        area: area.clone(),
-                        path: plan.path.clone(),
-                    }
-                    .line();
+                    let approve = add_line("add plan", &cfg.name, &[area, &plan.path]);
                     problems.push((
                         format!(
                             "{of}, {} at commit {commit}, has SHA-256 {found}, and the config \

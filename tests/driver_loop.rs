@@ -8659,7 +8659,25 @@ fn planned(stop_on_change: bool, sessions: u32) -> (World, FakeGh) {
     (w, gh)
 }
 
-/// What `plans.json` says of area 07 before the run.
+/// GitHub for one more run: no issue, as [`owner_plans`].
+fn no_issue(w: &World) -> FakeGh {
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    gh
+}
+
+/// The owner replaces area 07's plan by `text`, on the base branch and in the config, and the area
+/// may have `sessions` sessions.
+fn replace_plan(w: &mut World, text: &str, stop: bool, sessions: u32) {
+    write_plan(w, "07", text.as_bytes());
+    approve(w, "07", text.as_bytes());
+    if let Plans::ByOwner { stop_on_change, .. } = &mut w.cfg.areas.plans {
+        *stop_on_change = stop;
+    }
+    w.cfg.sessions.max_sessions = sessions;
+}
+
+/// What `plans.json` says of area 07 before the run, `given` to the last session counted.
 fn record_plans(w: &World, given: Option<&str>, accepted: Option<&str>) {
     let mut record = PlansRecord::load(&w.paths).unwrap();
     record.areas.insert(
@@ -8668,6 +8686,8 @@ fn record_plans(w: &World, given: Option<&str>, accepted: Option<&str>) {
             given: given.map(str::to_string),
             read: None,
             accepted: accepted.map(str::to_string),
+            replaced: false,
+            session: Counts::load(&w.paths).unwrap().used("07"),
         },
     );
     record.save(&w.paths).unwrap();
@@ -8768,13 +8788,13 @@ fn no_session_without_the_approved_plan() {
             "no file",
             |w| std::fs::remove_file(w.cfg.checkout.join(plan_path("07"))).unwrap(),
             OwnerReason::PlanMismatch,
-            vec!["is not there", &approved, add],
+            vec!["is not there", &approved, "on main first"],
         ),
         (
             "no folder",
             |w| std::fs::remove_dir_all(w.cfg.checkout.join("docs")).unwrap(),
             OwnerReason::PlanMismatch,
-            vec!["is not there", &approved, add],
+            vec!["is not there", &approved, "on main first"],
         ),
         (
             "a file where the folder was",
@@ -8783,7 +8803,7 @@ fn no_session_without_the_approved_plan() {
                 std::fs::write(w.cfg.checkout.join("docs"), "x").unwrap();
             },
             OwnerReason::PlanMismatch,
-            vec!["is not there", &approved],
+            vec!["is not there", &approved, "on main first"],
         ),
         (
             "a link to the right text",
@@ -8794,7 +8814,7 @@ fn no_session_without_the_approved_plan() {
                 std::os::unix::fs::symlink(&beside, &file).unwrap();
             },
             OwnerReason::PlanMismatch,
-            vec!["is a symbolic link", &approved],
+            vec!["is a symbolic link", &approved, "on main first"],
         ),
         (
             "a linked folder with the right text",
@@ -8804,7 +8824,7 @@ fn no_session_without_the_approved_plan() {
                 std::os::unix::fs::symlink("real", &docs).unwrap();
             },
             OwnerReason::PlanMismatch,
-            vec!["behind a symbolic link (docs)", &approved],
+            vec!["behind a symbolic link (docs)", &approved, "on main first"],
         ),
         (
             "a folder",
@@ -8814,7 +8834,7 @@ fn no_session_without_the_approved_plan() {
                 std::fs::create_dir(&file).unwrap();
             },
             OwnerReason::PlanMismatch,
-            vec!["is not a plain file", &approved],
+            vec!["is not a plain file", &approved, "on main first"],
         ),
         (
             "a fifo",
@@ -8825,7 +8845,7 @@ fn no_session_without_the_approved_plan() {
                     .unwrap();
             },
             OwnerReason::PlanMismatch,
-            vec!["is not a plain file", &approved],
+            vec!["is not a plain file", &approved, "on main first"],
         ),
         (
             "another text",
@@ -8840,7 +8860,7 @@ fn no_session_without_the_approved_plan() {
                 approve(w, "07", b"caf\xe9");
             },
             OwnerReason::PlanMismatch,
-            vec!["is not UTF-8"],
+            vec!["is not UTF-8", "on main first"],
         ),
         (
             "longer than any request",
@@ -8858,6 +8878,9 @@ fn no_session_without_the_approved_plan() {
             let (mut w, gh) = planned(stop_on_change, 1);
             setup(&mut w);
             stops_uncounted(&w, gh, reason.clone(), &words, name);
+            // `add plan` would refuse any other file as it stands.
+            let advised = owner_event(&w).1.contains("add plan");
+            assert_eq!(advised, words.contains(&add), "{name}");
         }
     }
 }
@@ -9037,7 +9060,7 @@ fn a_replaced_plan_is_given_and_told() {
         }
         let (starter, parts) = (finishing(2), Parts::good());
         run(&w, gh, &starter, &parts, None);
-        assert_eq!(told(&starter), [true, false], "{name}");
+        assert_eq!(told(&starter), [true, true], "{name}");
         assert_eq!(plan_changes(&w), [(from, new.clone())], "{name}");
         let notices = parts.notifier.sent.lock().unwrap();
         let of_it = notices.iter().filter(|(_, m)| m.contains("approved plan"));
@@ -9065,7 +9088,7 @@ fn a_replaced_plan_stops_until_accepted() {
             Some("old-hash"),
             "old-hash",
         ),
-        ("no record", None, None, "not recorded"),
+        ("no record", None, None, "not known"),
     ] {
         let (w, gh) = planned(true, 5);
         count_sessions(&w, 1);
@@ -9081,7 +9104,7 @@ fn a_replaced_plan_stops_until_accepted() {
         issues(&mut gh, &w.cfg, vec![vec![]]);
         let starter = finishing(4);
         run(&w, gh, &starter, &Parts::good(), None);
-        assert_eq!(told(&starter), [true, false, false, false], "{name}");
+        assert_eq!(told(&starter), [true; 4], "{name}");
         let from = given.map(str::to_string);
         assert_eq!(plan_changes(&w), [(from, new.clone())], "{name}");
         assert_eq!(count_of(&w, "stopped_for_owner"), 1, "{name}");
@@ -9123,41 +9146,168 @@ fn an_unreadable_plans_record_stops() {
     }
 }
 
-/// The plan given is saved before the session is counted: when it cannot be, nothing is counted.
-/// When the count cannot be, the record is as it was, so the next session is still told.
+/// A state that cannot be saved after `plan_changed` was written: nothing is counted or started, and
+/// the next run writes the event again, and still tells its sessions.
 #[test]
-fn the_plan_given_is_saved_before_the_count() {
-    let (w, gh) = planned(false, 5);
-    count_sessions(&w, 1);
-    record_plans(&w, Some("old"), None);
+fn plan_changed_is_written_before_the_state() {
     let blocked = format!("plans.json.tmp-{}", std::process::id());
-    std::fs::create_dir(w.paths.dir.join(&blocked)).unwrap();
-    stops_uncounted(&w, gh, OwnerReason::Config, &["plans.json"], "not saved");
+    for block in [blocked.as_str(), "sessions.toml.lock"] {
+        for given in [Some("old"), None] {
+            let name = format!("{block}, given {given:?}");
+            let (w, gh) = planned(false, 5);
+            count_sessions(&w, 1);
+            if given.is_some() {
+                record_plans(&w, given, None);
+            }
+            let block = w.paths.dir.join(block);
+            std::fs::create_dir(&block).unwrap();
+            let starter = finishing(1);
+            let got = run(&w, gh, &starter, &Parts::good(), None);
+            assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+            assert_eq!(owner_event(&w).0, OwnerReason::Config, "{name}");
+            assert!(starter.calls().is_empty(), "{name}");
+            assert_eq!(used(&w, "07"), 1, "{name}");
+            assert!(!w.paths.after_session().exists(), "{name}");
+            assert_eq!(plan_changes(&w).len(), 1, "{name}");
+            let record = PlansRecord::load(&w.paths).unwrap().area("07");
+            assert_eq!(record.given.as_deref(), given, "{name}");
 
-    for given in [Some("old"), None] {
-        let (w, gh) = planned(false, 5);
-        count_sessions(&w, 1);
-        if given.is_some() {
-            record_plans(&w, given, None);
+            std::fs::remove_dir(&block).unwrap();
+            let starter = finishing(4);
+            run(&w, no_issue(&w), &starter, &Parts::good(), None);
+            assert_eq!(told(&starter), [true; 4], "{name}");
+            assert_eq!(plan_changes(&w).len(), 2, "{name}");
         }
-        let lock = w.paths.dir.join("sessions.toml.lock");
-        std::fs::create_dir(&lock).unwrap();
-        let starter = finishing(1);
-        run(&w, gh, &starter, &Parts::good(), None);
-        assert_eq!(owner_event(&w).0, OwnerReason::Config);
-        assert!(starter.calls().is_empty());
-        assert_eq!(used(&w, "07"), 1);
-        let record = PlansRecord::load(&w.paths).unwrap();
-        assert_eq!(record.area("07").given.as_deref(), given);
+    }
+}
+
+/// A replaced plan that no session has read is still said to be one, in the same run and the next:
+/// the session it was first given to may have failed before it looked. The event stays one.
+#[test]
+fn changed_until_the_plan_is_read() {
+    let (mut w, gh) = planned(false, 1);
+    let failed = |n: usize| {
+        let starter = FakeStarter::new();
+        (0..n).for_each(|_| starter.push_session(exited(1), &[]));
+        starter
+    };
+    let starter = failed(1);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [false]);
+
+    replace_plan(&mut w, "the new plan", false, 3);
+    let starter = failed(2);
+    run(&w, no_issue(&w), &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [true, true]);
+    w.cfg.sessions.max_sessions = 4;
+    let starter = failed(1);
+    run(&w, no_issue(&w), &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [true]);
+    let (from, to) = (
+        sha256_hex(PLAN_TEXT.as_bytes()),
+        sha256_hex(b"the new plan"),
+    );
+    assert_eq!(plan_changes(&w), [(Some(from), to)]);
+}
+
+/// A driver that died after it saved the plan given and before it counted the area's first session:
+/// the area had no session, so another plan replaces nothing.
+#[test]
+fn a_plan_given_to_no_counted_session_is_not_replaced() {
+    let (w, gh) = planned(true, 1);
+    let given = AreaPlans {
+        given: Some("old".into()),
+        session: 1,
+        ..Default::default()
+    };
+    let mut record = PlansRecord::default();
+    record.areas.insert("07".into(), given);
+    record.save(&w.paths).unwrap();
+    let starter = finishing(1);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [false]);
+    assert_eq!(plan_changes(&w), []);
+}
+
+/// An acceptance holds for one replacement: a plan accepted and given, then replaced, stops the run
+/// when it comes back.
+#[test]
+fn an_acceptance_is_used_once() {
+    let b = sha256_hex(PLAN_TEXT.as_bytes());
+    let (mut w, gh) = planned(true, 2);
+    count_sessions(&w, 1);
+    record_plans(&w, Some("old"), Some(&b));
+    let starter = finishing(1);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [true]);
+
+    replace_plan(&mut w, "plan C", false, 3);
+    let starter = finishing(1);
+    run(&w, no_issue(&w), &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [true]);
+
+    replace_plan(&mut w, PLAN_TEXT, true, 9);
+    std::fs::remove_file(w.paths.driver_log()).unwrap();
+    let c = sha256_hex(b"plan C");
+    let gh = no_issue(&w);
+    stops_uncounted(&w, gh, OwnerReason::PlanChanged, &[&b, &c], "B again");
+}
+
+/// Sessions that ran in between with `plans_by = "session"` had plans of their own: back to
+/// `"owner"`, the same plan counts as replaced, from one not known.
+#[test]
+fn sessions_without_an_approved_plan_in_between() {
+    for stop_on_change in [false, true] {
+        let (mut w, gh) = planned(stop_on_change, 1);
+        run(&w, gh, &finishing(1), &Parts::good(), None);
+        let owners = std::mem::replace(&mut w.cfg.areas.plans, Plans::BySession);
+        w.cfg.sessions.max_sessions = 2;
+        let between = finishing(1);
+        run(&w, no_issue(&w), &between, &Parts::good(), None);
+        assert_eq!(between.bodies(), [Body::default()]);
         assert_eq!(plan_changes(&w), []);
 
-        std::fs::remove_dir(&lock).unwrap();
-        let mut gh = FakeGh::new();
-        issues(&mut gh, &w.cfg, vec![vec![]]);
-        let starter = finishing(4);
-        run(&w, gh, &starter, &Parts::good(), None);
-        assert_eq!(told(&starter), [true, false, false, false]);
+        w.cfg.areas.plans = owners;
+        w.cfg.sessions.max_sessions = 4;
+        std::fs::remove_file(w.paths.driver_log()).unwrap();
+        let new = sha256_hex(PLAN_TEXT.as_bytes());
+        if stop_on_change {
+            let words = [new.as_str(), "not known"];
+            let gh = no_issue(&w);
+            stops_uncounted(&w, gh, OwnerReason::PlanChanged, &words, "back to owner");
+        } else {
+            let starter = finishing(2);
+            run(&w, no_issue(&w), &starter, &Parts::good(), None);
+            assert_eq!(told(&starter), [true, true]);
+            assert_eq!(plan_changes(&w), [(None, new)]);
+        }
     }
+}
+
+/// Sessions given back, tried twice or failed, in one run and over two, are no sessions without a
+/// plan.
+#[test]
+fn ordinary_sessions_do_not_look_replaced() {
+    let (mut w, gh) = planned(true, 3);
+    let starter = FakeStarter::new();
+    let lines = limit(false, None);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    starter.push_session(exited(1), &lines);
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(1), &[]);
+    starter.push_session(exited(1), &lines);
+    starter.push_session(exited(1), &[]);
+    starter.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(used(&w, "07"), 3);
+    assert_eq!(told(&starter), [false; 6]);
+    w.cfg.sessions.max_sessions = 4;
+    let starter = finishing(1);
+    run(&w, no_issue(&w), &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [false]);
+    assert_eq!(plan_changes(&w), []);
+    assert_eq!(count_of(&w, "stopped_for_owner"), 0);
 }
 
 /// The one retry after an unreachable socket reads the plan again and sends that, and the session

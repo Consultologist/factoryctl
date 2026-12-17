@@ -1,9 +1,10 @@
 //! `plans.json`: which approved plan each area's sessions were given, with `plans_by = "owner"`
 //! (0.3.0, #63; docs/superpowers/specs/2026-12-17-0.3.0-design.md, section 3).
 //!
-//! Per area, each the plan's SHA-256 or absent: the one last given to a session, the one last read
-//! (by a session that finished with a right receipt), and the one the owner last accepted as a
-//! replacement. The plans' texts are never here.
+//! Per area, each a plan's SHA-256 or absent: the one last given to a session, the one last read (by
+//! a session that finished with a right receipt), and the one the owner accepted as a replacement and
+//! no session was given yet; with them, whether the plan given replaced another and is still unread, and
+//! which session it was given to. The plans' texts are never here.
 
 use std::collections::BTreeMap;
 
@@ -24,15 +25,24 @@ pub struct AreaPlans {
     /// Last read by a session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<String>,
-    /// Last accepted by the owner as a replacement.
+    /// Accepted by the owner as a replacement: good for one, so the next plan given clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted: Option<String>,
+    /// The plan given replaced one that an earlier session had or may have had, and no session has
+    /// read it yet: each session is told so until one has.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
+    /// The number of the session `given` was last given to. With more sessions counted than this,
+    /// some ran without an approved plan in between (`plans_by = "session"`).
+    #[serde(default)]
+    pub session: u32,
 }
 
 /// A plan that takes the place of the one an area's earlier sessions had.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replaced {
-    /// The plan last given; `None` when the area had sessions and no record says which plan.
+    /// The plan last given; `None` when the area had sessions and which plan the last of them had
+    /// cannot be told.
     pub from: Option<String>,
     /// The owner accepted the new plan.
     pub accepted: bool,
@@ -40,16 +50,33 @@ pub struct Replaced {
 
 impl AreaPlans {
     /// Whether `now`, the plan in the config, replaces the one the area's sessions were given.
-    /// `sessions` is how many are counted for the area: with one or more and no record, which plan
-    /// they had cannot be told, so it counts as replaced.
+    /// `sessions` is how many are counted for the area, and decides first: with none, nothing is
+    /// replaced, whatever was given (the driver died before it counted that session, or gave it back).
+    /// With some and no record, or more than the session the plan was given to, which plan the last
+    /// of them had cannot be told, so it counts as replaced.
     pub fn replaced_by(&self, now: &str, sessions: u32) -> Option<Replaced> {
-        match &self.given {
-            Some(given) if given == now => None,
-            None if sessions == 0 => None,
-            from => Some(Replaced {
-                from: from.clone(),
-                accepted: self.accepted.as_deref() == Some(now),
-            }),
+        if sessions == 0 {
+            return None;
+        }
+        let from = self.given.clone().filter(|_| sessions <= self.session);
+        if from.as_deref() == Some(now) {
+            return None;
+        }
+        Some(Replaced {
+            from,
+            accepted: self.accepted.as_deref() == Some(now),
+        })
+    }
+
+    /// The record once session number `session` is given the plan `sha256`, which `replaced`
+    /// another or not.
+    pub fn after_giving(&self, sha256: &str, replaced: bool, session: u32) -> AreaPlans {
+        AreaPlans {
+            given: Some(sha256.to_string()),
+            read: self.read.clone(),
+            accepted: None,
+            replaced: self.replaced || replaced,
+            session,
         }
     }
 }

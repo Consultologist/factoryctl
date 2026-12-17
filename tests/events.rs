@@ -319,7 +319,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 to: "bbbb".into(),
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"plan_changed","area":"07","to":"bbbb"}"#,
-            "2026-11-23 10:15:00Z  area 07: its approved plan may have been replaced (which one its earlier sessions had is not recorded), and the next session is told: SHA-256 bbbb now",
+            "2026-11-23 10:15:00Z  area 07: its approved plan may have been replaced (which one its earlier sessions had is not known), and the next session is told: SHA-256 bbbb now",
         ),
     ]
 }

@@ -18,7 +18,7 @@ use crate::init::install::{
 use crate::protected::{FIXED, Pattern, Protected};
 use crate::service::{escape_controls, home::check_tool};
 use crate::session::{MAX_BODY, room_for_rulings};
-use crate::setup::shell::shell_quote;
+use crate::setup::shell::{add_line, shell_quote};
 use std::cell::Cell;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -69,23 +69,14 @@ impl AddCommand {
         }
     }
 
-    /// The command to copy into a shell, each value quoted where it must be, and after `--` when
-    /// one could be read as a flag.
-    pub(crate) fn line(&self) -> String {
-        let values = match self {
-            AddCommand::Area { id, .. } => vec![id],
-            AddCommand::Plan { area, path, .. } => vec![area, path],
-            AddCommand::Protected { pattern, .. } => vec![pattern],
+    /// The command to copy into a shell.
+    fn line(&self) -> String {
+        let values: &[&str] = match self {
+            AddCommand::Area { id, .. } => &[id],
+            AddCommand::Plan { area, path, .. } => &[area, path],
+            AddCommand::Protected { pattern, .. } => &[pattern],
         };
-        let mut line = format!("sudo factoryctl {} {}", self.name(), self.build());
-        if values.iter().any(|v| v.starts_with('-')) {
-            line.push_str(" --");
-        }
-        for v in values {
-            line.push(' ');
-            line.push_str(&shell_quote(v));
-        }
-        line
+        add_line(self.name(), self.build(), values)
     }
 
     /// What the helper reads from GitHub for it.
