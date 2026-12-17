@@ -465,8 +465,8 @@ it before the session, with the time its reply arrived, and `info` and `doctor` 
 
 ### Upgrading from 0.2.2 to 0.3.0
 
-**Decided (owner, 2026-12-17, 0.3.0); plan 3 completes this section.** 0.3.0 is built in three
-plans and is released when all three are merged; what follows is what plan 1 settles. **0.3.0
+**Decided (owner, 2026-12-17, 0.3.0); plan 3 completes this section.** 0.3.0 is built in four
+plans and is released when all four are merged; what follows is what plan 1 settles. **0.3.0
 changes the config's format** (`format = 3`), so the upgrade needs one step that 0.2.1 and 0.2.2 did
 not: **the config is converted by hand, with no build running.** 0.3.0 refuses a `format = 2` config
 with one message that names every change, and
