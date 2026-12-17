@@ -287,7 +287,8 @@ fn refusals_save_nothing() {
             },
             "03",
             Some("y\n"),
-            "#9, #10 all match area 03",
+            "#9, #10 all match area 03, so whether it is built cannot be told; retitle all but one, or \
+             take the area label off, first",
         ),
         (
             "GitHub cannot be read",

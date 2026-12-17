@@ -204,7 +204,7 @@ fn look_once(d: &Driver, record: &Record) -> Result<Once, (String, bool)> {
             area: first.clone(),
             reason: OwnerReason::IssueAmbiguous,
             detail: format!(
-                "{}; close or retitle all but one, then run again",
+                "{}; retitle all but one, or take the area label off, then run again",
                 text.join("; ")
             ),
             rereads: false,

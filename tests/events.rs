@@ -687,6 +687,12 @@ fn comment_events() {
     ] {
         assert!(!r.advice().is_empty(), "{r:?}");
     }
+    // A closed issue still counts as the area's.
+    let advice = OwnerReason::IssueAmbiguous.advice();
+    assert!(
+        advice.contains("retitle all but one, or take the area label off"),
+        "{advice}"
+    );
     assert!(
         OwnerReason::CommentsChanged
             .advice()

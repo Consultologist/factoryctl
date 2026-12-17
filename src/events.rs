@@ -178,8 +178,8 @@ impl OwnerReason {
                  see why (often a runbook or prompt step not followed), then run the build again."
             }
             OwnerReason::IssueAmbiguous => {
-                "More than one issue is the area's: close or retitle all but one, then run the \
-                 build again."
+                "More than one issue is the area's: retitle all but one, or take the area label off \
+                 (a closed issue still counts), then run the build again."
             }
             OwnerReason::IssueMissing => {
                 "The area waits for an issue that you create (areas.issues_by is \"owner\"): create \

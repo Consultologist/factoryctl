@@ -58,8 +58,8 @@ fn not_built(env: &Env, gh: &dyn Gh, area: &str) -> Result<(), String> {
         [one] => one,
         several => {
             return Err(format!(
-                "issues {} all match area {area}, so whether it is built cannot be told; close or \
-                 retitle all but one first (nothing was saved)",
+                "issues {} all match area {area}, so whether it is built cannot be told; retitle \
+                 all but one, or take the area label off, first (nothing was saved)",
                 numbers(several)
             ));
         }

@@ -4022,7 +4022,9 @@ fn one_issue_per_area() {
             let (reason, detail) = owner_event(&w);
             assert_eq!(reason, OwnerReason::IssueAmbiguous, "{name}");
             assert!(
-                detail.contains("close or retitle all but one") && detail.contains(&named),
+                detail.contains("retitle all but one, or take the area label off")
+                    && !detail.contains("close")
+                    && detail.contains(&named),
                 "{name}: {detail}"
             );
             assert!(starter.calls().is_empty(), "{name}");
@@ -9864,10 +9866,10 @@ fn owner_issues(areas: &[&str]) -> World {
     w
 }
 
-/// Area 07 has no pull request, open or merged.
-fn no_pr(gh: &mut FakeGh, cfg: &BuildConfig) {
+/// `area` has no pull request, open or merged.
+fn no_pr(gh: &mut FakeGh, cfg: &BuildConfig, area: &str) {
     for state in ["open", "closed"] {
-        gh.on(Method::Get, &pulls_path(cfg, "07", state), Ok(json!([])));
+        gh.on(Method::Get, &pulls_path(cfg, area, state), Ok(json!([])));
     }
 }
 
@@ -9915,7 +9917,7 @@ fn the_owners_issue_starts_the_area() {
         let mut gh = FakeGh::new();
         let list = vec![by(issue(&w.cfg, "07", &[]), login)];
         issues(&mut gh, &w.cfg, vec![list]);
-        no_pr(&mut gh, &w.cfg);
+        no_pr(&mut gh, &w.cfg, "07");
         let starter = finishing(1);
         let got = run(&w, gh, &starter, &Parts::good(), None);
         assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{login}");
@@ -9937,6 +9939,7 @@ fn only_the_area_reached_needs_the_owners_issue() {
     issues(&mut gh, &w.cfg, vec![list]);
     built_on_github(&mut gh, &w.cfg, "06");
     gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    no_pr(&mut gh, &w.cfg, "08");
     let starter = FakeStarter::new();
     let got = run_keep(&w, &gh, &starter, &Parts::good());
     assert_eq!(got, end(3, RunEndReason::Owner));
@@ -9948,6 +9951,37 @@ fn only_the_area_reached_needs_the_owners_issue() {
         detail.contains("area 08") && detail.contains("#48"),
         "{detail}"
     );
+}
+
+/// A merged area without the built label, its issue filed by a session before the owner filed them: it
+/// is marked built and the run goes on.
+#[test]
+fn a_merged_area_with_a_sessions_issue_is_built() {
+    let w = owner_issues(&["07"]);
+    let mut gh = FakeGh::new();
+    let list = vec![by(issue(&w.cfg, "07", &[]), "session-bot")];
+    issues(&mut gh, &w.cfg, vec![list]);
+    gh.on(
+        Method::Get,
+        &pulls_path(&w.cfg, "07", "open"),
+        Ok(json!([])),
+    );
+    built_on_github(&mut gh, &w.cfg, "07");
+    let merged = json!({"number": 17, "merge_commit_sha": MERGE_SHA, "head": {"sha": HEAD}});
+    gh.on(Method::Get, &format!("{R}/pulls/17"), Ok(merged));
+    for to in ["labels", "comments"] {
+        gh.on(
+            Method::Post,
+            &format!("{R}/issues/47/{to}"),
+            Ok(json!({"id": 1})),
+        );
+    }
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(count_of(&w, "area_built"), 1);
+    assert!(starter.calls().is_empty());
+    assert_eq!(used(&w, "07"), 0);
 }
 
 /// What the stop says to do works: the look recorded the other issue, so once the owner's has
@@ -9963,6 +9997,7 @@ fn the_owners_issue_replaces_another() {
     let mut gh = FakeGh::new();
     let other = by(issue(&w.cfg, "07", &[]), "session-bot");
     issues(&mut gh, &w.cfg, vec![vec![other]]);
+    no_pr(&mut gh, &w.cfg, "07");
     run(&w, gh, &finishing(1), &Parts::good(), None);
     assert_eq!(reason_of(&w).as_str(), "issue_missing");
 
@@ -9970,7 +10005,7 @@ fn the_owners_issue_replaces_another() {
     let replaced = |w: &World| {
         let mut gh = FakeGh::new();
         issues(&mut gh, &w.cfg, vec![vec![by(issue_v(60, true), "owner")]]);
-        no_pr(&mut gh, &w.cfg);
+        no_pr(&mut gh, &w.cfg, "07");
         gh
     };
     run(&w, replaced(&w), &finishing(1), &Parts::good(), None);

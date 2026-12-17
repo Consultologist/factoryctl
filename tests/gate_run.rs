@@ -1120,15 +1120,13 @@ fn one_issue_per_area_in_the_gate() {
         gh.on_comments(&first_page(9), Ok(comments_answer(vec![], vec![])));
         let got = run(&gh, &FakeClock::new(), &cfg, &protected);
         match &got {
-            GateOutcome::NeedsOwner(r, detail) if *r == reason => assert_eq!(
-                detail.matches("(created by session-bot)").count(),
-                if reason == OwnerReason::IssueAmbiguous {
-                    2
-                } else {
-                    0
-                },
-                "{name}: {detail}"
-            ),
+            GateOutcome::NeedsOwner(r, detail) if *r == reason => {
+                let ambiguous = reason == OwnerReason::IssueAmbiguous;
+                let named = detail.matches("(created by session-bot)").count();
+                assert_eq!(named, if ambiguous { 2 } else { 0 }, "{name}: {detail}");
+                let advice = "; retitle all but one, or take the area label off, then run again";
+                assert_eq!(detail.contains(advice), ambiguous, "{name}: {detail}");
+            }
             other => panic!("{name}: want {reason:?}, got {other:?}"),
         }
         assert!(puts(&gh).is_empty(), "{name}: no merge call");

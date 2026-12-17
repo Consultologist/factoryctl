@@ -302,7 +302,7 @@ fn area_inner(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<AreaPart, Gh
     if issues.len() > 1 {
         part.state = "unreadable";
         part.error = Some(format!(
-            "more than one issue is the area's ({}): close or retitle all but one",
+            "more than one issue is the area's ({}): retitle all but one, or take the area label off",
             numbers(&issues)
         ));
         return Ok(part);

@@ -50,7 +50,8 @@ pub fn rulings_of(
 ) -> Rulings {
     if issues.len() > 1 {
         return Rulings::Ambiguous(format!(
-            "issues {} all match the area; close or retitle all but one, then run again",
+            "issues {} all match the area; retitle all but one, or take the area label off, then \
+             run again",
             numbers_and_creators(issues)
         ));
     }

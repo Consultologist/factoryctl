@@ -430,6 +430,13 @@ fn two_issues_need_owner() {
             "#5 (created by owner), #8 (created by session-bot), #9 (created by someone GitHub \
              does not name)",
         );
+        // Closing one is not enough: a closed issue still counts (#8).
+        owner(
+            &got,
+            OwnerReason::IssueAmbiguous,
+            None,
+            "; retitle all but one, or take the area label off, then run again",
+        );
         assert!(writes(&gh).is_empty());
     }
 }
@@ -495,7 +502,161 @@ fn the_owner_files_the_issue_first() {
     let gh = script.fake(&cfg);
     let got = pass(&gh, &cfg, &protected);
     let label = format!("the label {}", cfg.labels.area);
-    issue_missing(&gh, &got, &["\"M39 build, area 03: <subject>\"", &label]);
+    issue_missing(
+        &gh,
+        &got,
+        &[
+            "\"M39 build, area 03: <subject>\"",
+            &label,
+            "no session was started or counted",
+        ],
+    );
+}
+
+/// One pass over area 03 whose issue #5 the session's account filed, with no open pull request and PR
+/// #22 merged, `edit` applied; and the same with `issues_by = "session"`.
+fn merged_for_both(edit: impl Fn(&mut Script, &BuildConfig)) -> [(Next, Vec<Call>); 2] {
+    [Author::Owner, Author::Session].map(|issues_by| {
+        let (_t, mut cfg, protected) = m39();
+        cfg.areas.issues_by = issues_by;
+        let gh = merged_pr(&cfg, |s| {
+            let user = json!({"login": "session-bot", "type": "User"});
+            s.issues = Ok(issue_by(&cfg, &[], Some(user)));
+            edit(s, &cfg);
+        });
+        (pass(&gh, &cfg, &protected), writes(&gh))
+    })
+}
+
+/// A merged area without the built label is marked built whoever filed its issue, on the evidence and
+/// with the writes of `issues_by = "session"`; what stops the repair there stops it here.
+#[test]
+fn a_merged_area_is_marked_built_whoever_filed_its_issue() {
+    for (user, named) in others() {
+        let [(got, wrote), (as_session, its_writes)] =
+            merged_for_both(|s, cfg| s.issues = Ok(issue_by(cfg, &[], user.clone())));
+        assert!(
+            matches!(&got, Next::Repaired { pr: 22, merge_sha, head_sha }
+                if merge_sha == MERGE_COMMIT && head_sha == REPAIRED_HEAD),
+            "{named}: {got:?}"
+        );
+        assert_eq!(got, as_session, "{named}");
+        assert_eq!(wrote, its_writes, "{named}");
+        assert_eq!(wrote.len(), 2, "{named}");
+    }
+    type Edit = fn(&mut Script, &BuildConfig);
+    let rows: [(&str, Edit, &str); 4] = [
+        (
+            "needs a decision",
+            |s, c| {
+                let user = json!({"login": "session-bot", "type": "User"});
+                s.issues = Ok(issue_by(c, &[&c.labels.needs_decision], Some(user)));
+            },
+            "NeedsDecision",
+        ),
+        (
+            "open pull requests unread",
+            |s, _| s.open = http(403, "no"),
+            "finding the PR of area 03",
+        ),
+        (
+            "merged pull requests unread",
+            |s, _| s.closed = http(403, "no"),
+            "looking for a merged PR of area 03",
+        ),
+        (
+            "the marking fails",
+            |s, _| s.label = http(403, "no"),
+            "MergedNotMarked",
+        ),
+    ];
+    for (name, edit, want) in rows {
+        let [owners, sessions] = merged_for_both(edit);
+        assert_eq!(owners, sessions, "{name}");
+        assert!(
+            format!("{:?}", owners.0).contains(want),
+            "{name}: {owners:?}"
+        );
+    }
+}
+
+/// An area in progress whose issue someone else filed: the detail says that its work stays, and what
+/// to do about the pull request's text, which nothing here reads. Without any work it says neither.
+#[test]
+fn the_work_of_an_area_in_progress_stays() {
+    let branch = format!("{R}/git/ref/heads/m39-area-03");
+    let head = || Ok(json!({"object": {"sha": HEAD}}));
+    let none = || Ok(json!([]));
+    let unmerged = || Ok(json!([{"number": 22, "merged_at": null}]));
+    // The open pull requests, the closed ones, the branch (`None`: there is none), the words.
+    type Row = (
+        &'static str,
+        Answer,
+        Answer,
+        Option<Answer>,
+        Vec<&'static str>,
+    );
+    let rows: Vec<Row> = vec![
+        (
+            "an open pull request",
+            Ok(json!([{"number": 12}])),
+            none(),
+            Some(head()),
+            vec![
+                "the area's work stays",
+                "PR #12",
+                "branch m39-area-03",
+                "if that text names #5, name the new issue there instead",
+            ],
+        ),
+        (
+            "an open pull request after a merged one",
+            Ok(json!([{"number": 12}])),
+            Ok(json!([{"number": 22, "merged_at": "2026-11-20T10:00:00Z"}])),
+            Some(head()),
+            vec!["the area's work stays", "PR #12"],
+        ),
+        (
+            "a branch",
+            none(),
+            unmerged(),
+            Some(head()),
+            vec![
+                "the area's work stays",
+                "branch m39-area-03",
+                "its pull request should name the new issue, not #5",
+            ],
+        ),
+        ("nothing", none(), none(), None, vec![]),
+    ];
+    for (name, open, closed, at, words) in rows {
+        let (_t, mut cfg, protected) = m39();
+        cfg.areas.issues_by = Author::Owner;
+        let mut script = Script::good(&cfg);
+        let user = json!({"login": "session-bot", "type": "User"});
+        script.issues = Ok(issue_by(&cfg, &[], Some(user)));
+        (script.open, script.closed) = (open, closed);
+        let mut gh = script.fake(&cfg);
+        if let Some(at) = at {
+            gh.on(Method::Get, &branch, at);
+        }
+        let got = pass(&gh, &cfg, &protected);
+        issue_missing(&gh, &got, &["#5 was created by session-bot"]);
+        issue_missing(&gh, &got, &words);
+        if words.is_empty() {
+            let text = format!("{got:?}");
+            assert!(!text.contains("work stays"), "{name}: {text}");
+        }
+    }
+    // A branch that cannot be read is an error, never "no work".
+    let (_t, mut cfg, protected) = m39();
+    cfg.areas.issues_by = Author::Owner;
+    let mut script = Script::good(&cfg);
+    (script.open, script.closed) = (none(), none());
+    let mut gh = script.fake(&cfg);
+    gh.on(Method::Get, &branch, http(403, "no"));
+    let got = pass(&gh, &cfg, &protected);
+    owner(&got, OwnerReason::GithubError, None, "branch of area 03");
 }
 
 /// An unbuilt area's issue by anyone but the owner stops before the gate, though its open pull request

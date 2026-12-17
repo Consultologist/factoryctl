@@ -1706,6 +1706,28 @@ fn rulings_built_area_says_built() {
     );
 }
 
+/// Two issues for one area: both commands say what settles it. A closed issue still counts, so closing
+/// one is not it.
+#[test]
+fn two_issues_for_an_area_say_what_to_do() {
+    let fx = status_fx();
+    let mut gh = FakeGh::new();
+    let two = json!([
+        issue_json(&fx, "03", 9, &[]),
+        issue_json(&fx, "03", 10, &[])
+    ]);
+    gh.on(Method::Get, &issues_path(&fx), Ok(two));
+    let rulings = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    let status = status_json(&fx, gh)["areas"][3]["error"].to_string();
+    for (name, text) in [("rulings", rulings), ("status", status)] {
+        let advice = "retitle all but one, or take the area label off";
+        assert!(
+            text.contains("#9, #10") && text.contains(advice) && !text.contains("close"),
+            "{name}: {text}"
+        );
+    }
+}
+
 #[test]
 fn rulings_unbuilt_area_without_record_still_unread() {
     let fx = status_fx();

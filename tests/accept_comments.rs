@@ -441,7 +441,10 @@ fn ambiguous_or_closed_issue_refused() {
     let mut gh = FakeGh::new();
     gh.on(Method::Get, ISSUES, Ok(json!([issue(9), issue(12)])));
     let (_, got) = fx.accept(&gh, Some("y\n"));
-    assert!(got.unwrap_err().contains("close or retitle all but one"));
+    assert!(
+        got.unwrap_err()
+            .contains("retitle all but one, or take the area label off")
+    );
     let mut gh = FakeGh::new();
     let mut closed = issue(9);
     closed["state"] = json!("closed");

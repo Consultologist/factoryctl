@@ -14,8 +14,8 @@ use crate::events::{OwnerReason, WaitReason};
 use crate::gate::built::{Built, is_built};
 use crate::gate::run::{Clock, GateOutcome, run_gate};
 use crate::github::area::{
-    AreaIssue, area_branch, area_issues, area_pr, creator, merged_area_pr, numbers_and_creators,
-    repo, str_of,
+    AreaIssue, area_branch, area_head, area_issues, area_pr, creator, merged_area_pr,
+    numbers_and_creators, repo, str_of,
 };
 use crate::github::comments::is_owner;
 use crate::github::writes::mark_built;
@@ -181,15 +181,15 @@ pub fn area_pass(
                 OwnerReason::IssueAmbiguous,
                 None,
                 format!(
-                    "issues {} all match area {area}; close or retitle all but one, then run \
-                     again",
+                    "issues {} all match area {area}; retitle all but one, or take the area \
+                     label off, then run again",
                     numbers_and_creators(&found)
                 ),
             );
         }
         Ok(found) => match found.into_iter().next() {
             Some(issue) => issue,
-            None if cfg.areas.issues_by == Author::Owner => return issue_missing(cfg, area, None),
+            None if cfg.areas.issues_by == Author::Owner => return no_issue(cfg, area),
             None => return Next::Session(None),
         },
         Err(e) => return read_failed(&e, None, format!("finding the issue of area {area}: {e}")),
@@ -221,19 +221,15 @@ pub fn area_pass(
         }
     }
 
-    // An unbuilt area starts only with an issue the owner created (0.3.0, #64). Asked after the
-    // built check: who created its issue never decides whether an area is built.
+    // An unbuilt area starts, and merges, only with an issue the owner created (0.3.0, #64). Asked
+    // after the built check: who created its issue never decides whether an area is built.
     if cfg.areas.issues_by == Author::Owner && !is_owner(&issue.author, &cfg.gate.owner) {
-        return issue_missing(cfg, area, Some(&issue));
+        return someone_elses(gh, clock, cfg, area, &issue);
     }
 
     // 3. the owner's decision is asked for on the issue.
-    if issue.labels.contains(&cfg.labels.needs_decision) {
-        return Next::NeedsOwner(
-            OwnerReason::NeedsDecision,
-            None,
-            format!("issue #{n} is labelled {}", cfg.labels.needs_decision),
-        );
+    if let Some(stop) = needs_decision(cfg, &issue) {
+        return stop;
     }
 
     // 4. no open PR: merged without the label (a run that failed to mark it, or a merge call
@@ -288,52 +284,124 @@ pub fn area_pass(
     }
 }
 
-/// The stop of an unbuilt `area` without an issue the owner created (`issues_by = "owner"`): what the
-/// issue must have and, when `other` is the area's, who created that one. A closed issue still
-/// counts as the area's, so `other` has to lose its title or its label; and the look has recorded
-/// it, so its replacement is accepted as any replaced issue is.
-fn issue_missing(cfg: &BuildConfig, area: &str, other: Option<&AreaIssue>) -> Next {
-    let owner = &cfg.gate.owner;
-    let wanted = format!(
+/// The stop for an issue labelled needs-decision; `None` without the label.
+fn needs_decision(cfg: &BuildConfig, issue: &AreaIssue) -> Option<Next> {
+    let label = &cfg.labels.needs_decision;
+    issue.labels.contains(label).then(|| {
+        Next::NeedsOwner(
+            OwnerReason::NeedsDecision,
+            None,
+            format!("issue #{} is labelled {label}", issue.number),
+        )
+    })
+}
+
+/// What the owner's issue for `area` must have (`issues_by = "owner"`).
+fn wanted_issue(cfg: &BuildConfig, area: &str) -> String {
+    format!(
         "titled \"{} <subject>\", with the label {}",
         cfg.areas.issue_title_prefix.replace("{area}", area),
         cfg.labels.area
-    );
-    let detail = match other {
-        None => format!(
-            "area {area} has no issue, and areas.issues_by is \"owner\": {owner} creates it, {wanted}"
+    )
+}
+
+/// The stop of an area without any issue (`issues_by = "owner"`).
+fn no_issue(cfg: &BuildConfig, area: &str) -> Next {
+    Next::NeedsOwner(
+        OwnerReason::IssueMissing,
+        None,
+        format!(
+            "area {area} has no issue, and areas.issues_by is \"owner\": {} creates it, {}; no \
+             session was started or counted",
+            cfg.gate.owner,
+            wanted_issue(cfg, area)
         ),
-        Some(i) => format!(
-            "area {area}'s issue #{n} was created by {}, and areas.issues_by is \"owner\": retitle \
-             #{n} or take its label {} off (closed, it would still count), then {owner} creates the \
-             area's issue, {wanted}; as #{n} is on record, then run `factoryctl accept comments {} \
-             {area}`",
-            creator(i),
-            cfg.labels.area,
-            cfg.name,
-            n = i.number,
-        ),
+    )
+}
+
+/// What an unbuilt `area` whose one issue `issue` is not the owner's comes to (`issues_by =
+/// "owner"`): never a session, nor the gate. Merged without the built label, it is marked built as
+/// with `issues_by = "session"`, on the same evidence: no open PR, a merged one from the area's
+/// branch, and no needs-decision label. Otherwise it stops for the owner's issue (`issue_missing`).
+fn someone_elses(
+    gh: &dyn Gh,
+    clock: &dyn Clock,
+    cfg: &BuildConfig,
+    area: &str,
+    issue: &AreaIssue,
+) -> Next {
+    let (n, branch) = (issue.number, area_branch(cfg, area));
+    let open = match tried(clock, || area_pr(gh, cfg, area)) {
+        Ok(open) => open,
+        Err(e) => return read_failed(&e, None, format!("finding the PR of area {area}: {e}")),
     };
-    Next::NeedsOwner(OwnerReason::IssueMissing, None, detail)
+    // The PR is found by its branch; its text is read by nothing here.
+    let work = if let Some(pr) = open {
+        format!(
+            "; the area's work stays: PR #{} is found by its branch {branch}, not by its text, and \
+             if that text names #{n}, name the new issue there instead",
+            pr.number
+        )
+    } else {
+        match tried(clock, || merged_area_pr(gh, cfg, area)) {
+            Ok(Some(pr)) => {
+                return needs_decision(cfg, issue).unwrap_or_else(|| repair(gh, clock, cfg, n, pr));
+            }
+            Ok(None) => {}
+            Err(e) => return merged_unread(&e, area),
+        }
+        match tried(clock, || area_head(gh, cfg, area)) {
+            Ok(Some(_)) => format!(
+                "; the area's work stays on its branch {branch}, and its pull request should name \
+                 the new issue, not #{n}"
+            ),
+            Ok(None) => String::new(),
+            Err(e) => {
+                return read_failed(&e, None, format!("finding the branch of area {area}: {e}"));
+            }
+        }
+    };
+    // A closed issue still counts as the area's, so this one has to lose its title or its label. The
+    // look has recorded it, so its replacement is accepted as any replaced issue is.
+    Next::NeedsOwner(
+        OwnerReason::IssueMissing,
+        None,
+        format!(
+            "area {area}'s issue #{n} was created by {}, and areas.issues_by is \"owner\": retitle \
+             #{n} or take its label {} off (closed, it would still count), then {} creates the \
+             area's issue, {}; as #{n} is on record, then run `factoryctl accept comments {} \
+             {area}`{work}",
+            creator(issue),
+            cfg.labels.area,
+            cfg.gate.owner,
+            wanted_issue(cfg, area),
+            cfg.name,
+        ),
+    )
 }
 
 /// No open PR for `area`, whose issue `issue` is not labelled built. A merged PR from the area's
-/// branch means the area was built but not marked: it is marked now (the label, then the
-/// comment with the merge commit). Without one, another session.
+/// branch means the area was built but not marked ([`repair`]). Without one, another session.
 fn no_open_pr(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, area: &str, issue: u64) -> Next {
-    let pr = match tried(clock, || merged_area_pr(gh, cfg, area)) {
-        Ok(Some(pr)) => pr,
-        Ok(None) => {
-            return Next::Session(Some((WaitReason::NoPr, None, "no open PR".to_string())));
-        }
-        Err(e) => {
-            return read_failed(
-                &e,
-                None,
-                format!("looking for a merged PR of area {area}: {e}"),
-            );
-        }
-    };
+    match tried(clock, || merged_area_pr(gh, cfg, area)) {
+        Ok(Some(pr)) => repair(gh, clock, cfg, issue, pr),
+        Ok(None) => Next::Session(Some((WaitReason::NoPr, None, "no open PR".to_string()))),
+        Err(e) => merged_unread(&e, area),
+    }
+}
+
+/// Whether `area` has a merged PR could not be read.
+fn merged_unread(e: &GhError, area: &str) -> Next {
+    read_failed(
+        e,
+        None,
+        format!("looking for a merged PR of area {area}: {e}"),
+    )
+}
+
+/// PR `pr` from the area's branch is merged, but `issue` lacks the built label: it is marked built
+/// now (the label, then the comment with the merge commit).
+fn repair(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, issue: u64, pr: u64) -> Next {
     let (merge_sha, head_sha) = match tried(clock, || merge_commit(gh, cfg, pr)) {
         Ok(shas) => shas,
         Err(e) => return read_failed(&e, Some(pr), format!("reading PR #{pr}: {e}")),
