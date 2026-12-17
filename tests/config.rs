@@ -1086,6 +1086,45 @@ fn credentials_are_worked_out() {
     );
 }
 
+/// The build's key comes first even when a content repository sorts before the build's own name.
+#[test]
+fn credentials_have_the_builds_key_first() {
+    let c = load_text(&edit(
+        "\"Consultologist/consultologist-agents\" = ",
+        "\"A/first\" = ",
+    ))
+    .unwrap();
+    assert_eq!(
+        c.home.deploy_keys[0].0,
+        "Consultologist/Consultologist-Blazor"
+    );
+    assert_eq!(c.home.deploy_keys[1].0, "A/first");
+    assert_eq!(c.home.credentials[3], "ssh-blazor");
+    assert_eq!(c.home.credentials[4], "ssh-agents");
+}
+
+/// A content repository's name is `owner/name` in full: a trailing space or `/` is refused, naming the
+/// entry, not slipped past the rule against the build's own repository.
+#[test]
+fn content_repository_names_are_owner_slash_name() {
+    for bad in [
+        "Consultologist/Consultologist-Blazor ",
+        "Consultologist/Consultologist-Blazor/",
+        "Consultologist/",
+        "noslash",
+        "a/b/c",
+    ] {
+        let e = problem(&edit(
+            "\"Consultologist/consultologist-agents\" = ",
+            &format!("\"{bad}\" = "),
+        ));
+        assert!(
+            e.contains("content_repositories") && e.contains("owner/name") && e.contains(bad),
+            "{bad:?}: {e}"
+        );
+    }
+}
+
 /// The six keys every format 3 config holds, and each repository's deploy key: none has a
 /// default, and the refusal names the one that is missing.
 #[test]
@@ -1232,6 +1271,8 @@ fn approved_plan_rules() {
         ("empty part", "02", "docs//02.md", None, "path"),
         ("empty", "02", "", None, "path"),
         ("a folder", "02", "docs/plans/", None, "path"),
+        ("a star", "02", "docs/plans/*.md", None, "path"),
+        ("a leading **/", "02", "**/02.md", None, "path"),
         ("two lines", "02", "docs/a\\nb.md", None, "path"),
         ("the runbook", "02", RUNBOOK, None, "runbook"),
         (

@@ -668,7 +668,7 @@ fn refuse_old_format(text: &str) -> Result<(), String> {
          deploy_key = \"<alias>\" }}. Remove [home] deploy_keys and [home] credentials (the \
          credentials are worked out). Add [build] stop_on_base_change (true or false), [areas] \
          issues_by (\"owner\" or \"session\"), [areas] plans_by (\"owner\" or \"session\"), [guard] \
-         skills_refused (a list of <plugin>:<skill> or <skill>, which may be empty) and \
+         skills_refused (a list of <plugin>:<skill>, <folder>/<folder>:<skill> or <skill>, which may be empty) and \
          [sessions] stop_on_skill_choice (true or false). With plans_by = \"owner\" only, also add \
          [areas] stop_on_plan_change (true or false) and the table [areas.plans] (each area's \
          path and sha256; it may be empty). Then set format = {current}. \

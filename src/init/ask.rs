@@ -644,7 +644,7 @@ pub fn questions(build: &str) -> Vec<Question> {
         ),
         q(
             "guard.skills_refused",
-            "Skills a session may not use, <plugin>:<skill> or <skill>",
+            "Skills a session may not use, <plugin>:<skill>, <folder>/<folder>:<skill> or <skill>",
             Default::None,
             Kind::List(check_skills_refused),
         ),

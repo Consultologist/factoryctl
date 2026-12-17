@@ -132,19 +132,28 @@ fn area_ids_not_empty(raw: &Raw) -> Result<(), String> {
     Ok(())
 }
 
-fn repository_form(raw: &Raw) -> Result<(), String> {
-    let repo = &raw.build.repository;
+/// Whether `repo` is `owner/name`, each part letters, digits and `._-` only.
+fn is_owner_name(repo: &str) -> bool {
     let part_ok = |p: &str| {
         !p.is_empty()
             && p.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     };
     let mut parts = repo.split('/');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(o), Some(n), None) if part_ok(o) && part_ok(n) => Ok(()),
-        _ => Err(format!(
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(o), Some(n), None) if part_ok(o) && part_ok(n)
+    )
+}
+
+fn repository_form(raw: &Raw) -> Result<(), String> {
+    let repo = &raw.build.repository;
+    if is_owner_name(repo) {
+        Ok(())
+    } else {
+        Err(format!(
             "build.repository must be owner/name, not \"{repo}\""
-        )),
+        ))
     }
 }
 
@@ -253,6 +262,11 @@ pub fn check_content_repository<'a>(
 fn content_repositories(raw: &Raw) -> Result<(), String> {
     let mut earlier: Vec<&String> = Vec::new();
     for repo in raw.content_repositories.keys() {
+        if !is_owner_name(repo) {
+            return Err(format!(
+                "content_repositories.\"{repo}\" must be owner/name, letters, digits and . _ - only"
+            ));
+        }
         check_content_repository(&raw.build.repository, earlier.iter().copied(), repo)?;
         earlier.push(repo);
     }
@@ -368,10 +382,13 @@ pub fn check_plan(
     }
     let path = &plan.path;
     let clean = path.split('/').all(|p| !matches!(p, "" | "." | ".."));
-    if !clean || path.chars().any(char::is_control) {
+    // The plan's path is protected by the pattern rules: refuse any path they would read as
+    // something other than this one file (a `*`, which they give a meaning).
+    let literal = crate::protected::Pattern::parse(path).is_ok() && !path.contains('*');
+    if !clean || !literal || path.chars().any(char::is_control) {
         return Err(format!(
             "{key}: the path {path:?} must name a file, relative to the repository's root, with \
-             no empty, . or .. part, no / at either end and no control character"
+             no empty, . or .. part, no / at either end, no * and no control character"
         ));
     }
     if path == runbook {
