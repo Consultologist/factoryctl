@@ -69,15 +69,17 @@ const BEFORE: &str = r#"(?:^|[/\s"'=:}){;&|(<>`,\x01])"#;
 /// What may follow a path named in shell text: end, `/`, whitespace, a quote, a
 /// shell separator, a redirection, or the end of a brace expansion.
 const AFTER: &str = r#"(?:$|[/\s"';|&)<>`},\x01])"#;
-/// An expansion in a path (`$(…)`, `${…}` or `$[…]`), its blanks and slashes included,
-/// as a [`Reading`] writes it inside a word.
-const EXPANSION: &str = r"\$\x01\S*\x01|\$\{\S*\}|\$\[\S*\]";
-/// Options before a subcommand: `-C dir`, `-c k=v`, `--no-pager`, `-R o/r`, `--color never`.
-const OPTS: &str = r"(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
+/// An expansion in a path (`$(…)`, `${…}`, `$[…]` or backticks), its blanks and slashes included:
+/// as a [`Reading`] writes it inside a word, and as written, up to its first closing bracket.
+const EXPANSION: &str =
+    r"\$\x01\S*\x01|\$\([^)]*\)|\$\{[^}]*\}|\$\{\S*\}|\$\[[^\]]*\]|\$\[\S*\]|`[^`]*`";
+/// Options before a subcommand: `-C dir`, `-C "my dir"`, `-c k=v`, `--no-pager`, `-R o/r`,
+/// `--color never`.
+const OPTS: &str = r#"(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-]\S*))?)*\s+"#;
 /// A long option of a git command (`--git-dir`, `--work-tree`).
 const GIT_OPT: &str = r"\bgit\b[^;&|\n]*\s--";
 /// `git`, then any global options, then the subcommand.
-const GIT: &str = r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
+const GIT: &str = r#"\bgit(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-]\S*))?)*\s+"#;
 /// The git keys that make a command do something other than it says, in three
 /// classes, each with its own reason (rule 11). Git section and key names are
 /// case-insensitive.
@@ -231,6 +233,7 @@ pub struct ShellRules {
     /// The reason and the regex for each base and integration branch.
     branches: Vec<(String, Regex)>,
     api_refs: Regex,
+    /// The method's first letters, or the `$` or backtick of one that cannot be read.
     api_method: Regex,
     api_field: Regex,
     drive: Regex,
@@ -490,7 +493,7 @@ impl ShellRules {
             api_refs: re(&format!(
                 r"(?s)\bgh{OPTS}api\b.*\bgit/refs\b|\bgit/refs\b.*\bgh{OPTS}api\b"
             ))?,
-            api_method: re(r#"(?i)(?:-X|--method)\s*=?\s*['"]?([A-Za-z]+)"#)?,
+            api_method: re(r#"(?i)(?:-X|--method)\s*=?\s*['"]?([A-Za-z]+|[$`])"#)?,
             api_field: re(r"(?i)\s(?:-f|--field|--raw-field|--input)")?,
             drive: re(&format!(
                 r#"(?:^|[\s/;&|(`'"])factoryctl{OPTS}(?:run|stop|stage|accept|grant|add|session)\b"#
@@ -757,8 +760,8 @@ fn base_and_integration_branches(re: &ShellRules, cmd: &str) -> Option<String> {
         .map(|(reason, _)| reason.clone())
 }
 
-/// Rule 8: `gh api … git/refs` with a method other than GET or with a field, or a
-/// GraphQL mutation that moves refs.
+/// Rule 8: `gh api … git/refs` with a method other than GET, one that cannot be read
+/// (`-X "$M"`), or a field, or a GraphQL mutation that moves refs.
 fn refs_through_the_api(re: &ShellRules, cmd: &str) -> Option<String> {
     let reason = || "branches move through git push and the driver's merges".to_string();
     if re.graphql.is_match(cmd) && re.graphql_refs.is_match(cmd) {

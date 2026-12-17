@@ -1439,6 +1439,98 @@ fn an_expansion_in_a_target_does_not_hide_the_path_after_it() {
     ]);
 }
 
+/// Ordinary text that misleads the careful reading about where a quote ends: what follows it is
+/// read only as written and by the readings that know no quotes.
+const MISLEADING: [&str; 3] = [
+    "git commit -m \"$(cat <<'EOF'\nfix: it's done\nEOF\n)\" && ",
+    "cat <<'E' > /tmp/a\nit's\nE\n",
+    "cat <<'E' > /tmp/a\na ` b\nE\n",
+];
+
+#[test]
+fn a_merge_path_with_blanks_after_misleading_text() {
+    let mut cmds = Vec::new();
+    for before in MISLEADING {
+        for number in [
+            "$(gh pr view --json number -q .number)",
+            "`gh pr view --json number -q .number`",
+            "${n:-1 }",
+            "$[n + 1]",
+        ] {
+            for quote in ["\"", ""] {
+                cmds.push(format!(
+                    "{before}gh api -X PUT {quote}repos/o/r/pulls/{number}/merge{quote}"
+                ));
+                cmds.push(format!(
+                    "{before}gh api -X POST {quote}repos/{number}/merges{quote} -f base=x"
+                ));
+            }
+        }
+        cmds.push(format!(
+            "{before}gh api -X POST repos/$(gh repo view --json nameWithOwner -q .nameWithOwner)/merges"
+        ));
+    }
+    // Old arithmetic, with nothing before it.
+    cmds.push("gh api -X PUT repos/o/r/pulls/$[n + 1]/merge".to_string());
+    all_refused(&cmds);
+    for before in MISLEADING {
+        for after in [
+            "gh api \"repos/o/r/pulls/$(gh pr view --json number -q .number)/files\"",
+            "echo \"pulls/$(cat n) is open, now/merge\"",
+        ] {
+            check_all(&[(&format!("{before}{after}"), true)]);
+        }
+    }
+}
+
+#[test]
+fn a_quoted_option_value_with_a_blank_in_every_text() {
+    let commands = [
+        "git -C \"my dir\" push --force",
+        "git -C 'my dir' push --force origin x",
+        "git -c \"user.name=A B\" push --force",
+        "git -c \"user.name=A B\" push origin main",
+        "git -c \"user.name=A B\" tag v1",
+        "gh -R \"o/r x\" pr merge 1",
+        "gh pr -b \"a b\" merge 1",
+        "factoryctl --color \"a b\" run background x",
+    ];
+    let mut cmds = Vec::new();
+    for command in commands {
+        for before in MISLEADING {
+            cmds.push(format!("{before}{command}"));
+        }
+        let outer = if command.contains('"') { '\'' } else { '"' };
+        cmds.push(format!("bash -c {outer}{command}{outer}"));
+    }
+    cmds.push("eval \"git -c 'x=a b' push\" --force".to_string());
+    all_refused(&cmds);
+    for before in MISLEADING {
+        for after in [
+            "git -C \"my dir\" status",
+            "git -C \"my dir\" push origin m39-area-03",
+            "git -c \"user.name=A B\" commit -m \"add the tag, then push\"",
+            "gh -H \"A: b\" api repos/o/r/pulls",
+        ] {
+            check_all(&[(&format!("{before}{after}"), true)]);
+        }
+    }
+}
+
+#[test]
+fn a_method_that_cannot_be_read_may_write() {
+    check_all(&[
+        ("gh api repos/o/r/git/refs/heads/x -X \"$M\"", false),
+        ("gh api repos/o/r/git/refs/heads/x -X $M", false),
+        ("gh api repos/o/r/git/refs/heads/x -X $(echo DELETE)", false),
+        ("gh api repos/o/r/git/refs/heads/x -X `echo DELETE`", false),
+        ("gh api repos/o/r/git/refs/heads/x --method=\"$M\"", false),
+        ("gh api -X GET repos/o/r/git/refs/heads/x", true),
+        ("gh api repos/o/r/git/refs/heads/x", true),
+        ("gh api repos/o/r/issues/1 -X \"$M\"", true),
+    ]);
+}
+
 #[test]
 fn a_forbidden_command_after_a_case_pattern() {
     check_all(&[
