@@ -241,7 +241,9 @@ fn a_huge_command_is_read_in_time() {
         let read = simplified(&cmd);
         let took = started.elapsed();
         assert!(read.len() <= cmd.len());
-        assert!(took < Duration::from_secs(2), "{unit:?} took {took:?}");
+        // Enough for a slow machine's debug build, and not for work that is not linear. The
+        // guard's own deadline is held to by `guard_run`, in a release build.
+        assert!(took < Duration::from_secs(20), "{unit:?} took {took:?}");
     }
 }
 
