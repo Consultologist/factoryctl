@@ -13,7 +13,9 @@ pub enum Place {
     Same,
     /// The commit is in the branch's history, the branch is ahead of it.
     Behind,
-    /// Anything else: the commit is ahead of the branch, apart from it, or GitHub does not know it.
+    /// Anything else: the commit is ahead of the branch, apart from it, or GitHub does not know
+    /// it. A repository or a branch that is gone gives this too (the same 404), so it means
+    /// "changed or unknown", never "a foreign commit".
     NotOn,
 }
 

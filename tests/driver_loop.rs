@@ -29,7 +29,7 @@ use factoryctl::session::{
     SessionStarter, StartError,
 };
 use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
-use factoryctl::tamper::TamperFailure;
+use factoryctl::tamper::{Checked, TamperFailure};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
@@ -152,11 +152,18 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
-struct FakeTamper(Scripted<Result<Vec<String>, TamperFailure>>);
+/// The checkout is the base branch's newest, with the folder links accepted.
+fn current(links: &[&str]) -> Checked {
+    Checked::Current {
+        links: links.iter().map(|l| l.to_string()).collect(),
+    }
+}
+
+struct FakeTamper(Scripted<Result<Checked, TamperFailure>>);
 
 impl Tamper for FakeTamper {
-    fn check(&self) -> Result<Vec<String>, TamperFailure> {
-        self.0.next().unwrap_or(Ok(vec![]))
+    fn check(&self) -> Result<Checked, TamperFailure> {
+        self.0.next().unwrap_or(Ok(current(&[])))
     }
 }
 
@@ -1210,6 +1217,34 @@ fn tamper_failure_exits_3() {
     assert_eq!(used(&w, "07"), 0);
 }
 
+/// Until the driver can bring the checkout up to date, one that is only behind stops for the
+/// owner, said as what it is: no file is named as changed.
+#[test]
+fn tamper_behind_stops_and_says_so() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    let parts = Parts {
+        tamper: FakeTamper(Scripted::new(vec![Ok(Checked::Behind {
+            head: "c0ffee0000000000000000000000000000000001".into(),
+            links: vec![],
+        })])),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Tamper);
+    let want = format!(
+        "the checkout is behind {} (at c0ffee000000)",
+        w.cfg.base_branch
+    );
+    assert!(detail.contains(&want), "{detail}");
+    assert!(starter.calls().is_empty());
+    assert_eq!(used(&w, "07"), 0);
+}
+
 #[test]
 fn folder_links_logged() {
     let mut w = world(&["07"]);
@@ -1219,7 +1254,7 @@ fn folder_links_logged() {
     let starter = FakeStarter::new();
     starter.push_session(exited(0), &[]);
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![Ok(vec![".venv/lib64".into()])])),
+        tamper: FakeTamper(Scripted::new(vec![Ok(current(&[".venv/lib64"]))])),
         ..Parts::good()
     };
     run(&w, gh, &starter, &parts, None);
@@ -2020,7 +2055,7 @@ fn tamper_read_error_retried() {
             Err(TamperFailure::Read(
                 "cannot read branch main: HTTP 502".into(),
             )),
-            Ok(vec![]),
+            Ok(current(&[])),
         ])),
         ..Parts::good()
     };
@@ -6054,14 +6089,14 @@ fn github_outage_in_the_tamper_check() {
     let starter = FakeStarter::new();
     starter.push_session(exited(0), &[]);
     // Three tries a pass (two minutes), then an hour: six passes fill six hours.
-    let mut answers: Vec<Result<Vec<String>, TamperFailure>> = (0..18)
+    let mut answers: Vec<Result<Checked, TamperFailure>> = (0..18)
         .map(|_| {
             Err(TamperFailure::Unreachable(
                 "cannot read branch main: down".into(),
             ))
         })
         .collect();
-    answers.push(Ok(vec![]));
+    answers.push(Ok(current(&[])));
     let parts = Parts {
         tamper: FakeTamper(Scripted::new(answers)),
         ..Parts::good()

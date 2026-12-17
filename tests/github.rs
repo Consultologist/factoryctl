@@ -973,6 +973,14 @@ mod history {
     }
 
     #[test]
+    fn place_404_that_waits_is_an_error() {
+        for kind in [GhErrorKind::Busy, GhErrorKind::Unreachable] {
+            let e = place(Err(err(Some(404), kind))).unwrap_err();
+            assert_eq!(e.kind, kind);
+        }
+    }
+
+    #[test]
     fn place_odd_answers_are_errors() {
         for answer in [
             json!({}),

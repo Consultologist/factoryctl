@@ -20,7 +20,7 @@ use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
 use crate::session::{DOCTOR_ACCEPTED, SessionStarter, socket_path};
 use crate::state::{Counts, RunLock, StateError, StatePaths, lock, read_accept_request, read_stop};
-use crate::tamper::TamperFailure;
+use crate::tamper::{Checked, TamperFailure};
 
 use super::{ProcessProbe, Tamper};
 
@@ -201,12 +201,16 @@ pub struct Named {
     pub problem: String,
     /// The problem may clear by itself (a GitHub read error, the socket not answering).
     pub transient: bool,
+    /// Not a problem: `run` starts all the same, and `doctor` shows it as `!`.
+    pub warning: bool,
 }
 
 /// The problems found after the lock, each named by the check that found it.
 #[derive(Default)]
 struct Found {
     problems: Vec<Named>,
+    /// What `doctor` warns of and `run` passes, apart from the problems so none can refuse a run.
+    warnings: Vec<Named>,
     /// The check now running, which names what it pushes.
     current: &'static str,
 }
@@ -218,6 +222,16 @@ impl Found {
             check: self.current,
             problem,
             transient: false,
+            warning: false,
+        });
+    }
+    /// Something `doctor` shows as `!`, and that does not keep `run` from starting.
+    fn warn(&mut self, warning: String) {
+        self.warnings.push(Named {
+            check: self.current,
+            problem: warning,
+            transient: false,
+            warning: true,
         });
     }
     /// A problem that may clear by itself (a GitHub read error, the socket not answering).
@@ -226,6 +240,7 @@ impl Found {
             check: self.current,
             problem,
             transient: true,
+            warning: false,
         });
     }
     fn extend(&mut self, problems: Vec<String>, transient: bool) {
@@ -395,7 +410,8 @@ fn make(
 /// build user's processes (8), the branch and tag rulesets and the hash algorithm (9, 10),
 /// the tamper check, the driver token's login (question 25), the session counts.
 ///
-/// Unlike `preflight`, a problem in check 1 does not end the checks: doctor reports them all.
+/// Unlike `preflight`, a problem in check 1 does not end the checks: doctor reports them all. The
+/// warnings, which `preflight` passes over, come last.
 pub fn read_only_checks(
     p: &Preflight,
     env: &dyn Fn(&str) -> Option<String>,
@@ -407,9 +423,12 @@ pub fn read_only_checks(
             check: CONFIG,
             problem,
             transient: false,
+            warning: false,
         })
         .collect();
-    named.extend(make(CHECKS.iter().filter(|c| c.read_only), p, env).problems);
+    let found = make(CHECKS.iter().filter(|c| c.read_only), p, env);
+    named.extend(found.problems);
+    named.extend(found.warnings);
     named
 }
 
@@ -973,11 +992,16 @@ fn hash_algorithm(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems
     }
 }
 
-/// The tamper check: the checkout's protected files match the base branch on GitHub.
+/// The tamper check: the checkout's protected files match the base branch on GitHub. One that is
+/// only behind passes, with a warning for `doctor`.
 fn tamper(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let cfg = p.cfg;
     match p.tamper.check() {
-        Ok(_) => {}
+        Ok(Checked::Current { .. }) => {}
+        Ok(Checked::Behind { .. }) => problems.warn(format!(
+            "behind {}: the next session's update brings it up to date",
+            cfg.base_branch
+        )),
         Err(TamperFailure::Read(e) | TamperFailure::Unreachable(e)) => problems.push_transient(format!(
             "The tamper check could not read {} from GitHub: {e}. This is a GitHub error, not a \
              change in the checkout: check GitHub's status and the driver token, then run again.",

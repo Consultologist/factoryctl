@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::config::BuildConfig;
 use crate::github::Gh;
 use crate::protected::Protected;
-use crate::tamper::{TamperFailure, tamper_check};
+use crate::tamper::{Checked, TamperFailure, tamper_check};
 
 /// Lists the running processes of a user.
 pub trait ProcessProbe {
@@ -121,9 +121,10 @@ fn libc_esrch() -> i32 {
 
 /// The tamper check before a session.
 pub trait Tamper {
-    /// `Ok` with the folder links accepted; otherwise GitHub's tree could not be read, or
-    /// every problem found.
-    fn check(&self) -> Result<Vec<String>, TamperFailure>;
+    /// `Ok` when no session changed the checkout: current, or only behind its base branch, with
+    /// the folder links accepted; otherwise GitHub's tree could not be read, or every problem
+    /// found.
+    fn check(&self) -> Result<Checked, TamperFailure>;
 }
 
 /// The real check: the build's checkout against its base branch on GitHub.
@@ -134,7 +135,7 @@ pub struct RealTamper<'a> {
 }
 
 impl Tamper for RealTamper<'_> {
-    fn check(&self) -> Result<Vec<String>, TamperFailure> {
+    fn check(&self) -> Result<Checked, TamperFailure> {
         tamper_check(
             self.gh,
             &self.cfg.repository,

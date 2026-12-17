@@ -15,7 +15,7 @@ use factoryctl::driver::{ConfigMeta, Preflight, ProcessProbe, Refusal, Tamper, p
 use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, Method};
 use factoryctl::state::{RunLock, StatePaths, StopMode, write_stop};
-use factoryctl::tamper::TamperFailure;
+use factoryctl::tamper::{Checked, TamperFailure};
 use serde_json::{Value, json};
 
 const R: &str = "repos/Consultologist/Consultologist-Blazor";
@@ -116,10 +116,10 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
-struct FakeTamper(Result<Vec<String>, TamperFailure>);
+struct FakeTamper(Result<Checked, TamperFailure>);
 
 impl Tamper for FakeTamper {
-    fn check(&self) -> Result<Vec<String>, TamperFailure> {
+    fn check(&self) -> Result<Checked, TamperFailure> {
         self.0.clone()
     }
 }
@@ -350,7 +350,7 @@ impl World {
                 version: std::cell::RefCell::new(Ok(Some(newest().version.to_string()))),
                 manager: std::cell::RefCell::new(common::no_user_manager()),
             },
-            tamper: FakeTamper(Ok(vec![])),
+            tamper: FakeTamper(Ok(Checked::Current { links: vec![] })),
             files: common::FakeFiles::default(),
             settings_root: settings_in(&tool_root),
             accepted: tmp.path().join("claude-version"),
@@ -1040,6 +1040,20 @@ fn tamper_refused() {
     let (errs, _) = w.refused();
     named(&errs, &["tamper", "CLAUDE.md differs from main"]);
     named(&errs, &["tamper", ".claude/settings.json is missing"]);
+}
+
+/// A checkout that is only behind is no reason not to start: what comes before the first session
+/// brings it up to date.
+#[test]
+fn tamper_behind_passes() {
+    let mut w = World::new();
+    w.tamper = FakeTamper(Ok(Checked::Behind {
+        head: "c000000000000000000000000000000000000001".to_string(),
+        links: vec![],
+    }));
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let lock = w.run(&gh, &no_env, &FakeMeta::good());
+    assert!(lock.is_ok(), "{:#?}", lock.unwrap_err().problems);
 }
 
 #[test]

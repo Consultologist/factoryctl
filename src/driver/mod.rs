@@ -47,7 +47,7 @@ use crate::state::{
     AcceptRequest, Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop,
     read_accept_request, read_stop,
 };
-use crate::tamper::TamperFailure;
+use crate::tamper::{Checked, TamperFailure};
 use area::tried;
 use failed::{Rows, github_wait};
 use login::Login;
@@ -1541,7 +1541,9 @@ fn claude_version_ok(d: &Driver) -> Result<(), String> {
 
 /// Checks 2 and 3 before a session: no process of the build user (a probe that cannot tell
 /// fails closed), and the tamper check (GitHub's tree not read is tried three times, a minute
-/// apart, then `github_error`). The folder links accepted, or why the owner is needed.
+/// apart, then `github_error`). A checkout that is only behind the base branch stops too, said
+/// as that: nothing here brings it up to date yet. The folder links accepted, or why the owner is
+/// needed.
 fn before_session(d: &Driver) -> Result<Vec<String>, Before> {
     // 2. no process of the build user; a probe that cannot tell fails closed.
     let user = &d.cfg.build_user;
@@ -1567,7 +1569,17 @@ fn before_session(d: &Driver) -> Result<Vec<String>, Before> {
     let mut tries = 1;
     loop {
         let (e, waits) = match d.tamper.check() {
-            Ok(links) => return Ok(links),
+            Ok(Checked::Current { links }) => return Ok(links),
+            Ok(Checked::Behind { head, .. }) => {
+                return Err(Before::Owner(
+                    OwnerReason::Tamper,
+                    format!(
+                        "the checkout is behind {} (at {})",
+                        d.cfg.base_branch,
+                        head.get(..12).unwrap_or(&head)
+                    ),
+                ));
+            }
             Err(TamperFailure::Problems(problems)) => {
                 return Err(Before::Owner(OwnerReason::Tamper, problems.join("; ")));
             }

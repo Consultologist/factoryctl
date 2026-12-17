@@ -3,6 +3,7 @@
 #![deny(clippy::indexing_slicing)]
 
 mod disk;
+mod head;
 mod tree;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,12 +11,24 @@ use std::path::Path;
 
 use crate::config::FolderLinks;
 use crate::github::Gh;
+use crate::github::history::{Place, place_on};
 use crate::protected::{Pattern, Protected};
 
 pub use disk::{Disk, LinkTarget, disk_entries, git_blob_sha};
+pub use head::head_hint;
 pub use tree::{Entry, branch_tree};
 pub(crate) use tree::{branch_head, head_commit, head_tree, is_commit};
 pub use tree::{commit_tree, tree_of};
+
+/// What a checkout that no session changed is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checked {
+    /// The base branch's newest commit, with the folder links accepted.
+    Current { links: Vec<String> },
+    /// An older commit of the base branch, `head`, and nothing else: only behind. `links` are
+    /// the folder links accepted.
+    Behind { head: String, links: Vec<String> },
+}
 
 /// Why the tamper check did not pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,14 +157,24 @@ fn any_depth_under<'a>(protected: &'a Protected, path: &str) -> Option<&'a Patte
 /// then `compare`. An error reading GitHub's side is [`TamperFailure::Read`]; one reading the
 /// checkout is the one problem.
 ///
+/// A checkout that differs from the branch's newest commit may be only behind it (#72, #93):
+/// [`Checked::Behind`], when the commit its `.git` names ([`head_hint`], never trusted) is in the
+/// branch's history on GitHub, is not the newest, and **the whole comparison passes against that
+/// commit's tree on GitHub**. Anything else is the newest commit's differences; GitHub failing on
+/// the way is a failed read, as ever.
+///
+/// So a session that moved `HEAD` back to an older commit of the base branch and checked it out
+/// cleanly is `Behind` too, with that commit's protected files: each of them is the owner's own,
+/// and bringing the checkout up to date replaces them.
+///
 /// Every symbolic link in the checkout must be GitHub's, except one at an unprotected path that
 /// leads to an unprotected regular file in the checkout, or one under `/usr` or `/opt`, and,
 /// when `folder_links` allows it, one to a folder inside the checkout (see [`compare`]). A link
 /// to any other directory would show a session files the walk never sees, so it, a dangling
 /// link, a link to a fifo, socket or device, into a `.git`, to a protected file or to any other
 /// file outside the checkout fail the check. An accepted folder link is not walked through: its
-/// target, inside the checkout, is walked where it lies. On success, the folder links accepted,
-/// by repository path, in path order.
+/// target, inside the checkout, is walked where it lies. On success, the folder links accepted
+/// are named, by repository path, in path order.
 ///
 /// A submodule's contents are walked like any directory: a submodule holding protected files
 /// (its own `CLAUDE.md` or `.github/`, say, where those patterns match) is refused, on
@@ -167,20 +190,52 @@ pub fn tamper_check(
     root: &Path,
     protected: &Protected,
     folder_links: FolderLinks,
-) -> Result<Vec<String>, TamperFailure> {
-    let github = tree::branch_tree_read(gh, repo, branch).map_err(|(e, waits)| {
-        if waits {
-            TamperFailure::Unreachable(e)
-        } else {
-            TamperFailure::Read(e)
+) -> Result<Checked, TamperFailure> {
+    let (answer, github) = tree::branch_tree_read(gh, repo, branch).map_err(not_read)?;
+    let against = |github: &BTreeMap<String, Entry>| {
+        let submodules: BTreeSet<String> = github
+            .iter()
+            .filter(|(_, e)| e.mode == SUBMODULE)
+            .map(|(p, _)| p.clone())
+            .collect();
+        let disk = disk_entries(root, protected, &submodules).map_err(|e| vec![e])?;
+        compare(github, &disk, protected, branch, folder_links)
+    };
+    let problems = match against(&github) {
+        Ok(links) => return Ok(Checked::Current { links }),
+        Err(problems) => problems,
+    };
+    let changed = || TamperFailure::Problems(problems);
+    let Some(head) = head_hint(root) else {
+        return Err(changed());
+    };
+    let newest = head_commit(branch, &answer).map_err(TamperFailure::Read)?;
+    if head == newest {
+        return Err(changed());
+    }
+    // The branch's newest commit by its id, not the branch by its name: the commit whose tree was
+    // compared, and no tag of the same name can stand in for it.
+    match place_on(gh, repo, &head, &newest) {
+        Ok(Place::Behind) => {}
+        Ok(Place::Same | Place::NotOn) => return Err(changed()),
+        Err(e) => {
+            let waits = e.kind.waits();
+            let why = format!("cannot tell where commit {head} stands on {branch}: {e}");
+            return Err(not_read((why, waits)));
         }
-    })?;
-    let submodules: BTreeSet<String> = github
-        .iter()
-        .filter(|(_, e)| e.mode == SUBMODULE)
-        .map(|(p, _)| p.clone())
-        .collect();
-    let disk =
-        disk_entries(root, protected, &submodules).map_err(|e| TamperFailure::Problems(vec![e]))?;
-    compare(&github, &disk, protected, branch, folder_links).map_err(TamperFailure::Problems)
+    }
+    let older = commit_tree(gh, repo, &head).map_err(not_read)?;
+    match against(&older) {
+        Ok(links) => Ok(Checked::Behind { head, links }),
+        Err(_) => Err(changed()),
+    }
+}
+
+/// A failed read of GitHub, with whether it is waited out.
+fn not_read((why, waits): (String, bool)) -> TamperFailure {
+    if waits {
+        TamperFailure::Unreachable(why)
+    } else {
+        TamperFailure::Read(why)
+    }
 }

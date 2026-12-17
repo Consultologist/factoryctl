@@ -2089,8 +2089,8 @@ impl ProcessProbe for NoProc {
 }
 struct Untouched;
 impl Tamper for Untouched {
-    fn check(&self) -> Result<Vec<String>, factoryctl::tamper::TamperFailure> {
-        Ok(vec![])
+    fn check(&self) -> Result<factoryctl::tamper::Checked, factoryctl::tamper::TamperFailure> {
+        Ok(factoryctl::tamper::Checked::Current { links: vec![] })
     }
 }
 

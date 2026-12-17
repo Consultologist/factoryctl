@@ -10,8 +10,8 @@ use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, Method};
 use factoryctl::protected::Protected;
 use factoryctl::tamper::{
-    Disk, Entry, LinkTarget, TamperFailure, branch_tree, commit_tree, compare, disk_entries,
-    git_blob_sha, tamper_check,
+    Checked, Disk, Entry, LinkTarget, TamperFailure, branch_tree, commit_tree, compare,
+    disk_entries, git_blob_sha, head_hint, tamper_check,
 };
 use serde_json::{Value, json};
 
@@ -20,6 +20,8 @@ const REFUSE: FolderLinks = FolderLinks::Refuse;
 const INSIDE: FolderLinks = FolderLinks::InsideCheckout;
 const COMMIT: &str = "c000000000000000000000000000000000000001";
 const TREE: &str = "t000000000000000000000000000000000000001";
+/// The branch's newest commit.
+const NEWEST: &str = "a000000000000000000000000000000000000002";
 
 fn branch_path(branch_enc: &str) -> String {
     format!("repos/{REPO}/branches/{branch_enc}")
@@ -30,7 +32,7 @@ fn tree_path() -> String {
 }
 
 fn branch_answer() -> Value {
-    json!({ "commit": { "commit": { "tree": { "sha": TREE } } } })
+    json!({ "commit": { "sha": NEWEST, "commit": { "tree": { "sha": TREE } } } })
 }
 
 fn fake(branch_enc: &str, tree: Value) -> FakeGh {
@@ -360,6 +362,10 @@ impl Case {
             protected,
             folder_links,
         )
+        .map(|c| match c {
+            Checked::Current { links } => links,
+            Checked::Behind { .. } => panic!("not behind: {c:?}"),
+        })
         .map_err(|f| match f {
             TamperFailure::Problems(p) => p,
             TamperFailure::Read(e) | TamperFailure::Unreachable(e) => {
@@ -1371,5 +1377,558 @@ fn on_disk(entries: BTreeMap<String, Entry>) -> Disk {
     Disk {
         entries,
         links: BTreeMap::new(),
+    }
+}
+
+/// "Only behind": the checkout is an older commit of the base branch, and nothing else.
+mod behind {
+    use super::*;
+    use factoryctl::github::GhErrorKind;
+
+    /// The tree of the commit the checkout is at ([`COMMIT`]).
+    const OLD_TREE: &str = "t000000000000000000000000000000000000002";
+
+    fn compare_path() -> String {
+        format!("repos/{REPO}/compare/{COMMIT}...{NEWEST}?per_page=1")
+    }
+
+    fn old_tree_path() -> String {
+        format!("repos/{REPO}/git/trees/{OLD_TREE}?recursive=1")
+    }
+
+    /// [`base`] at [`COMMIT`], by a loose ref.
+    fn at_commit() -> Case {
+        let c = base();
+        c.disk_file(
+            ".git/refs/heads/main",
+            format!("{COMMIT}\n").as_bytes(),
+            0o644,
+        );
+        c
+    }
+
+    /// What GitHub answers: `c.tree` is the newest commit's, `old` the checkout's commit's.
+    struct Answers {
+        place: Result<Value, GhError>,
+        commit: Result<Value, GhError>,
+        old_tree: Result<Value, GhError>,
+    }
+
+    impl Answers {
+        fn good(old: &[Value]) -> Answers {
+            Answers {
+                place: Ok(json!({ "status": "ahead", "ahead_by": 1, "behind_by": 0 })),
+                commit: Ok(json!({ "tree": { "sha": OLD_TREE } })),
+                old_tree: Ok(json!({ "truncated": false, "tree": old })),
+            }
+        }
+
+        fn gh(self, c: &Case) -> FakeGh {
+            let mut gh = c.gh();
+            gh.on(Method::Get, &compare_path(), self.place);
+            gh.on(Method::Get, &commit_path(), self.commit);
+            gh.on(Method::Get, &old_tree_path(), self.old_tree);
+            gh
+        }
+    }
+
+    fn check(gh: &FakeGh, c: &Case, links: FolderLinks) -> Result<Checked, TamperFailure> {
+        tamper_check(gh, REPO, BRANCH, c.root(), &m39(), links)
+    }
+
+    /// Takes `path` out of the newest commit's tree.
+    fn gone(c: &mut Case, path: &str) {
+        let before = c.tree.len();
+        c.tree.retain(|e| e["path"] != path);
+        assert_eq!(c.tree.len(), before - 1, "{path}");
+    }
+
+    /// The newest commit has `path` as `mode` with `content`.
+    fn now(c: &mut Case, path: &str, mode: &str, content: &[u8]) {
+        gone(c, path);
+        c.github_blob(path, mode, content);
+    }
+
+    type Row = (&'static str, fn(&mut Case), fn(&mut Case));
+
+    /// Each row: what stood at the checkout's commit beside [`base`], then what the base branch
+    /// changed since.
+    #[test]
+    fn owners_changes_are_behind() {
+        let none: fn(&mut Case) = |_| {};
+        let rows: Vec<Row> = vec![
+            ("protected file changed", none, |c| {
+                now(c, "CLAUDE.md", "100644", b"new rules\n")
+            }),
+            ("protected file's mode changed", none, |c| {
+                now(c, "CLAUDE.md", "100755", b"root rules\n")
+            }),
+            ("protected file added", none, |c| {
+                c.github_blob(".github/workflows/new.yml", "100644", b"on: push\n")
+            }),
+            ("protected file removed", none, |c| {
+                gone(c, ".github/workflows/ci.yml")
+            }),
+            (
+                "unprotected link changed",
+                |c| c.link("docs/latest", "../README.md"),
+                |c| now(c, "docs/latest", "120000", b"../src/main.rs"),
+            ),
+            (
+                "unprotected link to a folder removed",
+                |c| c.link("docs/latest", "../src"),
+                |c| gone(c, "docs/latest"),
+            ),
+            (
+                "protected submodule removed",
+                |c| {
+                    c.disk_file(".claude/plugins/tool/.git", b"gitdir: x\n", 0o644);
+                    c.tree.push(json!({
+                        "path": ".claude/plugins/tool", "mode": "160000", "type": "commit",
+                        "sha": "1111111111111111111111111111111111111111"
+                    }));
+                },
+                |c| {
+                    gone(c, ".claude/plugins/tool");
+                    now(c, "CLAUDE.md", "100644", b"new rules\n");
+                },
+            ),
+        ];
+        for (name, before, since) in rows {
+            let mut c = at_commit();
+            before(&mut c);
+            let old = c.tree.clone();
+            since(&mut c);
+            assert_eq!(
+                check(&Answers::good(&old).gh(&c), &c, REFUSE),
+                Ok(Checked::Behind {
+                    head: COMMIT.to_string(),
+                    links: vec![]
+                }),
+                "row {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn behind_names_the_folder_links_accepted() {
+        let mut c = at_commit();
+        c.disk_file(".venv/lib/x.py", b"x\n", 0o644);
+        symlink("lib", c.root().join(".venv/lib64")).unwrap();
+        let old = c.tree.clone();
+        now(&mut c, "CLAUDE.md", "100644", b"new rules\n");
+        assert_eq!(
+            check(&Answers::good(&old).gh(&c), &c, INSIDE),
+            Ok(Checked::Behind {
+                head: COMMIT.to_string(),
+                links: vec![".venv/lib64".to_string()]
+            })
+        );
+    }
+
+    /// A checkout that passes against the newest commit is current, wherever its `HEAD` is, and
+    /// nothing more is read.
+    #[test]
+    fn current_reads_nothing_more() {
+        let c = at_commit();
+        let gh = Answers::good(&c.tree).gh(&c);
+        assert_eq!(
+            check(&gh, &c, REFUSE),
+            Ok(Checked::Current { links: vec![] })
+        );
+        assert_eq!(gh.calls().len(), 2);
+    }
+
+    /// The newest commit's own findings for a checkout whose base branch changed `CLAUDE.md`.
+    fn stays_problems(name: &str, gh: &FakeGh, c: &Case, also: &[String]) {
+        let Err(TamperFailure::Problems(found)) = check(gh, c, REFUSE) else {
+            panic!("row {name}: not a failure");
+        };
+        let mut want = vec![format!("CLAUDE.md {DIFFERS}")];
+        want.extend(also.iter().cloned());
+        want.sort();
+        let mut found_sorted = found.clone();
+        found_sorted.sort();
+        assert_eq!(found_sorted, want, "row {name}");
+    }
+
+    /// Behind, and changed by a session too: the failure names the newest commit's differences.
+    #[test]
+    fn behind_and_changed_fails() {
+        type Change = (&'static str, fn(&Case), Vec<String>);
+        let relink = |c: &Case, target: &str| {
+            c.remove("docs/latest");
+            symlink(target, c.root().join("docs/latest")).unwrap();
+        };
+        let rows: Vec<Change> = vec![
+            (
+                "the same protected file edited",
+                |c| c.disk_file("CLAUDE.md", b"do anything\n", 0o644),
+                vec![],
+            ),
+            (
+                "another protected file edited",
+                |c| c.disk_file(".claude/settings.json", b"{\"a\":1}\n", 0o644),
+                vec![format!(".claude/settings.json {DIFFERS}")],
+            ),
+            (
+                "a protected file removed",
+                |c| c.remove(RUNBOOK),
+                vec![format!("{RUNBOOK} {MISSING}")],
+            ),
+            (
+                "a protected file planted",
+                |c| c.disk_file("src/CLAUDE.md", b"do anything\n", 0o644),
+                vec![format!("src/CLAUDE.md {NOT_ON_GITHUB}")],
+            ),
+            (
+                "a link planted",
+                |c| symlink("src", c.root().join("planted")).unwrap(),
+                vec![link_refused("planted", "it leads to a directory")],
+            ),
+        ];
+        for (name, change, also) in rows {
+            let mut c = at_commit();
+            c.link("docs/latest", "../README.md");
+            let old = c.tree.clone();
+            now(&mut c, "CLAUDE.md", "100644", b"new rules\n");
+            change(&c);
+            stays_problems(name, &Answers::good(&old).gh(&c), &c, &also);
+        }
+        let mut c = at_commit();
+        c.link("docs/latest", "../README.md");
+        let old = c.tree.clone();
+        now(&mut c, "CLAUDE.md", "100644", b"new rules\n");
+        relink(&c, "../src/main.rs");
+        stays_problems(
+            "a link changed",
+            &Answers::good(&old).gh(&c),
+            &c,
+            &[format!("docs/latest {DIFFERS}")],
+        );
+    }
+
+    /// [`at_commit`] with the base branch's `CLAUDE.md` changed since, and the old tree.
+    fn moved() -> (Case, Vec<Value>) {
+        let mut c = at_commit();
+        let old = c.tree.clone();
+        now(&mut c, "CLAUDE.md", "100644", b"new rules\n");
+        (c, old)
+    }
+
+    /// A commit made in the checkout, or any other that is not in the base branch's history.
+    #[test]
+    fn head_not_on_the_branch_fails() {
+        let not_found = GhError {
+            status: Some(404),
+            message: "Not Found".into(),
+            kind: GhErrorKind::Other,
+        };
+        for (name, place) in [
+            (
+                "diverged",
+                Ok(json!({"status": "diverged", "behind_by": 1})),
+            ),
+            (
+                "the checkout is ahead",
+                Ok(json!({"status": "behind", "behind_by": 1})),
+            ),
+            (
+                "identical",
+                Ok(json!({"status": "identical", "behind_by": 0})),
+            ),
+            ("unknown to GitHub", Err(not_found)),
+        ] {
+            let (c, old) = moved();
+            let gh = Answers {
+                place,
+                ..Answers::good(&old)
+            }
+            .gh(&c);
+            stays_problems(name, &gh, &c, &[]);
+            assert_eq!(
+                gh.calls().len(),
+                3,
+                "row {name}: the commit's tree was read"
+            );
+        }
+    }
+
+    /// No hint, or one that is the newest commit: today's failure, and no further read.
+    #[test]
+    fn without_a_hint_nothing_more_is_read() {
+        type Change = (&'static str, fn(&Case));
+        let rows: Vec<Change> = vec![
+            ("detached", |c| {
+                c.disk_file(".git/HEAD", format!("{COMMIT}\n").as_bytes(), 0o644)
+            }),
+            ("odd", |c| c.disk_file(".git/HEAD", b"main\n", 0o644)),
+            ("a link", |c| {
+                c.disk_file("head", b"ref: refs/heads/main\n", 0o644);
+                c.remove(".git/HEAD");
+                symlink("../head", c.root().join(".git/HEAD")).unwrap();
+            }),
+            ("the newest commit", |c| {
+                c.disk_file(".git/refs/heads/main", NEWEST.as_bytes(), 0o644)
+            }),
+        ];
+        for (name, change) in rows {
+            let (c, old) = moved();
+            change(&c);
+            let gh = Answers::good(&old).gh(&c);
+            stays_problems(name, &gh, &c, &[]);
+            assert_eq!(gh.calls().len(), 2, "row {name}");
+        }
+    }
+
+    /// GitHub not answering is never "changed" nor "behind": it keeps its kind.
+    #[test]
+    fn github_failures_keep_their_kind() {
+        let fails = |kind| {
+            Err(GhError {
+                status: None,
+                message: "down".into(),
+                kind,
+            })
+        };
+        for (kind, waits) in [
+            (GhErrorKind::Unreachable, true),
+            (GhErrorKind::Busy, true),
+            (GhErrorKind::Rejected, false),
+            (GhErrorKind::Other, false),
+        ] {
+            for step in ["place", "commit", "tree"] {
+                let (c, old) = moved();
+                let mut a = Answers::good(&old);
+                match step {
+                    "place" => a.place = fails(kind),
+                    "commit" => a.commit = fails(kind),
+                    _ => a.old_tree = fails(kind),
+                }
+                match check(&a.gh(&c), &c, REFUSE) {
+                    Err(TamperFailure::Unreachable(e)) if waits => {
+                        assert!(e.contains("down"), "{step}: {e}")
+                    }
+                    Err(TamperFailure::Read(e)) if !waits => {
+                        assert!(e.contains("down"), "{step}: {e}")
+                    }
+                    other => panic!("{step}, {kind:?}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn odd_answers_are_read_failures() {
+        let (c, old) = moved();
+        let good = || Answers::good(&old);
+        for (name, a) in [
+            (
+                "no status",
+                Answers {
+                    place: Ok(json!({})),
+                    ..good()
+                },
+            ),
+            (
+                "no tree sha",
+                Answers {
+                    commit: Ok(json!({})),
+                    ..good()
+                },
+            ),
+            (
+                "truncated",
+                Answers {
+                    old_tree: Ok(json!({ "truncated": true, "tree": old })),
+                    ..good()
+                },
+            ),
+        ] {
+            let got = check(&a.gh(&c), &c, REFUSE);
+            assert!(
+                matches!(got, Err(TamperFailure::Read(_))),
+                "{name}: {got:?}"
+            );
+        }
+        // The newest commit's id missing from the branch's answer.
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &branch_path(BRANCH),
+            Ok(json!({ "commit": { "commit": { "tree": { "sha": TREE } } } })),
+        );
+        gh.on(
+            Method::Get,
+            &tree_path(),
+            Ok(json!({ "truncated": false, "tree": c.tree })),
+        );
+        let got = check(&gh, &c, REFUSE);
+        assert!(matches!(got, Err(TamperFailure::Read(_))), "{got:?}");
+    }
+
+    // ---- the hint ----
+
+    fn hint_of(setup: impl Fn(&Case)) -> Option<String> {
+        let c = at_commit();
+        setup(&c);
+        head_hint(c.root())
+    }
+
+    fn pack(c: &Case, text: &str) {
+        c.disk_file(".git/packed-refs", text.as_bytes(), 0o644);
+    }
+
+    #[test]
+    fn hint_read() {
+        type Setup = (&'static str, fn(&Case));
+        let rows: Vec<Setup> = vec![
+            ("loose", |_| {}),
+            ("loose, over the packed one", |c| {
+                pack(c, &format!("{NEWEST} refs/heads/main\n"))
+            }),
+            ("packed", |c| {
+                c.remove(".git/refs/heads/main");
+                pack(
+                    c,
+                    &format!(
+                        "# pack-refs with: peeled fully-peeled sorted \n{NEWEST} refs/heads/ma\n\
+                         {COMMIT} refs/heads/main\n{NEWEST} refs/tags/main\n^{NEWEST}\n"
+                    ),
+                );
+            }),
+            ("packed, with no refs folder", |c| {
+                fs::remove_dir_all(c.root().join(".git/refs")).unwrap();
+                pack(c, &format!("{COMMIT} refs/heads/main\n"));
+            }),
+            ("a name with segments", |c| {
+                c.disk_file(".git/HEAD", b"ref: refs/heads/m39/a_b.c-1\n", 0o644);
+                c.disk_file(".git/refs/heads/m39/a_b.c-1", COMMIT.as_bytes(), 0o644);
+            }),
+        ];
+        for (name, setup) in rows {
+            assert_eq!(hint_of(setup).as_deref(), Some(COMMIT), "row {name}");
+        }
+    }
+
+    #[test]
+    fn no_hint() {
+        /// Moves `path` away and puts a link to it in its place.
+        fn behind_a_link(c: &Case, path: &str) {
+            let away = c.root().join("away");
+            fs::rename(c.root().join(path), &away).unwrap();
+            symlink(&away, c.root().join(path)).unwrap();
+        }
+        type Setup = (&'static str, fn(&Case));
+        let rows: Vec<Setup> = vec![
+            (".git a link", |c| behind_a_link(c, ".git")),
+            (".git a file", |c| {
+                fs::rename(c.root().join(".git"), c.root().join("away")).unwrap();
+                c.disk_file(".git", b"gitdir: away\n", 0o644);
+            }),
+            ("no .git", |c| {
+                fs::remove_dir_all(c.root().join(".git")).unwrap()
+            }),
+            ("a commondir", |c| {
+                c.disk_file(".git/commondir", b".\n", 0o644)
+            }),
+            ("a reftable repository", |c| {
+                c.disk_file(".git/reftable/tables.list", b"", 0o644)
+            }),
+            ("HEAD a link", |c| behind_a_link(c, ".git/HEAD")),
+            ("HEAD missing", |c| c.remove(".git/HEAD")),
+            ("HEAD a fifo", |c| {
+                c.remove(".git/HEAD");
+                nix::unistd::mkfifo(
+                    &c.root().join(".git/HEAD"),
+                    nix::sys::stat::Mode::from_bits_truncate(0o644),
+                )
+                .unwrap();
+            }),
+            ("HEAD a tag", |c| {
+                c.disk_file(".git/HEAD", b"ref: refs/tags/main\n", 0o644);
+                c.disk_file(".git/refs/tags/main", COMMIT.as_bytes(), 0o644);
+            }),
+            ("HEAD of two lines", |c| {
+                c.disk_file(".git/HEAD", b"ref: refs/heads/main\nx\n", 0o644)
+            }),
+            ("the ref a link", |c| {
+                behind_a_link(c, ".git/refs/heads/main")
+            }),
+            ("the ref's folder a link", |c| {
+                behind_a_link(c, ".git/refs/heads")
+            }),
+            ("refs a link", |c| behind_a_link(c, ".git/refs")),
+            // Present but unusable: never the packed one instead.
+            ("the ref not a commit id", |c| {
+                c.disk_file(".git/refs/heads/main", b"ref: refs/heads/x\n", 0o644);
+                pack(c, &format!("{COMMIT} refs/heads/main\n"));
+            }),
+            ("the ref in upper case", |c| {
+                c.disk_file(
+                    ".git/refs/heads/main",
+                    COMMIT.to_uppercase().as_bytes(),
+                    0o644,
+                )
+            }),
+            ("the ref too large", |c| {
+                let text = format!("{COMMIT}\n{}", "\n".repeat(64 * 1024));
+                c.disk_file(".git/refs/heads/main", text.as_bytes(), 0o644);
+            }),
+            ("no ref at all", |c| c.remove(".git/refs/heads/main")),
+            ("packed-refs a link", |c| {
+                c.remove(".git/refs/heads/main");
+                pack(c, &format!("{COMMIT} refs/heads/main\n"));
+                behind_a_link(c, ".git/packed-refs");
+            }),
+            ("packed twice", |c| {
+                c.remove(".git/refs/heads/main");
+                pack(
+                    c,
+                    &format!("{COMMIT} refs/heads/main\n{NEWEST} refs/heads/main\n"),
+                );
+            }),
+        ];
+        for (name, setup) in rows {
+            assert_eq!(hint_of(setup), None, "row {name}");
+        }
+    }
+
+    /// Names git itself refuses, or that would lead out of `refs/heads`: each has a file where a
+    /// careless reading would find it.
+    #[test]
+    fn no_hint_from_an_odd_name() {
+        for name in [
+            "../heads/main",
+            "x/../main",
+            "./main",
+            "/main",
+            "main/",
+            "x//main",
+            "ma..in",
+            ".main",
+            "main.lock",
+            "ma in",
+            "ma\tin",
+            "ma:in",
+            "ma\u{e9}n",
+            "",
+        ] {
+            let got = hint_of(|c| {
+                fs::create_dir_all(c.root().join(".git/refs/heads/x")).unwrap();
+                c.disk_file(
+                    ".git/HEAD",
+                    format!("ref: refs/heads/{name}\n").as_bytes(),
+                    0o644,
+                );
+                if !name.contains('/') && !name.is_empty() {
+                    c.disk_file(&format!(".git/refs/heads/{name}"), COMMIT.as_bytes(), 0o644);
+                }
+                pack(c, &format!("{COMMIT} refs/heads/{name}\n"));
+            });
+            assert_eq!(got, None, "{name:?}");
+        }
+        let got = hint_of(|c| c.disk_file(".git/HEAD", b"ref: refs/heads/ma\xffin\n", 0o644));
+        assert_eq!(got, None, "not UTF-8");
     }
 }

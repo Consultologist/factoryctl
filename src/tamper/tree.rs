@@ -24,19 +24,23 @@ pub fn branch_tree(
     repo: &str,
     branch: &str,
 ) -> Result<BTreeMap<String, Entry>, String> {
-    branch_tree_read(gh, repo, branch).map_err(|(e, _)| e)
+    branch_tree_read(gh, repo, branch)
+        .map(|(_, files)| files)
+        .map_err(|(e, _)| e)
 }
 
-/// [`branch_tree`], each error with whether it is waited out (a GitHub call that failed as
-/// unreachable or busy, 0.2.0, Task 15); an answer that cannot be used never is.
+/// [`branch_tree`] with the [`branch_head`] answer it was read from, each error with whether it
+/// is waited out (a GitHub call that failed as unreachable or busy, 0.2.0, Task 15); an answer
+/// that cannot be used never is.
 pub(super) fn branch_tree_read(
     gh: &dyn Gh,
     repo: &str,
     branch: &str,
-) -> Result<BTreeMap<String, Entry>, (String, bool)> {
+) -> Result<(Value, BTreeMap<String, Entry>), (String, bool)> {
     let head = branch_head(gh, repo, branch)
         .map_err(|e| (format!("cannot read branch {branch}: {e}"), e.kind.waits()))?;
-    head_tree(gh, repo, branch, &head)
+    let files = head_tree(gh, repo, branch, &head)?;
+    Ok((head, files))
 }
 
 /// GitHub's answer for a branch, which [`head_commit`] and [`head_tree`] read: one read of the
@@ -90,7 +94,6 @@ pub fn tree_of(
     what: &str,
 ) -> Result<BTreeMap<String, Entry>, (String, bool)> {
     let shape = |e: String| (e, false);
-    let branch = what;
     let tree = gh
         .call(
             Method::Get,
@@ -99,24 +102,24 @@ pub fn tree_of(
         )
         .map_err(|e| {
             (
-                format!("cannot read the tree of {branch}: {e}"),
+                format!("cannot read the tree of {what}: {e}"),
                 e.kind.waits(),
             )
         })?;
     if tree.get("truncated") != Some(&Value::Bool(false)) {
-        return Err(shape(format!("GitHub's tree of {branch} is truncated")));
+        return Err(shape(format!("GitHub's tree of {what} is truncated")));
     }
     let items = tree
         .get("tree")
         .and_then(Value::as_array)
-        .ok_or_else(|| format!("GitHub's tree of {branch} has no tree array"))
+        .ok_or_else(|| format!("GitHub's tree of {what} has no tree array"))
         .map_err(shape)?;
     let mut map = BTreeMap::new();
     for item in items {
         let field = |name: &str| {
             item.get(name).and_then(Value::as_str).ok_or_else(|| {
                 shape(format!(
-                    "GitHub's tree of {branch} has an entry without {name}"
+                    "GitHub's tree of {what} has an entry without {name}"
                 ))
             })
         };
@@ -139,7 +142,7 @@ pub fn tree_of(
             }
             other => {
                 return Err(shape(format!(
-                    "GitHub's tree of {branch} has an entry of unknown type {other:?} at {path}"
+                    "GitHub's tree of {what} has an entry of unknown type {other:?} at {path}"
                 )));
             }
         }
