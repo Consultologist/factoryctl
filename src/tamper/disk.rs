@@ -20,8 +20,8 @@ const PACKAGES: [&str; 2] = ["node_modules", "site-packages"];
 
 /// Whether the check of a worktree passes over `folder` (by its path in the repository) and all
 /// that is in it: it, or a folder above it, is one of [`PACKAGES`]. Not when that folder's own path
-/// is protected (`.claude/skills/node_modules`), nor when a root-anchored protected pattern lies
-/// under it (`vendor/node_modules/x/CONFIG`). The walk, GitHub's side and the links all ask this,
+/// is protected (`.claude/skills/node_modules`), nor when a protected pattern lies under it
+/// (`vendor/node_modules/x/CONFIG`, or `**/node_modules/x/CONFIG`). The walk, GitHub's side and the links all ask this,
 /// so none leaves out what another relies on.
 pub(super) fn passed_over(protected: &Protected, folder: &str) -> bool {
     let ends = folder.match_indices('/').map(|(i, _)| i);
@@ -31,6 +31,7 @@ pub(super) fn passed_over(protected: &Protected, folder: &str) -> bool {
             PACKAGES.contains(&name)
                 && protected.matches(path).is_none()
                 && anchored_under(protected, path).is_none()
+                && any_depth_under(protected, path).is_none()
         })
     })
 }
@@ -82,6 +83,10 @@ pub enum LinkTarget {
     /// Only in a worktree: a link to a file that is neither protected, nor in a `.git`, nor among
     /// the worktree's installed packages, or to nothing at all.
     Harmless,
+    /// Only in a worktree, and why it is refused unless the commit compared holds the same link: it
+    /// leads to a protected path of the worktree or a folder holding one, which are compared where
+    /// they lie.
+    Compared(String),
     /// Anything else, and why: a missing or unreadable target, a fifo, a socket, a device, a
     /// file inside a `.git` directory, a protected file, or any other file outside the checkout.
     Refused(String),
@@ -340,22 +345,25 @@ fn protected_folder(rel: &str, ctx: &Walk) -> Option<String> {
 }
 
 /// Follows the link at `full` in a worktree to its end (decided with the owner, #92). Refused are
-/// a folder outside the worktree (other than under `/usr` or `/opt`), anything in a `.git`, a
-/// protected path or a folder holding one, anything in a folder [`passed_over`], which nothing
-/// walks, a target that cannot be read, and a way there through one of [`PER_PROCESS`].
+/// a folder outside the worktree (other than under `/usr` or `/opt`), anything in a `.git`,
+/// anything in a folder [`passed_over`], which nothing walks, a target that cannot be read, and a
+/// way there through one of [`PER_PROCESS`]. A protected path, or a folder holding one, is
+/// [`LinkTarget::Compared`].
 ///
-/// A link to nothing passes: a session's home and `/tmp` are new each time, and what is in a folder
-/// that persists is there for the driver to see too.
+/// A link to nothing is judged the same way by where its text leads, when that is in the worktree.
+/// One that leads out of it passes: a session's home and `/tmp` are new each time, and what is in a
+/// folder that persists is there for the driver to see too.
 fn worktree_link(full: &Path, ctx: &Walk) -> LinkTarget {
     let refused = |why: &str| LinkTarget::Refused(why.to_string());
     let unread = |e: std::io::Error| LinkTarget::Refused(format!("its target cannot be read: {e}"));
-    if let Some(why) = odd_way(full) {
-        return LinkTarget::Refused(why);
-    }
+    let by_text = match way(full) {
+        Ok(end) => end,
+        Err(why) => return LinkTarget::Refused(why),
+    };
     let meta = match fs::metadata(full) {
         Ok(m) => m,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return LinkTarget::Harmless;
+            return nothing_there(&by_text, ctx);
         }
         Err(e) => return unread(e),
     };
@@ -384,17 +392,41 @@ fn worktree_link(full: &Path, ctx: &Walk) -> LinkTarget {
         rel.rsplit_once('/').map_or("", |(folder, _)| folder)
     };
     if passed_over(ctx.protected, folder) {
-        return LinkTarget::Refused(format!(
-            "it leads into {folder}, among installed packages, which are not compared"
-        ));
+        return into_packages(folder);
     }
     if meta.is_dir() {
-        return protected_folder(rel, ctx).map_or(LinkTarget::Folder, LinkTarget::Refused);
+        return protected_folder(rel, ctx).map_or(LinkTarget::Folder, LinkTarget::Compared);
     }
     if ctx.protected.matches(rel).is_some() {
-        return LinkTarget::Refused(format!("it leads to the protected file {rel}"));
+        return LinkTarget::Compared(format!("it leads to the protected file {rel}"));
     }
     LinkTarget::Harmless
+}
+
+/// [`worktree_link`] of a link to nothing, whose way ends at `end` by its text.
+fn nothing_there(end: &Path, ctx: &Walk) -> LinkTarget {
+    let Ok(rel) = end.strip_prefix(ctx.real_root) else {
+        return LinkTarget::Harmless;
+    };
+    if rel.components().any(|c| c.as_os_str() == ".git") {
+        return LinkTarget::Refused("it leads into a .git directory".to_string());
+    }
+    let Some(rel) = rel.to_str() else {
+        return LinkTarget::Refused("its target has a name that is not UTF-8".to_string());
+    };
+    if passed_over(ctx.protected, rel) {
+        return into_packages(rel);
+    }
+    if !rel.is_empty() && ctx.protected.matches(rel).is_some() {
+        return LinkTarget::Compared(format!("it leads to the protected path {rel}"));
+    }
+    protected_folder(rel, ctx).map_or(LinkTarget::Harmless, LinkTarget::Compared)
+}
+
+fn into_packages(folder: &str) -> LinkTarget {
+    LinkTarget::Refused(format!(
+        "it leads into {folder}, among installed packages, which are not compared"
+    ))
 }
 
 /// Folders that are not the same for a session as for the driver: a path through one says nothing
@@ -404,14 +436,16 @@ const PER_PROCESS: [&str; 3] = ["/proc", "/dev", "/run"];
 /// The most links followed from one: more than Linux follows (40).
 const MAX_LINKS: usize = 64;
 
-/// Why the way that the link at `full` leads, one part and one link at a time, cannot be judged
-/// from here: through one of [`PER_PROCESS`], or over too many links. What is not there, or cannot
+/// Where the link at `full` leads, gone through one part and one link at a time; or why that cannot
+/// be judged from here: through one of [`PER_PROCESS`], or over too many links. What is not there, or cannot
 /// be looked at, is taken as a plain folder and the way goes on by its text, since it may be there
 /// for a session.
-fn odd_way(full: &Path) -> Option<String> {
-    let name = full.file_name()?;
+fn way(full: &Path) -> Result<PathBuf, String> {
+    let unread = |why: &str| format!("its target cannot be read: {why}");
+    let name = full.file_name().ok_or_else(|| unread("no name"))?;
     // The walk reached the folder without a link below the root; the root's own path is resolved.
-    let mut at = full.parent().and_then(|p| fs::canonicalize(p).ok())?;
+    let folder = full.parent().ok_or_else(|| unread("no folder"))?;
+    let mut at = fs::canonicalize(folder).map_err(|e| unread(&e.to_string()))?;
     let mut left = vec![name.to_os_string()];
     let mut links = 0;
     while let Some(part) = left.pop() {
@@ -425,21 +459,21 @@ fn odd_way(full: &Path) -> Option<String> {
             _ => at.push(&part),
         }
         if let Some(of) = PER_PROCESS.iter().find(|p| at.starts_with(p)) {
-            return Some(format!(
+            return Err(format!(
                 "it leads through {of}, which is not the same for a session"
             ));
         }
         if let Ok(target) = fs::read_link(&at) {
             links += 1;
             if links > MAX_LINKS {
-                return Some("its target cannot be read: too many links".to_string());
+                return Err(unread("too many links"));
             }
             at.pop();
             let parts = target.components().map(|c| c.as_os_str().to_os_string());
             left.extend(parts.rev());
         }
     }
-    None
+    Ok(at)
 }
 
 fn entry(mode: &str, content: &[u8]) -> Entry {

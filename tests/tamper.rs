@@ -2287,6 +2287,7 @@ mod worktree {
     /// The area's branch on GitHub.
     const AREA: &str = "a700000000000000000000000000000000000007";
     const OLD_TREE: &str = "t000000000000000000000000000000000000002";
+    const BASE_TREE: &str = "t000000000000000000000000000000000000003";
     const AREA_REF: &str = "repos/owner/repo/git/ref/heads/m39-area-07";
 
     fn base_path() -> String {
@@ -2295,6 +2296,10 @@ mod worktree {
 
     fn line_path(page: usize) -> String {
         format!("repos/{REPO}/commits?sha={NEWEST}&per_page=100&page={page}")
+    }
+
+    fn base_tree_path() -> String {
+        format!("repos/{REPO}/git/trees/{BASE_TREE}?recursive=1")
     }
 
     fn old_tree_path() -> String {
@@ -2321,9 +2326,12 @@ mod worktree {
         cfg: BuildConfig,
         newest: Vec<Value>,
         old: Vec<Value>,
+        /// The base branch's newest tree.
+        base: Vec<Value>,
     }
 
     struct Answers {
+        base: Result<Value, GhError>,
         area: Result<Value, GhError>,
         merge_base: Result<Value, GhError>,
         line: Result<Value, GhError>,
@@ -2333,6 +2341,10 @@ mod worktree {
 
     fn good() -> Answers {
         Answers {
+            base: Ok(json!({ "commit": {
+                "sha": "a000000000000000000000000000000000000009",
+                "commit": { "tree": { "sha": BASE_TREE } }
+            } })),
             area: Ok(json!({ "object": { "sha": AREA } })),
             merge_base: Ok(json!({ "merge_base_commit": { "sha": COMMIT } })),
             line: Ok(json!([listed(NEWEST, &[COMMIT]), listed(COMMIT, &[])])),
@@ -2365,6 +2377,12 @@ mod worktree {
             );
             let old = Ok(json!({ "truncated": false, "tree": self.old }));
             gh.on(Method::Get, AREA_REF, a.area);
+            gh.on(Method::Get, &branch_path("main"), a.base);
+            gh.on(
+                Method::Get,
+                &base_tree_path(),
+                Ok(json!({ "truncated": false, "tree": self.base })),
+            );
             gh.on(Method::Get, &base_path(), a.merge_base);
             gh.on(Method::Get, &line_path(1), a.line);
             gh.on(Method::Get, &commit_path(), a.commit);
@@ -2416,6 +2434,7 @@ mod worktree {
             cfg,
             newest: vec![],
             old: vec![],
+            base: vec![],
         };
         for (path, content) in [
             ("CLAUDE.md", "rules\n"),
@@ -2765,55 +2784,174 @@ mod worktree {
         }
     }
 
-    /// A link that the commit compared holds too, mode and target, is the owner's own and passes
-    /// whatever it leads to. The same link when that commit has none, or another target, stops.
+    /// How often the base branch was read.
+    fn base_reads(gh: &FakeGh) -> usize {
+        let path = branch_path("main");
+        gh.calls().iter().filter(|c| c.1 == path).count()
+    }
+
+    /// A behind worktree with the link `x`, and the same or another `x` in the commit compared.
+    fn linked(target: &str, committed: Option<(&str, &str)>) -> Wt {
+        let mut w = behind();
+        w.disk("node_modules/a/CLAUDE.md", "a package's\n");
+        w.link("x", target);
+        if let Some((mode, text)) = committed {
+            w.old.push(blob("x", mode, text));
+        }
+        w
+    }
+
+    /// Each target with every commit but one that holds the same link.
+    fn stops_unless_committed(target: &str) {
+        for (name, committed) in [
+            ("not in the commit", None),
+            ("another target", Some(("120000", "README.md"))),
+            ("a file of that text", Some(("100644", target))),
+        ] {
+            let mut w = linked(target, committed);
+            // The base branch alone is not enough.
+            w.base.push(blob("x", "120000", target));
+            w.stops(&format!("{target}, {name}"), &w.gh(good()));
+        }
+    }
+
+    /// A link to a protected path, the same (mode and target) in the commit compared, passes:
+    /// what it leads to is compared where it lies. The base branch is not asked.
     #[test]
-    fn committed_links_pass() {
+    fn committed_links_to_compared_paths_pass() {
+        for target in ["CLAUDE.md", ".claude", "docs", ".", "AGENTS.md"] {
+            let w = linked(target, Some(("120000", target)));
+            let gh = w.gh(good());
+            assert_eq!(w.check_gh(&gh), Ok(Worktree::Behind), "{target}");
+            assert_eq!(base_reads(&gh), 0, "{target}");
+            stops_unless_committed(target);
+        }
+    }
+
+    /// The integration branch also holds what areas merged, and the gate does not look at links:
+    /// one whose target nothing compares must be the base branch's too, with the same target.
+    #[test]
+    fn committed_links_out_must_be_the_base_branchs() {
         let outside = tempfile::tempdir().unwrap();
         for target in [
-            "CLAUDE.md",
-            ".claude",
-            "docs",
-            ".",
+            outside.path().to_str().unwrap(),
             ".git",
             "node_modules/a",
             "node_modules/a/CLAUDE.md",
             "/proc/self/cwd",
-            outside.path().to_str().unwrap(),
+            "x",
         ] {
-            let at = |committed: Option<(&str, &str)>| {
-                let mut w = behind();
-                w.disk("node_modules/a/CLAUDE.md", "a package's\n");
-                w.link("x", target);
-                if let Some((mode, text)) = committed {
-                    w.old.push(blob("x", mode, text));
-                }
-                w
-            };
-            assert_eq!(
-                at(Some(("120000", target))).check(),
-                Ok(Worktree::Behind),
-                "{target}"
-            );
-            for (name, committed) in [
-                ("not in the commit", None),
-                ("another target", Some(("120000", "README.md"))),
-                ("a file of that text", Some(("100644", target))),
+            stops_unless_committed(target);
+            let same = Some(("120000", target));
+            for on_base in [
+                None,
+                Some(("120000", "README.md")),
+                Some(("100644", target)),
             ] {
-                let w = at(committed);
-                w.stops(&format!("{target}, {name}"), &w.gh(good()));
+                let mut w = linked(target, same);
+                w.base
+                    .extend(on_base.map(|(mode, text)| blob("x", mode, text)));
+                // In both commits: an area merged it, and the branch moved on.
+                w.newest.push(blob("x", "120000", target));
+                let gh = w.gh(good());
+                let found = w.stops(target, &gh);
+                assert!(
+                    found
+                        .iter()
+                        .any(|f| f.starts_with("x is a symbolic link")
+                            && f.contains("is not in main")),
+                    "{target}, {on_base:?}: {found:?}"
+                );
+                assert_eq!(base_reads(&gh), 1, "{target}");
             }
+            let mut w = linked(target, same);
+            w.base.push(blob("x", "120000", target));
+            assert_eq!(w.check(), Ok(Worktree::Behind), "{target}");
         }
 
-        // Above a protected path too, and only as the commit that passes has it.
+        // Above a protected path: what would be read there is compared nowhere.
         let mut w = behind();
         w.cfg.protected_extra = vec!["gen/rules.md".into()];
         w.link("gen", "src");
         w.old.push(blob("gen", "120000", "src"));
+        w.stops("above, not on the base branch", &w.gh(good()));
+        w.base.push(blob("gen", "120000", "src"));
         assert_eq!(w.check(), Ok(Worktree::Behind));
-        let gen_link = w.old.pop().unwrap();
-        w.newest.push(gen_link);
-        w.stops("only in the newest", &w.gh(good()));
+    }
+
+    /// The base branch not read is never "the owner's" nor "a session's", whichever commit was
+    /// being compared.
+    #[test]
+    fn base_branch_not_read_is_undecided() {
+        for (kind, waits) in [
+            (GhErrorKind::Unreachable, true),
+            (GhErrorKind::Busy, true),
+            (GhErrorKind::Rejected, false),
+            (GhErrorKind::Other, false),
+        ] {
+            let mut newest = wt();
+            newest.link("x", ".git");
+            newest.newest.push(blob("x", "120000", ".git"));
+            for w in [newest, linked(".git", Some(("120000", ".git")))] {
+                let gh = w.gh(Answers {
+                    base: failed(None, kind),
+                    ..good()
+                });
+                let got = w.check_gh(&gh);
+                let Err(TamperFailure::Undecided { why, waits: w }) = got else {
+                    panic!("{kind:?}: {got:?}");
+                };
+                assert_eq!(w, waits, "{kind:?}");
+                assert!(
+                    why.contains("down") && why.contains("x is a symbolic link"),
+                    "{why}"
+                );
+            }
+        }
+        // No such link: the base branch is not needed.
+        let w = behind();
+        let gh = w.gh(Answers {
+            base: failed(None, GhErrorKind::Unreachable),
+            ..good()
+        });
+        assert_eq!(w.check_gh(&gh), Ok(Worktree::Behind));
+    }
+
+    /// A link to nothing is judged by where its way leads by its text, when that is in the
+    /// worktree; outside it passes.
+    #[test]
+    fn dangling_links_into_the_worktree_are_judged() {
+        for (target, why) in [
+            (".git/gone", "it leads into a .git directory"),
+            (
+                "node_modules/gone",
+                "it leads into node_modules/gone, among installed packages, which are not compared",
+            ),
+            ("src/.claude", "it leads to the protected path src/.claude"),
+            (
+                "../gone/../m39-area-07/CLAUDE.md",
+                "it leads to the protected path CLAUDE.md",
+            ),
+            (
+                "../gone/../m39-area-07/docs",
+                "it leads to a folder holding the protected path docs/customizable-workflow/\
+                 package-format-v31/BUILD-RUNBOOK.md",
+            ),
+            ("../gone/../m39-area-07", "it leads to the worktree itself"),
+        ] {
+            let w = wt();
+            w.link("x", target);
+            assert_eq!(
+                w.stops(target, &w.gh(good())),
+                [format!("x is a symbolic link, and {why}")],
+                "{target}"
+            );
+        }
+        for target in ["../gone/../m39-area-07/src", "../gone/.git", "src/gone"] {
+            let w = wt();
+            w.link("x", target);
+            assert_eq!(w.check(), Ok(Worktree::Current), "{target}");
+        }
     }
 
     /// A folder of packages is passed over only where its own path is not protected, and no
@@ -2829,6 +2967,9 @@ mod worktree {
             "own/node_modules/x",
             "packed/node_modules/x",
             "vendor/node_modules/x/CONFIG",
+            "deep/in/node_modules/y/CONFIG",
+            "node_modules/a/node_modules/y/CONFIG",
+            "venv/lib/site-packages/z/rules/r.md",
         ] {
             let wt = || {
                 let mut w = wt();
@@ -2836,6 +2977,8 @@ mod worktree {
                     "own/".into(),
                     "packed/node_modules/".into(),
                     "vendor/node_modules/x/CONFIG".into(),
+                    "**/node_modules/y/CONFIG".into(),
+                    "**/lib/site-packages/z/rules/".into(),
                 ];
                 w
             };

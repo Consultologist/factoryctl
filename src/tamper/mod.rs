@@ -44,9 +44,10 @@ pub enum TamperFailure {
     /// The same read, when GitHub could not be reached, or was busy (0.2.0, Task 15): nothing was
     /// compared. Tried again, then waited out within the area's cap.
     Unreachable(String),
-    /// The checkout or worktree differs from the branch's newest commit, and GitHub failed before
-    /// it could be told whether it is only behind. `why` says both, and names the differences.
-    /// Tried again, then waited out when `waits` (as `Unreachable`), else `github_error` (as `Read`).
+    /// The checkout or worktree differs from the branch's newest commit, and GitHub failed before it
+    /// could be told whether it is only behind, or whether a link in the worktree is the base
+    /// branch's own. `why` says so, and names what differs or the link. Tried again, then waited out
+    /// when `waits` (as `Unreachable`), else `github_error` (as `Read`).
     Undecided { why: String, waits: bool },
     /// The checkout or worktree differs from GitHub, or cannot be read: `tamper`.
     Problems(Vec<String>),
@@ -103,9 +104,14 @@ pub fn compare(
                         };
                         why
                     }
-                    (Some(LinkTarget::FolderRefused(why) | LinkTarget::Refused(why)), _) => {
-                        why.clone()
-                    }
+                    (
+                        Some(
+                            LinkTarget::FolderRefused(why)
+                            | LinkTarget::Compared(why)
+                            | LinkTarget::Refused(why),
+                        ),
+                        _,
+                    ) => why.clone(),
                     (None, _) => "its target was not followed".to_string(),
                 };
                 errors.push(format!(

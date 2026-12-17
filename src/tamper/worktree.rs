@@ -3,6 +3,7 @@
 
 #![deny(clippy::indexing_slicing)]
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -66,12 +67,29 @@ pub fn check_worktree(
         Err(why) => return Err(TamperFailure::Problems(vec![why])),
     };
     let (answer, newest_tree) = tree::branch_tree_read(gh, repo, branch).map_err(not_read)?;
-    let against = |github: &BTreeMap<String, Entry>| {
-        let disk =
-            worktree_entries(&root, protected, &submodules_of(github)).map_err(|e| vec![e])?;
-        compare(github, &disk, protected, branch)
+    // The base branch's newest files, read when a link first needs them.
+    let base_tree: OnceCell<BTreeMap<String, Entry>> = OnceCell::new();
+    let on_base = |path: &str, link: &Entry| {
+        let files = match base_tree.get() {
+            Some(files) => files,
+            None => {
+                let (_, files) = tree::branch_tree_read(gh, repo, &cfg.base_branch)?;
+                base_tree.get_or_init(|| files)
+            }
+        };
+        Ok(files.get(path) == Some(link))
     };
-    let Err(problems) = against(&newest_tree) else {
+    let against = |github: &BTreeMap<String, Entry>| match worktree_entries(
+        &root,
+        protected,
+        &submodules_of(github),
+    ) {
+        Ok(disk) => compare(github, &disk, protected, cfg, &on_base),
+        Err(e) => Ok(Err(vec![e])),
+    };
+    let first =
+        against(&newest_tree).map_err(|(why, waits)| TamperFailure::Undecided { why, waits })?;
+    let Err(problems) = first else {
         return Ok(Worktree::Current);
     };
     let undecided = |(e, waits): (String, bool)| TamperFailure::Undecided {
@@ -151,7 +169,7 @@ pub fn check_worktree(
         }
     }
     let older = commit_tree(gh, repo, &base).map_err(undecided)?;
-    match against(&older) {
+    match against(&older).map_err(undecided)? {
         Ok(()) => Ok(Worktree::Behind),
         Err(_) => Err(TamperFailure::Problems(problems)),
     }
@@ -193,20 +211,31 @@ fn is_folder(path: &Path) -> Result<bool, String> {
     }
 }
 
+/// Whether the base branch's newest commit holds this link at this path, or why that could not be
+/// read and whether it is waited out.
+type OnBase<'a> = &'a dyn Fn(&str, &Entry) -> Result<bool, (String, bool)>;
+
 /// GitHub's entries of one commit against the worktree's, each difference one message, in path
 /// order. At a protected path the two must be the same, links included. An unprotected file is the
 /// area's work and is not looked at.
 ///
-/// An unprotected link that the commit compared holds too, the same mode and target, is the
-/// owner's own and passes whatever it leads to, as in the checkout. Any other is refused as
-/// [`LinkTarget`] has it, and one to a folder also when a protected path would lead through it
-/// ([`above_protected`]).
+/// An unprotected link is judged by where it leads ([`LinkTarget`]), and one to a folder also by
+/// whether a protected path would lead through it ([`above_protected`]). One that is refused still
+/// passes when the commit compared holds the same link, mode and target, and:
+/// - it leads to a path that is compared where it lies (`GEMINI.md -> CLAUDE.md`); or
+/// - the base branch's newest commit holds it too (`on_base`). The integration branch alone is no
+///   proof that a link is the owner's: it also holds what areas merged, and the gate does not look
+///   at links.
+///
+/// The outer error is a failed read of the base branch, which is asked about such links only.
 fn compare(
     github: &BTreeMap<String, Entry>,
     disk: &Disk,
     protected: &Protected,
-    branch: &str,
-) -> Result<(), Vec<String>> {
+    cfg: &BuildConfig,
+    on_base: OnBase,
+) -> Result<Result<(), Vec<String>>, (String, bool)> {
+    let (branch, base) = (&cfg.integration_branch, &cfg.base_branch);
     let paths: BTreeSet<&String> = github.keys().chain(disk.entries.keys()).collect();
     let mut errors = Vec::new();
     for path in paths {
@@ -217,23 +246,50 @@ fn compare(
             .filter(|g| !passed_over(protected, folder_of(path, g)));
         if protected.matches(path).is_some() {
             errors.extend(differs(path, g, d, branch, Root::Worktree));
-        } else if g != d && d.is_some_and(|d| d.mode == SYMLINK) {
-            let why = match disk.links.get(path) {
-                Some(LinkTarget::Harmless | LinkTarget::RegularFile) => None,
-                Some(LinkTarget::Folder) => above_protected(protected, path),
-                Some(LinkTarget::FolderRefused(why) | LinkTarget::Refused(why)) => {
-                    Some(why.clone())
-                }
-                None => Some("its target was not followed".to_string()),
-            };
-            errors.extend(why.map(|why| format!("{path} is a symbolic link, and {why}")));
+            continue;
         }
+        let Some(link) = d.filter(|d| d.mode == SYMLINK) else {
+            continue;
+        };
+        let committed = g == d;
+        let why = match disk.links.get(path) {
+            Some(LinkTarget::Harmless | LinkTarget::RegularFile) => continue,
+            Some(LinkTarget::Folder) => match above_protected(protected, path) {
+                Some(why) => why,
+                None => continue,
+            },
+            // What would be read below such a link is compared nowhere.
+            Some(LinkTarget::Compared(why)) => match above_protected(protected, path) {
+                Some(above) => above,
+                None if committed => continue,
+                None => why.clone(),
+            },
+            Some(LinkTarget::FolderRefused(why) | LinkTarget::Refused(why)) => why.clone(),
+            None => "its target was not followed".to_string(),
+        };
+        let mut error = format!("{path} is a symbolic link, and {why}");
+        if committed {
+            let held = on_base(path, link).map_err(|(e, waits)| {
+                (
+                    format!("{error}; whether it is {base}'s own could not be read: {e}"),
+                    waits,
+                )
+            })?;
+            if held {
+                continue;
+            }
+            error.push_str(&format!(
+                "; {branch} has the same link, but it is not in {base}, so an area may have \
+                 brought it"
+            ));
+        }
+        errors.push(error);
     }
-    if errors.is_empty() {
+    Ok(if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
-    }
+    })
 }
 
 /// The folder that GitHub's `entry` at `path` lies in; a submodule is a folder itself.
