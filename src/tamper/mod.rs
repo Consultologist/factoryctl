@@ -15,6 +15,7 @@ use crate::protected::{Pattern, Protected};
 pub use disk::{Disk, LinkTarget, disk_entries, git_blob_sha};
 pub use tree::{Entry, branch_tree};
 pub(crate) use tree::{branch_head, head_commit, head_tree, is_commit};
+pub use tree::{commit_tree, tree_of};
 
 /// Why the tamper check did not pass.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -240,8 +240,7 @@ fn checks_summary(cfg: &BuildConfig, runs: &CheckRuns) -> &'static str {
 
 /// `compare/<base>...<head>`: `/` stays between a branch's segments, each segment is encoded.
 fn compare_path(cfg: &BuildConfig, base: &str, head: &str) -> String {
-    let segs = |b: &str| b.split('/').map(enc).collect::<Vec<_>>().join("/");
-    format!("{}/compare/{}...{}", repo(cfg), segs(base), segs(head))
+    crate::github::history::compare_path(&cfg.repository, base, head)
 }
 
 /// How many commits the area branch is behind the integration branch; a 404 (no branch) is none.

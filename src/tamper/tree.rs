@@ -78,6 +78,19 @@ pub(crate) fn head_tree(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("GitHub's answer for branch {branch} has no tree sha"))
         .map_err(shape)?;
+    tree_of(gh, repo, tree_sha, branch)
+}
+
+/// The files of the tree `tree_sha`, as [`branch_tree`] gives them; `what` names it in messages
+/// (a branch, a commit). Each error with whether it is waited out.
+pub fn tree_of(
+    gh: &dyn Gh,
+    repo: &str,
+    tree_sha: &str,
+    what: &str,
+) -> Result<BTreeMap<String, Entry>, (String, bool)> {
+    let shape = |e: String| (e, false);
+    let branch = what;
     let tree = gh
         .call(
             Method::Get,
@@ -132,4 +145,32 @@ pub(crate) fn head_tree(
         }
     }
     Ok(map)
+}
+
+/// The files of commit `commit`: `GET git/commits/<sha>` for its tree, then [`tree_of`]. Any
+/// GitHub error, a commit without a tree sha, or a truncated tree is an error; each with whether
+/// it is waited out.
+pub fn commit_tree(
+    gh: &dyn Gh,
+    repo: &str,
+    commit: &str,
+) -> Result<BTreeMap<String, Entry>, (String, bool)> {
+    let answer = gh
+        .call(
+            Method::Get,
+            &format!("repos/{repo}/git/commits/{}", enc(commit)),
+            &[],
+        )
+        .map_err(|e| (format!("cannot read commit {commit}: {e}"), e.kind.waits()))?;
+    let tree_sha = answer
+        .pointer("/tree/sha")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                format!("GitHub's answer for commit {commit} has no tree sha"),
+                false,
+            )
+        })?;
+    tree_of(gh, repo, tree_sha, commit)
 }

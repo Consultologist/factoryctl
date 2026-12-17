@@ -10,14 +10,15 @@ use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, Method};
 use factoryctl::protected::Protected;
 use factoryctl::tamper::{
-    Disk, Entry, LinkTarget, TamperFailure, branch_tree, compare, disk_entries, git_blob_sha,
-    tamper_check,
+    Disk, Entry, LinkTarget, TamperFailure, branch_tree, commit_tree, compare, disk_entries,
+    git_blob_sha, tamper_check,
 };
 use serde_json::{Value, json};
 
 const REPO: &str = "owner/repo";
 const REFUSE: FolderLinks = FolderLinks::Refuse;
 const INSIDE: FolderLinks = FolderLinks::InsideCheckout;
+const COMMIT: &str = "c000000000000000000000000000000000000001";
 const TREE: &str = "t000000000000000000000000000000000000001";
 
 fn branch_path(branch_enc: &str) -> String {
@@ -89,6 +90,82 @@ fn truncated_tree_fails() {
         branch_tree(&gh, REPO, "main").is_err(),
         "no truncated field"
     );
+}
+
+fn commit_path() -> String {
+    format!("repos/{REPO}/git/commits/{COMMIT}")
+}
+
+fn commit_fake(tree: Value) -> FakeGh {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &commit_path(),
+        Ok(json!({ "tree": { "sha": TREE } })),
+    );
+    gh.on(Method::Get, &tree_path(), Ok(tree));
+    gh
+}
+
+#[test]
+fn commit_tree_reads_the_commits_files() {
+    let gh = commit_fake(json!({ "truncated": false, "tree": [
+        { "path": "d", "mode": "040000", "type": "tree", "sha": "a1" },
+        { "path": "d/f", "mode": "100644", "type": "blob", "sha": "b2" },
+    ]}));
+    let map = commit_tree(&gh, REPO, COMMIT).unwrap();
+    assert_eq!(map.len(), 1, "{map:?}");
+    assert_eq!(map["d/f"], e("100644", "b2"));
+}
+
+#[test]
+fn commit_tree_truncated_fails() {
+    for tree in [
+        json!({ "truncated": true, "tree": [] }),
+        json!({ "truncated": "false", "tree": [] }),
+        json!({ "tree": [] }),
+    ] {
+        let (msg, waits) = commit_tree(&commit_fake(tree), REPO, COMMIT).unwrap_err();
+        assert!(msg.contains("truncated"), "{msg}");
+        assert!(!waits);
+    }
+}
+
+#[test]
+fn commit_tree_odd_commit_fails() {
+    for answer in [
+        json!({}),
+        json!({ "tree": {} }),
+        json!({ "tree": { "sha": "" } }),
+    ] {
+        let mut gh = FakeGh::new();
+        gh.on(Method::Get, &commit_path(), Ok(answer));
+        let (msg, waits) = commit_tree(&gh, REPO, COMMIT).unwrap_err();
+        assert!(msg.contains("no tree sha"), "{msg}");
+        assert!(!waits);
+    }
+}
+
+#[test]
+fn commit_tree_outage_is_waited_out() {
+    let busy = |status| GhError {
+        status: Some(status),
+        message: "busy".into(),
+        kind: factoryctl::github::GhErrorKind::Busy,
+    };
+    let mut gh = FakeGh::new();
+    gh.on(Method::Get, &commit_path(), Err(busy(502)));
+    assert!(commit_tree(&gh, REPO, COMMIT).unwrap_err().1);
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &commit_path(),
+        Ok(json!({ "tree": { "sha": TREE } })),
+    );
+    gh.on(Method::Get, &tree_path(), Err(busy(503)));
+    assert!(commit_tree(&gh, REPO, COMMIT).unwrap_err().1);
+    let gh = FakeGh::new();
+    assert!(!commit_tree(&gh, REPO, COMMIT).unwrap_err().1);
 }
 
 #[test]

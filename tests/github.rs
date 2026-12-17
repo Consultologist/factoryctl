@@ -921,3 +921,158 @@ fn gh_forms() {
     assert_eq!(parse_answer("").unwrap(), Value::Null);
     assert_eq!(parse_answer(r#"{"a":1}"#).unwrap(), json!({"a": 1}));
 }
+
+mod history {
+    use factoryctl::github::fake::FakeGh;
+    use factoryctl::github::history::{Place, merge_base, place_on};
+    use factoryctl::github::{GhError, GhErrorKind, Method};
+    use serde_json::{Value, json};
+
+    const C: &str = "1111111111111111111111111111111111111111";
+    const M: &str = "2222222222222222222222222222222222222222";
+
+    fn enc_path() -> String {
+        format!("repos/o/r/compare/{C}...m39/integration?per_page=1")
+    }
+
+    fn place(answer: Result<Value, GhError>) -> Result<Place, GhError> {
+        let mut gh = FakeGh::new();
+        gh.on(Method::Get, &enc_path(), answer);
+        place_on(&gh, "o/r", C, "m39/integration")
+    }
+
+    fn err(status: Option<u16>, kind: GhErrorKind) -> GhError {
+        GhError {
+            status,
+            message: "x".into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn place_by_status() {
+        let rows = [
+            (json!({"status": "identical", "behind_by": 0}), Place::Same),
+            (json!({"status": "ahead", "behind_by": 0}), Place::Behind),
+            (json!({"status": "ahead", "behind_by": 2}), Place::NotOn),
+            (json!({"status": "behind", "behind_by": 0}), Place::NotOn),
+            (json!({"status": "diverged", "behind_by": 1}), Place::NotOn),
+            (json!({"status": "other"}), Place::NotOn),
+        ];
+        for (answer, want) in rows {
+            assert_eq!(place(Ok(answer.clone())).unwrap(), want, "{answer}");
+        }
+    }
+
+    #[test]
+    fn place_404_is_not_on() {
+        assert_eq!(
+            place(Err(err(Some(404), GhErrorKind::Other))).unwrap(),
+            Place::NotOn
+        );
+    }
+
+    #[test]
+    fn place_odd_answers_are_errors() {
+        for answer in [
+            json!({}),
+            json!({"status": 3}),
+            json!({"status": null}),
+            json!({"status": "ahead"}),
+            json!({"status": "ahead", "behind_by": "0"}),
+        ] {
+            assert!(place(Ok(answer.clone())).is_err(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn place_failures_keep_their_kind() {
+        for (status, kind) in [
+            (Some(502), GhErrorKind::Busy),
+            (None, GhErrorKind::Unreachable),
+            (Some(403), GhErrorKind::Rejected),
+            (Some(500), GhErrorKind::Other),
+        ] {
+            let e = place(Err(err(status, kind))).unwrap_err();
+            assert_eq!(e.kind, kind);
+            assert_eq!(e.kind.waits(), kind.waits());
+        }
+    }
+
+    #[test]
+    fn place_asks_for_no_commits() {
+        let mut gh = FakeGh::new();
+        gh.on(Method::Get, &enc_path(), Ok(json!({"status": "identical"})));
+        place_on(&gh, "o/r", C, "m39/integration").unwrap();
+        assert!(gh.has(Method::Get, &enc_path()));
+    }
+
+    #[test]
+    fn branch_segments_are_encoded() {
+        let mut gh = FakeGh::new();
+        let p = format!("repos/o/r/compare/{C}...a%20b/c%23d?per_page=1");
+        gh.on(Method::Get, &p, Ok(json!({"status": "identical"})));
+        assert_eq!(place_on(&gh, "o/r", C, "a b/c#d").unwrap(), Place::Same);
+    }
+
+    fn base_path() -> String {
+        "repos/o/r/compare/main...m39/integration?per_page=1".to_string()
+    }
+
+    #[test]
+    fn merge_base_gives_the_commit() {
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &base_path(),
+            Ok(json!({"merge_base_commit": {"sha": M}})),
+        );
+        assert_eq!(
+            merge_base(&gh, "o/r", "main", "m39/integration").unwrap(),
+            M
+        );
+    }
+
+    #[test]
+    fn merge_base_odd_answers_are_errors() {
+        for answer in [
+            json!({}),
+            json!({"merge_base_commit": {}}),
+            json!({"merge_base_commit": {"sha": 7}}),
+            json!({"merge_base_commit": {"sha": "main"}}),
+            json!({"merge_base_commit": {"sha": "A".repeat(40)}}),
+            json!({"merge_base_commit": {"sha": &M[..39]}}),
+        ] {
+            let mut gh = FakeGh::new();
+            gh.on(Method::Get, &base_path(), Ok(answer.clone()));
+            assert!(
+                merge_base(&gh, "o/r", "main", "m39/integration").is_err(),
+                "{answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_base_failure_keeps_its_kind() {
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &base_path(),
+            Err(err(Some(503), GhErrorKind::Busy)),
+        );
+        let e = merge_base(&gh, "o/r", "main", "m39/integration").unwrap_err();
+        assert!(e.kind.waits());
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &base_path(),
+            Err(err(Some(404), GhErrorKind::Other)),
+        );
+        assert!(
+            !merge_base(&gh, "o/r", "main", "m39/integration")
+                .unwrap_err()
+                .kind
+                .waits()
+        );
+    }
+}

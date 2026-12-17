@@ -8,6 +8,7 @@ pub mod area;
 pub mod cli;
 pub mod comments;
 pub mod fake;
+pub mod history;
 pub mod writes;
 
 use serde_json::Value;
