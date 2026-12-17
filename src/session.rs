@@ -18,7 +18,7 @@
 //! review still face. Merging stays the gate's, from GitHub. Every other line, control-shaped or
 //! not, is output and goes to the log as it is.
 
-use crate::events::SessionEndReason;
+use crate::events::{Handed, SessionEndReason};
 use crate::fingerprint::sha256_hex;
 use crate::service::{control_line, escape_controls};
 use crate::state::is_nonce;
@@ -109,6 +109,15 @@ impl Body {
     pub fn is_empty(&self) -> bool {
         self.plan.is_none() && self.rulings.is_empty()
     }
+
+    /// What it hands over, for the `session_started` event.
+    pub fn handed(&self) -> Handed {
+        match (&self.plan, self.rulings.is_empty()) {
+            (None, _) => Handed::Rulings,
+            (Some(_), true) => Handed::Plan,
+            (Some(_), false) => Handed::PlanAndRulings,
+        }
+    }
 }
 
 /// The most bytes a request's JSON body may hold (review B3, R3-10): nothing reads the
@@ -183,14 +192,15 @@ pub fn session_request(build: &str, area: &str, body: &Body) -> Result<String, T
 }
 
 /// The bytes the plan `text` at `path` leaves for an area's unread rulings: [`MAX_BODY`] less the
-/// body of the request the driver would send with this plan, replaced, and no rulings (0.3.0, #91).
+/// body of the request the driver would send with this plan and no rulings (0.3.0, #91). Measured with
+/// `changed` false, the longer of the two, so a plan that has room here fits in both.
 pub fn room_for_rulings(build: &str, area: &str, path: &str, text: &str) -> Result<usize, TooLong> {
     let body = Body {
         plan: Some(SentPlan {
             path: path.to_string(),
             sha256: sha256_hex(text.as_bytes()),
             text: text.to_string(),
-            changed: true,
+            changed: false,
         }),
         rulings: Vec::new(),
     };

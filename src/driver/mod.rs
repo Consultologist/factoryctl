@@ -959,6 +959,7 @@ fn announced(
             session: n,
             log: log.display().to_string(),
             folder_links,
+            handed: body.handed(),
             request_bytes,
             send_buffer,
         },

@@ -632,7 +632,7 @@ fn the_same_plan_again_leaves_the_file() {
     }
 }
 
-/// `add plan` measures the request the driver sends (#91), with the plan replaced and no rulings:
+/// `add plan` measures the request the driver sends (#91), with no rulings:
 /// at the limit it is taken, one byte over is refused with both sizes. With less than 32768 bytes
 /// left, it says how much the rulings have.
 #[test]
@@ -642,7 +642,8 @@ fn plan_measured_as_the_request() {
             path: PLAN.into(),
             sha256: "0".repeat(64),
             text: "x".repeat(len),
-            changed: true,
+            // The longer of the two: the area's first session is sent it.
+            changed: false,
         }),
         rulings: vec![],
     };

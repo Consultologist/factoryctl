@@ -1581,19 +1581,27 @@ fn body_debug_has_no_text() {
 }
 
 /// What a plan leaves for the rulings: the limit less the length of the request's body with this
-/// plan, replaced, and no rulings.
+/// plan and no rulings, `changed` as it is longest. So the largest plan that has room fits whether
+/// it was changed or not, and one byte more does not.
 #[test]
 fn room_for_rulings_measures_the_request() {
     let path = "docs/plans/area-a1.md";
     let room = |text: &str| room_for_rulings("m39", "a1", path, text);
     let body = |text: &str| Body {
-        plan: Some(sent_plan(text, true)),
+        plan: Some(sent_plan(text, false)),
         rulings: vec![],
     };
     let around = serde_json::to_vec(&body("")).unwrap().len();
     assert_eq!(room("\"x\n"), Ok(MAX_BODY - around - 5));
     let full = "x".repeat(MAX_BODY - around);
     assert_eq!(room(&full), Ok(0));
+    for changed in [false, true] {
+        let sent = Body {
+            plan: Some(sent_plan(&full, changed)),
+            rulings: vec![],
+        };
+        assert!(session_request("m39", "a1", &sent).is_ok(), "{changed}");
+    }
     let over = format!("{full}x");
     assert_eq!(
         room(&over),

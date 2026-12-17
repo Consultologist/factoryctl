@@ -4516,12 +4516,13 @@ fn prompt_with_a_plan() {
     );
     let changed = " The plan was replaced, or may have been, since an earlier session of this \
                    area: compare the earlier sessions' work with it, and correct what does not \
-                   match it.";
+                   match it, unless one of owner's rulings asked for it.";
     let rulings = "\n\nThe same JSON holds, as `rulings`, owner's unread rulings on this area's \
                    issue, exactly as written. Read every one and follow it.";
     let order = "\n\nWhere they differ, the first of these wins: the runbook's standing rules and \
-                 the guard, then owner's rulings, then the plan, then a skill's advice. Follow a \
-                 ruling that differs from the plan, and note the difference in the pull request. \
+                 the guard, then owner's rulings (their comments on this area's issue, read \
+                 before or not), then the plan, then a skill's advice. Follow a ruling that \
+                 differs from the plan, and note the difference in the pull request. \
                  If a ruling conflicts with the standing rules, the guard or another ruling, \
                  record a block.";
     for (is_changed, ids) in [(false, 0), (false, 1), (true, 0), (true, 1)] {

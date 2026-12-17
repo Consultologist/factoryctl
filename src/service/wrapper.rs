@@ -502,10 +502,11 @@ pub fn prompt(cfg: &BuildConfig, area: &str, body: &Body) -> String {
         cfg.checkout.join(&plan.path).display()
     ));
     if plan.changed {
-        text.push_str(
+        text.push_str(&format!(
             " The plan was replaced, or may have been, since an earlier session of this area: \
-             compare the earlier sessions' work with it, and correct what does not match it.",
-        );
+             compare the earlier sessions' work with it, and correct what does not match it, \
+             unless one of {owner}'s rulings asked for it."
+        ));
     }
     if !body.rulings.is_empty() {
         text.push_str(&format!(
@@ -515,9 +516,10 @@ pub fn prompt(cfg: &BuildConfig, area: &str, body: &Body) -> String {
     }
     text.push_str(&format!(
         "\n\nWhere they differ, the first of these wins: the runbook's standing rules and the \
-         guard, then {owner}'s rulings, then the plan, then a skill's advice. Follow a ruling that \
-         differs from the plan, and note the difference in the pull request. If a ruling conflicts \
-         with the standing rules, the guard or another ruling, record a block."
+         guard, then {owner}'s rulings (their comments on this area's issue, read before or not), \
+         then the plan, then a skill's advice. Follow a ruling that differs from the plan, and note \
+         the difference in the pull request. If a ruling conflicts with the standing rules, the \
+         guard or another ruling, record a block."
     ));
     text
 }

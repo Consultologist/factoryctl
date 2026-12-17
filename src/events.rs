@@ -221,6 +221,32 @@ reason_enum!(RunEndReason {
     Setup => "setup",
 });
 
+/// What a session was handed with its request: the area's approved plan, the owner's unread rulings,
+/// or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Handed {
+    #[default]
+    Rulings,
+    Plan,
+    PlanAndRulings,
+}
+
+impl Handed {
+    fn is_rulings(&self) -> bool {
+        *self == Handed::Rulings
+    }
+
+    /// In words, for the event's text.
+    fn text(self) -> &'static str {
+        match self {
+            Handed::Rulings => "the owner's unread rulings",
+            Handed::Plan => "the approved plan",
+            Handed::PlanAndRulings => "the approved plan and the owner's unread rulings",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -236,11 +262,15 @@ pub enum Event {
         /// The folder links the tamper check accepted, by repository path; omitted when none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         folder_links: Vec<String>,
-        /// With the owner's unread rulings (0.2.0, Task 16): the whole request's bytes, line and
-        /// body, of the first try; omitted when none was sent.
+        /// What the request's body held (0.3.0, #63); omitted for rulings alone, as on every line
+        /// from before plans, and without a body, when it says nothing.
+        #[serde(default, skip_serializing_if = "Handed::is_rulings")]
+        handed: Handed,
+        /// With a body (0.2.0, Task 16): the whole request's bytes, line and body, of the first try;
+        /// omitted when none was sent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_bytes: Option<u64>,
-        /// With rulings: the `SO_SNDBUF` the kernel gives a socket that asks for 196608
+        /// With a body: the `SO_SNDBUF` the kernel gives a socket that asks for 196608
         /// (R3-10); omitted when none was sent, or it cannot be told.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         send_buffer: Option<u64>,
@@ -550,6 +580,7 @@ pub fn render_text(e: &Envelope) -> String {
             session,
             log,
             folder_links,
+            handed,
             request_bytes,
             send_buffer,
         } => {
@@ -558,15 +589,14 @@ pub fn render_text(e: &Envelope) -> String {
             } else {
                 format!(", folder links accepted: {}", folder_links.join(", "))
             };
+            let what = handed.text();
             let sent = match (request_bytes, send_buffer) {
                 (Some(r), Some(b)) => {
-                    format!(
-                        ", with the owner's unread rulings (a {r}-byte request, send buffer {b})"
-                    )
+                    format!(", with {what} (a {r}-byte request, send buffer {b})")
                 }
-                (Some(r), None) => format!(
-                    ", with the owner's unread rulings (a {r}-byte request, send buffer unknown)"
-                ),
+                (Some(r), None) => {
+                    format!(", with {what} (a {r}-byte request, send buffer unknown)")
+                }
                 _ => String::new(),
             };
             format!("area {area}: session {session} started ({log}){links}{sent}")

@@ -38,6 +38,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 session: 3,
                 log: "logs/area-07-x.jsonl".into(),
                 folder_links: vec![],
+                handed: Handed::Rulings,
                 request_bytes: None,
                 send_buffer: None,
             },
@@ -51,11 +52,40 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 session: 3,
                 log: "logs/area-07-x.jsonl".into(),
                 folder_links: vec![],
+                handed: Handed::Rulings,
                 request_bytes: Some(4210),
                 send_buffer: Some(393216),
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","request_bytes":4210,"send_buffer":393216}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the owner's unread rulings (a 4210-byte request, send buffer 393216)",
+        ),
+        (
+            "session_started_plan",
+            Event::SessionStarted {
+                area: "07".into(),
+                session: 3,
+                log: "logs/area-07-x.jsonl".into(),
+                folder_links: vec![],
+                handed: Handed::Plan,
+                request_bytes: Some(4210),
+                send_buffer: Some(393216),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","handed":"plan","request_bytes":4210,"send_buffer":393216}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the approved plan (a 4210-byte request, send buffer 393216)",
+        ),
+        (
+            "session_started_plan_and_rulings",
+            Event::SessionStarted {
+                area: "07".into(),
+                session: 3,
+                log: "logs/area-07-x.jsonl".into(),
+                folder_links: vec![],
+                handed: Handed::PlanAndRulings,
+                request_bytes: Some(4210),
+                send_buffer: None,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","handed":"plan_and_rulings","request_bytes":4210}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the approved plan and the owner's unread rulings (a 4210-byte request, send buffer unknown)",
         ),
         (
             "session_started_folder_links",
@@ -64,6 +94,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 session: 3,
                 log: "logs/area-07-x.jsonl".into(),
                 folder_links: vec![".venv/lib64".into(), "web/dist".into()],
+                handed: Handed::Rulings,
                 request_bytes: None,
                 send_buffer: None,
             },
@@ -634,5 +665,29 @@ fn tamper_advice_fits_every_detail() {
         "restore",
     ] {
         assert!(a.contains(word), "{a} lacks {word}");
+    }
+}
+
+/// What a session was handed, worked out from the body sent. Rulings alone are not written, so that
+/// line is as it was before plans.
+#[test]
+fn handed_from_the_body() {
+    use factoryctl::session::{Body, Ruling, SentPlan};
+    let plan = SentPlan {
+        path: "docs/p.md".into(),
+        sha256: "0".repeat(64),
+        text: "x".into(),
+        changed: false,
+    };
+    let ruling = Ruling {
+        id: 1,
+        text: "x".into(),
+    };
+    for (plan, rulings, want) in [
+        (None, vec![ruling.clone()], Handed::Rulings),
+        (Some(plan.clone()), vec![], Handed::Plan),
+        (Some(plan), vec![ruling], Handed::PlanAndRulings),
+    ] {
+        assert_eq!(Body { plan, rulings }.handed(), want);
     }
 }

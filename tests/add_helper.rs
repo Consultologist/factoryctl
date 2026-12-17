@@ -126,6 +126,28 @@ fn plan_gives_the_text_and_the_commit_of_one_read_of_the_branch() {
     assert_eq!(paths, [branch("main"), tree("t1"), blob]);
 }
 
+/// `Debug` gives the length of the plan's text, never the text: in the answer, and in what holds it.
+#[test]
+fn the_plans_text_is_not_in_debug() {
+    let says = Answer::Plan {
+        commit: COMMIT.into(),
+        text: "SECRET-PLAN".into(),
+    };
+    let held = held(
+        &format!(
+            "printf '%s\\n' '{}'; cat",
+            serde_json::to_string(&says).unwrap()
+        ),
+        &ask_plan(),
+    );
+    assert_eq!(held.answer, says);
+    for shown in [format!("{says:?}"), format!("{held:?}")] {
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(shown.contains(COMMIT), "{shown}");
+        assert!(shown.contains("text_bytes: 11"), "{shown}");
+    }
+}
+
 #[test]
 fn plan_not_a_plain_file_is_refused_before_its_content_is_read() {
     for (mode, want) in [

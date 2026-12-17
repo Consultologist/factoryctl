@@ -69,7 +69,7 @@ impl Ask {
 }
 
 /// The child's one line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Answer {
     /// The run lock is held, and nothing more was asked.
@@ -87,6 +87,31 @@ pub enum Answer {
     },
     /// Nothing was read that may be used, and why. The run lock is not held.
     Refused(String),
+}
+
+/// The length of a plan's text only: it is never printed, not even in a test's failure.
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Answer::Locked => f.write_str("Locked"),
+            Answer::Plan { commit, text } => f
+                .debug_struct("Plan")
+                .field("commit", commit)
+                .field("text_bytes", &text.len())
+                .finish(),
+            Answer::Protected {
+                differ,
+                not_compared,
+                names,
+            } => f
+                .debug_struct("Protected")
+                .field("differ", differ)
+                .field("not_compared", not_compared)
+                .field("names", names)
+                .finish(),
+            Answer::Refused(why) => f.debug_tuple("Refused").field(why).finish(),
+        }
+    }
 }
 
 /// What a pattern names on the base and the integration branch (the base branch alone when there is
