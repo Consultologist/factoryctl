@@ -131,8 +131,9 @@ impl OwnerReason {
                  `factoryctl accept config <build>` if the change is wanted."
             }
             OwnerReason::Tamper => {
-                "Restore the checkout's protected files from GitHub and find out what changed \
-                 them, then run the build again."
+                "Look at the checkout or worktree the detail names: restore from GitHub the protected \
+                 files that changed and find out what changed them; bring one that is behind up \
+                 to date, and put right what kept it from moving. Then run the build again."
             }
             OwnerReason::StrayProcess => {
                 "End the build user's processes, or find what started them, then run the build \
@@ -326,6 +327,9 @@ pub enum Event {
     /// An accept request was there after a session call, but the root step did not use it:
     /// the driver removed it, and `accept config` must be given again.
     ConfigAcceptWithdrawn {},
+    /// The update before a session moved the checkout's `HEAD` between these commits (0.3.0, #72),
+    /// as the build user's side said: a hint, which the tamper check after it does not rely on.
+    CheckoutUpdated { from: String, to: String },
     /// The owner edited these comments on the area's issue: each is now an unread ruling.
     CommentsUpdated { area: String, ids: Vec<u64> },
     /// `accept comments` accepted these changes (comment ids, deletion event ids, issue numbers
@@ -685,6 +689,9 @@ pub fn render_text(e: &Envelope) -> String {
         Event::ConfigAcceptWithdrawn {} => {
             "the accept request was not used and was withdrawn: give `accept config` again"
                 .to_string()
+        }
+        Event::CheckoutUpdated { from, to } => {
+            format!("checkout updated from {from} to {to}")
         }
         Event::CommentsUpdated { area, ids } => format!(
             "area {area}: you edited comment{} {}: unread until a session reads {}",

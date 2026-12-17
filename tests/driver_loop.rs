@@ -26,7 +26,7 @@ use factoryctl::notify::Notifier;
 use factoryctl::protected::Protected;
 use factoryctl::session::{
     Accepted, DoctorRun, Interrupt, MAX_RULINGS_BODY, Ruling, SessionReply, SessionRun,
-    SessionStarter, StartError,
+    SessionStarter, StartError, UpdateRun, Updated,
 };
 use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
 use factoryctl::tamper::{Checked, TamperFailure};
@@ -220,6 +220,14 @@ impl<'a> Watching<'a> {
 }
 
 impl SessionStarter for Watching<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
@@ -366,6 +374,14 @@ struct CountSessions<'a> {
 }
 
 impl SessionStarter for CountSessions<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
@@ -1048,6 +1064,14 @@ struct CopyingConfig<'a> {
 }
 
 impl SessionStarter for CopyingConfig<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
@@ -1213,34 +1237,6 @@ fn tamper_failure_exits_3() {
     assert_eq!(reason, OwnerReason::Tamper);
     assert!(detail.contains("CLAUDE.md differs"), "{detail}");
     assert!(detail.contains(".github/x"), "{detail}");
-    assert!(starter.calls().is_empty());
-    assert_eq!(used(&w, "07"), 0);
-}
-
-/// Until the driver can bring the checkout up to date, one that is only behind stops for the
-/// owner, said as what it is: no file is named as changed.
-#[test]
-fn tamper_behind_stops_and_says_so() {
-    let w = world(&["07"]);
-    let mut gh = FakeGh::new();
-    issues(&mut gh, &w.cfg, vec![vec![]]);
-    let starter = FakeStarter::new();
-    let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![Ok(Checked::Behind {
-            head: "c0ffee0000000000000000000000000000000001".into(),
-            links: vec![],
-        })])),
-        ..Parts::good()
-    };
-    let got = run(&w, gh, &starter, &parts, None);
-    assert_eq!(got, end(3, RunEndReason::Owner));
-    let (reason, detail) = owner_event(&w);
-    assert_eq!(reason, OwnerReason::Tamper);
-    let want = format!(
-        "the checkout is behind {} (at c0ffee000000)",
-        w.cfg.base_branch
-    );
-    assert!(detail.contains(&want), "{detail}");
     assert!(starter.calls().is_empty());
     assert_eq!(used(&w, "07"), 0);
 }
@@ -1691,8 +1687,8 @@ fn nonce_matches_config_accepted() {
     w.cfg.sessions.max_sessions = 1;
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
-    write_accept_request(&w.paths);
     let starter = FakeStarter::new();
+    request_at_session(&w, &starter, format!("nonce {NONCE}\n"));
     starter.push_session(
         SessionRun {
             reply: SessionReply::Exited(0),
@@ -1771,7 +1767,6 @@ fn driver_removes_staged_copy_after_install() {
             Some(false) => format!("nonce {NONCE}\nstaged {OTHER_HASH}\n"),
             None => format!("nonce {NONCE}\n"),
         };
-        std::fs::write(w.paths.accept_config(), request).unwrap();
         if stuck {
             std::fs::set_permissions(
                 staged.join(".claude"),
@@ -1780,6 +1775,7 @@ fn driver_removes_staged_copy_after_install() {
             .unwrap();
         }
         let starter = FakeStarter::new();
+        request_at_session(&w, &starter, request);
         starter.push_session(
             SessionRun {
                 reply: SessionReply::Exited(0),
@@ -1856,8 +1852,8 @@ fn nonce_mismatch_needs_owner() {
         let w = world(&["07"]);
         let mut gh = FakeGh::new();
         issues(&mut gh, &w.cfg, vec![vec![]]);
-        std::fs::write(w.paths.accept_config(), request).unwrap();
         let starter = FakeStarter::new();
+        request_at_session(&w, &starter, request);
         starter.push_session(
             SessionRun {
                 reply: SessionReply::Exited(0),
@@ -1926,9 +1922,10 @@ fn accepted_request_not_removed_needs_owner() {
     let w = world(&["07"]);
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
-    // A folder in its place: removing it as a file fails.
-    std::fs::create_dir_all(w.paths.accept_config().join("x")).unwrap();
     let starter = FakeStarter::new();
+    // A folder in its place: removing it as a file fails.
+    let folder = w.paths.accept_config().join("x");
+    starter.at_session(move || std::fs::create_dir_all(folder).unwrap());
     starter.push_session(
         SessionRun {
             reply: SessionReply::Exited(0),
@@ -2002,8 +1999,8 @@ fn unused_accept_request_withdrawn() {
         w.cfg.sessions.max_sessions = 1;
         let mut gh = FakeGh::new();
         issues(&mut gh, &w.cfg, vec![vec![]]);
-        write_accept_request(&w.paths);
         let starter = FakeStarter::new();
+        request_at_session(&w, &starter, format!("nonce {NONCE}\n"));
         match first {
             Some(r) => starter.push_session(r, &[]),
             None => {
@@ -2276,6 +2273,12 @@ fn write_accept_request(p: &StatePaths) {
     std::fs::write(p.accept_config(), format!("nonce {NONCE}\n")).unwrap();
 }
 
+/// `request` is given after the update before the session, so it goes with the session itself.
+fn request_at_session(w: &World, starter: &FakeStarter, request: impl Into<Vec<u8>>) {
+    let (file, request) = (w.paths.accept_config(), request.into());
+    starter.at_session(move || std::fs::write(file, request).unwrap());
+}
+
 /// The root step's `accepted` line, echoing `nonce`, for these paths.
 fn accepted(nonce: &str, paths: &str) -> Option<Accepted> {
     Some(Accepted {
@@ -2430,7 +2433,6 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
     w.cfg.sessions.max_sessions = 1;
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
-    write_accept_request(&w.paths);
     nix::unistd::mkfifo(
         &w.paths.driver_log(),
         nix::sys::stat::Mode::from_bits_truncate(0o600),
@@ -2485,6 +2487,14 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
         status_during: RefCell<Option<Option<u32>>>,
     }
     impl SessionStarter for AfterReaderGone<'_> {
+        fn update(
+            &self,
+            build: &str,
+            watch: &dyn Fn() -> Option<Interrupt>,
+            now: &dyn Fn() -> String,
+        ) -> Result<UpdateRun, StartError> {
+            self.inner.update(build, watch, now)
+        }
         fn session(
             &self,
             build: &str,
@@ -2519,6 +2529,7 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
         gone: rx,
         status_during: RefCell::new(None),
     };
+    request_at_session(&w, &starter.inner, format!("nonce {NONCE}\n"));
     starter.inner.push_session(
         SessionRun {
             reply: SessionReply::Exited(0),
@@ -2956,6 +2967,14 @@ struct Marking<'a> {
 }
 
 impl SessionStarter for Marking<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
@@ -3387,6 +3406,17 @@ fn saved_before_use() {
         seen: RefCell<Option<(AfterSession, Record)>>,
     }
     impl SessionStarter for Peek<'_> {
+        fn update(
+            &self,
+            _: &str,
+            _: &dyn Fn() -> Option<Interrupt>,
+            _now: &dyn Fn() -> String,
+        ) -> Result<UpdateRun, StartError> {
+            Ok(UpdateRun {
+                accepted: None,
+                answer: Ok(Updated::Current),
+            })
+        }
         fn session(
             &self,
             _: &str,
@@ -4529,6 +4559,14 @@ impl<'a> Timed<'a> {
 }
 
 impl SessionStarter for Timed<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
@@ -5209,6 +5247,14 @@ struct PendingAtDoctor<'a> {
 }
 
 impl SessionStarter for PendingAtDoctor<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
@@ -7259,6 +7305,14 @@ fn killed_in_the_step_checks_first() {
             order: &'a RefCell<Vec<&'static str>>,
         }
         impl SessionStarter for Order<'_> {
+            fn update(
+                &self,
+                build: &str,
+                watch: &dyn Fn() -> Option<Interrupt>,
+                now: &dyn Fn() -> String,
+            ) -> Result<UpdateRun, StartError> {
+                self.inner.update(build, watch, now)
+            }
             fn session(
                 &self,
                 build: &str,
@@ -7462,6 +7516,14 @@ struct StampsAccepted<'a> {
 }
 
 impl SessionStarter for StampsAccepted<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
@@ -7490,8 +7552,8 @@ fn config_accepted_received_comes_from_the_drivers_clock() {
     w.cfg.sessions.max_sessions = 1;
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
-    write_accept_request(&w.paths);
     let starter = FakeStarter::new();
+    request_at_session(&w, &starter, format!("nonce {NONCE}\n"));
     starter.push_session(
         SessionRun {
             reply: SessionReply::Exited(0),
@@ -7507,4 +7569,617 @@ fn config_accepted_received_comes_from_the_drivers_clock() {
             Event::ConfigAccepted { received: Some(r), .. } if *r == want)),
         "{want}"
     );
+}
+
+// ---- the order before each session (0.3.0, #72) ----
+
+const OLDER: &str = "c0ffee0000000000000000000000000000000001";
+
+/// The checkout is only behind the base branch, at [`OLDER`].
+fn behind() -> Result<Checked, TamperFailure> {
+    Ok(Checked::Behind {
+        head: OLDER.into(),
+        links: vec![],
+    })
+}
+
+fn moved() -> Updated {
+    Updated::Moved {
+        from: OLDER.into(),
+        to: HEAD.into(),
+    }
+}
+
+fn parts_with(tamper: Vec<Result<Checked, TamperFailure>>) -> Parts {
+    Parts {
+        tamper: FakeTamper(Scripted::new(tamper)),
+        ..Parts::good()
+    }
+}
+
+/// A build of one area and one session, no pull request: a run that starts its session ends on
+/// the limit.
+fn one_session() -> (World, FakeGh) {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    (w, gh)
+}
+
+/// No session was started or counted.
+fn assert_no_session(w: &World, starter: &FakeStarter, name: &str) {
+    assert!(starter.calls().is_empty(), "{name}");
+    assert_eq!(used(w, "07"), 0, "{name}");
+    assert!(
+        !names(w).contains(&"session_started".to_string()),
+        "{name}: {:?}",
+        names(w)
+    );
+}
+
+fn count_of(w: &World, event: &str) -> usize {
+    names(w).iter().filter(|n| *n == event).count()
+}
+
+/// The text of every session log of area 07.
+fn session_logs(w: &World) -> String {
+    let log = w.paths.session_log("07", w.clock.now());
+    let Ok(files) = std::fs::read_dir(log.parent().unwrap()) else {
+        return String::new();
+    };
+    files
+        .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+        .collect()
+}
+
+/// A starter that calls `on` with the call's number (from 1) as each update is sent.
+struct AtUpdate<'a> {
+    inner: &'a FakeStarter,
+    on: &'a dyn Fn(usize),
+}
+
+impl SessionStarter for AtUpdate<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        (self.on)(self.inner.update_count() + 1);
+        self.inner.update(build, watch, now)
+    }
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        rulings: &[Ruling],
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<SessionRun, StartError> {
+        self.inner.session(build, area, rulings, log, watch, now)
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> DoctorRun {
+        self.inner.doctor_watched(build, watch, now)
+    }
+}
+
+/// The owner changed a protected file on the base branch: the update comes after the process
+/// check and before the tamper check, the move is logged and not notified, and the session
+/// starts.
+#[test]
+fn owner_change_on_the_base_branch_reaches_the_build() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update(Ok(moved()));
+    starter.push_session(exited(0), &[]);
+    let parts = parts_with(vec![Ok(current(&[]))]);
+    let seen = RefCell::new(Vec::new());
+    let on = |_| {
+        seen.borrow_mut().push((
+            parts.probe.2.calls(),
+            parts.probe.1.calls(),
+            parts.probe.0.calls(),
+            parts.tamper.0.calls(),
+            used(&w, "07"),
+        ));
+    };
+    let hooked = AtUpdate {
+        inner: &starter,
+        on: &on,
+    };
+    let got = run(&w, gh, &hooked, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(*seen.borrow(), [(1, 1, 1, 0, 0)]);
+    assert_eq!(parts.tamper.0.calls(), 1);
+    assert_eq!(starter.calls().len(), 1);
+    let want = Event::CheckoutUpdated {
+        from: OLDER.into(),
+        to: HEAD.into(),
+    };
+    assert_eq!(events(&w).iter().filter(|e| e.event == want).count(), 1);
+    assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        !sent.iter().any(|(_, m)| m.contains("checkout")),
+        "{sent:?}"
+    );
+}
+
+/// An update that moved the checkout is logged whatever the check then says; one that found
+/// nothing to move logs nothing.
+#[test]
+fn moves_are_logged_whatever_the_check_says() {
+    for (answer, want) in [(moved(), 1), (Updated::Current, 0)] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(Ok(answer));
+        let parts = parts_with(vec![Err(TamperFailure::Problems(vec![
+            "CLAUDE.md differs from main on GitHub".into(),
+        ]))]);
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner));
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::Tamper);
+        assert_eq!(detail, "CLAUDE.md differs from main on GitHub");
+        assert_eq!(count_of(&w, "checkout_updated"), want);
+        assert_no_session(&w, &starter, "tamper");
+    }
+}
+
+/// An update that did not work, on a checkout the check passes: the session starts at once, and
+/// why is noted once, in its log only.
+#[test]
+fn failed_update_of_a_current_checkout_starts_the_session() {
+    let rows: Vec<(&str, common::UpdateAnswer)> = vec![
+        (
+            "the fetch failed",
+            Ok(UpdateRun {
+                accepted: None,
+                answer: Ok(Updated::FetchFailed("no route to host".into())),
+            }),
+        ),
+        (
+            "no answer",
+            Ok(UpdateRun {
+                accepted: None,
+                answer: Err("no route to host".into()),
+            }),
+        ),
+        (
+            "the reply was lost",
+            Err(StartError::AfterConnect("no route to host".into())),
+        ),
+        (
+            "not moved",
+            Ok(UpdateRun {
+                accepted: None,
+                answer: Ok(Updated::NotMoved("no route to host".into())),
+            }),
+        ),
+    ];
+    for (name, update) in rows {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update_run(update);
+        starter.push_session(exited(0), &[]);
+        let parts = Parts::good();
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{name}");
+        assert_eq!(starter.calls().len(), 1, "{name}");
+        assert_eq!(starter.update_count(), 1, "{name}");
+        assert!(w.clock.sleeps().is_empty(), "{name}");
+        let logs = session_logs(&w);
+        assert_eq!(
+            logs.matches("no route to host").count(),
+            1,
+            "{name}: {logs}"
+        );
+        assert_eq!(count_of(&w, "checkout_updated"), 0, "{name}");
+        let sent = parts.notifier.sent.lock().unwrap().clone();
+        assert!(
+            !sent.iter().any(|(_, m)| m.contains("no route")),
+            "{name}: {sent:?}"
+        );
+    }
+}
+
+/// An update without an answer may still be at work: with a process of the build user running,
+/// the checkout could move after the check, so no session starts on it.
+#[test]
+fn unanswered_update_still_running_stops() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update(Err("no answer within 600 seconds".into()));
+    let parts = Parts {
+        probe: FakeProbe(
+            Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+            Scripted::new(vec![]),
+            Scripted::new(vec![]),
+        ),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::StrayProcess);
+    assert!(detail.contains("4242"), "{detail}");
+    assert_no_session(&w, &starter, "still running");
+}
+
+/// The update failed and the checkout is behind: three tries a minute apart, each after the
+/// process check, then GitHub's capped wait, and the same again. No session is counted before
+/// the one that starts.
+#[test]
+fn failed_update_of_a_checkout_behind_is_waited_out() {
+    for failure in [Ok(Updated::FetchFailed("down".into())), Err("down".into())] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        for _ in 0..3 {
+            starter.push_update(failure.clone());
+        }
+        starter.push_update(Ok(moved()));
+        starter.push_session(exited(0), &[]);
+        let parts = parts_with(vec![behind(), behind(), behind(), Ok(current(&[]))]);
+        let seen = RefCell::new(Vec::new());
+        let on = |n| {
+            seen.borrow_mut()
+                .push((n, w.clock.sleeps().len(), used(&w, "07")));
+        };
+        let hooked = AtUpdate {
+            inner: &starter,
+            on: &on,
+        };
+        let got = run(&w, gh, &hooked, &parts, None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+        assert_eq!(starter.update_count(), 4);
+        assert_eq!(seen.borrow()[..3], [(1, 0, 0), (2, 1, 0), (3, 2, 0)]);
+        assert_eq!(seen.borrow()[3].2, 0);
+        assert_eq!(w.clock.sleeps()[..2], [MINUTE, MINUTE]);
+        let ws = waits(&w);
+        assert_eq!(ws.len(), 1, "{ws:?}");
+        assert_eq!(ws[0].1, WaitWhy::Github);
+        assert!(events(&w).iter().any(|e| matches!(&e.event,
+            Event::SessionWaitStarted { detail, .. }
+                if detail.contains("behind main") && detail.contains("down"))));
+        assert_eq!(starter.calls().len(), 1);
+        assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+    }
+}
+
+/// With the area's waiting used up, a checkout that stays behind ends the run as every other
+/// GitHub wait does, no session counted.
+#[test]
+fn failed_update_waits_are_charged() {
+    let (mut w, gh) = one_session();
+    w.cfg.sessions.limit_wait_hours = 2;
+    let starter = FakeStarter::new();
+    for _ in 0..20 {
+        starter.push_update(Ok(Updated::FetchFailed("down".into())));
+    }
+    let got = run(&w, gh, &starter, &parts_with(vec![behind()]), None);
+    assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
+    assert_eq!(waits(&w).len(), 2);
+    assert_eq!(starter.update_count(), 9);
+    assert_no_session(&w, &starter, "cap");
+}
+
+/// The base branch moved just after an update that worked: one more update and check at once.
+/// Still behind, the owner, said as what it is.
+#[test]
+fn behind_after_a_successful_update() {
+    for first in [moved(), Updated::Current] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(Ok(first.clone()));
+        starter.push_update(Ok(moved()));
+        starter.push_session(exited(0), &[]);
+        let parts = parts_with(vec![behind(), Ok(current(&[]))]);
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+        assert_eq!(starter.update_count(), 2);
+        assert_eq!(starter.calls().len(), 1);
+        assert!(w.clock.sleeps().is_empty());
+
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(Ok(first));
+        starter.push_update(Ok(Updated::Current));
+        let got = run(&w, gh, &starter, &parts_with(vec![behind()]), None);
+        assert_eq!(got, end(3, RunEndReason::Owner));
+        assert_eq!(starter.update_count(), 2);
+        assert!(w.clock.sleeps().is_empty());
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::Tamper);
+        assert!(
+            detail.contains("the checkout is behind main (at c0ffee000000)"),
+            "{detail}"
+        );
+        assert_no_session(&w, &starter, "still behind");
+    }
+}
+
+/// The fast-forward was refused: the stop says why the checkout did not move, whether it is
+/// behind or changed, and nothing is tried again.
+#[test]
+fn refused_fast_forward_says_why() {
+    let problems = Err(TamperFailure::Problems(vec![
+        "CLAUDE.md differs from main on GitHub".into(),
+    ]));
+    for (name, check, want) in [
+        ("behind", behind(), "behind main"),
+        ("changed", problems, "CLAUDE.md differs"),
+    ] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(Ok(Updated::NotMoved("it is on branch topic".into())));
+        let got = run(&w, gh, &starter, &parts_with(vec![check]), None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::Tamper, "{name}");
+        assert!(
+            detail.contains(want) && detail.contains("it is on branch topic"),
+            "{name}: {detail}"
+        );
+        assert_eq!(starter.update_count(), 1, "{name}");
+        assert_no_session(&w, &starter, name);
+    }
+}
+
+/// The root step refused the update: its own stop reason, before any check of the checkout, and
+/// a pending accept request is withdrawn as after a refused session.
+#[test]
+fn update_refused_by_the_root_step() {
+    for (why, want) in [
+        (
+            "the build user's configuration changed",
+            OwnerReason::ConfigChanged,
+        ),
+        ("several_builds: two configs", OwnerReason::SeveralBuilds),
+        ("user_manager: builder lingers", OwnerReason::UserManager),
+        ("groups: shared", OwnerReason::Config),
+    ] {
+        let (w, gh) = one_session();
+        write_accept_request(&w.paths);
+        let starter = FakeStarter::new();
+        starter.push_update_run(Err(StartError::Refused(why.into())));
+        let parts = Parts::good();
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{why}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, want, "{why}");
+        assert!(detail.contains(why), "{why}: {detail}");
+        assert_eq!(starter.update_count(), 1, "{why}");
+        assert_eq!(parts.tamper.0.calls(), 0, "{why}");
+        assert!(!w.paths.accept_config().exists(), "{why}");
+        assert_withdrawal_notified(&w, &parts, why);
+        assert_no_session(&w, &starter, why);
+    }
+}
+
+/// The socket could not be reached for the update: once more a minute later, then `config`.
+#[test]
+fn update_socket_unreachable() {
+    let unreachable = || Err(StartError::NotConnected("cannot connect: refused".into()));
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update_run(unreachable());
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.update_count(), 2);
+    assert_eq!(w.clock.sleeps(), [MINUTE]);
+    // Nothing was checked after the first.
+    assert_eq!(parts.tamper.0.calls(), 1);
+
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update_run(unreachable());
+    starter.push_update_run(unreachable());
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(
+        detail.contains("/run/factoryctl/session-m39.sock") && detail.contains("refused"),
+        "{detail}"
+    );
+    assert_eq!(starter.update_count(), 2);
+    assert_eq!(w.clock.sleeps(), [MINUTE]);
+    assert_eq!(parts.tamper.0.calls(), 0);
+    assert_no_session(&w, &starter, "twice");
+}
+
+/// A pending accept request goes with the update: spent and logged once, used or not, even when
+/// the update then gave no answer.
+#[test]
+fn update_spends_the_accept_request() {
+    for answer in [
+        Ok(Updated::Current),
+        Err("the connection ended".to_string()),
+    ] {
+        let (w, gh) = one_session();
+        write_accept_request(&w.paths);
+        let starter = FakeStarter::new();
+        starter.push_update_run(Ok(UpdateRun {
+            accepted: accepted(NONCE, ".claude/settings.json"),
+            answer,
+        }));
+        starter.push_session(exited(0), &[]);
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+        assert_eq!(starter.calls().len(), 1);
+        assert!(!w.paths.accept_config().exists());
+        assert_eq!(count_of(&w, "config_accepted"), 1);
+        assert_eq!(count_of(&w, "config_accept_withdrawn"), 0);
+        let names = names(&w);
+        let at = |n: &str| names.iter().position(|x| x == n).unwrap();
+        assert!(at("config_accepted") < at("session_started"), "{names:?}");
+    }
+
+    let (w, gh) = one_session();
+    write_accept_request(&w.paths);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    run(&w, gh, &starter, &parts, None);
+    assert!(!w.paths.accept_config().exists());
+    assert_withdrawal_notified(&w, &parts, "not used");
+    assert_eq!(count_of(&w, "config_accepted"), 0);
+    assert_eq!(starter.calls().len(), 1);
+}
+
+/// The root step accepted for a request the driver did not give: the owner, no session counted.
+#[test]
+fn update_accepting_another_request_stops() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update_run(Ok(UpdateRun {
+        accepted: accepted(NONCE, ".claude/settings.json"),
+        answer: Ok(Updated::Current),
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("did not give"), "{detail}");
+    assert_no_session(&w, &starter, "another request");
+}
+
+/// `stop abort`, a signal or `stop session` during the update ends the run: no check, no other
+/// update, no session.
+#[test]
+fn stop_during_the_update() {
+    let rows = [
+        (Some(Interrupt::Abort), end(0, RunEndReason::StopAbort)),
+        (Some(Interrupt::Signal), end(1, RunEndReason::Interrupted)),
+        (None, end(0, RunEndReason::StopSession)),
+    ];
+    for (interrupt, want) in rows {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(Err("the driver ended the update".into()));
+        let parts = parts_with(vec![behind()]);
+        let on = |_| match interrupt {
+            Some(i) => {
+                w.clock.interrupt.set(Some(i));
+                w.clock.interrupt_now.set(true);
+            }
+            None => write_stop(&w.paths, StopMode::Session).unwrap(),
+        };
+        let hooked = AtUpdate {
+            inner: &starter,
+            on: &on,
+        };
+        let got = run(&w, gh, &hooked, &parts, None);
+        assert_eq!(got, want, "{interrupt:?}");
+        assert_eq!(starter.update_count(), 1, "{interrupt:?}");
+        assert_eq!(parts.tamper.0.calls(), 0, "{interrupt:?}");
+        assert!(w.clock.sleeps().is_empty(), "{interrupt:?}");
+        assert_eq!(count_of(&w, "stopped_for_owner"), 0, "{interrupt:?}");
+        assert_no_session(&w, &starter, "stopped");
+    }
+}
+
+/// A stop during the minute between two tries is obeyed before the next.
+#[test]
+fn stop_between_two_updates() {
+    for (failure, check) in [
+        (
+            Ok(UpdateRun {
+                accepted: None,
+                answer: Ok(Updated::FetchFailed("down".into())),
+            }),
+            behind(),
+        ),
+        (Err(StartError::NotConnected("refused".into())), behind()),
+        (
+            Ok(UpdateRun {
+                accepted: None,
+                answer: Ok(Updated::Current),
+            }),
+            Err(TamperFailure::Unreachable("down".into())),
+        ),
+    ] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update_run(failure);
+        let paths = w.paths.clone();
+        *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+            write_stop(&paths, StopMode::Session).unwrap();
+        }));
+        let got = run(&w, gh, &starter, &parts_with(vec![check]), None);
+        assert_eq!(got, end(0, RunEndReason::StopSession));
+        assert_eq!(starter.update_count(), 1);
+        assert_eq!(w.clock.sleeps(), [MINUTE]);
+        assert_no_session(&w, &starter, "stopped");
+    }
+}
+
+/// Every other update starts again at the process check: a git of an update the driver gave up
+/// on may still run.
+#[test]
+fn every_update_comes_after_the_process_check() {
+    for (name, first) in [
+        ("a failed fetch", Ok(Updated::FetchFailed("down".into()))),
+        ("behind after a move", Ok(moved())),
+    ] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(first);
+        let parts = Parts {
+            probe: FakeProbe(
+                Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+            ),
+            ..parts_with(vec![behind()])
+        };
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        assert_eq!(owner_event(&w).0, OwnerReason::StrayProcess, "{name}");
+        assert_eq!(starter.update_count(), 1, "{name}");
+        assert_no_session(&w, &starter, name);
+    }
+}
+
+/// The retry of a session that did not reach the service makes the whole order again: the user
+/// manager, the update and the check.
+#[test]
+fn session_retry_updates_and_checks_again() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update(Ok(Updated::Current));
+    starter.push_update(Ok(moved()));
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(starter.calls().len(), 2);
+    assert_eq!(starter.update_count(), 2);
+    assert_eq!(parts.tamper.0.calls(), 2);
+    assert_eq!(parts.probe.2.calls(), 2);
+    assert_eq!(count_of(&w, "checkout_updated"), 1);
+    assert_eq!(used(&w, "07"), 1);
+
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update(Ok(Updated::Current));
+    starter.push_update_run(Err(StartError::Refused("several_builds: two".into())));
+    starter.push_session_err("cannot connect: refused");
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::SeveralBuilds);
+    assert_eq!(starter.calls().len(), 1);
 }

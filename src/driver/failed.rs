@@ -16,9 +16,7 @@ use super::{
     wait as wait_minutes_pause,
 };
 use crate::events::{Event, OwnerReason, RunEndReason, WaitWhy, minutes_text, rfc3339};
-use crate::session::{
-    AccountError, DoctorFailure, Interrupt, SessionEnd, SessionReply, SessionRun, SessionStop,
-};
+use crate::session::{AccountError, DoctorFailure, Interrupt, SessionEnd, SessionStop};
 use crate::state::{Counts, DriverStatus, StateError, StopMode, read_stop};
 
 /// A session shorter than this, that did no work, is a quick failure.
@@ -562,14 +560,7 @@ fn diagnose(d: &Driver, log: &std::path::Path) -> Step<(String, Option<Interrupt
     let answer = d
         .starter
         .doctor_watched(&d.cfg.name, &watch, &|| super::now_text(d));
-    let spent = spend_request(
-        d,
-        log,
-        &Ok(SessionRun {
-            reply: SessionReply::Closed,
-            accepted: answer.accepted.clone(),
-        }),
-    )?;
+    let spent = spend_request(d, log, answer.accepted.clone())?;
     let b = &d.cfg.name;
     let mut interrupted = None;
     let mut text = match answer.result {

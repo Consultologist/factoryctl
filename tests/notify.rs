@@ -107,6 +107,15 @@ fn notifies_table() {
             Event::ConfigAcceptWithdrawn {},
             true,
         ),
+        // 0.3.0 (#72): logged only.
+        (
+            "checkout_updated",
+            Event::CheckoutUpdated {
+                from: "1111111111111111111111111111111111111111".into(),
+                to: "2222222222222222222222222222222222222222".into(),
+            },
+            false,
+        ),
         // 0.2.0, Task 11: a wait's start is notified (the driver decides each time whether it
         // goes: not again for the same reason in a row); its end only when the start was missed.
         (

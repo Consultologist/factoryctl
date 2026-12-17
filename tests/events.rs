@@ -261,6 +261,15 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accept_withdrawn"}"#,
             "2026-11-23 10:15:00Z  the accept request was not used and was withdrawn: give `accept config` again",
         ),
+        (
+            "checkout_updated",
+            Event::CheckoutUpdated {
+                from: "1111111111111111111111111111111111111111".into(),
+                to: "2222222222222222222222222222222222222222".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"checkout_updated","from":"1111111111111111111111111111111111111111","to":"2222222222222222222222222222222222222222"}"#,
+            "2026-11-23 10:15:00Z  checkout updated from 1111111111111111111111111111111111111111 to 2222222222222222222222222222222222222222",
+        ),
     ]
 }
 
@@ -610,4 +619,20 @@ fn config_accepted_old_event_still_renders() {
         "{}",
         render_text(&back)
     );
+}
+
+/// 0.3.0 (#72): the advice of a `tamper` stop fits each of its details: a changed file, a
+/// checkout or worktree that is behind, and one that could not be brought up to date.
+#[test]
+fn tamper_advice_fits_every_detail() {
+    let a = OwnerReason::Tamper.advice();
+    for word in [
+        "checkout or worktree",
+        "behind",
+        "up to date",
+        "changed",
+        "restore",
+    ] {
+        assert!(a.contains(word), "{a} lacks {word}");
+    }
 }

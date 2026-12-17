@@ -1018,10 +1018,11 @@ fn tamper(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut F
                 .into_iter()
                 .map(|e| {
                     format!(
-                        "The tamper check of {} failed: {e}. Restore the checkout's protected \
-                         files from {} on GitHub and find out what changed them.",
+                        "The tamper check of {} failed: {e}. Restore from {base} on GitHub the \
+                         protected files that changed and find out what changed them, or \
+                         fast-forward the checkout to {base} if it is behind.",
                         cfg.checkout.display(),
-                        cfg.base_branch
+                        base = cfg.base_branch
                     )
                 })
                 .collect();

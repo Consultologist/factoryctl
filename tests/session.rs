@@ -1819,7 +1819,7 @@ fn update_without_an_answer_is_an_error() {
 /// errors, with what the root step accepted kept. Nothing to connect to: not connected.
 #[test]
 fn update_ends_at_its_limit_and_on_the_watch() {
-    assert_eq!(UPDATE_TIMEOUT, std::time::Duration::from_secs(300));
+    assert_eq!(UPDATE_TIMEOUT, std::time::Duration::from_secs(600));
     let nonce = "0123456789abcdef0123456789abcdef";
     for (watch, has) in [
         (None, "no answer within"),

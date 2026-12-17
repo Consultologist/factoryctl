@@ -1042,6 +1042,20 @@ fn tamper_refused() {
     named(&errs, &["tamper", ".claude/settings.json is missing"]);
 }
 
+/// What to do fits a changed file and a checkout too far behind to tell (0.3.0, #72).
+#[test]
+fn tamper_advice_fits_behind_too() {
+    let mut w = World::new();
+    w.tamper = FakeTamper(Err(TamperFailure::Problems(vec![
+        "the checkout is too far behind main to tell".to_string(),
+    ])));
+    let (errs, _) = w.refused();
+    named(
+        &errs,
+        &["too far behind", "fast-forward", "if it is behind"],
+    );
+}
+
 /// A checkout that is only behind is no reason not to start: what comes before the first session
 /// brings it up to date.
 #[test]

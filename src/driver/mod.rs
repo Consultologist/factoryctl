@@ -39,8 +39,9 @@ use crate::github::Gh;
 use crate::notify::{Notifier, notifies};
 use crate::protected::Protected;
 use crate::session::{
-    Interrupt, MAX_RULINGS_BODY, Ruling, SessionEnd, SessionReply, SessionRun, SessionStarter,
-    SessionStop, StartError, reason_of, session_end, session_request, socket_path,
+    Accepted, Interrupt, MAX_RULINGS_BODY, Ruling, SessionEnd, SessionReply, SessionRun,
+    SessionStarter, SessionStop, StartError, UpdateRun, Updated, reason_of, session_end,
+    session_request, socket_path,
 };
 use crate::state::after::{self, AfterSession, Snapshot};
 use crate::state::{
@@ -62,8 +63,8 @@ const MERGE_RETRY: Duration = Duration::from_secs(60);
 /// The wait between two tries of something that may clear by itself (a GitHub read).
 const RETRY: Duration = Duration::from_secs(60);
 
-/// How many times the tamper check is tried when GitHub's tree cannot be read.
-const TAMPER_TRIES: u32 = 3;
+/// How many times the update and the tamper check are tried when GitHub fails one of them.
+const GITHUB_TRIES: u32 = 3;
 
 /// What the driver runs with. Every dependency is a reference, so tests pass fakes.
 pub struct Driver<'a> {
@@ -753,28 +754,18 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         Ok(_) => return Err(Halt::End(RunEndReason::SessionsUsedUp)),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
     }
-    // No user manager of the build user (0.2.0, Task 17): a login or lingering since the last
-    // session stops the driver for the owner, before the version and the processes.
-    let user = &d.cfg.build_user;
-    let manager = crate::user_manager::problems(user, &d.probe.user_manager(user));
-    if !manager.is_empty() {
-        return owner(d, area, OwnerReason::UserManager, manager.join("; "));
-    }
-    // The installed Claude Code, before every session (not only in `run`'s preflight): one
-    // updated during the build stops the driver for the owner.
-    if let Err(why) = claude_version_ok(d) {
-        return owner(d, area, OwnerReason::ClaudeVersion, why);
-    }
-    // 2 and 3: no process of the build user, the tamper check. GitHub's tree not read on an
-    // outage: waited out, then the loop starts again at its top.
-    let folder_links = match before_session(d) {
-        Ok(links) => links,
+    // 2 and 3: the build user's side, the update, the tamper check. GitHub not reached: waited
+    // out, then the loop starts again at its top.
+    let spent_in = d.paths.session_log(area, d.clock.now());
+    let Ready {
+        folder_links,
+        not_updated,
+    } = match before_session(d, &spent_in)? {
+        Ok(ready) => ready,
         Err(Before::Outage(detail)) => {
-            if let Some(i) = d.clock.interrupted() {
-                return interrupt(d, i);
-            }
             return github_wait(d, area, &mut rows.last_why, status, detail);
         }
+        Err(Before::Stop(reason)) => return obey(d, reason),
         Err(Before::Owner(reason, why)) => return owner_or_interrupt(d, area, reason, why),
     };
     // Not counted, nor started, when the run is to end.
@@ -861,6 +852,9 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // leaves `driver.json` showing no session.
     status.session = Some(n);
     status.session_started = Some(rfc3339(started));
+    if let Some(why) = not_updated {
+        note(&log, &why);
+    }
     let mut run = Run {
         area,
         n,
@@ -1013,26 +1007,39 @@ enum Retry {
     Outage(String),
 }
 
-/// Before the retry: an interrupt, then the stop file, exactly as at the top of the loop (an
-/// `area` stop is not obeyed mid-area; `abort` is as `session`), then the process check and the
-/// tamper check again, then a look, whose snapshot replaces the saved one.
-fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
-    let area = run.area.to_string();
+/// What asks the run to stop now, away from the top of the loop: an interrupt, then the stop
+/// file (an `area` stop is not obeyed mid-area; `abort` is as `session`). `Err`: the stop file
+/// cannot be read.
+fn stop_asked(d: &Driver) -> Result<Option<RunEndReason>, String> {
     if let Some(i) = d.clock.interrupted() {
-        return Ok(Retry::Stop(interrupt_reason(i)));
+        return Ok(Some(interrupt_reason(i)));
     }
     match read_stop(d.paths) {
-        Ok(None) | Ok(Some(StopMode::Area)) => {}
-        Ok(Some(StopMode::Session)) => return Ok(Retry::Stop(RunEndReason::StopSession)),
-        Ok(Some(StopMode::Abort)) => return Ok(Retry::Stop(RunEndReason::StopAbort)),
-        Err(e) => return Ok(Retry::Owner((area, OwnerReason::Config, e.to_string()))),
+        Ok(None) | Ok(Some(StopMode::Area)) => Ok(None),
+        Ok(Some(StopMode::Session)) => Ok(Some(RunEndReason::StopSession)),
+        Ok(Some(StopMode::Abort)) => Ok(Some(RunEndReason::StopAbort)),
+        Err(e) => Err(e.to_string()),
     }
-    if let Err(why) = claude_version_ok(d) {
-        return Ok(Retry::Owner((area, OwnerReason::ClaudeVersion, why)));
+}
+
+/// Before the retry: an interrupt, then the stop file ([`stop_asked`]), then the whole order
+/// before a session again ([`before_session`]), then a look, whose snapshot replaces the saved
+/// one.
+fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
+    let area = run.area.to_string();
+    match stop_asked(d) {
+        Ok(None) => {}
+        Ok(Some(reason)) => return Ok(Retry::Stop(reason)),
+        Err(e) => return Ok(Retry::Owner((area, OwnerReason::Config, e))),
     }
-    match before_session(d) {
-        Ok(_) => {}
+    match before_session(d, run.log)? {
+        Ok(ready) => {
+            if let Some(why) = ready.not_updated {
+                note(run.log, &why);
+            }
+        }
         Err(Before::Owner(reason, why)) => return Ok(Retry::Owner((area, reason, why))),
+        Err(Before::Stop(reason)) => return Ok(Retry::Stop(reason)),
         Err(Before::Outage(detail)) => return Ok(Retry::Outage(detail)),
     }
     match look_all(d, &area)? {
@@ -1083,7 +1090,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
         .session(&d.cfg.name, area, &rulings, log, &watch, &|| now_text(d));
     let mut took = d.clock.monotonic().saturating_sub(t0);
     // Any accept request is spent by the call that just returned, before any retry.
-    let mut withdrawn = match spend_request(d, log, &result)? {
+    let mut withdrawn = match spend_request(d, log, accepted_in(&result))? {
         Ok(w) => w,
         Err(e) => {
             session_over(d, status);
@@ -1158,7 +1165,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                         .starter
                         .session(&d.cfg.name, area, &rulings, log, &watch, &|| now_text(d));
                     took = d.clock.monotonic().saturating_sub(t0);
-                    match spend_request(d, log, &result)? {
+                    match spend_request(d, log, accepted_in(&result))? {
                         Ok(w) if w.is_empty() => {}
                         Ok(w) => withdrawn = w,
                         Err(e) => {
@@ -1329,13 +1336,19 @@ fn result_end(result: &Result<SessionRun, StartError>, log: &Path) -> (i32, Sess
     }
 }
 
+/// What the root step accepted on a session call's connection.
+fn accepted_in(result: &Result<SessionRun, StartError>) -> Option<Accepted> {
+    result.as_ref().ok().and_then(|r| r.accepted.clone())
+}
+
 /// The driver's clock, as the session client stamps the root step's `accepted` line with it
 /// (RFC 3339, the format of the events' own times; 0.2.2, #58).
 pub(crate) fn now_text(d: &Driver) -> String {
     rfc3339(d.clock.now())
 }
 
-/// Spends the accept request after a session call: any request there is now is removed,
+/// Spends the accept request after a call of the session service (an update, a session, a
+/// `doctor`), given what the root step `accepted` on it: any request there is now is removed,
 /// whether it was there before the call or written during it, so one request accepts one
 /// change. Its nonce is read before it is removed. The root step accepted, echoing the nonce
 /// of the request removed: `config_accepted`, and an empty note. It accepted, but the request
@@ -1347,9 +1360,8 @@ pub(crate) fn now_text(d: &Driver) -> String {
 fn spend_request(
     d: &Driver,
     log: &Path,
-    result: &Result<SessionRun, StartError>,
+    accepted: Option<Accepted>,
 ) -> Step<Result<String, String>> {
-    let accepted = result.as_ref().ok().and_then(|r| r.accepted.clone());
     let request = read_accept_request(&d.paths.accept_config());
     let existed = match remove_accept_request(d.paths) {
         Ok(existed) => existed,
@@ -1457,7 +1469,7 @@ fn remove_accept_request(paths: &StatePaths) -> Result<bool, String> {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(format!(
-            "removing the accept request {} after the session failed: {e}; remove it, or the \
+            "the accept request {} could not be removed: {e}; remove it, or the \
              next change is accepted too",
             file.display()
         )),
@@ -1539,78 +1551,220 @@ fn claude_version_ok(d: &Driver) -> Result<(), String> {
     crate::claude_version::allowed(&installed)
 }
 
-/// Checks 2 and 3 before a session: no process of the build user (a probe that cannot tell
-/// fails closed), and the tamper check (GitHub's tree not read is tried three times, a minute
-/// apart, then `github_error`). A checkout that is only behind the base branch stops too, said
-/// as that: nothing here brings it up to date yet. The folder links accepted, or why the owner is
-/// needed.
-fn before_session(d: &Driver) -> Result<Vec<String>, Before> {
-    // 2. no process of the build user; a probe that cannot tell fails closed.
+/// The order before every session (0.3.0, #72): no user manager of the build user, the installed
+/// Claude Code, no process of the build user, the update of the checkout (its accept request
+/// spent, a note of that going to `log`), the tamper check. A session starts only when the check
+/// passes; what the update answered is the build user's side's own word, so it decides only
+/// whether to try again and what is logged.
+///
+/// Every other try starts at the process check, since a git of an update the driver gave up on
+/// may still run:
+/// - GitHub fails (the check cannot read it, or the update did not work and the checkout is
+///   behind): three tries, a minute apart, then the capped wait, or `github_error` when the read
+///   that failed is no outage;
+/// - the checkout is behind after an update that worked: once more at once (the base branch moved
+///   in between), then `tamper`;
+/// - the session socket cannot be reached: once more a minute later, then `config`.
+///
+/// An interrupt and the stop file are obeyed after each update and each wait. Nothing here is
+/// counted as a session.
+fn before_session(d: &Driver, log: &Path) -> Step<Result<Ready, Before>> {
+    // No user manager of the build user (0.2.0, Task 17): a login or lingering since the last
+    // session stops the driver for the owner, before the version and the processes.
     let user = &d.cfg.build_user;
-    match d.probe.build_user_processes(user) {
-        Ok(pids) if pids.is_empty() => {}
-        Ok(pids) => {
-            let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
-            return Err(Before::Owner(
-                OwnerReason::StrayProcess,
-                format!("processes of {user} are running: {}", pids.join(", ")),
-            ));
-        }
-        Err(e) => {
-            return Err(Before::Owner(
-                OwnerReason::StrayProcess,
-                format!("cannot tell whether processes of {user} are running: {e}"),
-            ));
-        }
+    let manager = crate::user_manager::problems(user, &d.probe.user_manager(user));
+    if !manager.is_empty() {
+        return Ok(Err(Before::Owner(
+            OwnerReason::UserManager,
+            manager.join("; "),
+        )));
     }
-    // 3. the tamper check.
-    // GitHub's tree not read is no tamper: tried three times, a minute apart, then
-    // `github_error` (at once when a wait is interrupted), or, on an outage, the capped wait.
-    let mut tries = 1;
+    // The installed Claude Code, before every session (not only in `run`'s preflight): one
+    // updated during the build stops the driver for the owner.
+    if let Err(why) = claude_version_ok(d) {
+        return Ok(Err(Before::Owner(OwnerReason::ClaudeVersion, why)));
+    }
+    let mut tries = 0;
+    let mut unreached = false;
+    let mut behind_once = false;
     loop {
-        let (e, waits) = match d.tamper.check() {
-            Ok(Checked::Current { links }) => return Ok(links),
+        if let Err(stop) = no_processes(d) {
+            return Ok(Err(stop));
+        }
+        let watch = || d.clock.interrupted();
+        let sent = d.starter.update(&d.cfg.name, &watch, &|| now_text(d));
+        // Any accept request is spent by the call that just returned, as after a session.
+        let accepted = sent.as_ref().ok().and_then(|r| r.accepted.clone());
+        if let Err(e) = spend_request(d, log, accepted)? {
+            return Ok(Err(Before::Owner(OwnerReason::Config, e)));
+        }
+        let answer = match sent {
+            Ok(UpdateRun { answer, .. }) => answer,
+            Err(StartError::AfterConnect(e)) => Err(e),
+            Err(StartError::Refused(why)) => {
+                return Ok(Err(Before::Owner(
+                    refusal_reason(&why),
+                    format!("the root step refused the update before the session: {why}"),
+                )));
+            }
+            Err(StartError::NotConnected(e)) => {
+                if unreached {
+                    return Ok(Err(Before::Owner(
+                        OwnerReason::Config,
+                        format!(
+                            "the session socket {} could not be reached for the update before \
+                             the session, twice a minute apart: {e}",
+                            socket_path(&d.cfg.name).display()
+                        ),
+                    )));
+                }
+                unreached = true;
+                if let Some(stop) = stop_before(d, Some(RETRY)) {
+                    return Ok(Err(stop));
+                }
+                continue;
+            }
+        };
+        unreached = false;
+        if let Ok(Updated::Moved { from, to }) = &answer {
+            emit(
+                d,
+                Event::CheckoutUpdated {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+            )?;
+        }
+        if let Some(stop) = stop_before(d, None) {
+            return Ok(Err(stop));
+        }
+        // Without an answer, the update may still be at work, and could move the checkout after
+        // the check: looked at before it, so nothing seen means nothing moves during it.
+        let still_running = answer.is_err().then(|| no_processes(d).err()).flatten();
+        let not_updated = not_updated(&answer);
+        let (why, waits) = match d.tamper.check() {
+            Ok(Checked::Current { links }) => {
+                return Ok(match still_running {
+                    Some(stop) => Err(stop),
+                    None => Ok(Ready {
+                        folder_links: links,
+                        not_updated: not_updated.map(|why| {
+                            format!(
+                                "factoryctl-driver: {why}; the tamper check passed, so the \
+                                 session starts on the checkout as it is"
+                            )
+                        }),
+                    }),
+                });
+            }
             Ok(Checked::Behind { head, .. }) => {
-                return Err(Before::Owner(
-                    OwnerReason::Tamper,
-                    format!(
-                        "the checkout is behind {} (at {})",
-                        d.cfg.base_branch,
-                        head.get(..12).unwrap_or(&head)
-                    ),
-                ));
+                let behind = format!(
+                    "the checkout is behind {} (at {})",
+                    d.cfg.base_branch,
+                    head.get(..12).unwrap_or(&head)
+                );
+                match (&answer, not_updated) {
+                    (Ok(Updated::NotMoved(_)), Some(why)) => {
+                        return Ok(Err(Before::Owner(
+                            OwnerReason::Tamper,
+                            format!("{behind}, and {why}"),
+                        )));
+                    }
+                    (_, Some(why)) => (format!("{behind}, and {why}"), true),
+                    (_, None) if behind_once => {
+                        return Ok(Err(Before::Owner(
+                            OwnerReason::Tamper,
+                            format!("{behind} after two updates that said they worked"),
+                        )));
+                    }
+                    (_, None) => {
+                        behind_once = true;
+                        continue;
+                    }
+                }
             }
             Err(TamperFailure::Problems(problems)) => {
-                return Err(Before::Owner(OwnerReason::Tamper, problems.join("; ")));
+                let mut detail = problems.join("; ");
+                if let Some(why) = not_updated {
+                    detail = format!("{detail}; {why}");
+                }
+                return Ok(Err(Before::Owner(OwnerReason::Tamper, detail)));
             }
-            Err(TamperFailure::Read(e)) => (e, false),
-            Err(TamperFailure::Unreachable(e)) => (e, true),
-            Err(TamperFailure::Undecided { why, waits }) => (why, waits),
+            Err(TamperFailure::Read(e)) => (not_read(&e), false),
+            Err(TamperFailure::Unreachable(e)) => (not_read(&e), true),
+            Err(TamperFailure::Undecided { why, waits }) => (not_read(&why), waits),
         };
-        let failed = || {
-            let why = format!("the tamper check could not read GitHub, {tries} tries: {e}");
-            if waits {
+        tries += 1;
+        if tries >= GITHUB_TRIES {
+            let why = format!("{why} ({tries} tries)");
+            return Ok(Err(if waits {
                 Before::Outage(why)
             } else {
                 Before::Owner(OwnerReason::GithubError, why)
-            }
-        };
-        if tries >= TAMPER_TRIES {
-            return Err(failed());
+            }));
         }
-        d.clock.sleep(RETRY);
-        if d.clock.interrupted().is_some() {
-            return Err(failed());
+        if let Some(stop) = stop_before(d, Some(RETRY)) {
+            return Ok(Err(stop));
         }
-        tries += 1;
     }
 }
 
-/// Why checks 2 and 3 before a session did not pass.
+/// No process of the build user; a probe that cannot tell fails closed.
+fn no_processes(d: &Driver) -> Result<(), Before> {
+    let user = &d.cfg.build_user;
+    let why = match d.probe.build_user_processes(user) {
+        Ok(pids) if pids.is_empty() => return Ok(()),
+        Ok(pids) => {
+            let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+            format!("processes of {user} are running: {}", pids.join(", "))
+        }
+        Err(e) => format!("cannot tell whether processes of {user} are running: {e}"),
+    };
+    Err(Before::Owner(OwnerReason::StrayProcess, why))
+}
+
+/// Why the update did not bring the checkout up to date, as its answer (or the lack of one)
+/// says: a hint. `None` after one that worked.
+fn not_updated(answer: &Result<Updated, String>) -> Option<String> {
+    match answer {
+        Ok(Updated::Moved { .. } | Updated::Current) => None,
+        Ok(Updated::FetchFailed(why)) => Some(format!("the update's fetch failed: {why}")),
+        Ok(Updated::NotMoved(why)) => Some(format!("the update did not move it: {why}")),
+        Err(why) => Some(format!("the update gave no answer: {why}")),
+    }
+}
+
+fn not_read(why: &str) -> String {
+    format!("the tamper check could not read GitHub: {why}")
+}
+
+/// After `wait`, if one is given: what stops the run before a session ([`stop_asked`]).
+fn stop_before(d: &Driver, wait: Option<Duration>) -> Option<Before> {
+    if let Some(wait) = wait {
+        d.clock.sleep(wait);
+    }
+    match stop_asked(d) {
+        Ok(None) => None,
+        Ok(Some(reason)) => Some(Before::Stop(reason)),
+        Err(e) => Some(Before::Owner(OwnerReason::Config, e)),
+    }
+}
+
+/// A session may start: the tamper check passed.
+struct Ready {
+    /// The folder links the check accepted.
+    folder_links: Vec<String>,
+    /// The line for the session's log when the update did not work.
+    not_updated: Option<String>,
+}
+
+/// Why no session starts.
 enum Before {
     /// The owner is needed.
     Owner(OwnerReason, String),
-    /// GitHub's tree could not be read on an outage: waited out within the cap.
+    /// An interrupt, or the stop file.
+    Stop(RunEndReason),
+    /// GitHub could not be reached: waited out within the cap.
     Outage(String),
 }
 

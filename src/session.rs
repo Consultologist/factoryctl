@@ -173,8 +173,9 @@ impl Interrupt {
 /// How long `doctor` may stay silent before the driver gives up on it.
 pub const DOCTOR_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// How long a whole `update` request may take (0.3.0, #72).
-pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a whole `update` request may take (0.3.0, #72): more than the limits of the service's
+/// own git calls together (330 s), and the root step before them.
+pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const CONTROL: &[u8] = b"factoryctl: ";
 
