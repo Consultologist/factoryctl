@@ -32,6 +32,24 @@ pub fn base_changes(
     cfg: &BuildConfig,
     protected: &Protected,
 ) -> Result<Vec<BaseChange>, (String, bool)> {
+    Ok(compared(gh, cfg, protected)?.changes)
+}
+
+/// What [`base_changes`] compared, for `doctor` to say.
+pub(crate) struct Compared {
+    /// The base branch's newest commit.
+    pub(crate) base_at: String,
+    /// The integration branch's, `None` when it is not there yet.
+    pub(crate) integration_at: Option<String>,
+    pub(crate) changes: Vec<BaseChange>,
+}
+
+/// [`base_changes`], with the commits it compared.
+pub(crate) fn compared(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    protected: &Protected,
+) -> Result<Compared, (String, bool)> {
     let repo = &cfg.repository;
     let cannot =
         |branch: &str, e: &GhError| (format!("cannot read branch {branch}: {e}"), e.kind.waits());
@@ -41,14 +59,19 @@ pub fn base_changes(
     let head = branch_head(gh, repo, base).map_err(|e| cannot(base, &e))?;
     let base_at = head_commit(base, &head).map_err(|e| (e, false))?;
     let integration = &cfg.integration_branch;
+    let nothing = |integration_at: Option<&String>| Compared {
+        base_at: base_at.clone(),
+        integration_at: integration_at.cloned(),
+        changes: Vec::new(),
+    };
     let head = match branch_head(gh, repo, integration) {
         Ok(head) => head,
-        Err(e) if e.status == Some(404) && !e.kind.waits() => return Ok(Vec::new()),
+        Err(e) if e.status == Some(404) && !e.kind.waits() => return Ok(nothing(None)),
         Err(e) => return Err(cannot(integration, &e)),
     };
     let integration_at = head_commit(integration, &head).map_err(|e| (e, false))?;
     if base_at == integration_at {
-        return Ok(Vec::new());
+        return Ok(nothing(Some(&integration_at)));
     }
     let met_at = merge_base(gh, repo, &base_at, &integration_at).map_err(|e| {
         (
@@ -58,12 +81,16 @@ pub fn base_changes(
     })?;
     // Nothing on the base branch that the integration branch does not have.
     if met_at == base_at {
-        return Ok(Vec::new());
+        return Ok(nothing(Some(&integration_at)));
     }
     let met = commit_tree(gh, repo, &met_at)?;
     let base = commit_tree(gh, repo, &base_at)?;
     let integration = commit_tree(gh, repo, &integration_at)?;
-    Ok(changed(cfg, protected, &met, &base, &integration))
+    Ok(Compared {
+        changes: changed(cfg, protected, &met, &base, &integration),
+        base_at,
+        integration_at: Some(integration_at),
+    })
 }
 
 type Tree = BTreeMap<String, Entry>;

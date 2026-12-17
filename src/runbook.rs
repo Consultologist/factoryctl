@@ -82,17 +82,17 @@ pub fn render(cfg: &BuildConfig) -> String {
         branch = a.branch,
         int = cfg.integration_branch
     ));
-    steps.push(match a.plans {
-        Plans::BySession => "**Plan** the area, and save the plan in the area's worktree as the branch's first commit. Push.".to_string(),
-        Plans::ByOwner { .. } => format!(
-            "**Carry out the plan you were given.** Your prompt hands you the plan {} approved for this area, in full, and names its file in the checkout. Never change that file, and write no plan of your own. If the prompt says the plan was replaced since an earlier session, compare the branch's work with it and correct it.",
+    match a.plans {
+        Plans::BySession => {
+            steps.push("**Plan** the area, and save the plan in the area's worktree as the branch's first commit. Push.".to_string());
+            steps.push("**Build** the plan. Push after each task, so a lost session loses at most one task.".to_string());
+        }
+        // One step: the plan is given, so there is nothing to write first (#62).
+        Plans::ByOwner { .. } => steps.push(format!(
+            "**Carry out the plan you were given.** Your prompt hands you the plan {} approved for this area, in full, and names its file in the checkout. Never change that file, and write no plan of your own. If the prompt says the plan was replaced since an earlier session, compare the branch's work with it and correct it. Build it task by task, and push after each task, so a lost session loses at most one task.",
             cfg.gate.owner
-        ),
-    });
-    steps.push(
-        "**Build** the plan. Push after each task, so a lost session loses at most one task."
-            .to_string(),
-    );
+        )),
+    }
     steps.push(
         "**Verify** with the project's own commands, from the worktree, and read their output."
             .to_string(),
@@ -126,6 +126,13 @@ pub fn render(cfg: &BuildConfig) -> String {
         "- **The spec contradicts itself or the code, or the work needs {}:** this is a **block**. Label the area issue `{}` and comment there: what conflicts, the options, and your recommendation. Then end the session. The driver stops and notifies {}.",
         cfg.gate.owner, l.needs_decision, cfg.gate.owner
     ));
+    // Which one wins (design, section 3): the standing rules and the guard, the rulings, the plan.
+    if matches!(a.plans, Plans::ByOwner { .. }) {
+        p(&format!(
+            "- **A ruling by {} differs from the approved plan:** follow the ruling, and name the difference under *Decisions made during build* in the pull request. A ruling that conflicts with the standing rules, the guard or another ruling is a **block**.",
+            cfg.gate.owner
+        ));
+    }
     p("");
     p("## Standing rules");
     p("");

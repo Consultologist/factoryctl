@@ -117,9 +117,7 @@ fn owners_issues(gh: &mut FakeGh) {
 fn merged(gh: &mut FakeGh, area: &str) {
     gh.on(
         Method::Get,
-        &format!(
-            "{R}/pulls?state=closed&base=m39-build&head=Consultologist%3Am39-area-{area}&{PAGE}"
-        ),
+        &prs("closed", area),
         Ok(json!([{"number": 12, "merged_at": "2026-11-22T10:00:00Z"}])),
     );
 }
@@ -140,7 +138,8 @@ fn base_with(gh: &mut FakeGh, files: &[File]) {
     let entries: Vec<Value> = files
         .iter()
         .map(|(p, mode, bytes)| {
-            json!({"path": p, "mode": mode, "type": "blob", "sha": git_blob_sha(bytes)})
+            let kind = if *mode == "160000" { "commit" } else { "blob" };
+            json!({"path": p, "mode": mode, "type": kind, "sha": git_blob_sha(bytes)})
         })
         .collect();
     gh.on(
@@ -158,7 +157,48 @@ fn base_with(gh: &mut FakeGh, files: &[File]) {
     }
 }
 
-fn report(gh: &FakeGh, cfg: &BuildConfig) -> (String, bool) {
+/// The integration branch not there yet (so `base changes` passes after one read of each branch),
+/// and no merged pull request for any area, unless the test scripted them: answers a test scripts
+/// later would never be served.
+fn defaults(gh: &mut FakeGh) {
+    if !gh.has(Method::Get, &format!("{R}/branches/main")) {
+        gh.on(
+            Method::Get,
+            &format!("{R}/branches/main"),
+            Ok(json!({"commit": {"sha": BASE_AT, "commit": {"tree": {"sha": "tree-base"}}}})),
+        );
+    }
+    if !gh.has(Method::Get, &format!("{R}/branches/m39-build")) {
+        gh.on(
+            Method::Get,
+            &format!("{R}/branches/m39-build"),
+            Err(GhError {
+                status: Some(404),
+                message: "Branch not found".to_string(),
+                kind: GhErrorKind::Other,
+            }),
+        );
+    }
+    for area in ["00", "01", "02"] {
+        for state in ["closed", "open"] {
+            let path = prs(state, area);
+            if !gh.has(Method::Get, &path) {
+                gh.on(Method::Get, &path, Ok(json!([])));
+            }
+        }
+    }
+}
+
+fn prs(state: &str, area: &str) -> String {
+    format!("{R}/pulls?state={state}&base=m39-build&head=Consultologist%3Am39-area-{area}&{PAGE}")
+}
+
+/// The pass line of `base changes` with no integration branch yet.
+const NO_INTEGRATION: &str = "✓ base changes: m39-build does not exist yet, so nothing on main \
+                              (at b000000) is missing from it\n";
+
+fn report(gh: &mut FakeGh, cfg: &BuildConfig) -> (String, bool) {
+    defaults(gh);
     let mut buf = Vec::new();
     let failed = {
         let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
@@ -195,15 +235,23 @@ fn only_gets(gh: &FakeGh) {
 
 // ---- none of the settings ----
 
-/// With every new setting at "session" and `stop_on_base_change = false`, doctor writes nothing more
-/// and reads nothing: its output is 0.2.2's, byte for byte.
+/// With every new setting at "session" and `stop_on_base_change = false`, the only new row is `base
+/// changes` (R28): no `plans` or `area issues` row, and nothing read but the two branches. The rows
+/// before these are written elsewhere, unchanged.
 #[test]
-fn no_row_and_no_read_when_no_setting_asks() {
-    let gh = FakeGh::new();
-    let (out, failed) = report(&gh, &config("session", None, false));
-    assert_eq!(out, "");
+fn only_base_changes_when_no_other_setting_asks() {
+    let mut gh = FakeGh::new();
+    let (out, failed) = report(&mut gh, &config("session", None, false));
+    assert_eq!(out, NO_INTEGRATION);
     assert!(!failed);
-    assert!(gh.calls().is_empty());
+    let paths: Vec<String> = gh.calls().into_iter().map(|c| c.1).collect();
+    assert_eq!(
+        paths,
+        [
+            format!("{R}/branches/main"),
+            format!("{R}/branches/m39-build")
+        ]
+    );
 }
 
 // ---- plans ----
@@ -224,12 +272,12 @@ fn plans_pass_when_every_unbuilt_area_has_its_plan_on_the_base_branch() {
             ("docs/plans/02.md", "100755", b"# Area 02\n"),
         ],
     );
-    let (out, failed) = report(&gh, &config("session", Some(&plans), false));
+    let (out, failed) = report(&mut gh, &config("session", Some(&plans), false));
     assert!(!failed, "{out}");
     // Area 00 is built: it needs no plan.
     assert_eq!(
         out,
-        "✓ plans: each unbuilt area's plan is on main as approved\n"
+        format!("✓ plans: each unbuilt area's plan is on main as approved\n{NO_INTEGRATION}")
     );
     only_gets(&gh);
 }
@@ -241,7 +289,7 @@ fn plans_warn_of_an_unbuilt_area_without_an_entry() {
     let mut gh = FakeGh::new();
     owners_issues(&mut gh);
     base_with(&mut gh, &[("docs/plans/01.md", "100644", TEXT.as_bytes())]);
-    let (out, failed) = report(&gh, &config("session", Some(&plans), false));
+    let (out, failed) = report(&mut gh, &config("session", Some(&plans), false));
     assert!(!failed, "{out}");
     has_line(
         &out,
@@ -249,7 +297,7 @@ fn plans_warn_of_an_unbuilt_area_without_an_entry() {
         "plans",
         &[
             "[areas.plans] has no plan for area 02, so none of its sessions starts",
-            "merge its plan into main, then: sudo factoryctl add plan m39 02 <path>",
+            "merge its plan into main, then: `sudo factoryctl add plan m39 02 '<path>'`",
         ],
     );
     assert!(!out.contains("area 00"), "{out}");
@@ -291,7 +339,38 @@ fn plans_fail_for_each_plan_the_driver_would_stop_for() {
             "a link",
             vec![("docs/plans/01.md", "120000", b"elsewhere.md")],
             TEXT.as_bytes(),
-            vec!["docs/plans/01.md is a symbolic link on main"],
+            vec![
+                "area 01's plan docs/plans/01.md on main is a symbolic link; the config approves \
+                 SHA-256",
+                "Put the plan there on main first, as a plain file with no link on the way to it",
+            ],
+        ),
+        (
+            "behind a link",
+            vec![("docs/plans", "120000", b"elsewhere")],
+            TEXT.as_bytes(),
+            vec![
+                "area 01's plan docs/plans/01.md on main is behind a symbolic link (docs/plans); \
+                 the config approves SHA-256",
+            ],
+        ),
+        (
+            "a folder",
+            vec![("docs/plans/01.md/a.md", "100644", TEXT.as_bytes())],
+            TEXT.as_bytes(),
+            vec![
+                "area 01's plan docs/plans/01.md on main is not a plain file; the config approves \
+                 SHA-256",
+            ],
+        ),
+        (
+            "a submodule",
+            vec![("docs/plans/01.md", "160000", b"module")],
+            TEXT.as_bytes(),
+            vec![
+                "area 01's plan docs/plans/01.md on main is not a plain file; the config approves \
+                 SHA-256",
+            ],
         ),
         (
             "not UTF-8",
@@ -310,14 +389,14 @@ fn plans_fail_for_each_plan_the_driver_would_stop_for() {
         let plans = format!(
             "{}{}",
             entry("01", "docs/plans/01.md", approved),
-            entry("02", "docs/plans/02.md", b"# Area 02\n")
+            entry("02", "docs/02.md", b"# Area 02\n")
         );
         let mut files = files;
-        files.push(("docs/plans/02.md", "100644", b"# Area 02\n"));
+        files.push(("docs/02.md", "100644", b"# Area 02\n"));
         let mut gh = FakeGh::new();
         owners_issues(&mut gh);
         base_with(&mut gh, &files);
-        let (out, failed) = report(&gh, &config("session", Some(&plans), false));
+        let (out, failed) = report(&mut gh, &config("session", Some(&plans), false));
         assert!(failed, "{case}: {out}");
         has_line(&out, "✗", "plans", &words);
         assert_eq!(lines(&out, "✗", "plans").len(), 1, "{case}: {out}");
@@ -344,7 +423,7 @@ fn plans_fail_for_a_plan_whose_request_is_too_long() {
             ("docs/plans/02.md", "100644", b"# Area 02\n"),
         ],
     );
-    let (out, failed) = report(&gh, &config("session", Some(&plans), false));
+    let (out, failed) = report(&mut gh, &config("session", Some(&plans), false));
     assert!(failed, "{out}");
     has_line(
         &out,
@@ -393,7 +472,7 @@ fn plans_fail_for_a_pinned_commit_that_holds_another_file() {
         &format!("{R}/git/blobs/{}", git_blob_sha(old)),
         Ok(json!({"encoding": "base64", "content": base64(old)})),
     );
-    let (out, failed) = report(&gh, &config("session", Some(&plans), false));
+    let (out, failed) = report(&mut gh, &config("session", Some(&plans), false));
     assert!(failed, "{out}");
     has_line(
         &out,
@@ -414,7 +493,7 @@ fn plans_that_cannot_be_read_fail() {
 
     let mut gh = FakeGh::new();
     gh.on(Method::Get, &issues_path(), Err(failed(GhErrorKind::Other)));
-    let (out, failed_) = report(&gh, &cfg);
+    let (out, failed_) = report(&mut gh, &cfg);
     assert!(failed_, "{out}");
     has_line(
         &out,
@@ -431,7 +510,7 @@ fn plans_that_cannot_be_read_fail() {
         &format!("{R}/branches/main"),
         Err(failed(GhErrorKind::Unreachable)),
     );
-    let (out, failed_) = report(&gh, &cfg);
+    let (out, failed_) = report(&mut gh, &cfg);
     assert!(failed_, "{out}");
     has_line(
         &out,
@@ -455,7 +534,7 @@ fn plans_that_cannot_be_read_fail() {
         &format!("{R}/git/trees/tree-base?recursive=1"),
         Ok(json!({"truncated": true, "tree": []})),
     );
-    let (out, failed_) = report(&gh, &cfg);
+    let (out, failed_) = report(&mut gh, &cfg);
     assert!(failed_, "{out}");
     has_line(&out, "✗", "plans", &["truncated"]);
 
@@ -468,7 +547,7 @@ fn plans_that_cannot_be_read_fail() {
         Err(failed(GhErrorKind::Other)),
     );
     base_with(&mut gh, &[("docs/plans/01.md", "100644", TEXT.as_bytes())]);
-    let (out, failed_) = report(&gh, &cfg);
+    let (out, failed_) = report(&mut gh, &cfg);
     assert!(failed_, "{out}");
     has_line(
         &out,
@@ -494,11 +573,11 @@ fn area_issues_pass_when_the_owner_created_each_unbuilt_areas_issue() {
         ])),
     );
     merged(&mut gh, "00");
-    let (out, failed) = report(&gh, &config("owner", None, false));
+    let (out, failed) = report(&mut gh, &config("owner", None, false));
     assert!(!failed, "{out}");
     assert_eq!(
         out,
-        "✓ area issues: each unbuilt area has an issue owner created\n"
+        format!("✓ area issues: each unbuilt area has an issue owner created\n{NO_INTEGRATION}")
     );
     only_gets(&gh);
 }
@@ -516,7 +595,7 @@ fn area_issues_warn_of_each_unbuilt_area_without_the_owners_issue() {
             issue("01", 6, &[], "bot\u{1b}[31m"),
         ])),
     );
-    let (out, failed) = report(&gh, &config("owner", None, false));
+    let (out, failed) = report(&mut gh, &config("owner", None, false));
     assert!(!failed, "{out}");
     has_line(
         &out,
@@ -555,7 +634,7 @@ fn area_issues_fail_for_an_area_two_issues_match() {
             issue("02", 7, &[], "owner"),
         ])),
     );
-    let (out, failed) = report(&gh, &config("owner", None, false));
+    let (out, failed) = report(&mut gh, &config("owner", None, false));
     assert!(failed, "{out}");
     has_line(
         &out,
@@ -573,7 +652,7 @@ fn area_issues_that_cannot_be_read_fail() {
         &issues_path(),
         Err(failed(GhErrorKind::Unreachable)),
     );
-    let (out, failed_) = report(&gh, &config("owner", None, false));
+    let (out, failed_) = report(&mut gh, &config("owner", None, false));
     assert!(failed_, "{out}");
     has_line(
         &out,
@@ -596,10 +675,10 @@ fn area_issues_that_cannot_be_read_fail() {
     );
     gh.on(
         Method::Get,
-        &format!("{R}/pulls?state=closed&base=m39-build&head=Consultologist%3Am39-area-00&{PAGE}"),
+        &prs("closed", "00"),
         Err(failed(GhErrorKind::Other)),
     );
-    let (out, failed_) = report(&gh, &config("owner", None, false));
+    let (out, failed_) = report(&mut gh, &config("owner", None, false));
     assert!(failed_, "{out}");
     has_line(
         &out,
@@ -626,12 +705,14 @@ fn plans_and_area_issues_read_the_issues_once() {
             ("docs/plans/02.md", "100644", b"# Area 02\n"),
         ],
     );
-    let (out, failed) = report(&gh, &config("owner", Some(&plans), false));
+    let (out, failed) = report(&mut gh, &config("owner", Some(&plans), false));
     assert!(!failed, "{out}");
     assert_eq!(
         out,
-        "✓ plans: each unbuilt area's plan is on main as approved\n\
-         ✓ area issues: each unbuilt area has an issue owner created\n"
+        format!(
+            "✓ plans: each unbuilt area's plan is on main as approved\n\
+             ✓ area issues: each unbuilt area has an issue owner created\n{NO_INTEGRATION}"
+        )
     );
     let reads = gh
         .calls()
@@ -690,16 +771,40 @@ fn base_changes_pass_when_no_protected_file_changed_on_the_base_branch() {
         &[("CLAUDE.md", "old"), ("src/a.rs", "new")],
         &[("CLAUDE.md", "old")],
     );
-    let (out, failed) = report(&gh, &config("session", None, true));
-    assert!(!failed, "{out}");
-    assert_eq!(out, "✓ base changes\n");
-    only_gets(&gh);
+    for stop in [false, true] {
+        let mut gh = FakeGh::new();
+        branches_at(
+            &mut gh,
+            &[("CLAUDE.md", "old")],
+            &[("CLAUDE.md", "old"), ("src/a.rs", "new")],
+            &[("CLAUDE.md", "old")],
+        );
+        let (out, failed) = report(&mut gh, &config("session", None, stop));
+        assert!(!failed, "{out}");
+        assert_eq!(
+            out,
+            "✓ base changes: no protected file changed on main (at b000000) that m39-build (at \
+             c000000) lacks\n"
+        );
+        only_gets(&gh);
+    }
+    // No integration branch yet: run makes it from the base branch.
+    let mut gh = FakeGh::new();
+    let (out, _) = report(&mut gh, &config("session", None, true));
+    assert_eq!(out, NO_INTEGRATION);
 }
 
-/// Changed protected files are a `!`, named (escaped, at most 20) with the driver's words and what to
-/// do; never a `✗`.
+/// Changed protected files are named (escaped, at most 20) with the driver's words and what to do: a
+/// `!` with `stop_on_base_change = false`, which only logs them, and a `✗` with `true`, which stops
+/// (R28).
 #[test]
-fn base_changes_warn_naming_the_files() {
+fn base_changes_warn_naming_the_files_or_fail_when_they_stop() {
+    for stop in [false, true] {
+        base_changes_named(stop);
+    }
+}
+
+fn base_changes_named(stop: bool) {
     let mut gh = FakeGh::new();
     let mut base: Vec<(String, &str)> = (0..22)
         .map(|n| (format!(".github/w{n:02}.yml"), "new"))
@@ -707,21 +812,35 @@ fn base_changes_warn_naming_the_files() {
     base.push((".github/\u{1b}.yml".to_string(), "new"));
     let base: Vec<(&str, &str)> = base.iter().map(|(p, s)| (p.as_str(), *s)).collect();
     branches_at(&mut gh, &[], &base, &[]);
-    let (out, failed) = report(&gh, &config("session", None, true));
-    assert!(!failed, "{out}");
+    let (out, failed) = report(&mut gh, &config("session", None, stop));
+    let (mark, other, then) = if stop {
+        (
+            "✗",
+            "!",
+            "the run stops before the next area's first session",
+        )
+    } else {
+        (
+            "!",
+            "✗",
+            "the run goes on and logs them (stop_on_base_change = false)",
+        )
+    };
+    assert_eq!(failed, stop, "{out}");
     has_line(
         &out,
-        "!",
+        mark,
         "base changes",
         &[
             "protected files changed on main, and m39-build does not have the changes: \
              .github/\\x5cx1b.yml, .github/w00.yml, ",
             "and 3 more",
+            then,
             "Bring the base branch into the integration branch",
         ],
     );
     assert!(!out.contains(".github/w19.yml"), "{out}");
-    assert!(lines(&out, "✗", "base changes").is_empty(), "{out}");
+    assert!(lines(&out, other, "base changes").is_empty(), "{out}");
     assert!(!out.contains('\u{1b}'), "{out}");
 }
 
@@ -733,17 +852,19 @@ fn base_changes_that_cannot_be_read_fail() {
         &format!("{R}/branches/main"),
         Err(failed(GhErrorKind::Unreachable)),
     );
-    let (out, failed_) = report(&gh, &config("session", None, true));
-    assert!(failed_, "{out}");
-    has_line(
-        &out,
-        "✗",
-        "base changes",
-        &[
-            "whether protected files changed on main could not be read",
-            "cannot read branch main",
-        ],
-    );
+    for stop in [false, true] {
+        let (out, failed_) = report(&mut gh, &config("session", None, stop));
+        assert!(failed_, "{out}");
+        has_line(
+            &out,
+            "✗",
+            "base changes",
+            &[
+                "whether protected files changed on main could not be read",
+                "cannot read branch main",
+            ],
+        );
+    }
 
     let mut fresh = FakeGh::new();
     // The truncated tree first: FakeGh serves a path's answers in the order scripted.
@@ -753,7 +874,116 @@ fn base_changes_that_cannot_be_read_fail() {
         Ok(json!({"truncated": true, "tree": []})),
     );
     branches_at(&mut fresh, &[], &[("CLAUDE.md", "new")], &[]);
-    let (out, failed_) = report(&fresh, &config("session", None, true));
+    let (out, failed_) = report(&mut fresh, &config("session", None, true));
     assert!(failed_, "{out}");
     has_line(&out, "✗", "base changes", &["truncated"]);
+}
+
+// ---- an area the driver marks built ----
+
+/// The issue of area 01 has no built label, but its pull request is merged and none is open: the
+/// driver marks it built (whoever filed the issue, R27), so neither row asks anything of it.
+fn repaired(gh: &mut FakeGh, filed_by: &str, labels: &[&str]) {
+    gh.on(
+        Method::Get,
+        &issues_path(),
+        Ok(json!([
+            issue("00", 5, &[], "owner"),
+            issue("01", 6, labels, filed_by),
+            issue("02", 7, &[], "owner"),
+        ])),
+    );
+    merged(gh, "01");
+}
+
+#[test]
+fn an_area_the_driver_marks_built_needs_no_plan() {
+    let plans = format!(
+        "{}{}",
+        entry("00", "docs/plans/00.md", TEXT.as_bytes()),
+        entry("02", "docs/plans/02.md", TEXT.as_bytes())
+    );
+    let mut gh = FakeGh::new();
+    repaired(&mut gh, "owner", &[]);
+    base_with(
+        &mut gh,
+        &[
+            ("docs/plans/00.md", "100644", TEXT.as_bytes()),
+            ("docs/plans/02.md", "100644", TEXT.as_bytes()),
+        ],
+    );
+    let (out, failed) = report(&mut gh, &config("session", Some(&plans), false));
+    assert!(!failed, "{out}");
+    assert!(!out.contains("area 01"), "{out}");
+    assert_eq!(lines(&out, "✓", "plans").len(), 1, "{out}");
+
+    // An open pull request, or the needs-decision label, and the driver does not mark it.
+    for (open, labels) in [(true, &[][..]), (false, &["needs-decision"][..])] {
+        let mut gh = FakeGh::new();
+        repaired(&mut gh, "owner", labels);
+        if open {
+            gh.on(Method::Get, &prs("open", "01"), Ok(json!([{"number": 14}])));
+        }
+        base_with(
+            &mut gh,
+            &[
+                ("docs/plans/00.md", "100644", TEXT.as_bytes()),
+                ("docs/plans/02.md", "100644", TEXT.as_bytes()),
+            ],
+        );
+        let (out, _) = report(&mut gh, &config("session", Some(&plans), false));
+        has_line(
+            &out,
+            "!",
+            "plans",
+            &["[areas.plans] has no plan for area 01"],
+        );
+    }
+}
+
+#[test]
+fn an_area_the_driver_marks_built_needs_no_issue_of_the_owners() {
+    let mut gh = FakeGh::new();
+    repaired(&mut gh, "session-bot", &[]);
+    let (out, failed_) = report(&mut gh, &config("owner", None, false));
+    assert!(!failed_, "{out}");
+    assert_eq!(
+        out,
+        format!("✓ area issues: each unbuilt area has an issue owner created\n{NO_INTEGRATION}")
+    );
+
+    let mut gh = FakeGh::new();
+    repaired(&mut gh, "session-bot", &[]);
+    gh.on(Method::Get, &prs("open", "01"), Ok(json!([{"number": 14}])));
+    let (out, _) = report(&mut gh, &config("owner", None, false));
+    has_line(
+        &out,
+        "!",
+        "area issues",
+        &["area 01's issue #6 was created by session-bot"],
+    );
+
+    // Whether it is merged cannot be read: said, never passed.
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &issues_path(),
+        Ok(json!([
+            issue("00", 5, &[], "owner"),
+            issue("01", 6, &[], "session-bot")
+        ])),
+    );
+    gh.on(
+        Method::Get,
+        &prs("closed", "01"),
+        Err(failed(GhErrorKind::Other)),
+    );
+    let (out, failed_) = report(&mut gh, &config("owner", None, false));
+    assert!(failed_, "{out}");
+    has_line(
+        &out,
+        "✗",
+        "area issues",
+        &["whether area 01 is built could not be read"],
+    );
 }

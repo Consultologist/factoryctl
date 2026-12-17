@@ -174,8 +174,11 @@ fn approved_plans_are_carried_out_and_every_session_posts_its_receipt() {
         "4. **Carry out the plan you were given.** Your prompt hands you the plan owner approved for \
          this area, in full, and names its file in the checkout. Never change that file, and write \
          no plan of your own. If the prompt says the plan was replaced since an earlier session, \
-         compare the branch's work with it and correct it.\n",
-        "5. **Build** the plan. Push after each task",
+         compare the branch's work with it and correct it. Build it task by task, and push after \
+         each task, so a lost session loses at most one task.\n5. **Verify**",
+        "- **A ruling by owner differs from the approved plan:** follow the ruling, and name the \
+         difference under *Decisions made during build* in the pull request. A ruling that \
+         conflicts with the standing rules, the guard or another ruling is a **block**.\n",
         "- Never edit or delete a comment of owner's: the driver stops the build when anyone else \
          changes one. At the end of every session, as its last step, post the receipt line your \
          prompt gives (`factoryctl receipt: ...`) on the area issue, whether or not owner has \
@@ -183,7 +186,11 @@ fn approved_plans_are_carried_out_and_every_session_posts_its_receipt() {
     ] {
         assert!(t.contains(want), "{want}\n{t}");
     }
-    for gone in ["**Plan** the area", "never post one otherwise"] {
+    for gone in [
+        "**Plan** the area",
+        "**Build** the plan",
+        "never post one otherwise",
+    ] {
         assert!(!t.contains(gone), "{gone}\n{t}");
     }
     // The issues are still the session's to file.
@@ -213,9 +220,12 @@ fn issues_filed_by_the_owner_are_not_filed_again() {
     for want in [
         "\n2. **Make the worktree**",
         "\n3. **Carry out the plan you were given.**",
-        "\n4. **Build** the plan.",
-        "\n6. **Open the pull request**",
+        "\n4. **Verify**",
+        "\n5. **Open the pull request**",
     ] {
         assert!(t.contains(want), "{want}\n{t}");
     }
+    assert!(!t.contains("\n6. "), "{t}");
+    // Without approved plans there is nothing to differ from.
+    assert!(!with("owner", "session").contains("differs from the approved plan"));
 }
