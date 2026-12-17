@@ -47,6 +47,10 @@ pub fn evaluate(
     homes: &dyn HomeLookup,
 ) -> Decision {
     #[cfg(feature = "panic-test")]
+    #[allow(
+        clippy::panic,
+        reason = "the panic-test feature makes the guard panic on request, to prove it still refuses"
+    )]
     if HookEvent::parse(stdin).is_ok_and(|e| e.tool_name == "__panic__") {
         panic!("panic-test: a panic asked for by the event");
     }

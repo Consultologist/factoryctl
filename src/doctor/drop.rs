@@ -85,6 +85,7 @@ pub fn drop_to(cmd: &mut Command, driver: &UserInfo, groups: &[u32]) {
     // functions (`setsid`, `setgroups`, `setgid`, `setuid`, `_exit`) on values built before the
     // fork, and allocates nothing: an error becomes an `io::Error` from its raw errno, with no
     // allocation.
+    #[allow(unsafe_code)]
     unsafe {
         cmd.pre_exec(move || {
             nix::unistd::setsid().map_err(io::Error::from)?;

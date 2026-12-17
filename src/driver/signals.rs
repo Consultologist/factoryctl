@@ -28,6 +28,7 @@ pub fn install() -> Result<(), String> {
     );
     for signal in [Signal::SIGTERM, Signal::SIGINT] {
         // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+        #[allow(unsafe_code)]
         unsafe { sigaction(signal, &action) }
             .map_err(|e| format!("cannot install the {signal} handler: {e}"))?;
     }
