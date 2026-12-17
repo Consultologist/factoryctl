@@ -18,7 +18,9 @@
 //! not, is output and goes to the log as it is.
 
 use crate::events::SessionEndReason;
+use crate::service::{control_line, escape_controls};
 use crate::state::is_nonce;
+use crate::tamper::is_commit;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::fs::{File, OpenOptions};
@@ -171,6 +173,9 @@ impl Interrupt {
 /// How long `doctor` may stay silent before the driver gives up on it.
 pub const DOCTOR_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long a whole `update` request may take (0.3.0, #72).
+pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
+
 const CONTROL: &[u8] = b"factoryctl: ";
 
 /// The word a refusal by the root step begins with, `<word>: <text>`, when it is one the driver
@@ -302,12 +307,18 @@ pub enum StartError {
     NotConnected(String),
     /// Something failed after the request was sent: a session may have run. Never retried.
     AfterConnect(String),
+    /// The root step refused an `update` request (its first line, sent before anything of the
+    /// build user's ran, so trusted): the reason as given. A session's refusal is
+    /// [`SessionReply::Refused`], never this.
+    Refused(String),
 }
 
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StartError::NotConnected(e) | StartError::AfterConnect(e) => f.write_str(e),
+            StartError::NotConnected(e) | StartError::AfterConnect(e) | StartError::Refused(e) => {
+                f.write_str(e)
+            }
         }
     }
 }
@@ -352,6 +363,86 @@ pub trait SessionStarter {
             result: self.doctor(build).map_err(DoctorFailure::Failed),
         }
     }
+    /// Brings the build's checkout up to its base branch, before the tamper check (0.3.0, #72):
+    /// prune, fetch, and a fast-forward when the checkout is on the base branch and clean. It
+    /// carries a pending accept request as a session does, and `watch` is looked at while it
+    /// runs. The whole request takes at most [`UPDATE_TIMEOUT`]. By default nothing is sent and
+    /// the call fails.
+    fn update(
+        &self,
+        _build: &str,
+        _watch: &dyn Fn() -> Option<Interrupt>,
+        _now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        Err(StartError::NotConnected(
+            "this starter sends no update request".to_string(),
+        ))
+    }
+}
+
+/// What an `update` request did (0.3.0, #72). It is the build user's side's own word, sent after
+/// the root step's line, and a session's leftover process could have written it: only a hint (docs/06,
+/// review C8, as [`SessionReply::LateRefused`]). It decides nothing but whether to try again and
+/// what to log; whether the checkout is right is the tamper check's to say, from GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Updated {
+    /// The fast-forward moved the checkout's `HEAD` between these commits.
+    Moved { from: String, to: String },
+    /// The fetch worked and there was nothing to move.
+    Current,
+    /// `git fetch` failed, so nothing was moved: why.
+    FetchFailed(String),
+    /// The fetch worked, but the checkout was not fast-forwarded: why.
+    NotMoved(String),
+}
+
+impl Updated {
+    /// Its control line, the reason escaped and cut as every control line's ([`control_line`]).
+    pub fn line(&self) -> String {
+        match self {
+            Updated::Moved { from, to } => {
+                control_line("updated ", format!("{from} {to}").as_bytes())
+            }
+            Updated::Current => control_line("update current", b""),
+            Updated::FetchFailed(why) => control_line("update fetch-failed ", why.as_bytes()),
+            Updated::NotMoved(why) => control_line("update not-moved ", why.as_bytes()),
+        }
+    }
+
+    /// The answer a whole line (its `\n` included) holds: exactly one of the forms
+    /// [`Updated::line`] writes, with two different full commit ids, or a reason that is not blank
+    /// and holds no raw control character. `None` for anything else. A reason stays escaped.
+    fn parse(line: &[u8]) -> Option<Updated> {
+        if let Some(ids) = control(line, "updated") {
+            let (from, to) = ids.split_once(' ')?;
+            return (is_commit(from) && is_commit(to) && from != to).then(|| Updated::Moved {
+                from: from.to_string(),
+                to: to.to_string(),
+            });
+        }
+        let text = control(line, "update")?;
+        if text == "current" {
+            return Some(Updated::Current);
+        }
+        let (word, why) = text.split_once(' ')?;
+        if why.trim().is_empty() || why.contains('\t') || escape_controls(why) != why {
+            return None;
+        }
+        match word {
+            "fetch-failed" => Some(Updated::FetchFailed(why.to_string())),
+            "not-moved" => Some(Updated::NotMoved(why.to_string())),
+            _ => None,
+        }
+    }
+}
+
+/// An `update` request: what the root step accepted on the connection, if it did (whatever came
+/// after), and the answer, or why there was none (a late refusal, the time limit, the driver's
+/// watch, a connection that ended). No answer is never [`Updated::Current`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRun {
+    pub accepted: Option<Accepted>,
+    pub answer: Result<Updated, String>,
 }
 
 /// A watched `doctor` request: what the root step accepted on the connection, if it did
@@ -713,6 +804,102 @@ fn log_error(log: &Path, e: io::Error) -> StartError {
 }
 
 impl SocketStarter {
+    /// Sends a watched request that has a time limit (`doctor`, `update`) and reads its reply:
+    /// the run's `watch` first, then `limit` for the whole request. Every complete line but the
+    /// final control line goes to `line`, without its `\n` and kept to [`DOCTOR_LINE_BYTES`]
+    /// bytes, the root step's first line included. The reply is `Interrupted` at either end: with
+    /// the watch's own answer beside it, or `None` when it was the limit.
+    fn watched_request(
+        &self,
+        request: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+        limit: Duration,
+        line: &mut dyn FnMut(Vec<u8>),
+    ) -> Result<(SessionRun, Option<Interrupt>), StartError> {
+        let stream = self.connect(request)?;
+        let shown = self.path.display().to_string();
+        stream
+            .set_read_timeout(Some(WATCH_EVERY.min(limit)))
+            .map_err(|e| {
+                StartError::AfterConnect(format!("cannot set a read timeout on {shown}: {e}"))
+            })?;
+        let hangup = stream.try_clone().map_err(|e| {
+            StartError::AfterConnect(format!("cannot keep a second handle on {shown}: {e}"))
+        })?;
+        let started = Instant::now();
+        let interrupted = Cell::new(None);
+        // Either ends the reply as interrupted; which one it was is kept.
+        let watching = || {
+            if let Some(i) = watch() {
+                interrupted.set(Some(i));
+                return Some(i);
+            }
+            (started.elapsed() >= limit).then_some(Interrupt::Abort)
+        };
+        let mut partial = Vec::new();
+        let mut sink = |bytes: &[u8]| -> io::Result<()> {
+            let room = DOCTOR_LINE_BYTES.saturating_sub(partial.len());
+            let ends = bytes.ends_with(b"\n");
+            let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+            partial.extend_from_slice(&body[..body.len().min(room)]);
+            if ends {
+                line(std::mem::take(&mut partial));
+            }
+            Ok(())
+        };
+        let read = read_reply(BufReader::new(stream), &mut sink, Some(&watching), now);
+        let _ = hangup.shutdown(Shutdown::Both);
+        let outcome = read.map_err(|e| {
+            StartError::AfterConnect(format!("reading the reply from {shown}: {e}"))
+        })?;
+        Ok((outcome.run, interrupted.get()))
+    }
+
+    /// [`SessionStarter::update`] with the whole request's time limit given. The answer is the
+    /// last line before `exit 0`: any other exit code, or any other line there, is no answer.
+    pub fn update_within(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+        limit: Duration,
+    ) -> Result<UpdateRun, StartError> {
+        check_word("build", build).map_err(StartError::NotConnected)?;
+        let mut last = Vec::new();
+        let mut keep = |line: Vec<u8>| last = line;
+        let request = format!("update {build}\n");
+        let (run, ended) = self.watched_request(&request, watch, now, limit, &mut keep)?;
+        last.push(b'\n');
+        let shown = self.path.display();
+        let answer = match run.reply {
+            SessionReply::Refused(reason) => return Err(StartError::Refused(reason)),
+            SessionReply::Exited(0) => Updated::parse(&last).ok_or_else(|| {
+                format!("the build user's side gave no answer to the update request ({shown})")
+            }),
+            // A refusal of the wrapper's comes here: systemd adds the exit line after it.
+            SessionReply::Exited(code) => Err(match control(&last, "refused") {
+                Some(reason) => update_late_refused(reason),
+                None => format!("the update request ended with exit {code} ({shown})"),
+            }),
+            SessionReply::LateRefused(reason) => Err(update_late_refused(&reason)),
+            SessionReply::Interrupted(_) => Err(match ended {
+                Some(i) => format!("the driver ended the update ({})", i.word()),
+                None => format!(
+                    "the update request gave no answer within {} seconds ({shown})",
+                    limit.as_secs_f64()
+                ),
+            }),
+            SessionReply::Closed => Err(format!(
+                "the update request ended without an exit line ({shown})"
+            )),
+        };
+        Ok(UpdateRun {
+            accepted: run.accepted,
+            answer,
+        })
+    }
+
     /// [`SessionStarter::doctor_watched`] with the whole request's time limit given.
     pub fn doctor_watched_within(
         &self,
@@ -728,75 +915,45 @@ impl SocketStarter {
         if let Err(e) = check_word("build", build) {
             return failed(e);
         }
-        let stream = match self.connect(&format!("doctor {build}\n")) {
-            Ok(s) => s,
+        let mut lines = Vec::new();
+        let mut keep = |line: Vec<u8>| lines.push(String::from_utf8_lossy(&line).into_owned());
+        let request = format!("doctor {build}\n");
+        let (run, ended) = match self.watched_request(&request, watch, now, limit, &mut keep) {
+            Ok(r) => r,
             Err(e) => return failed(e.to_string()),
         };
-        let shown = self.path.display().to_string();
-        if let Err(e) = stream.set_read_timeout(Some(WATCH_EVERY.min(limit))) {
-            return failed(format!("cannot set a read timeout on {shown}: {e}"));
-        }
-        let hangup = match stream.try_clone() {
-            Ok(h) => h,
-            Err(e) => return failed(format!("cannot keep a second handle on {shown}: {e}")),
-        };
-        let started = Instant::now();
-        let timed_out = Cell::new(false);
-        let interrupted = Cell::new(None);
-        // The run's watch first, then the request's own time limit: either ends the reply as
-        // interrupted, and which one it was is kept.
-        let watching = || {
-            if let Some(i) = watch() {
-                interrupted.set(Some(i));
-                return Some(i);
-            }
-            if started.elapsed() >= limit {
-                timed_out.set(true);
-                return Some(Interrupt::Abort);
-            }
-            None
-        };
-        let mut lines = Vec::new();
-        let mut partial = Vec::new();
-        let mut sink = |bytes: &[u8]| -> io::Result<()> {
-            let room = DOCTOR_LINE_BYTES.saturating_sub(partial.len());
-            let ends = bytes.ends_with(b"\n");
-            let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-            partial.extend_from_slice(&body[..body.len().min(room)]);
-            if ends {
-                let line = std::mem::take(&mut partial);
-                lines.push(String::from_utf8_lossy(&line).into_owned());
-            }
-            Ok(())
-        };
-        let read = read_reply(BufReader::new(stream), &mut sink, Some(&watching), now);
-        let _ = hangup.shutdown(Shutdown::Both);
-        let outcome = match read {
-            Ok(o) => o,
-            Err(e) => return failed(format!("reading the doctor reply from {shown}: {e}")),
-        };
-        let result = match outcome.run.reply {
+        let result = match run.reply {
             SessionReply::Exited(code) => {
                 if !lines.is_empty() {
                     lines.remove(0);
                 }
                 Ok((lines, code))
             }
-            SessionReply::Interrupted(_) => match interrupted.get() {
+            SessionReply::Interrupted(_) => match ended {
                 Some(i) => Err(DoctorFailure::Interrupted(i)),
                 None => Err(DoctorFailure::TimedOut),
             },
             SessionReply::Refused(reason) => Err(DoctorFailure::Refused(reason)),
             SessionReply::LateRefused(reason) => Err(DoctorFailure::LateRefused(reason)),
             SessionReply::Closed => Err(DoctorFailure::Failed(format!(
-                "the build user's doctor ended without an exit line ({shown})"
+                "the build user's doctor ended without an exit line ({})",
+                self.path.display()
             ))),
         };
         DoctorRun {
-            accepted: outcome.run.accepted,
+            accepted: run.accepted,
             result,
         }
     }
+}
+
+/// An `update` request refused after the root step's line: the build user's side's own word, so
+/// unverified, with any raw control character escaped.
+fn update_late_refused(reason: &str) -> String {
+    format!(
+        "the build user's side refused the update request (its own line, unverified): refused {}",
+        escape_controls(reason)
+    )
 }
 
 impl SessionStarter for SocketStarter {
@@ -835,6 +992,15 @@ impl SessionStarter for SocketStarter {
         now: &dyn Fn() -> String,
     ) -> DoctorRun {
         self.doctor_watched_within(build, watch, now, DOCTOR_TIMEOUT)
+    }
+
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.update_within(build, watch, now, UPDATE_TIMEOUT)
     }
 }
 

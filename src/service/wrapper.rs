@@ -2,9 +2,9 @@
 //! connection as its standard input and output, after the root step has sent the first line.
 //! It reads one request, checks it against the root-owned config, checks the tools it runs and
 //! that its home is the unit's private tmpfs, fills that home from the root-owned template,
-//! places the credentials systemd loaded (all in [`crate::service::home`]), and runs either the
-//! session (housekeeping in the checkout, then `claude -p`) or the build user's side of
-//! `doctor`.
+//! places the credentials systemd loaded (all in [`crate::service::home`]), and runs the session
+//! (`claude -p` in the checkout), the checkout's update ([`update_checkout`], 0.3.0) or the build
+//! user's side of `doctor`.
 //!
 //! The request comes over a socket and the session it starts is unattended, so: the request is
 //! exact words, bounded, and checked before anything runs; every child runs from an argv (never
@@ -23,13 +23,12 @@ use crate::service::home::{
     CLAUDE_TOKEN_ID, GH_TOKEN_ID, SIGNING_KEY_ID, SYSTEM_TOOLS, SessionEnv, Tools,
     check_tool_owned_by, fill_home, home_is_private, place_credentials,
 };
-use crate::service::{
-    MAX_CONTROL_LINE, build_from_env, control_line, escape_into, peer_allowed, peer_uid_of,
-};
-use crate::session::{DoctorRowReason, MAX_RULINGS_BODY, Ruling, failed_line};
+use crate::service::{build_from_env, control_line, line_with, peer_allowed, peer_uid_of};
+use crate::session::{DoctorRowReason, MAX_RULINGS_BODY, Ruling, Updated, failed_line};
 use crate::session_settings::{
     SESSION_DIR, SETTINGS_FILE, SETTINGS_ROOT, check as check_settings, source_dir,
 };
+use crate::tamper::is_commit;
 use nix::errno::Errno;
 use nix::fcntl::OFlag;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
@@ -77,7 +76,7 @@ const SIGN_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const SSH_TIMEOUT: Duration = Duration::from_secs(15);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Housekeeping's limits: a hung fetch must not hold the session back for ever.
+/// The update's limits for each git call: a hung fetch must not hold the build back for ever.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MERGE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -141,6 +140,11 @@ pub enum Request {
         rulings: Vec<Ruling>,
     },
     Doctor {
+        build: String,
+    },
+    /// The checkout's prune, fetch and fast-forward, before the driver's tamper check (0.3.0,
+    /// #72).
+    Update {
         build: String,
     },
 }
@@ -244,7 +248,7 @@ pub fn check_rulings(body: &[u8]) -> Result<Vec<Ruling>, String> {
 
 /// Reads the request line: at most [`MAX_REQUEST`] bytes and a `\n`, never more (the rest of
 /// the input is left unread). It must be exactly `session <build> <area>`, `session <build>
-/// <area> rulings <bytes>` or `doctor <build>`: ASCII, words separated by one space, no other
+/// <area> rulings <bytes>`, `doctor <build>` or `update <build>`: ASCII, words separated by one space, no other
 /// whitespace, no control byte. The request, its rulings not yet read, and the length of the
 /// rulings' body that follows the line (0 for none).
 pub fn read_request_line(r: &mut dyn BufRead) -> Result<(Request, usize), String> {
@@ -284,9 +288,15 @@ pub fn read_request_line(r: &mut dyn BufRead) -> Result<(Request, usize), String
             },
             0,
         )),
+        ["update", build] => Ok((
+            Request::Update {
+                build: build.to_string(),
+            },
+            0,
+        )),
         _ => Err(
             "the request must be \"session <build> <area>\", \"session <build> <area> \
-             rulings <bytes>\" or \"doctor <build>\""
+             rulings <bytes>\", \"doctor <build>\" or \"update <build>\""
                 .to_string(),
         ),
     }
@@ -356,18 +366,23 @@ pub fn read_request_within(
 }
 
 /// What the request asks of who connected (0.2.0, Task 16), once its line is read and before
-/// anything after it: a `session` request only from the build's driver user (`driver_uid`), a
-/// `doctor` request from it or root (`sudo factoryctl doctor`). [`peer_allowed`] has already
+/// anything after it: a `session` or an `update` request only from the build's driver user
+/// (`driver_uid`), a `doctor` request from it or root (`sudo factoryctl doctor`). [`peer_allowed`] has already
 /// refused everyone else.
 pub fn kind_allowed(req: &Request, peer_uid: u32, driver_uid: u32) -> Result<(), String> {
     peer_allowed(peer_uid, driver_uid)?;
-    match req {
-        Request::Session { .. } if peer_uid != driver_uid => Err(format!(
-            "a session request must come from this build's driver user (user id {driver_uid}), \
-             not user id {peer_uid}"
-        )),
-        _ => Ok(()),
+    let what = match req {
+        Request::Session { .. } => "a session",
+        Request::Update { .. } => "an update",
+        Request::Doctor { .. } => return Ok(()),
+    };
+    if peer_uid != driver_uid {
+        return Err(format!(
+            "{what} request must come from this build's driver user (user id {driver_uid}), not \
+             user id {peer_uid}"
+        ));
     }
+    Ok(())
 }
 
 /// The request names the service's own build (whose config is `cfg`), a configured area, and
@@ -387,7 +402,9 @@ pub fn check_request(
         ));
     }
     let build = match req {
-        Request::Session { build, .. } | Request::Doctor { build } => build,
+        Request::Session { build, .. } | Request::Doctor { build } | Request::Update { build } => {
+            build
+        }
     };
     if cfg.name != own_build {
         return Err(format!(
@@ -1076,22 +1093,15 @@ pub(crate) fn words(argv: &[&str]) -> Vec<String> {
 }
 
 /// A child's whole output as one line: its non-blank lines, trailing whitespace dropped, joined
-/// with ` / `, escaped ([`escape_into`]) and, past `limit` bytes, cut between two characters or
-/// escapes and ended with `…` (the result is then at most `limit` bytes).
-fn whole_message(output: &[u8], limit: usize) -> String {
+/// with ` / `. Not escaped: whoever writes it out does that.
+fn whole_message(output: &[u8]) -> String {
     let joined = output
         .split(|b| *b == b'\n')
         .map(|l| l.trim_ascii_end())
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(&b" / "[..]);
-    let mut s = String::new();
-    if !escape_into(&mut s, &joined, limit) {
-        s.clear();
-        escape_into(&mut s, &joined, limit.saturating_sub('…'.len_utf8()));
-        s.push('…');
-    }
-    s
+    String::from_utf8_lossy(&joined).into_owned()
 }
 
 /// Writes one output line and flushes it (a child may write to the same socket next). A
@@ -1100,8 +1110,8 @@ fn say(out: &mut dyn Write, line: &str) {
     let _ = writeln!(out, "{line}").and_then(|()| out.flush());
 }
 
-/// Runs a git command in the checkout: its output when it exits 0, otherwise an output line
-/// saying why it failed.
+/// Runs a git command in the checkout: its output when it exits 0, otherwise why it failed (not
+/// escaped).
 fn git(
     r: &dyn Runner,
     checkout: &Path,
@@ -1109,93 +1119,95 @@ fn git(
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     let shown = argv.join(" ");
-    // SSH keys only: housekeeping's git gets no token.
+    // SSH keys only: git gets no token.
     match r.capture(checkout, &words(argv), &ChildEnv::system(), timeout) {
         Ok(Captured::Exited { code: 0, output }) => Ok(output),
-        Ok(Captured::Exited { code, output }) => {
-            let head = format!("housekeeping: {shown} failed (exit {code}): ");
-            // The line and its `\n` within a control line's limit.
-            let room = MAX_CONTROL_LINE.saturating_sub(head.len() + 1);
-            Err(format!("{head}{}", whole_message(&output, room)))
-        }
+        Ok(Captured::Exited { code, output }) => Err(format!(
+            "{shown} failed (exit {code}): {}",
+            whole_message(&output)
+        )),
         Ok(Captured::TimedOut) => Err(format!(
-            "housekeeping: {shown} timed out after {} s",
+            "{shown} timed out after {} s",
             timeout.as_secs_f64()
         )),
-        Err(e) => Err(format!("housekeeping: cannot run {shown}: {e}")),
+        Err(e) => Err(format!("cannot run {shown}: {e}")),
     }
 }
 
-/// Before a session: `git worktree prune` (so a worktree's administrative folder always takes
-/// its folder's name, never a numbered one left by a worktree whose folder is gone), then `git
-/// fetch --prune origin` (as M39 did), then, only when the checkout is on
-/// `base_branch` and `git status --porcelain` is empty, `git merge --ff-only
-/// origin/<base_branch>`. A failure or a skip is an output line, never a refusal: the session
-/// starts either way, from whatever the checkout holds. `git_path` is the program run.
-pub fn housekeeping(
+/// The commit the checkout's `HEAD` is at: a full commit id, or why it cannot be told.
+fn head_of(r: &dyn Runner, git_path: &str, checkout: &Path) -> Result<String, String> {
+    let argv = [git_path, "rev-parse", "HEAD"];
+    let output = git(r, checkout, &argv, LOCAL_GIT_TIMEOUT)?;
+    let id = String::from_utf8_lossy(&output).trim_end().to_string();
+    if is_commit(&id) {
+        Ok(id)
+    } else {
+        Err(format!(
+            "{} did not answer with a commit id",
+            argv.join(" ")
+        ))
+    }
+}
+
+/// The `update` request's work (0.3.0, #72; until then the start of every session): `git
+/// worktree prune` (so a worktree's administrative folder always takes its folder's name, never a
+/// numbered one left by a worktree whose folder is gone), then `git fetch --prune origin` (as M39
+/// did), then, only when the checkout is on `base_branch` and `git status --porcelain` is empty,
+/// `git merge --ff-only origin/<base_branch>`. What moved is `HEAD` before and after the merge;
+/// when it cannot be read before, nothing is merged. `git_path` is the program run.
+///
+/// A failed prune is an output line and stops nothing. An `Err` is no answer: the fast-forward ran,
+/// but what the checkout is at now cannot be told. None of it is trusted by the driver: its tamper
+/// check decides.
+pub fn update_checkout(
     r: &dyn Runner,
     git_path: &str,
     checkout: &Path,
     base_branch: &str,
     out: &mut dyn Write,
-) {
-    if let Err(line) = git(
-        r,
-        checkout,
-        &[git_path, "worktree", "prune"],
-        LOCAL_GIT_TIMEOUT,
-    ) {
-        say(out, &line);
-    }
-    if let Err(line) = git(
-        r,
-        checkout,
-        &[git_path, "fetch", "--prune", "origin"],
-        FETCH_TIMEOUT,
-    ) {
-        say(out, &line);
-        say(out, "housekeeping: no fast-forward without a fetch");
-        return;
-    }
-    let branch = match git(
-        r,
-        checkout,
-        &[git_path, "branch", "--show-current"],
-        LOCAL_GIT_TIMEOUT,
-    ) {
-        Ok(o) => String::from_utf8_lossy(&o).trim_end().to_string(),
-        Err(line) => return say(out, &line),
+) -> Result<Updated, String> {
+    let run = |args: &[&str], timeout: Duration| {
+        let argv: Vec<&str> = std::iter::once(git_path)
+            .chain(args.iter().copied())
+            .collect();
+        git(r, checkout, &argv, timeout)
     };
-    let status = match git(
-        r,
-        checkout,
-        &[git_path, "status", "--porcelain"],
-        LOCAL_GIT_TIMEOUT,
-    ) {
-        Ok(o) => o,
-        Err(line) => return say(out, &line),
+    if let Err(why) = run(&["worktree", "prune"], LOCAL_GIT_TIMEOUT) {
+        let _ = out
+            .write_all(line_with("update: ", why.as_bytes()).as_bytes())
+            .and_then(|()| out.flush());
+    }
+    if let Err(why) = run(&["fetch", "--prune", "origin"], FETCH_TIMEOUT) {
+        return Ok(Updated::FetchFailed(why));
+    }
+    let fast_forward = || {
+        let branch = run(&["branch", "--show-current"], LOCAL_GIT_TIMEOUT)?;
+        let status = run(&["status", "--porcelain"], LOCAL_GIT_TIMEOUT)?;
+        if String::from_utf8_lossy(&branch).trim_end() != base_branch {
+            return Err(format!(
+                "the checkout is not on {base_branch}: no fast-forward"
+            ));
+        }
+        if !status.is_empty() {
+            return Err(format!("{base_branch} is not clean: no fast-forward"));
+        }
+        let from = head_of(r, git_path, checkout)?;
+        let upstream = format!("origin/{base_branch}");
+        run(&["merge", "--ff-only", &upstream], MERGE_TIMEOUT)?;
+        Ok(from)
     };
-    if branch != base_branch {
-        return say(
-            out,
-            &format!("housekeeping: the checkout is not on {base_branch}: no fast-forward"),
-        );
-    }
-    if !status.is_empty() {
-        return say(
-            out,
-            &format!("housekeeping: {base_branch} is not clean: no fast-forward"),
-        );
-    }
-    let upstream = format!("origin/{base_branch}");
-    if let Err(line) = git(
-        r,
-        checkout,
-        &[git_path, "merge", "--ff-only", &upstream],
-        MERGE_TIMEOUT,
-    ) {
-        say(out, &line);
-    }
+    let from = match fast_forward() {
+        Ok(from) => from,
+        Err(why) => return Ok(Updated::NotMoved(why)),
+    };
+    let to = head_of(r, git_path, checkout).map_err(|why| {
+        format!("the checkout's commit cannot be told after the fast-forward: {why}")
+    })?;
+    Ok(if from == to {
+        Updated::Current
+    } else {
+        Updated::Moved { from, to }
+    })
 }
 
 /// What a check found.
@@ -1857,8 +1869,9 @@ fn check_session_settings(env: &WrapperEnv, cfg: &BuildConfig, build: &str) -> R
 /// its kind against who connected ([`kind_allowed`]); the request's other checks; the session's managed settings
 /// (`check_session_settings`); [`check_tool_owned_by`] for every
 /// tool ([`Tools::all`]); `private_home` ([`home_is_private`]); [`fill_home`] from the build's
-/// template; [`place_credentials`]; then for a session, housekeeping and `claude` (with the
-/// tokens in its environment), for a doctor request, [`doctor`]. A refusal is one control line (`factoryctl: refused <reason>`,
+/// template; [`place_credentials`]; then for a session, `claude` (with the tokens in its
+/// environment) and no git at all, for an update request, [`update_checkout`] and its answer's
+/// control line ([`Updated::line`]), for a doctor request, [`doctor`]. A refusal is one control line (`factoryctl: refused <reason>`,
 /// advisory: the root step sent the first line) and 1, and nothing more is run.
 pub fn wrapper(
     env: &WrapperEnv,
@@ -1886,8 +1899,8 @@ pub fn wrapper(
         let build_uid = (env.uid_of)(&cfg.build_user)
             .ok_or_else(|| format!("the build user {} has no account", cfg.build_user))?;
         check_request(&req, &build, &cfg, env.uid, build_uid)?;
-        // Before any tool runs, the home is filled or a credential placed: no session or doctor
-        // request without the build's own managed settings, the guard's hook among them.
+        // Before any tool runs, the home is filled or a credential placed: no session, update or
+        // doctor request without the build's own managed settings, the guard's hook among them.
         check_session_settings(env, &cfg, &build)?;
         let t = env.tools;
         for tool in t.all() {
@@ -1928,8 +1941,16 @@ pub fn wrapper(
             let code = doctor(r, &cfg, env.tools, &session, out);
             u8::try_from(code).unwrap_or(1)
         }
+        Request::Update { .. } => {
+            let answer = update_checkout(r, env.tools.git, &cfg.checkout, &cfg.base_branch, out);
+            let (line, code) = match answer {
+                Ok(updated) => (updated.line(), 0),
+                Err(why) => (control_line("refused ", why.as_bytes()), REFUSED),
+            };
+            let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+            code
+        }
         Request::Session { area, rulings, .. } => {
-            housekeeping(r, env.tools.git, &cfg.checkout, &cfg.base_branch, out);
             // The rulings go to `claude` on its stdin, from a file of their own; without them
             // its stdin is `/dev/null`, as before.
             let stdin = if rulings.is_empty() {

@@ -278,7 +278,7 @@ pub fn s(v: &[&str]) -> Vec<String> {
     v.iter().map(|x| x.to_string()).collect()
 }
 
-/// The tools by bare name: for calling `doctor` and `housekeeping` directly, where the scripts
+/// The tools by bare name: for calling `doctor` directly, where the scripts
 /// match command lines as 3b wrote them.
 pub const BARE: Tools<'static> = Tools {
     owner: 0,

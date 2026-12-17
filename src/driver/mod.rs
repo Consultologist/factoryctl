@@ -1108,7 +1108,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
     let mut stop: Option<(String, OwnerReason, String)> = None;
     match &result {
         Ok(_) => {}
-        Err(StartError::AfterConnect(e)) => {
+        Err(StartError::AfterConnect(e) | StartError::Refused(e)) => {
             stop = Some((area.to_string(), OwnerReason::Config, after(e)));
         }
         Err(StartError::NotConnected(e)) => {
@@ -1171,7 +1171,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                     }
                     match &result {
                         Ok(_) => {}
-                        Err(StartError::AfterConnect(e)) => {
+                        Err(StartError::AfterConnect(e) | StartError::Refused(e)) => {
                             stop = Some((area.to_string(), OwnerReason::Config, after(e)));
                         }
                         Err(StartError::NotConnected(e)) => {

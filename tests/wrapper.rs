@@ -9,13 +9,14 @@ use factoryctl::service::home::{SYSTEM_TOOLS, place_credentials};
 use factoryctl::service::wrapper::kind_allowed;
 use factoryctl::service::wrapper::{
     Captured, ChildEnv, DOCTOR_BUDGET, MAX_REQUEST, Request, Runner, SYSTEM_PATH, SystemRunner,
-    WrapperEnv, check_request, claude_command, claude_logged_in, doctor, housekeeping, prompt,
-    read_request, run_watched, wrapper,
+    WrapperEnv, check_request, claude_command, claude_logged_in, doctor, prompt, read_request,
+    run_watched, update_checkout, wrapper,
 };
 use factoryctl::service::wrapper::{
     Look, UNWATCHABLE, Watch, live_pgrp_of_stat, pgrp_of_stat, run_watched_by,
 };
 use factoryctl::service::{peer_allowed, peer_uid_of};
+use factoryctl::session::Updated;
 use runner::*;
 use std::ffi::OsStr;
 use std::fs;
@@ -63,6 +64,19 @@ fn request_words_exact() {
                 build: "m39".into(),
             }),
         ),
+        (
+            "update",
+            b"update m39\n",
+            Some(Request::Update {
+                build: "m39".into(),
+            }),
+        ),
+        ("update without build", b"update\n", None),
+        ("update with area", b"update m39 03\n", None),
+        ("update with rulings", b"update m39 rulings 5\n[...]", None),
+        ("update, trailing space", b"update m39 \n", None),
+        ("update, no newline", b"update m39", None),
+        ("update, verb case", b"Update m39\n", None),
         (
             "only the first line is read",
             b"session m39 03\nmore\n",
@@ -121,6 +135,9 @@ fn other_build_refused() {
         Request::Doctor {
             build: "m40".into(),
         },
+        Request::Update {
+            build: "m40".into(),
+        },
     ] {
         let got = check_request(&req, "m39", &cfg, 7, 7);
         assert!(got.as_ref().is_err_and(|e| e.contains("m40")), "{got:?}");
@@ -175,6 +192,9 @@ fn wrong_user_refused() {
     for req in [
         session_req("m39", "03"),
         Request::Doctor {
+            build: "m39".into(),
+        },
+        Request::Update {
             build: "m39".into(),
         },
     ] {
@@ -234,185 +254,296 @@ fn claude_argv_exact() {
     assert_eq!(argv, want);
 }
 
+// ---- the update ----
+
+const PRUNE: &str = "git worktree prune";
+const FETCH: &str = "git fetch --prune origin";
+const BRANCH: &str = "git branch --show-current";
+const STATUS: &str = "git status --porcelain";
+const HEAD: &str = "git rev-parse HEAD";
+const OLD: &str = "1111111111111111111111111111111111111111\n";
+const NEW: &str = "2222222222222222222222222222222222222222\n";
+
+/// Git by `script` (exit 0 and no output for a line not in it), its tools under `prefix`;
+/// `git rev-parse HEAD`, when not scripted, gives `heads` in turn.
+fn scripted(
+    prefix: &str,
+    script: &'static [(&'static str, Ans)],
+    heads: [&'static str; 2],
+) -> Fake {
+    let prefix = prefix.to_string();
+    let asked = std::cell::Cell::new(0);
+    Fake::new(move |argv| {
+        let argv = argv.strip_prefix(&prefix).unwrap_or(argv);
+        if let Some((_, ans)) = script.iter().find(|(a, _)| *a == argv) {
+            return ans.clone();
+        }
+        if argv == HEAD {
+            asked.set(asked.get() + 1);
+            return Ans::Code(0, heads[usize::from(asked.get() > 1)]);
+        }
+        Ans::Code(0, "")
+    })
+}
+
+/// Every outcome of the update's git steps: the fast-forward only with a fetch, on the base
+/// branch and clean, and what is answered; a failed prune is an output line and stops nothing.
 #[test]
-fn housekeeping_only_on_clean_main() {
-    const PRUNE: &str = "git worktree prune";
-    const FETCH: &str = "git fetch --prune origin";
-    const BRANCH: &str = "git branch --show-current";
-    const STATUS: &str = "git status --porcelain";
+fn update_outcomes() {
     type Script = &'static [(&'static str, Ans)];
-    let rows: Vec<(&str, &str, Script, Option<&str>, &str)> = vec![
+    /// What is answered: moved, current, a failed fetch or no move saying this, or nothing.
+    enum Want {
+        Moved,
+        Current,
+        FetchFailed(&'static str),
+        NotMoved(&'static str),
+        Unknown(&'static str),
+    }
+    const ON_MAIN: (&str, Ans) = (BRANCH, Ans::Code(0, "main\n"));
+    const FF: Option<&str> = Some("git merge --ff-only origin/main");
+    let moved = [OLD, NEW];
+    let same = [OLD, OLD];
+    /// Its name, the base branch, git's script, `HEAD` before and after, the merge, the answer, the output.
+    type Row = (
+        &'static str,
+        &'static str,
+        Script,
+        [&'static str; 2],
+        Option<&'static str>,
+        Want,
+        &'static str,
+    );
+    let rows: Vec<Row> = vec![
         (
-            "clean main: fast-forward",
+            "clean main: moved",
             "main",
-            &[(BRANCH, Ans::Code(0, "main\n")), (STATUS, Ans::Code(0, ""))],
-            Some("git merge --ff-only origin/main"),
+            &[ON_MAIN],
+            moved,
+            FF,
+            Want::Moved,
+            "",
+        ),
+        (
+            "clean main: current",
+            "main",
+            &[ON_MAIN],
+            same,
+            FF,
+            Want::Current,
             "",
         ),
         (
             "the configured base branch, not main",
             "trunk",
-            &[
-                (BRANCH, Ans::Code(0, "trunk\n")),
-                (STATUS, Ans::Code(0, "")),
-            ],
+            &[(BRANCH, Ans::Code(0, "trunk\n"))],
+            moved,
             Some("git merge --ff-only origin/trunk"),
+            Want::Moved,
             "",
         ),
         (
             "on main, base is trunk",
             "trunk",
-            &[(BRANCH, Ans::Code(0, "main\n")), (STATUS, Ans::Code(0, ""))],
+            &[ON_MAIN],
+            same,
             None,
-            "not on trunk",
+            Want::NotMoved("the checkout is not on trunk: no fast-forward"),
+            "",
         ),
         (
             "off main",
             "main",
-            &[
-                (BRANCH, Ans::Code(0, "m39-area-03\n")),
-                (STATUS, Ans::Code(0, "")),
-            ],
+            &[(BRANCH, Ans::Code(0, "m39-area-03\n"))],
+            same,
             None,
-            "not on main",
+            Want::NotMoved("the checkout is not on main: no fast-forward"),
+            "",
         ),
         (
             "detached",
             "main",
-            &[(BRANCH, Ans::Code(0, "\n")), (STATUS, Ans::Code(0, ""))],
+            &[(BRANCH, Ans::Code(0, "\n"))],
+            same,
             None,
-            "not on main",
+            Want::NotMoved("the checkout is not on main: no fast-forward"),
+            "",
         ),
         (
             "dirty",
             "main",
-            &[
-                (BRANCH, Ans::Code(0, "main\n")),
-                (STATUS, Ans::Code(0, " M README.md\n")),
-            ],
+            &[ON_MAIN, (STATUS, Ans::Code(0, " M README.md\n"))],
+            same,
             None,
-            "not clean",
+            Want::NotMoved("main is not clean: no fast-forward"),
+            "",
         ),
         (
             "untracked",
             "main",
-            &[
-                (BRANCH, Ans::Code(0, "main\n")),
-                (STATUS, Ans::Code(0, "?? x\n")),
-            ],
+            &[ON_MAIN, (STATUS, Ans::Code(0, "?? x\n"))],
+            same,
             None,
-            "not clean",
+            Want::NotMoved("main is not clean: no fast-forward"),
+            "",
         ),
         (
             "status fails",
             "main",
-            &[
-                (BRANCH, Ans::Code(0, "main\n")),
-                (STATUS, Ans::Code(128, "")),
-            ],
+            &[ON_MAIN, (STATUS, Ans::Code(128, ""))],
+            same,
             None,
-            "git status --porcelain failed",
+            Want::NotMoved("git status --porcelain failed (exit 128): "),
+            "",
         ),
         (
             "status hangs",
             "main",
-            &[(BRANCH, Ans::Code(0, "main\n")), (STATUS, Ans::Hang)],
+            &[ON_MAIN, (STATUS, Ans::Hang)],
+            same,
             None,
-            "timed out",
+            Want::NotMoved("git status --porcelain timed out after 30 s"),
+            "",
         ),
         (
             "branch fails",
             "main",
-            &[
-                (BRANCH, Ans::Code(128, "fatal\n")),
-                (STATUS, Ans::Code(0, "")),
-            ],
+            &[(BRANCH, Ans::Code(128, "fatal\n"))],
+            same,
             None,
-            "git branch --show-current failed",
-        ),
-        (
-            "fetch fails: no merge",
-            "main",
-            &[
-                (FETCH, Ans::Code(128, "fatal: unable to access\n")),
-                (BRANCH, Ans::Code(0, "main\n")),
-                (STATUS, Ans::Code(0, "")),
-            ],
-            None,
-            "git fetch --prune origin failed (exit 128): fatal: unable to access",
+            Want::NotMoved("git branch --show-current failed (exit 128): fatal"),
+            "",
         ),
         (
             // git's own message as seen in the container test (git 2.53.0, no `origin`): every
             // line is kept, not only the last.
-            "fetch fails: the whole message",
+            "fetch fails: no merge, the whole message",
             "main",
-            &[(
-                FETCH,
-                Ans::Code(
-                    128,
-                    "fatal: 'origin' does not appear to be a git repository\n\
-                     fatal: Could not read from remote repository.\n\
-                     \n\
-                     Please make sure you have the correct access rights\n\
-                     and the repository exists.\n",
+            &[
+                ON_MAIN,
+                (
+                    FETCH,
+                    Ans::Code(
+                        128,
+                        "fatal: 'origin' does not appear to be a git repository\n\
+                         fatal: Could not read from remote repository.\n\
+                         \n\
+                         Please make sure you have the correct access rights\n\
+                         and the repository exists.\n",
+                    ),
                 ),
-            )],
+            ],
+            same,
             None,
-            "housekeeping: git fetch --prune origin failed (exit 128): fatal: 'origin' does not \
-             appear to be a git repository / fatal: Could not read from remote repository. / \
-             Please make sure you have the correct access rights / and the repository exists.\n",
+            Want::FetchFailed(
+                "git fetch --prune origin failed (exit 128): fatal: 'origin' does not appear to \
+                 be a git repository / fatal: Could not read from remote repository. / Please \
+                 make sure you have the correct access rights / and the repository exists.",
+            ),
+            "",
         ),
         (
-            // The prune is a step like the others: a failure is a line, and the rest goes on.
+            "fetch hangs",
+            "main",
+            &[ON_MAIN, (FETCH, Ans::Hang)],
+            same,
+            None,
+            Want::FetchFailed("git fetch --prune origin timed out after 120 s"),
+            "",
+        ),
+        (
+            "git cannot be run",
+            "main",
+            &[(PRUNE, Ans::Missing), (FETCH, Ans::Missing)],
+            same,
+            None,
+            Want::FetchFailed("cannot run git fetch --prune origin: "),
+            "update: cannot run git worktree prune: ",
+        ),
+        (
+            // The prune is a step of its own: a failure is a line, and the rest goes on.
             "prune fails: a line, the fetch and the merge still run",
             "main",
-            &[
-                (PRUNE, Ans::Code(1, "fatal: boom\n")),
-                (BRANCH, Ans::Code(0, "main\n")),
-                (STATUS, Ans::Code(0, "")),
-            ],
-            Some("git merge --ff-only origin/main"),
-            "git worktree prune failed (exit 1): fatal: boom",
+            &[ON_MAIN, (PRUNE, Ans::Code(1, "fatal: boom\n"))],
+            moved,
+            FF,
+            Want::Moved,
+            "update: git worktree prune failed (exit 1): fatal: boom\n",
         ),
         (
-            "prune hangs: a line, the fetch still runs",
+            "prune hangs: a line, the rest still runs",
             "main",
-            &[
-                (PRUNE, Ans::Hang),
-                (BRANCH, Ans::Code(0, "main\n")),
-                (STATUS, Ans::Code(0, "")),
-            ],
-            Some("git merge --ff-only origin/main"),
-            "timed out",
+            &[ON_MAIN, (PRUNE, Ans::Hang)],
+            moved,
+            FF,
+            Want::Moved,
+            "update: git worktree prune timed out after 30 s\n",
         ),
         (
-            "merge fails: a line",
+            "diverged: the merge fails",
             "main",
             &[
-                (BRANCH, Ans::Code(0, "main\n")),
-                (STATUS, Ans::Code(0, "")),
+                ON_MAIN,
                 (
                     "git merge --ff-only origin/main",
-                    Ans::Code(1, "Not possible\n"),
+                    Ans::Code(128, "fatal: Not possible to fast-forward, aborting.\n"),
                 ),
             ],
-            Some("git merge --ff-only origin/main"),
-            "git merge --ff-only origin/main failed (exit 1): Not possible",
+            same,
+            FF,
+            Want::NotMoved(
+                "git merge --ff-only origin/main failed (exit 128): fatal: Not possible to \
+                 fast-forward, aborting.",
+            ),
+            "",
+        ),
+        (
+            "the commit before cannot be read: nothing is moved",
+            "main",
+            &[ON_MAIN, (HEAD, Ans::Code(128, "fatal: bad HEAD\n"))],
+            same,
+            None,
+            Want::NotMoved("git rev-parse HEAD failed (exit 128): fatal: bad HEAD"),
+            "",
+        ),
+        (
+            "the commit before is not a commit id: nothing is moved",
+            "main",
+            &[ON_MAIN],
+            ["1111111\n", NEW],
+            None,
+            Want::NotMoved("git rev-parse HEAD did not answer with a commit id"),
+            "",
+        ),
+        (
+            "the commit after is not a commit id: never current, never moved",
+            "main",
+            &[ON_MAIN],
+            [OLD, ""],
+            FF,
+            Want::Unknown("cannot be told after the fast-forward"),
+            "",
         ),
     ];
     let checkout = Path::new("/home/builder/checkout");
     let mut bad = Vec::new();
-    for (name, base, script, merge, line) in rows {
-        let fake = Fake::new(move |argv| {
-            script
-                .iter()
-                .find(|(a, _)| *a == argv)
-                .map(|(_, ans)| ans.clone())
-                .unwrap_or(Ans::Code(0, ""))
-        });
+    for (name, base, script, heads, merge, want, line) in rows {
+        let fake = scripted("", script, heads);
         let mut out = Vec::new();
-        housekeeping(&fake, "git", checkout, base, &mut out);
+        let got = update_checkout(&fake, "git", checkout, base, &mut out);
         let out = String::from_utf8(out).unwrap();
+        let ok = match (&want, &got) {
+            (Want::Moved, Ok(Updated::Moved { from, to })) => {
+                from == OLD.trim() && to == NEW.trim()
+            }
+            (Want::Current, Ok(Updated::Current)) => true,
+            (Want::FetchFailed(w), Ok(Updated::FetchFailed(why)))
+            | (Want::NotMoved(w), Ok(Updated::NotMoved(why))) => why.starts_with(w),
+            (Want::Unknown(w), Err(why)) => why.contains(w),
+            _ => false,
+        };
+        if !ok {
+            bad.push(format!("{name}: answered {got:?}"));
+        }
         let argvs = fake.argvs();
         if argvs.first().map(String::as_str) != Some(PRUNE)
             || argvs.get(1).map(String::as_str) != Some(FETCH)
@@ -430,40 +561,104 @@ fn housekeeping_only_on_clean_main() {
         if fake.calls.borrow().iter().any(|c| c.cwd != checkout) {
             bad.push(format!("{name}: not run in the checkout"));
         }
-        if !out.contains(line) {
+        if !out.starts_with(line) || out.is_empty() != line.is_empty() {
             bad.push(format!("{name}: output {out:?}"));
-        }
-        if out.lines().any(|l| l.starts_with("factoryctl: ")) {
-            bad.push(format!("{name}: control-shaped output {out:?}"));
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// A fetch that prints more than a control line holds: its line is cut to the limit, ends with
-/// `…`, and stays one line, control characters escaped.
+/// A fetch that prints more than a control line holds: the answer is cut to the limit, ends with
+/// `…`, and stays one line, control characters escaped. A failed prune's line the same.
 #[test]
-fn housekeeping_fetch_message_bounded() {
+fn update_messages_bounded() {
     let long: &'static str =
         Box::leak(format!("e\x1b[31m\n{}\n", "x".repeat(10_000)).into_boxed_str());
-    let fake = Fake::new(move |argv| {
-        if argv == "git fetch --prune origin" {
-            Ans::Code(128, long)
-        } else {
-            Ans::Code(0, "")
-        }
+    let tmp = tempfile::tempdir().unwrap();
+    let prefix = tools_prefix(tmp.path());
+    let p = prefix.clone();
+    let fake = Fake::new(move |argv| match argv.replace(&p, "").as_str() {
+        PRUNE | FETCH => Ans::Code(128, long),
+        _ => Ans::Code(0, ""),
     });
-    let mut out = Vec::new();
-    housekeeping(&fake, "git", Path::new("/c"), "main", &mut out);
-    let out = String::from_utf8(out).unwrap();
-    let first = out.split_inclusive('\n').next().unwrap();
-    assert!(first.len() <= MAX_CONTROL_LINE, "{} bytes", first.len());
-    assert!(first.ends_with("…\n"), "{first:?}");
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"update m39\n", &fake);
+    let lines: Vec<&str> = w.out.split_inclusive('\n').collect();
+    let heads = [
+        "update: git worktree prune failed (exit 128): e\\x1b[31m / xxx",
+        "factoryctl: update fetch-failed git fetch --prune origin failed (exit 128): e\\x1b[31m / xxx",
+    ];
+    assert_eq!(lines.len(), heads.len(), "{lines:?}");
+    for (line, head) in lines.iter().zip(heads) {
+        assert!(line.len() <= MAX_CONTROL_LINE, "{} bytes", line.len());
+        assert!(line.ends_with("…\n"), "{line:?}");
+        assert!(line.replace(&prefix, "").starts_with(head), "{line:?}");
+    }
+}
+
+/// The steps with real git, in local repositories made for the test: the base branch moved, then
+/// nothing new, another branch, a file not committed, a commit of the checkout's own, and no
+/// repository to fetch from.
+#[test]
+fn update_with_real_git() {
+    let tmp = tempfile::tempdir().unwrap();
+    let git = |dir: &Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("/usr/bin/git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let origin = tmp.path().join("origin");
+    let checkout = tmp.path().join("checkout");
+    fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-q", "-b", "main"]);
+    git(&origin, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    git(tmp.path(), &["clone", "-q", "origin", "checkout"]);
+    let from = git(&checkout, &["rev-parse", "HEAD"]);
+    git(&origin, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let to = git(&origin, &["rev-parse", "HEAD"]);
+    let update = || {
+        let mut out = Vec::new();
+        let got = update_checkout(&SystemRunner, "/usr/bin/git", &checkout, "main", &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "");
+        got.unwrap()
+    };
+    assert_eq!(
+        update(),
+        Updated::Moved {
+            from,
+            to: to.clone()
+        }
+    );
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), to);
+    assert_eq!(update(), Updated::Current);
+
+    git(&origin, &["commit", "-q", "--allow-empty", "-m", "three"]);
+    let stays = |has: &str| {
+        let got = update();
+        assert!(
+            matches!(&got, Updated::NotMoved(why) if why.contains(has)),
+            "{has}: {got:?}"
+        );
+    };
+    git(&checkout, &["switch", "-q", "-c", "other"]);
+    stays("the checkout is not on main");
+    git(&checkout, &["switch", "-q", "main"]);
+    fs::write(checkout.join("x"), "x").unwrap();
+    stays("main is not clean");
+    fs::remove_file(checkout.join("x")).unwrap();
+    git(&checkout, &["commit", "-q", "--allow-empty", "-m", "own"]);
+    stays("git merge --ff-only origin/main failed (exit 128)");
+    fs::rename(&origin, tmp.path().join("gone")).unwrap();
+    let got = update();
     assert!(
-        first.starts_with(
-            "housekeeping: git fetch --prune origin failed (exit 128): e\\x1b[31m / xxx"
-        ),
-        "{first:?}"
+        matches!(&got, Updated::FetchFailed(why) if why.contains("git fetch --prune origin failed")),
+        "{got:?}"
     );
 }
 
@@ -1568,7 +1763,7 @@ fn children_get_no_stdin() {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "stdin_helper", "--nocapture", "--test-threads=1"])
         .env("FACTORYCTL_TEST_STDIN_HELPER", tmp.path())
-        // Tokens in the wrapper's own environment never reach a child (housekeeping's git).
+        // Tokens in the wrapper's own environment never reach a child (git's).
         .env("CLAUDE_CODE_OAUTH_TOKEN", "inherited")
         .env("GH_TOKEN", "inherited")
         .env("PATH", path)
@@ -1998,10 +2193,10 @@ fn request_deadline_refused() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// Who connected (0.2.0, Task 16): the build's own driver user may send either request, root
+/// Who connected (0.2.0, Task 16): the build's own driver user may send every request, root
 /// only `doctor`; another build's driver user, the build user, anyone else and a peer that
 /// cannot be told are refused before a byte of the request is read (it is all left unread),
-/// and nothing runs. Root's session request is refused once its line is read.
+/// and nothing runs. Root's session or update request is refused once its line is read.
 #[test]
 fn peer_rows() {
     enum Want {
@@ -2011,11 +2206,26 @@ fn peer_rows() {
     }
     let session: &[u8] = b"session m39 03\n";
     let doctor: &[u8] = b"doctor m39\n";
+    let update: &[u8] = b"update m39\n";
     let rows: Vec<(&str, &str, &[u8], Want)> = vec![
         ("its own driver, session", "1002", session, Want::Served),
         ("its own driver, doctor", "1002", doctor, Want::Served),
         ("root, doctor", "0", doctor, Want::Served),
         ("root, session", "0", session, Want::RefusedAfterLine),
+        ("its own driver, update", "1002", update, Want::Served),
+        ("root, update", "0", update, Want::RefusedAfterLine),
+        (
+            "another build's driver, update",
+            "2002",
+            update,
+            Want::RefusedUnread,
+        ),
+        (
+            "the build user, update",
+            "1001",
+            update,
+            Want::RefusedUnread,
+        ),
         (
             "another build's driver, session",
             "2002",
@@ -2097,15 +2307,18 @@ fn peer_rows() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// The two checks of who connected, as a table: the driver or root may connect; a session
-/// request only from the driver.
+/// The two checks of who connected, as a table: the driver or root may connect; a session or an
+/// update request only from the driver.
 #[test]
 fn peer_and_kind_table() {
     let session = session_req("m39", "03");
     let doctor = Request::Doctor {
         build: "m39".into(),
     };
-    // (peer, peer_allowed, kind_allowed for session, for doctor)
+    let update = Request::Update {
+        build: "m39".into(),
+    };
+    // (peer, peer_allowed, kind_allowed for session and update, for doctor)
     let rows = [
         (1002, true, true, true),
         (0, true, false, true),
@@ -2119,6 +2332,11 @@ fn peer_and_kind_table() {
             kind_allowed(&session, peer, 1002).is_ok(),
             s,
             "{peer} session"
+        );
+        assert_eq!(
+            kind_allowed(&update, peer, 1002).is_ok(),
+            s,
+            "{peer} update"
         );
         assert_eq!(
             kind_allowed(&doctor, peer, 1002).is_ok(),
@@ -2150,8 +2368,8 @@ fn peer_uid_of_reads_unix_sockets_only() {
     );
 }
 
-/// A refused request is one control line and exit 1, and nothing runs: no housekeeping, no
-/// claude, no doctor.
+/// A refused request is one control line and exit 1, and nothing runs: no git, no claude, no
+/// doctor.
 #[test]
 fn refusals_run_nothing() {
     type Row = (
@@ -2192,6 +2410,20 @@ fn refusals_run_nothing() {
             0,
             b"doctor m39\n",
             "builder",
+        ),
+        (
+            "update, wrong user",
+            Some("m39"),
+            0,
+            b"update m39\n",
+            "builder",
+        ),
+        (
+            "update, other build",
+            Some("m39"),
+            1001,
+            b"update m40\n",
+            "m40",
         ),
         (
             "control bytes stay escaped",
@@ -2414,7 +2646,7 @@ fn refused_without_the_builds_own_settings() {
     ];
     let mut bad = Vec::new();
     for (name, spoil, has) in rows {
-        for input in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+        for input in [&b"session m39 03\n"[..], b"doctor m39\n", b"update m39\n"] {
             let tmp = tempfile::tempdir().unwrap();
             prepare(tmp.path());
             spoil(tmp.path());
@@ -2474,7 +2706,7 @@ fn refused_beside_another_build() {
     ];
     let mut bad = Vec::new();
     for (name, add, refused) in rows {
-        for input in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+        for input in [&b"session m39 03\n"[..], b"doctor m39\n", b"update m39\n"] {
             let tmp = tempfile::tempdir().unwrap();
             prepare(tmp.path());
             fs::create_dir_all(tmp.path().join("etc")).unwrap();
@@ -2512,18 +2744,17 @@ fn refused_beside_another_build() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// A session request runs `claude` and nothing else: no git at all, so the checkout the tamper
+/// check passed is the one the session gets (0.3.0, #72).
 #[test]
-fn session_runs_housekeeping_then_claude() {
+fn session_runs_no_git() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
     let prefix = tools_prefix(tmp.path());
     let p = prefix.clone();
     let fake = Fake::new(move |argv| {
-        let argv = argv.replace(&p, "");
-        if argv.starts_with("claude ") {
+        if argv.replace(&p, "").starts_with("claude ") {
             Ans::Code(7, "")
-        } else if argv == "git branch --show-current" {
-            Ans::Code(0, "main\n")
         } else {
             Ans::Code(0, "")
         }
@@ -2531,22 +2762,118 @@ fn session_runs_housekeeping_then_claude() {
     let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
     assert_eq!(w.code, 7, "{:?}", w.out);
     let (_, claude) = claude_command(&cfg, "03", &format!("{prefix}claude"), false);
-    assert_eq!(
-        w.argvs,
-        [
-            format!("{prefix}git worktree prune"),
-            format!("{prefix}git fetch --prune origin"),
-            format!("{prefix}git branch --show-current"),
-            format!("{prefix}git status --porcelain"),
-            format!("{prefix}git merge --ff-only origin/main"),
-            claude.join(" "),
-        ]
-    );
+    assert_eq!(w.argvs, [claude.join(" ")]);
     let calls = fake.calls.borrow();
     let last = calls.last().unwrap();
     assert_eq!(last.cwd, cfg.checkout);
     assert_eq!(last.timeout, None, "a session has no timeout");
-    assert!(!w.out.contains("factoryctl: "), "{:?}", w.out);
+    assert_eq!(w.out, "");
+}
+
+/// An update request (0.3.0, #72), whole: the home filled and the credentials placed as for a
+/// session, the git steps in the checkout by the tools' absolute paths, no token in any child's
+/// environment, no `claude`; its answer is one control line and exit 0.
+#[test]
+fn update_request_runs_git_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    prepare(tmp.path());
+    let creds = tmp.path().join("creds");
+    fs::write(creds.join("signing-key"), SIGNING_KEY).unwrap();
+    fs::write(creds.join("ssh-github-x"), SSH_KEY).unwrap();
+    let cfg = fixture_build(tmp.path());
+    let prefix = tools_prefix(tmp.path());
+    let fake = scripted(&prefix, &[(BRANCH, Ans::Code(0, "main\n"))], [OLD, NEW]);
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"update m39\n", &fake);
+    assert_eq!(w.code, 0, "{:?}", w.out);
+    assert_eq!(
+        w.out,
+        format!("factoryctl: updated {} {}\n", OLD.trim(), NEW.trim())
+    );
+    assert_eq!(
+        w.argvs,
+        [
+            "gpg --batch --import",
+            PRUNE,
+            FETCH,
+            BRANCH,
+            STATUS,
+            HEAD,
+            "git merge --ff-only origin/main",
+            HEAD,
+        ]
+        .map(|a| format!("{prefix}{a}"))
+    );
+    for c in fake.calls.borrow().iter() {
+        assert_eq!(c.var("CLAUDE_CODE_OAUTH_TOKEN"), None, "{}", c.argv);
+        assert_eq!(c.var("GH_TOKEN"), None, "{}", c.argv);
+        assert_eq!(c.stdin.is_some(), c.argv.contains("gpg"), "{}", c.argv);
+        assert!(c.timeout.is_some(), "{}", c.argv);
+        if !c.argv.contains("gpg") {
+            assert_eq!(c.cwd, cfg.checkout, "{}", c.argv);
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("home/builder/.ssh/github-x")).unwrap(),
+        SSH_KEY
+    );
+}
+
+/// What the update answers on the socket: its control line and its exit code. Where it cannot
+/// tell whether the checkout moved, it refuses instead of answering.
+#[test]
+fn update_answers() {
+    type Row = (
+        &'static str,
+        &'static [(&'static str, Ans)],
+        [&'static str; 2],
+        u8,
+        &'static str,
+    );
+    const ON_MAIN: (&str, Ans) = (BRANCH, Ans::Code(0, "main\n"));
+    let rows: Vec<Row> = vec![
+        (
+            "current",
+            &[ON_MAIN],
+            [OLD, OLD],
+            0,
+            "factoryctl: update current\n",
+        ),
+        (
+            "fetch failed, its message escaped",
+            &[(FETCH, Ans::Code(128, "fatal: \x1b[31mno\nmore \\\n"))],
+            [OLD, OLD],
+            0,
+            "factoryctl: update fetch-failed git fetch --prune origin failed (exit 128): fatal: \
+             \\x1b[31mno / more \\x5c\n",
+        ),
+        (
+            "another branch",
+            &[(BRANCH, Ans::Code(0, "x\n"))],
+            [OLD, OLD],
+            0,
+            "factoryctl: update not-moved the checkout is not on main: no fast-forward\n",
+        ),
+        (
+            "moved, but to what cannot be told",
+            &[ON_MAIN],
+            [OLD, "warning: what\n"],
+            1,
+            "factoryctl: refused the checkout's commit cannot be told after the fast-forward: git \
+             rev-parse HEAD did not answer with a commit id\n",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, script, heads, code, want) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = scripted(&tools_prefix(tmp.path()), script, heads);
+        let w = wrap(tmp.path(), Some("m39"), 1001, b"update m39\n", &fake);
+        // The messages name the program run, by its absolute path.
+        let out = w.out.replace(&tools_prefix(tmp.path()), "");
+        if w.code != code || out != want {
+            bad.push(format!("{name}: exit {}, {:?}", w.code, w.out));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 #[test]
@@ -2752,14 +3079,7 @@ fn tokens_in_claude_env_only_after_checks() {
     fs::write(creds.join("signing-key"), SIGNING_KEY).unwrap();
     fs::write(creds.join("ssh-github-x"), SSH_KEY).unwrap();
     let prefix = tools_prefix(tmp.path());
-    let p = prefix.clone();
-    let fake = Fake::new(move |argv| {
-        if argv == format!("{p}git branch --show-current") {
-            Ans::Code(0, "main\n")
-        } else {
-            Ans::Code(0, "")
-        }
-    });
+    let fake = Fake::new(|_| Ans::Code(0, ""));
     let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
     assert_eq!(w.code, 0, "{:?}", w.out);
     let calls = fake.calls.borrow();
@@ -2767,7 +3087,7 @@ fn tokens_in_claude_env_only_after_checks() {
         .iter()
         .map(|c| c.argv.split(' ').next().unwrap())
         .collect();
-    let want: Vec<String> = ["gpg", "git", "git", "git", "git", "git", "claude"]
+    let want: Vec<String> = ["gpg", "claude"]
         .iter()
         .map(|n| format!("{prefix}{n}"))
         .collect();
@@ -2864,7 +3184,7 @@ fn missing_claude_token_refused() {
             bad.push(format!("{name}: {:?}", got.map(|_| "placed")));
         }
         // Through the wrapper: refused, nothing run.
-        for req in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+        for req in [&b"session m39 03\n"[..], b"doctor m39\n", b"update m39\n"] {
             let fake = Fake::new(|_| Ans::Code(0, ""));
             let tmp2 = tempfile::tempdir().unwrap();
             prepare(tmp2.path());
@@ -2939,6 +3259,13 @@ fn credentials_never_logged() {
             ok,
             Script::AllButGpg(Ans::Missing),
             "✗ claude login [unclear]: cannot run ",
+        ),
+        (
+            "an update, every git step failing",
+            b"update m39\n",
+            ok,
+            Script::AllButGpg(Ans::Code(1, "no")),
+            "factoryctl: update fetch-failed ",
         ),
         (
             "gpg echoes the key and fails",
@@ -3111,7 +3438,7 @@ fn writable_tool_refused() {
     ];
     let mut bad = Vec::new();
     for (name, setup, has) in rows {
-        for req in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+        for req in [&b"session m39 03\n"[..], b"doctor m39\n", b"update m39\n"] {
             let tmp = tempfile::tempdir().unwrap();
             prepare(tmp.path());
             setup(tmp.path());
@@ -3138,7 +3465,7 @@ fn writable_tool_refused() {
 /// A home that is not the unit's private tmpfs is refused before the template is copied.
 #[test]
 fn home_not_tmpfs_refused() {
-    for req in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+    for req in [&b"session m39 03\n"[..], b"doctor m39\n", b"update m39\n"] {
         let tmp = tempfile::tempdir().unwrap();
         let fake = Fake::new(|_| Ans::Code(0, ""));
         let refuse = |home: &Path| -> Result<(), String> {
@@ -3205,15 +3532,17 @@ fn claude_run_by_absolute_path() {
 #[test]
 fn path_is_system_only() {
     assert_eq!(SYSTEM_PATH, "/usr/local/bin:/usr/bin");
-    for req in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+    for req in [&b"session m39 03\n"[..], b"doctor m39\n", b"update m39\n"] {
         let tmp = tempfile::tempdir().unwrap();
         prepare(tmp.path());
         fs::write(tmp.path().join("creds/signing-key"), SIGNING_KEY).unwrap();
         let fake = Fake::new(pass_in(tmp.path()));
         let w = wrap(tmp.path(), Some("m39"), 1001, req, &fake);
-        assert_eq!(w.code, 0, "{:?}", w.out);
+        if !req.starts_with(b"update") {
+            assert_eq!(w.code, 0, "{:?}", w.out);
+        }
         let calls = fake.calls.borrow();
-        assert!(calls.len() > 3);
+        assert!(calls.len() > 1);
         for c in calls.iter() {
             assert_eq!(c.var("PATH"), Some(SYSTEM_PATH), "{}", c.argv);
         }

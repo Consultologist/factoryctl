@@ -1605,3 +1605,271 @@ fn accepted_line_is_stamped() {
     );
     assert_eq!(run.accepted.unwrap().received, "2026-12-15T19:31:48Z");
 }
+
+// ---- the update request (0.3.0, #72) ----
+
+const FROM: &str = "1111111111111111111111111111111111111111";
+const TO: &str = "2222222222222222222222222222222222222222";
+
+/// One update against a served reply.
+fn update_with(reply: &[u8]) -> Result<UpdateRun, StartError> {
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(t.path(), reply);
+    let run = SocketStarter { path }.update("m39", &no_watch, &fixed_now);
+    assert_eq!(handle.join().unwrap(), "update m39\n");
+    run
+}
+
+/// Each answer is written as one control line and read back as it was, escaped.
+#[test]
+fn update_answers_read_back() {
+    let rows = [
+        (
+            Updated::Moved {
+                from: FROM.into(),
+                to: TO.into(),
+            },
+            format!("factoryctl: updated {FROM} {TO}\n"),
+        ),
+        (Updated::Current, "factoryctl: update current\n".to_string()),
+        (
+            Updated::FetchFailed("git fetch failed (exit 128): a / b".into()),
+            "factoryctl: update fetch-failed git fetch failed (exit 128): a / b\n".to_string(),
+        ),
+        (
+            Updated::NotMoved("main is not clean".into()),
+            "factoryctl: update not-moved main is not clean\n".to_string(),
+        ),
+    ];
+    for (answer, line) in rows {
+        assert_eq!(answer.line(), line);
+        // Output lines before it (a failed prune's) are not the answer.
+        for before in ["", "update: git worktree prune failed (exit 1): x\n"] {
+            let reply = ready(format!("{before}{line}factoryctl: exit 0\n").as_bytes());
+            assert_eq!(
+                update_with(&reply),
+                Ok(UpdateRun {
+                    accepted: None,
+                    answer: Ok(answer.clone()),
+                }),
+                "{line}"
+            );
+        }
+    }
+    let why = format!("\x1b[31m{}", "x".repeat(2 * MAX_CONTROL_LINE));
+    let line = Updated::NotMoved(why).line();
+    assert!(line.len() <= MAX_CONTROL_LINE && line.ends_with("…\n"));
+    let reply = ready(format!("{line}factoryctl: exit 0\n").as_bytes());
+    let run = update_with(&reply).unwrap();
+    assert!(
+        matches!(&run.answer, Ok(Updated::NotMoved(w)) if w.starts_with("\\x1b[31mx")),
+        "{run:?}"
+    );
+}
+
+/// The root step's refusal is its own error, never an answer: nothing of the build user's ran.
+/// What it accepted is kept, whatever came after.
+#[test]
+fn update_refused_and_accepted_by_the_root_step() {
+    assert_eq!(
+        update_with(b"factoryctl: refused groups: shared\nfactoryctl: exit -1\n"),
+        Err(StartError::Refused("groups: shared".into()))
+    );
+    let nonce = "0123456789abcdef0123456789abcdef";
+    for (rest, answered) in [
+        ("factoryctl: update current\nfactoryctl: exit 0\n", true),
+        ("factoryctl: refused no\nfactoryctl: exit 1\n", false),
+        ("", false),
+    ] {
+        let run =
+            update_with(format!("factoryctl: accepted {nonce} ~/.claude/x\n{rest}").as_bytes())
+                .unwrap();
+        assert_eq!(
+            run.accepted,
+            Some(Accepted {
+                nonce: nonce.to_string(),
+                paths: "~/.claude/x".to_string(),
+                received: fixed_now(),
+            }),
+            "{rest:?}"
+        );
+        assert_eq!(run.answer.is_ok(), answered, "{rest:?}: {run:?}");
+    }
+}
+
+/// Anything but one of the four lines, then `exit 0`, is no answer: never `Current`.
+#[test]
+fn update_without_an_answer_is_an_error() {
+    let current = "factoryctl: update current\n";
+    let rows: Vec<(&str, String, &str)> = vec![
+        ("nothing", String::new(), "without an exit line"),
+        ("no exit line", current.into(), "without an exit line"),
+        (
+            "only an exit line",
+            "factoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "exit 1 after an answer",
+            format!("{current}factoryctl: exit 1\n"),
+            "exit 1",
+        ),
+        (
+            "killed after an answer",
+            format!("{current}factoryctl: exit -1\n"),
+            "exit -1",
+        ),
+        (
+            "refused, then the exit line systemd adds",
+            "factoryctl: refused no gh\\x1b token\nfactoryctl: exit 1\n".into(),
+            "refused no gh\\x1b token",
+        ),
+        (
+            "refused last",
+            "factoryctl: refused no token\n".into(),
+            "no token",
+        ),
+        (
+            "output after it",
+            format!("{current}more\nfactoryctl: exit 0\n"),
+            "gave no answer",
+        ),
+        (
+            "text after current",
+            "factoryctl: update current x\nfactoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "not a control line",
+            "update current\nfactoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "an unknown word",
+            "factoryctl: update done\nfactoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "no why",
+            "factoryctl: update not-moved \nfactoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "a raw control character",
+            "factoryctl: update not-moved \x1b[31m\nfactoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "a raw tab",
+            "factoryctl: update not-moved a\tb\nfactoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "a short id",
+            format!("factoryctl: updated 1111111 {TO}\nfactoryctl: exit 0\n"),
+            "gave no answer",
+        ),
+        (
+            "an upper-case id",
+            format!(
+                "factoryctl: updated {} {TO}\nfactoryctl: exit 0\n",
+                "A".repeat(40)
+            ),
+            "gave no answer",
+        ),
+        (
+            "one id",
+            format!("factoryctl: updated {FROM}\nfactoryctl: exit 0\n"),
+            "gave no answer",
+        ),
+        (
+            "three ids",
+            format!("factoryctl: updated {FROM} {TO} {TO}\nfactoryctl: exit 0\n"),
+            "gave no answer",
+        ),
+        (
+            "moved to the same",
+            format!("factoryctl: updated {FROM} {FROM}\nfactoryctl: exit 0\n"),
+            "gave no answer",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, rest, has) in rows {
+        let run = update_with(&ready(rest.as_bytes())).unwrap();
+        match &run.answer {
+            Err(e) if e.contains(has) && !e.chars().any(char::is_control) => {}
+            other => bad.push(format!("{name}: {other:?}")),
+        }
+    }
+    let run = update_with(&ready(
+        b"factoryctl: update not-moved \xff\nfactoryctl: exit 0\n",
+    ))
+    .unwrap();
+    if run.answer.is_ok() {
+        bad.push(format!("not UTF-8: {run:?}"));
+    }
+    let run = update_with(b"factoryctl: update current\nfactoryctl: exit 0\n").unwrap();
+    if run.answer.is_ok() {
+        bad.push(format!("no first line: {run:?}"));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A service that never answers: the limit ends it, and so does the driver's watch; both are
+/// errors, with what the root step accepted kept. Nothing to connect to: not connected.
+#[test]
+fn update_ends_at_its_limit_and_on_the_watch() {
+    assert_eq!(UPDATE_TIMEOUT, std::time::Duration::from_secs(300));
+    let nonce = "0123456789abcdef0123456789abcdef";
+    for (watch, has) in [
+        (None, "no answer within"),
+        (
+            Some(Interrupt::Abort),
+            "the driver ended the update (abort)",
+        ),
+        (
+            Some(Interrupt::Signal),
+            "the driver ended the update (signal)",
+        ),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("session-m39.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .write_all(
+                    format!("factoryctl: accepted {nonce} no change\nfactoryctl: update current\n")
+                        .as_bytes(),
+                )
+                .unwrap();
+            let _ = rx.recv();
+        });
+        let w = move || watch;
+        let started = std::time::Instant::now();
+        let run = SocketStarter { path }
+            .update_within("m39", &w, &fixed_now, std::time::Duration::from_millis(300))
+            .unwrap();
+        tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(run.accepted.is_some_and(|a| a.nonce == nonce));
+        assert!(
+            run.answer.as_ref().is_err_and(|e| e.contains(has)),
+            "{:?}",
+            run.answer
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+    let t = tempfile::tempdir().unwrap();
+    let starter = SocketStarter {
+        path: t.path().join("absent.sock"),
+    };
+    for build in ["m39", "m39 03", ""] {
+        let got = starter.update(build, &no_watch, &fixed_now);
+        assert!(
+            matches!(got, Err(StartError::NotConnected(_))),
+            "{build:?}: {got:?}"
+        );
+    }
+}
