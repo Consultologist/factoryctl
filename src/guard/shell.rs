@@ -5,18 +5,48 @@
 //! The guard pattern-matches text, so it can be fooled; it is not the last line
 //! (the session has no token that can merge, and the rulesets and the gate hold).
 //! Where reading the text is uncertain, the rules refuse rather than allow.
-//! Every rule but the last reads the text five times, and any of them can refuse:
-//! as written; with quotes and backslashes removed (`"az" login`, `CLA''UDE.md`);
-//! the careful [`Reading`], without what can stand between a program and its
-//! subcommand (`git 2>/dev/null push`), as its words are written and with each word
-//! whole (`git -C "my dir" push`); and the blunt [`Reading`]. Rule 12 reads the words
-//! of the two readings.
+//! Every rule but rule 12 reads the command as five texts, and any of them can refuse: as written;
+//! with quotes and backslashes removed (`"az" login`, `CLA''UDE.md`); the careful [`Reading`],
+//! without what can stand between a program and its subcommand (`git 2>/dev/null push`), as its
+//! words are written and with each word whole (`git -C "my dir" push`); and the blunt
+//! [`Reading`]. The careful one knows quotes, so it keeps a quoted blank inside its word, but it
+//! can misjudge where a quote ends and so hide what follows; the blunt one knows none, so it
+//! cannot. The insides of expansions are read as commands too. Rule 12 reads the words of the
+//! two readings.
 //!
-//! Known limits (the guard is not the last line, docs/06-safety.md layer 4): globs
-//! (`rm CLAUDE.*`), a protected path named relative to a folder other than the
-//! repository root (the runbook named from inside its own folder), a path reached
-//! through `cd` (`cd ~ && rm .claude.json`), variables, aliases defined outside
-//! the command, scripts, and GraphQL or API bodies read from a file.
+//! Known limits. The guard is not the last line (docs/06-safety.md, layer 4): behind it stand the
+//! session's token, the rulesets and, planned for 0.3.0's plan 3 (#96), GitHub's block on force
+//! pushes to area branches, which have no ruleset yet. A way past the guard is closed when a
+//! session could write it in ordinary work, or when the fix is a line or a list; a form that
+//! needs a deliberate construction is named here and in docs/06-safety.md, "Accepted limits".
+//! The older limits: globs (`rm CLAUDE.*`), a protected path named relative to a folder other
+//! than the repository root (the runbook named from inside its own folder), a path reached
+//! through `cd` (`cd ~ && rm .claude.json`), variables elsewhere than in a subcommand, aliases
+//! defined outside the command, scripts, and GraphQL or API bodies read from a file. The newer,
+//! each with a made-up example:
+//! 1. arguments made by an expansion or braces (`git push --fo$(true)rce`,
+//!    `git push origin HEAD:{main,x}`, `git push $'\x2d-force'`, `git push origin $'ma\x69n'`), and
+//!    a protected path made by one (`CL$(true)AUDE.md`);
+//! 2. a program's name made by an expansion (`$(which git) push`, `git$x push`, `az$x login`,
+//!    `$'\x67it' push`);
+//! 3. an unquoted expansion as an option's value that becomes more than one word
+//!    (`git -C $(echo . push) --force`);
+//! 4. quotes inside a quoted command (`bash -c 'git -c "x=a b" push --force'`), and `eval` with
+//!    the pieces of one;
+//! 5. after text that misleads the careful reading (an apostrophe or a stray backtick in a
+//!    here-document, `case` inside `$(…)`): a blank in an option's value or in a redirection's
+//!    target before the subcommand, an expansion with a blank in a merge path, and a redirection
+//!    to `$(…)/CLAUDE.md` after a stray backtick;
+//! 6. old arithmetic with blanks, unquoted, in a merge path (`$[n + 1]`);
+//! 7. an option inside a forbidden entry (`npm --silent publish`);
+//! 8. after a stray backtick in a here-document, escaped nested backticks in a redirection's
+//!    target, and a `case` pattern's `)` inside `$(…)` in one.
+//!
+//! Over-refused although harmless (docs/06-safety.md, "Accepted over-refusals"): prose or a
+//! here-document naming `git`, `gh` or `factoryctl` followed by backticks or a variable; a
+//! program's name as another command's argument followed by a variable; `gh … --repo o/<a
+//! repository named like a program> … "$f"`; a forbidden command's name inside `<…>` in quotes or
+//! alone in backticks; a protected file named inside the expansion of another target.
 
 use super::reading::{INNER, Reading, Token, together};
 use crate::config::{BuildConfig, HomeLookup};

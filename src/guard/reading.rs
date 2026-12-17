@@ -450,8 +450,8 @@ fn piece(text: &[u8], at: usize, how: How) -> Option<Piece> {
 }
 
 /// The redirection at `at`, which ends with its target, and the insides of the expansions in it;
-/// `Some(None)` when there is none here, and `None` when it does not balance. `at` must not be inside a word: a descriptor (`2>`, `{fd}>`) is one only as a word of
-/// its own.
+/// `Some(None)` when there is none here, and `None` when it does not balance. `at` must not be
+/// inside a word: a descriptor (`2>`, `{fd}>`) is one only as a word of its own.
 fn redirection(text: &[u8], at: usize, how: How) -> Option<Option<(Redirection, Vec<Span>)>> {
     let (descriptor, mut insides) = descriptor_end(text, at, how);
     let operator = match redirection_operator(text, descriptor) {
