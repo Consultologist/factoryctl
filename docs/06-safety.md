@@ -698,9 +698,11 @@ these `gh` commands; every other one is refused, and the refusal names the list:
   an encoded `/`, `?`, `#`, `;` or `.` (`%2F`, `%3F`, `%23`, `%3B`, `%2E`, any case) is refused,
   since it could move where GitHub cuts the path. A call is GraphQL only when every path
   word is exactly `graphql`; one beside any other path word is refused as ambiguous, and GraphQL
-  takes only GET and POST. The blunt reading splits a quoted value into words, so there the words
-  after a `query=` field, up to the next option, are taken as its query, not as paths, and any
-  word holding `mutation` is refused. GraphQL
+  takes only GET and POST. The blunt reading splits a quoted value into words, and keeps every one
+  as a possible path: beside `graphql`, none may be a path a POST could write to (one holding a
+  `/`, `user`, `gists`, `markdown`) or one the guard cannot read. **Any `gh api` command with
+  `mutation` in any word, in any case, in either reading, is refused**, whatever its path or
+  method (S19), so no position has to decide it. GraphQL
   runs only with its query written out (`-f query='…'`) and without `mutation`. On any path, a query field
   holding `mutation` is refused, and so is one that cannot be read: from a file (`-F query=@…`,
   `@-`), from a variable, or with no value; so is `--input` on GraphQL. A method override is refused: a header whose

@@ -2044,17 +2044,19 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
     let mut methods: Vec<Option<String>> = Vec::new();
     let mut fields: Vec<GhField> = Vec::new();
     let mut input = false;
+    // A mutation, in any word and any case, wherever the call goes and whatever its method
+    // (#97, S19): no position has to decide it.
+    if words
+        .iter()
+        .any(|w| w.text.to_ascii_lowercase().contains("mutation"))
+    {
+        return Err(GH_MUTATION.to_string());
+    }
     let mut paths: Vec<&GhWord> = Vec::new();
-    // The blunt reading splits a quoted query into words: those after `query=`, up to the next
-    // option, are its query, not paths.
-    let mut in_query = false;
     let mut rest = words.as_slice();
     while let Some((word, more)) = rest.split_first() {
         rest = more;
         let text = word.text.as_str();
-        if text.starts_with('-') && text != "-" {
-            in_query = false;
-        }
         // The option's name, and its value if joined to it.
         let (name, joined): (&str, Option<&str>) = if let Some(long) = text.strip_prefix("--") {
             if long.is_empty() {
@@ -2111,9 +2113,7 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
                 None => continue,
             }
         } else {
-            if !in_query {
-                paths.push(word);
-            }
+            paths.push(word);
             continue;
         };
         if GH_API_FLAGS.iter().any(|(n, _)| *n == name) {
@@ -2133,9 +2133,7 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
         match name {
             "method" => methods.push((!unreadable).then(|| value.to_ascii_uppercase())),
             "field" | "raw-field" => {
-                let field = GhField::read(&value, unreadable, name == "field");
-                in_query = parse == Parse::Lenient && field.key.as_deref() == Some("query");
-                fields.push(field);
+                fields.push(GhField::read(&value, unreadable, name == "field"));
             }
             "input" => input = true,
             "header" if overrides_the_method(&value, unreadable) => {
@@ -2146,13 +2144,6 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
     }
     if fields.iter().any(|f| f.key.as_deref() == Some("_method")) {
         return Err(GH_OVERRIDE.to_string());
-    }
-    // A mutation in a query, wherever the call goes and whatever its method.
-    if fields.iter().any(|f| {
-        f.key.as_deref() == Some("query")
-            && f.value.as_ref().is_some_and(|q| q.contains("mutation"))
-    }) {
-        return Err(GH_MUTATION.to_string());
     }
     if methods.iter().any(Option::is_none) {
         return Err(
@@ -2195,13 +2186,23 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
     if paths.iter().any(|p| graphql_kind(p) == Some(false)) {
         return Err(ambiguous());
     }
-    // GraphQL only when every path word is exactly graphql; one beside any other is ambiguous
-    // (S18).
+    // GraphQL only when its path is exactly graphql; beside another path it is ambiguous (S18).
+    // The blunt reading splits a quoted query into words, which are all kept and judged (S19):
+    // beside graphql, none may be a path a POST could write to (one with a `/`, `user`, `gists`,
+    // `markdown`) or one the guard cannot read.
     let named = paths.iter().any(|p| graphql_kind(p) == Some(true));
-    let graphql = named && paths.iter().all(|p| graphql_kind(p) == Some(true));
-    if named && !graphql {
+    let other_path = |p: &&GhWord| {
+        let bare = p.text.trim_matches('/').to_ascii_lowercase();
+        graphql_kind(p).is_none()
+            && (p.unreadable
+                || parse == Parse::Strict
+                || bare.contains('/')
+                || ["user", "gists", "markdown"].contains(&bare.as_str()))
+    };
+    if named && paths.iter().any(other_path) {
         return Err(ambiguous());
     }
+    let graphql = named;
     // A query that cannot be read, wherever it goes.
     if fields
         .iter()
@@ -2210,12 +2211,6 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
         return Err(GH_QUERY_UNREAD.to_string());
     }
     if graphql {
-        if paths.iter().any(|p| p.text.contains("mutation")) {
-            return Err(GH_MUTATION.to_string());
-        }
-        if parse == Parse::Lenient && words.iter().any(|w| w.text.contains("mutation")) {
-            return Err(GH_MUTATION.to_string());
-        }
         if !methods.iter().all(|m| m == "GET" || m == "POST") {
             return Err("GraphQL is read with GET or POST only".to_string());
         }
@@ -2396,16 +2391,12 @@ fn gh_graphql(fields: &[GhField], input: bool) -> Result<(), String> {
     if input {
         return Err(unreadable());
     }
-    for field in fields {
-        match (&field.key, &field.value) {
-            (Some(key), _) if key != "query" => {}
-            (Some(_), Some(query)) => {
-                if query.contains("mutation") {
-                    return Err(GH_MUTATION.to_string());
-                }
-            }
-            _ => return Err(unreadable()),
-        }
+    // A mutation was refused before; a query has to be readable.
+    if fields
+        .iter()
+        .any(|f| f.key.is_none() || (f.key.as_deref() == Some("query") && f.value.is_none()))
+    {
+        return Err(unreadable());
     }
     Ok(())
 }

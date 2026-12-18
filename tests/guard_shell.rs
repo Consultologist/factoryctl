@@ -2672,10 +2672,10 @@ fn graphql_on_the_raw_path_and_every_split_word() {
             "bash -c \"gh api -X PATCH -f body='a b' repos/o/r/issues/7 graphql -f state=closed\"",
             false,
         ),
-        // A split value before the path leaves its words as paths beside graphql (S18).
+        // A split value's words beside graphql are no path a POST could write to: a read (S19).
         (
             "bash -c \"gh api -f x='a b' graphql -f query='{ y }'\"",
-            false,
+            true,
         ),
     ]);
 }
@@ -2737,5 +2737,36 @@ fn graphql_only_when_every_path_word_is_graphql() {
             true,
         ),
         ("gh api -X GET graphql -f query='{ x }'", true),
+    ]);
+}
+
+/// No word is dropped from the blunt reading's paths, and a gh api call holding `mutation` in any
+/// word, in any case, is refused whatever its path or method (#97, S19).
+#[test]
+fn every_word_counts_and_mutation_anywhere_refuses() {
+    check_all(&[
+        ("gh api repos/o/r/issues -X GET -f q='MUTATION'", false),
+        (
+            "gh api repos/o/r/issues --jq '.[] | select(.title | test(\"Mutation\"))'",
+            false,
+        ),
+        ("gh api \"$U\" -f x=mUtAtIoN", false),
+        (
+            "bash -c \"gh api graphql -f query='{ x } repos/o/r/issues/7' -X POST -f state=closed\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api graphql -f query='{ a }' gists -f x=y\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api -X POST graphql -f query='{ a b }' /markdown\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api graphql -f query='{ viewer { login } }'\"",
+            true,
+        ),
+        ("gh api repos/o/r/issues -X GET -f q='a b'", true),
     ]);
 }
