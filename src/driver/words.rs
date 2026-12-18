@@ -148,7 +148,10 @@ mod tests {
             "p".repeat(50)
         );
         let got = said(&text);
-        assert!(!got.contains("pp") && !got.contains("bot"), "{got}");
+        // The message names what was left, never the text itself: a failing run must not print
+        // what looks like a login.
+        assert!(!got.contains("pp"), "part of the password was left");
+        assert!(!got.contains("bot"), "the login was left");
         assert_eq!(said("é\n\tb"), "the service said: é\\x0a b (unverified)");
         let exact = "é".repeat(SHOWN);
         assert_eq!(said(&exact), marked(&exact));
