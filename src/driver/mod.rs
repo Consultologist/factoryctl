@@ -164,6 +164,7 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
             exit_code: i32::from(end.code),
             reason: end.reason.clone(),
             detail,
+            totals: usage_totals(d, |r| r.run(d.log.run())),
         },
     );
     status.last_exit = Some(i32::from(end.code));
@@ -497,6 +498,7 @@ fn built(d: &Driver, area: &str, pr: u64, merge_sha: String, head_sha: String) -
             pins: read.pins,
             pins_unknown: read.unknown,
             pins_refused: read.refused,
+            totals: area_totals(d, area),
         },
     )?;
     // The record as the look left it: what was read before the merge.
@@ -582,6 +584,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                         pins,
                         pins_unknown: false,
                         pins_refused: false,
+                        totals: area_totals(d, area),
                     },
                 )?;
                 rulings_after_merge(d, area, &record)?;
@@ -605,6 +608,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                         pins,
                         pins_unknown,
                         pins_refused,
+                        totals: area_totals(d, area),
                     },
                 )?;
                 rulings_after_merge(d, area, &record)?;
@@ -1294,6 +1298,8 @@ fn plan_again(d: &Driver, run: &mut Run) -> Step<Result<(), (OwnerReason, String
 /// ended the session: the file is kept for the next run).
 fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
     let (area, n, log) = (run.area, run.n, run.log);
+    // The session's figures are read from its log, and kept in `usage.json`, as its end is
+    // written: once per session, after its last call (0.3.0, #82).
     let ended_with =
         |exit_code: i32, reason: SessionEndReason, detail: String| Event::SessionEnded {
             area: area.to_string(),
@@ -1301,6 +1307,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             exit_code,
             reason,
             detail,
+            usage: keep_usage(d, area, n, log),
         };
     // The session watches the same as every wait: a signal, or the stop file saying `abort`.
     let watch = || d.clock.interrupted();
@@ -1519,6 +1526,50 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
     }
 }
 
+/// Session `n` of `area`'s tokens and cost, from the last `result` line of its `log`, appended to
+/// `usage.json` with the run (0.3.0, #82). Advisory: a file that cannot be read or written is noted
+/// in the session's log and on the driver's output, and stops nothing; the figures still go into
+/// `session_ended`.
+fn keep_usage(d: &Driver, area: &str, n: u32, log: &Path) -> Option<crate::state::Usage> {
+    let usage = crate::session::usage_of(log);
+    let entry = crate::state::SessionUsage {
+        area: area.to_string(),
+        session: n,
+        run: d.log.run().to_string(),
+        usage: usage.clone(),
+    };
+    if let Err(e) = crate::state::UsageRecord::append(d.paths, entry) {
+        let line = format!(
+            "the session's tokens and cost could not be kept in {}: {e}; the area's and the run's \
+             totals leave it out",
+            d.paths.usage().display()
+        );
+        note(log, &format!("factoryctl-driver: {line}"));
+        eprintln!("factoryctl: area {area}, session {n}: {line}");
+    }
+    usage
+}
+
+/// The totals of the sessions in `usage.json` that `of` chooses (0.3.0, #82); `None`, printed, when
+/// the file cannot be read.
+fn usage_totals(
+    d: &Driver,
+    of: impl Fn(&crate::state::UsageRecord) -> crate::state::Totals,
+) -> Option<crate::state::Totals> {
+    match crate::state::UsageRecord::load(d.paths) {
+        Ok(record) => Some(of(&record)),
+        Err(e) => {
+            eprintln!("factoryctl: the sessions' tokens and cost cannot be read: {e}");
+            None
+        }
+    }
+}
+
+/// The area's totals across runs, for `area_built`.
+fn area_totals(d: &Driver, area: &str) -> Option<crate::state::Totals> {
+    usage_totals(d, |r| r.area(area))
+}
+
 /// The reason to stop on for a refusal by the root step (its first line, trusted): its word
 /// ([`crate::session::refusal_word`]: `several_builds`, `user_manager`, `groups`, the last as
 /// `config`), or else a changed configuration, as for a session (0.2.0, Task 15, review M2).
@@ -1718,6 +1769,8 @@ pub fn record_setup_failure(
         exit_code: 5,
         reason: RunEndReason::Setup,
         detail: problems.join("; "),
+        // The checks failed before any session.
+        totals: Some(crate::state::Totals::default()),
     };
     let written = paths
         .ensure()

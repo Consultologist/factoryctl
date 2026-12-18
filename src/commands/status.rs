@@ -11,7 +11,7 @@ use crate::github::area::{
 };
 use crate::github::{Gh, GhError, Method, enc, parse_time};
 use crate::protected::Protected;
-use crate::state::{Counts, DriverStatus, Mode, read_stop};
+use crate::state::{Counts, DriverStatus, Mode, Totals, UsageRecord, read_stop};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -38,6 +38,9 @@ pub struct DriverPart {
     /// (`limit_wait_hours` and `grant wait` together); only areas that waited or were granted.
     pub waits: Option<BTreeMap<String, WaitPart>>,
     pub last_event: Option<String>,
+    /// Each area's tokens and cost, across runs, from `usage.json` (0.3.0, #82): only areas of the
+    /// build with a session recorded. The cost is Claude Code's own estimate at list prices.
+    pub usage: Option<BTreeMap<String, Totals>>,
     /// Field name to why it could not be read.
     pub unreadable: BTreeMap<String, String>,
 }
@@ -190,6 +193,21 @@ fn driver_part(env: &Env, user: &str) -> DriverPart {
         },
     )
     .flatten();
+    let usage = take(
+        &mut unreadable,
+        user,
+        "usage",
+        Read::from_state(UsageRecord::load(env.paths)),
+    )
+    .map(|record| {
+        env.cfg
+            .areas
+            .ids
+            .iter()
+            .map(|a| (a.clone(), record.area(a)))
+            .filter(|(_, t)| t.sessions > 0)
+            .collect::<BTreeMap<_, _>>()
+    });
     DriverPart {
         running,
         run: status.as_ref().map(|s| s.run.clone()),
@@ -210,6 +228,7 @@ fn driver_part(env: &Env, user: &str) -> DriverPart {
         wait_until: status.as_ref().and_then(|s| s.wait_until.clone()),
         waits,
         last_event,
+        usage,
         unreadable,
     }
 }
@@ -598,6 +617,32 @@ pub fn run(
         };
         writeln!(out, "  {}  {text}", a.area).map_err(io)?;
     }
+    match (&d.usage, d.unreadable.get("usage")) {
+        (_, Some(why)) => writeln!(
+            out,
+            "Tokens and cost: {}",
+            style.yellow(&format!("could not read: {}", plain(why)))
+        ),
+        (Some(areas), None) => {
+            let mut text = String::from(
+                "Tokens and cost (Claude Code's own estimate at list prices; under a subscription \
+                 nothing is billed by it):\n",
+            );
+            if areas.is_empty() {
+                text.push_str("  none recorded\n");
+            }
+            for (a, t) in areas {
+                text.push_str(&format!(
+                    "  {}  {}\n",
+                    plain(a),
+                    plain(&crate::events::totals_text(t))
+                ));
+            }
+            write!(out, "{text}")
+        }
+        (None, None) => writeln!(out, "Tokens and cost: unknown"),
+    }
+    .map_err(io)?;
     let i = &status.integration;
     match (&i.error, i.behind_by, i.ahead_by) {
         (Some(e), _, _) => writeln!(

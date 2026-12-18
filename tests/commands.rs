@@ -635,6 +635,7 @@ fn built(area: &str, pr: u64) -> Event {
         pins: vec![],
         pins_unknown: false,
         pins_refused: false,
+        totals: None,
     }
 }
 
@@ -907,6 +908,7 @@ fn events_passes_json_through() {
                     exit_code: 0,
                     reason: RunEndReason::Built,
                     detail: String::new(),
+                    totals: None,
                 },
             ),
         ],
@@ -947,6 +949,7 @@ fn events_current_run_may_be_an_ended_only_run() {
                 exit_code: 5,
                 reason: RunEndReason::Setup,
                 detail: String::new(),
+                totals: None,
             },
         )],
     );
@@ -964,6 +967,7 @@ fn events_current_run_may_be_an_ended_only_run() {
                 exit_code: 5,
                 reason: RunEndReason::Setup,
                 detail: String::new(),
+                totals: None,
             },
         )],
     );
@@ -1324,6 +1328,7 @@ fn status_json_shape() {
         "2026-11-23T08:00:00Z",
         vec![("2026-11-23T09:00:00Z", built("00", 12))],
     );
+    status_usage(&fx);
     let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let got = status_json(&fx, status_gh(&fx));
     assert_eq!(
@@ -1347,6 +1352,14 @@ fn status_json_shape() {
                     "02": {"used_minutes": 0, "left_minutes": 192 * 60 + 60}
                 },
                 "last_event": "2026-11-23 09:00:00Z  area 00: built, PR #12 merged as abc1234 (head def5678)",
+                "usage": {
+                    "00": {"sessions": 1, "unknown": 0, "usage": {
+                        "input": 100, "output": 50, "cache_read": 1000, "cache_written": 200,
+                        "cost_usd": 2.5, "models": ["claude-sonnet-5-5"]}},
+                    "01": {"sessions": 2, "unknown": 1, "usage": {
+                        "input": 10, "output": 5, "cache_read": 100, "cache_written": 20,
+                        "cost_usd": 0.25, "models": ["claude-haiku-5"]}}
+                },
                 "unreadable": {}
             },
             "areas": [
@@ -1369,6 +1382,73 @@ fn status_json_shape() {
             }
         })
     );
+}
+
+/// `usage.json` for the status tests: area 00 one session, 01 two, one of them unknown, and an
+/// area that is not the build's, which is not shown.
+fn status_usage(fx: &Fx) {
+    use factoryctl::state::{SessionUsage, Usage, UsageRecord};
+    let used = |n: u64, cost_usd: f64, model: &str| Usage {
+        input: n,
+        output: n / 2,
+        cache_read: n * 10,
+        cache_written: n * 2,
+        cost_usd,
+        models: vec![model.into()],
+    };
+    let entry = |area: &str, session, usage| SessionUsage {
+        area: area.into(),
+        session,
+        run: "2026-11-23T08:00:00Z".into(),
+        usage,
+    };
+    UsageRecord {
+        format: 1,
+        sessions: vec![
+            entry("00", 1, Some(used(100, 2.5, "claude-sonnet-5-5"))),
+            entry("01", 1, None),
+            entry("01", 2, Some(used(10, 0.25, "claude-haiku-5"))),
+            entry("99", 1, Some(used(7, 7.0, "claude-x"))),
+        ],
+    }
+    .save(&fx.paths)
+    .unwrap();
+}
+
+/// 0.3.0 (#82): each area's tokens and cost, with its sessions that are unknown, and what the cost
+/// is; none recorded is said so, and a file that cannot be read is said, never shown as none.
+#[test]
+fn status_shows_usage() {
+    let fx = status_fx();
+    fx.paths.ensure().unwrap();
+    let text = |fx: &Fx| {
+        let mut out = Vec::new();
+        status::run(&fx.env(), &status_gh(fx), "tester", false, PLAIN, &mut out).unwrap();
+        string(out)
+    };
+    let head = "Tokens and cost (Claude Code's own estimate at list prices; under a subscription \
+                nothing is billed by it):";
+    let got = text(&fx);
+    assert!(got.contains(&format!("{head}\n  none recorded\n")), "{got}");
+    status_usage(&fx);
+    let got = text(&fx);
+    let want = format!(
+        "{head}\n  00  1 session: 100 input, 50 output, 1000 cache read and 200 cache written \
+         tokens, $2.50 (claude-sonnet-5-5)\n  01  2 sessions, 1 of them unknown: 10 input, 5 \
+         output, 100 cache read and 20 cache written tokens, $0.25 (claude-haiku-5)\n"
+    );
+    assert!(got.contains(&want), "{got}");
+    assert!(!got.contains("claude-x"), "{got}");
+    std::fs::write(fx.paths.usage(), "{").unwrap();
+    let got = text(&fx);
+    assert!(
+        got.contains("Tokens and cost: could not read: ") && got.contains("usage.json"),
+        "{got}"
+    );
+    let json = status_json(&fx, status_gh(&fx));
+    assert!(json["driver"]["usage"].is_null(), "{json}");
+    let why = json["driver"]["unreadable"]["usage"].as_str().unwrap();
+    assert!(why.contains("usage.json"), "{json}");
 }
 
 /// Carried from plan 2 (C6a): an integration branch not made yet has no protected files to report,
@@ -3158,6 +3238,7 @@ fn setup_failure_after_the_lock_is_recorded() {
                 detail: "The session socket did not answer doctor; Cannot read the rules on \
                          branch main"
                     .to_string(),
+                totals: Some(factoryctl::state::Totals::default()),
             },
             "row {row}"
         );
@@ -3448,7 +3529,7 @@ fn a_config_changed_while_the_run_starts_is_refused() {
             let events = fx.events();
             assert!(
                 matches!(&events[..], [e] if matches!(&e.event,
-                    Event::RunEnded { exit_code: 5, reason: RunEndReason::Setup, detail }
+                    Event::RunEnded { exit_code: 5, reason: RunEndReason::Setup, detail, .. }
                         if detail.starts_with(CHANGED))),
                 "{case}: {events:?}"
             );

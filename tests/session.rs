@@ -2057,3 +2057,227 @@ fn update_first_line_read_after_a_failed_write() {
     let got = run("");
     assert!(matches!(got, Err(StartError::NotConnected(_))), "{got:?}");
 }
+
+// ---- tokens and cost (0.3.0, #82): the last `result` line of the log ----
+
+/// A recorded row's stream-json, as Claude Code 2.1.330 wrote it against the stand-in.
+fn recorded(row: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/claude-api/evidence/2.1.330")
+        .join(row)
+        .join("stdout.jsonl");
+    fs::read_to_string(path).unwrap()
+}
+
+/// `text` as a session log, the root step's line and a driver's note around it.
+fn usage_in(text: &str) -> Option<factoryctl::state::Usage> {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("area-07-20261123T120000Z.jsonl");
+    fs::write(
+        &log,
+        format!("factoryctl: ready\n{text}factoryctl-driver: a note\n"),
+    )
+    .unwrap();
+    usage_of(&log)
+}
+
+fn usage(
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_written: u64,
+    cost_usd: f64,
+    models: &[&str],
+) -> factoryctl::state::Usage {
+    factoryctl::state::Usage {
+        input,
+        output,
+        cache_read,
+        cache_written,
+        cost_usd,
+        models: models.iter().map(|m| m.to_string()).collect(),
+    }
+}
+
+/// The recorded logs: a session that worked, one of two requests (the `result` sums them), one
+/// the service refused (nothing used, a known zero), and sessions ended before any `result`
+/// (unknown, never zero).
+#[test]
+fn usage_of_recorded_logs() {
+    let sonnet = ["claude-sonnet-5-5"];
+    for (row, want) in [
+        ("ok", Some(usage(1, 2, 0, 0, 2.2e-05, &sonnet))),
+        ("w1", Some(usage(1, 2, 0, 0, 2.2e-05, &sonnet))),
+        ("after-ok", Some(usage(2, 4, 0, 0, 4.4e-05, &sonnet))),
+        ("after-weekly", Some(usage(1, 2, 0, 0, 2.2e-05, &sonnet))),
+        ("weekly", Some(usage(0, 0, 0, 0, 0.0, &[]))),
+        ("500", Some(usage(0, 0, 0, 0, 0.0, &[]))),
+        ("w4", None),
+        ("w5", None),
+        ("w7", None),
+    ] {
+        assert_eq!(usage_in(&recorded(row)), want, "row {row}");
+    }
+}
+
+/// A made-up `result` line in 2.1.330's shape, with `fields` in place of its figures.
+fn result_line(fields: &str) -> String {
+    format!(
+        "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"terminal_reason\":\"completed\",{fields}}}\n"
+    )
+}
+
+const FIGURES: &str = r#""total_cost_usd":1.25,"usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":40},"modelUsage":{"claude-sonnet-5-5":{"costUSD":1.0},"claude-haiku-5":{"costUSD":0.25}}"#;
+
+/// Every way to unknown: no `result` line, a broken one, a figure missing, negative, fractional,
+/// not a number or huge, a model's name that cannot be shown; and the last `result` line counts,
+/// not an earlier one, while a broken line after it makes it unknown.
+#[test]
+fn usage_of_rows() {
+    let good = usage(
+        10,
+        40,
+        30,
+        20,
+        1.25,
+        &["claude-haiku-5", "claude-sonnet-5-5"],
+    );
+    let with = |from: &str, to: &str| {
+        let f = FIGURES.replacen(from, to, 1);
+        assert_ne!(f, FIGURES, "{from} not in the figures");
+        result_line(&f)
+    };
+    let many: Vec<String> = (0..21).map(|n| format!("\"m{n}\":{{}}")).collect();
+    let rows: Vec<(&str, String, Option<factoryctl::state::Usage>)> = vec![
+        ("the figures", result_line(FIGURES), Some(good.clone())),
+        ("nothing at all", String::new(), None),
+        ("no result line", format!("{INIT}\n{}", work(2)), None),
+        (
+            "a broken result line",
+            "{\"type\":\"result\",\"usage\":\n".into(),
+            None,
+        ),
+        (
+            "a result that is not an object",
+            "{\"type\":\"result\"} trailing\n".into(),
+            None,
+        ),
+        (
+            "an earlier result, then the last one",
+            result_line(&FIGURES.replace("1.25", "9.5")) + &result_line(FIGURES),
+            Some(good.clone()),
+        ),
+        (
+            "the last result, then a broken line that may have been one",
+            result_line(FIGURES) + "{\"type\":\"res\n",
+            None,
+        ),
+        (
+            "the last result, then lines of another kind",
+            result_line(FIGURES) + &work(1),
+            Some(good.clone()),
+        ),
+        ("no cost", with(r#""total_cost_usd":1.25,"#, ""), None),
+        ("a negative cost", with("1.25", "-1.25"), None),
+        ("a cost as text", with("1.25", "\"1.25\""), None),
+        ("a cost above 10^6", with("1.25", "1000000.5"), None),
+        (
+            "a cost of exactly 10^6",
+            with("1.25", "1000000"),
+            Some(factoryctl::state::Usage {
+                cost_usd: 1_000_000.0,
+                ..good.clone()
+            }),
+        ),
+        ("no usage", with(r#""usage":{"#, r#""usage_was":{"#), None),
+        (
+            "usage not an object",
+            with(r#""usage":{"#, r#""usage":7,"x":{"#),
+            None,
+        ),
+        ("no input count", with(r#""input_tokens":10,"#, ""), None),
+        ("no output count", with(r#","output_tokens":40"#, ""), None),
+        (
+            "no cache read count",
+            with(r#""cache_read_input_tokens":30,"#, ""),
+            None,
+        ),
+        (
+            "no cache written count",
+            with(r#""cache_creation_input_tokens":20,"#, ""),
+            None,
+        ),
+        ("a negative count", with(":10,", ":-10,"), None),
+        ("a fractional count", with(":10,", ":10.5,"), None),
+        ("a count as text", with(":10,", ":\"10\","), None),
+        ("a count above 10^12", with(":10,", ":1000000000001,"), None),
+        (
+            "a count of exactly 10^12",
+            with(":10,", ":1000000000000,"),
+            Some(factoryctl::state::Usage {
+                input: 1_000_000_000_000,
+                ..good.clone()
+            }),
+        ),
+        (
+            "no modelUsage",
+            with(r#""modelUsage":"#, r#""model_usage_was":"#),
+            None,
+        ),
+        (
+            "modelUsage not an object",
+            with(
+                r#""modelUsage":{"claude-sonnet-5-5":{"costUSD":1.0},"claude-haiku-5":{"costUSD":0.25}}"#,
+                r#""modelUsage":["claude-sonnet-5-5"]"#,
+            ),
+            None,
+        ),
+        (
+            "a model's name with a control character",
+            with("claude-haiku-5", "claude\\u001bhaiku"),
+            None,
+        ),
+        (
+            "a model's name with a space",
+            with("claude-haiku-5", "claude haiku"),
+            None,
+        ),
+        (
+            "a model's name of 101 characters",
+            with("claude-haiku-5", &"m".repeat(101)),
+            None,
+        ),
+        (
+            "21 models",
+            with(
+                r#""claude-sonnet-5-5":{"costUSD":1.0},"claude-haiku-5":{"costUSD":0.25}"#,
+                &many.join(","),
+            ),
+            None,
+        ),
+        (
+            "no model (nothing was asked)",
+            with(
+                r#""claude-sonnet-5-5":{"costUSD":1.0},"claude-haiku-5":{"costUSD":0.25}"#,
+                "",
+            ),
+            Some(factoryctl::state::Usage {
+                models: Vec::new(),
+                ..good.clone()
+            }),
+        ),
+    ];
+    for (name, text, want) in rows {
+        assert_eq!(usage_in(&text), want, "row {name}: {text}");
+    }
+    // A log that cannot be read, and one that is not there.
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(usage_of(dir.path()), None);
+    assert_eq!(usage_of(&dir.path().join("missing.jsonl")), None);
+    // A line longer than the longest line read: unknown.
+    let long = result_line(&format!(
+        "{FIGURES},\"result\":\"{}\"",
+        "x".repeat(1024 * 1024)
+    ));
+    assert_eq!(usage_in(&long), None);
+}

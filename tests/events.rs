@@ -1,5 +1,5 @@
 use factoryctl::events::*;
-use factoryctl::state::StatePaths;
+use factoryctl::state::{StatePaths, Totals, Usage};
 use std::os::unix::fs::PermissionsExt;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -15,6 +15,18 @@ fn env(event: Event) -> Envelope {
         build: "m39".into(),
         run: "2026-11-23T10:00:00Z".into(),
         event,
+    }
+}
+
+/// Made-up figures of a session (0.3.0, #82).
+fn used(input: u64, cost_usd: f64) -> Usage {
+    Usage {
+        input,
+        output: input * 4,
+        cache_read: input * 3,
+        cache_written: input * 2,
+        cost_usd,
+        models: vec!["claude-haiku-5".into(), "claude-sonnet-5-5".into()],
     }
 }
 
@@ -109,9 +121,23 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 exit_code: 0,
                 reason: SessionEndReason::UsageLimit,
                 detail: String::new(),
+                usage: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_ended","area":"07","session":3,"exit_code":0,"reason":"usage_limit"}"#,
-            "2026-11-23 10:15:00Z  area 07: session 3 ended, exit 0, usage_limit",
+            "2026-11-23 10:15:00Z  area 07: session 3 ended, exit 0, usage_limit; tokens and cost unknown",
+        ),
+        (
+            "session_ended_usage",
+            Event::SessionEnded {
+                area: "07".into(),
+                session: 3,
+                exit_code: 0,
+                reason: SessionEndReason::Finished,
+                detail: "a note".into(),
+                usage: Some(used(10, 1.25)),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_ended","area":"07","session":3,"exit_code":0,"reason":"finished","detail":"a note","usage":{"input":10,"output":40,"cache_read":30,"cache_written":20,"cost_usd":1.25,"models":["claude-haiku-5","claude-sonnet-5-5"]}}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 ended, exit 0, finished: a note; 10 input, 40 output, 30 cache read and 20 cache written tokens, $1.25 (claude-haiku-5, claude-sonnet-5-5)",
         ),
         (
             "gate_waiting_pr",
@@ -145,9 +171,29 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 pins: vec![],
                 pins_unknown: false,
                 pins_refused: false,
+                totals: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456","pins":[]}"#,
             "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456)",
+        ),
+        (
+            "area_built_totals",
+            Event::AreaBuilt {
+                area: "07".into(),
+                pr: 12,
+                merge_sha: "abc123".into(),
+                head_sha: "def456".into(),
+                pins: vec![],
+                pins_unknown: false,
+                pins_refused: false,
+                totals: Some(Totals {
+                    sessions: 3,
+                    unknown: 1,
+                    usage: used(10, 1.25),
+                }),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456","pins":[],"totals":{"sessions":3,"unknown":1,"usage":{"input":10,"output":40,"cache_read":30,"cache_written":20,"cost_usd":1.25,"models":["claude-haiku-5","claude-sonnet-5-5"]}}}"#,
+            "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456); the area's 3 sessions, 1 of them unknown: 10 input, 40 output, 30 cache read and 20 cache written tokens, $1.25 (claude-haiku-5, claude-sonnet-5-5)",
         ),
         (
             "stopped_for_owner",
@@ -166,9 +212,54 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 exit_code: 3,
                 reason: RunEndReason::SessionsUsedUp,
                 detail: String::new(),
+                totals: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":3,"reason":"sessions_used_up"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 3, sessions_used_up",
+        ),
+        (
+            "run_ended_totals",
+            Event::RunEnded {
+                exit_code: 0,
+                reason: RunEndReason::Built,
+                detail: String::new(),
+                totals: Some(Totals {
+                    sessions: 1,
+                    unknown: 0,
+                    usage: Usage {
+                        models: vec![],
+                        ..used(0, 0.0)
+                    },
+                }),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":1,"unknown":0,"usage":{"input":0,"output":0,"cache_read":0,"cache_written":0,"cost_usd":0.0,"models":[]}}}"#,
+            "2026-11-23 10:15:00Z  run ended, exit 0, built; the run's 1 session: 0 input, 0 output, 0 cache read and 0 cache written tokens, $0.00",
+        ),
+        (
+            "run_ended_unknown_totals",
+            Event::RunEnded {
+                exit_code: 0,
+                reason: RunEndReason::Built,
+                detail: String::new(),
+                totals: Some(Totals {
+                    sessions: 2,
+                    unknown: 2,
+                    usage: Usage::default(),
+                }),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":2,"unknown":2,"usage":{"input":0,"output":0,"cache_read":0,"cache_written":0,"cost_usd":0.0,"models":[]}}}"#,
+            "2026-11-23 10:15:00Z  run ended, exit 0, built; the run's 2 sessions, all unknown",
+        ),
+        (
+            "run_ended_no_session",
+            Event::RunEnded {
+                exit_code: 0,
+                reason: RunEndReason::Built,
+                detail: String::new(),
+                totals: Some(Totals::default()),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":0,"unknown":0,"usage":{"input":0,"output":0,"cache_read":0,"cache_written":0,"cost_usd":0.0,"models":[]}}}"#,
+            "2026-11-23 10:15:00Z  run ended, exit 0, built; no session in the run",
         ),
         (
             "run_ended_setup",
@@ -176,6 +267,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 exit_code: 5,
                 reason: RunEndReason::Setup,
                 detail: "the session socket did not answer; a stop is pending".into(),
+                totals: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":5,"reason":"setup","detail":"the session socket did not answer; a stop is pending"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 5, setup: the session socket did not answer; a stop is pending",
@@ -270,6 +362,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 exit_code: 4,
                 reason: RunEndReason::WaitUsedUp,
                 detail: "area 07: used up".into(),
+                totals: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":4,"reason":"wait_used_up","detail":"area 07: used up"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 4, wait_used_up: area 07: used up",
@@ -594,6 +687,7 @@ fn log_appends_lines_mode_0600_and_tracks_last_time() {
         exit_code: 0,
         reason: RunEndReason::Built,
         detail: String::new(),
+        totals: None,
     };
     log.write_at(t("2026-11-23T10:15:00Z"), run_end.clone())
         .unwrap();
@@ -613,6 +707,7 @@ fn log_appends_lines_mode_0600_and_tracks_last_time() {
         exit_code: 0,
         reason: RunEndReason::Built,
         detail: String::new(),
+        totals: None,
     })
     .unwrap();
     let (events, skipped) = read_events(&p.driver_log()).unwrap();
@@ -880,6 +975,7 @@ fn built_with(pins: Vec<Pin>, pins_unknown: bool) -> Envelope {
         pins,
         pins_unknown,
         pins_refused: false,
+        totals: None,
     })
 }
 
@@ -1001,6 +1097,7 @@ fn area_built_pins_refused() {
         pins: vec![],
         pins_unknown: false,
         pins_refused: true,
+        totals: None,
     });
     let json = serde_json::to_string(&e).unwrap();
     assert!(

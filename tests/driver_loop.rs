@@ -776,6 +776,7 @@ fn session_then_merge() {
             pins: vec![],
             pins_unknown: false,
             pins_refused: false,
+            totals: unknown(1),
         }));
     assert!(evs.iter().any(|e| e.event
         == Event::SessionEnded {
@@ -784,6 +785,7 @@ fn session_then_merge() {
             exit_code: 0,
             reason: factoryctl::events::SessionEndReason::Finished,
             detail: String::new(),
+            usage: None,
         }));
     let status = DriverStatus::read(&w.paths).unwrap().unwrap();
     assert_eq!(status.area.as_deref(), Some("07"));
@@ -929,6 +931,7 @@ fn session_stop_removes_file() {
             exit_code: 0,
             reason: RunEndReason::StopSession,
             detail: String::new(),
+            totals: unknown(1),
         }
     );
 }
@@ -977,6 +980,7 @@ fn area_stop_waits_for_merge() {
             exit_code: 0,
             reason: RunEndReason::StopArea,
             detail: String::new(),
+            totals: unknown(2),
         }
     );
 }
@@ -1452,6 +1456,7 @@ fn from_unknown_area_exits_5() {
             exit_code: 5,
             reason: RunEndReason::Setup,
             detail: "--from 99: not an area of build m39 (its areas: 07, 08)".into(),
+            totals: none_used(),
         }
     );
 }
@@ -1500,6 +1505,7 @@ fn merge_failed_retried_once() {
             pins: vec![],
             pins_unknown: false,
             pins_refused: false,
+            totals: none_used(),
         }));
     let sent = parts.notifier.sent.lock().unwrap().clone();
     assert!(
@@ -2057,6 +2063,7 @@ fn late_refused_is_a_failed_session() {
             exit_code: -1,
             reason: factoryctl::events::SessionEndReason::Failed,
             detail: "the service said refused: no such area (unverified)".into(),
+            usage: None,
         }
     );
     assert!(!names(&w).contains(&"stopped_for_owner".to_string()));
@@ -2808,6 +2815,7 @@ fn abort_during_session_skips_the_gate() {
             exit_code: -1,
             reason: SessionEndReason::Aborted,
             detail: String::new(),
+            usage: None,
         }
     );
     assert_eq!(
@@ -2816,6 +2824,7 @@ fn abort_during_session_skips_the_gate() {
             exit_code: 0,
             reason: RunEndReason::StopAbort,
             detail: String::new(),
+            totals: unknown(1),
         }
     );
     assert!(!names(&w).contains(&"area_built".to_string()));
@@ -2852,6 +2861,7 @@ fn signal_during_session() {
             exit_code: 1,
             reason: RunEndReason::Interrupted,
             detail: String::new(),
+            totals: unknown(1),
         }
     );
     assert_eq!(
@@ -6635,6 +6645,7 @@ fn merge_outage() {
                                 pins: vec![],
                                 pins_unknown: false,
                                 pins_refused: false,
+                                totals: none_used(),
                             }
                     });
                     let labelled = calls
@@ -10836,6 +10847,7 @@ fn pin_event(pins_unknown: bool) -> Event {
         },
         pins_unknown,
         pins_refused: false,
+        totals: none_used(),
     }
 }
 
@@ -11062,4 +11074,261 @@ fn merged_squashed_for_an_owed_merge() {
         matches!(all[squashes[0] + 1].event, Event::AreaBuilt { .. }),
         "{all:?}"
     );
+}
+
+// ---- tokens and cost (0.3.0, #82) ----
+
+/// A `result` line in 2.1.330's shape with these figures.
+fn result_with(input: u64, cost_usd: f64) -> String {
+    format!(
+        "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"total_cost_usd\":{cost_usd},\"usage\":{{\"input_tokens\":{input},\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"output_tokens\":3}},\"modelUsage\":{{\"claude-sonnet-5-5\":{{\"costUSD\":{cost_usd}}}}}}}"
+    )
+}
+
+fn usage_with(input: u64, cost_usd: f64) -> factoryctl::state::Usage {
+    factoryctl::state::Usage {
+        input,
+        output: 3,
+        cache_read: 2,
+        cache_written: 1,
+        cost_usd,
+        models: vec!["claude-sonnet-5-5".into()],
+    }
+}
+
+/// The run's start, as the events and `usage.json` give it.
+const THIS_RUN: &str = "2026-11-23T12:00:00Z";
+const EARLIER_RUN: &str = "2026-11-20T08:00:00Z";
+
+/// Area 07: a failed session, the wait, a finished one, the merge; `usage.json` holds `before`
+/// first. Returns the run's end.
+fn two_sessions(w: &World, first: &[&str], second: &[&str]) -> RunEnd {
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(1), first);
+    starter.push_session(exited(0), second);
+    run(w, gh, &starter, &Parts::good(), None)
+}
+
+fn session_usages(w: &World) -> Vec<Option<factoryctl::state::Usage>> {
+    events(w)
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::SessionEnded { usage, .. } => Some(usage),
+            _ => None,
+        })
+        .collect()
+}
+
+fn area_totals(w: &World) -> Option<factoryctl::state::Totals> {
+    events(w)
+        .into_iter()
+        .find_map(|e| match e.event {
+            Event::AreaBuilt { totals, .. } => Some(totals),
+            _ => None,
+        })
+        .expect("an area_built event")
+}
+
+fn run_totals(w: &World) -> Option<factoryctl::state::Totals> {
+    match last_event(w) {
+        Event::RunEnded { totals, .. } => totals,
+        other => panic!("want run_ended, got {other:?}"),
+    }
+}
+
+/// `session_ended` has each session's figures from the last `result` line of its log, kept in
+/// `usage.json` with its area and run; `area_built` totals the area across runs, `run_ended` the
+/// run across areas; a session whose log has no `result` line is unknown, never zero.
+#[test]
+fn usage_per_session_area_and_run() {
+    use factoryctl::state::{SessionUsage, Totals, Usage, UsageRecord};
+    let w = world(&["07"]);
+    let earlier = vec![
+        SessionUsage {
+            area: "07".into(),
+            session: 1,
+            run: EARLIER_RUN.into(),
+            usage: None,
+        },
+        SessionUsage {
+            area: "08".into(),
+            session: 1,
+            run: EARLIER_RUN.into(),
+            usage: Some(usage_with(1000, 9.0)),
+        },
+    ];
+    UsageRecord {
+        format: 1,
+        sessions: earlier.clone(),
+    }
+    .save(&w.paths)
+    .unwrap();
+    let (a, b) = (result_with(10, 0.5), result_with(20, 1.0));
+    let got = two_sessions(&w, &[&a, "factoryctl: exit 1"], &[&b]);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(
+        session_usages(&w),
+        [Some(usage_with(10, 0.5)), Some(usage_with(20, 1.0))]
+    );
+    let record = UsageRecord::load(&w.paths).unwrap();
+    let mut want = earlier;
+    for (n, input, cost) in [(1, 10, 0.5), (2, 20, 1.0)] {
+        want.push(SessionUsage {
+            area: "07".into(),
+            session: n,
+            run: THIS_RUN.into(),
+            usage: Some(usage_with(input, cost)),
+        });
+    }
+    assert_eq!(record.sessions, want);
+    let both = Usage {
+        input: 30,
+        output: 6,
+        cache_read: 4,
+        cache_written: 2,
+        cost_usd: 1.5,
+        models: vec!["claude-sonnet-5-5".into()],
+    };
+    assert_eq!(
+        area_totals(&w),
+        Some(Totals {
+            sessions: 3,
+            unknown: 1,
+            usage: both.clone(),
+        })
+    );
+    assert_eq!(
+        run_totals(&w),
+        Some(Totals {
+            sessions: 2,
+            unknown: 0,
+            usage: both,
+        })
+    );
+    // The notification of `area_built` says it too.
+    let text: Vec<String> = events(&w)
+        .iter()
+        .map(factoryctl::events::render_text)
+        .collect();
+    assert!(
+        text.iter().any(|t| t.contains("area 07: built")
+            && t.contains("the area's 3 sessions, 1 of them unknown")),
+        "{text:?}"
+    );
+}
+
+/// A session that ended without a `result` line (killed, the socket closed) is unknown: no
+/// figures in its `session_ended`, `null` in `usage.json`, counted as unknown in the totals.
+#[test]
+fn usage_unknown_without_a_result_line() {
+    use factoryctl::state::{Totals, UsageRecord};
+    let w = world(&["07"]);
+    let b = result_with(20, 1.0);
+    let got = two_sessions(&w, &["{\"type\":\"system\",\"subtype\":\"init\"}"], &[&b]);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(session_usages(&w), [None, Some(usage_with(20, 1.0))]);
+    let record = UsageRecord::load(&w.paths).unwrap();
+    assert_eq!(record.sessions.len(), 2);
+    assert_eq!(record.sessions[0].usage, None);
+    let want = Some(Totals {
+        sessions: 2,
+        unknown: 1,
+        usage: usage_with(20, 1.0),
+    });
+    assert_eq!(area_totals(&w), want);
+    assert_eq!(run_totals(&w), want);
+}
+
+/// A run with no session has no figures to total: `run_ended` says none, not unknown.
+#[test]
+fn usage_of_a_run_without_sessions() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![issue(&w.cfg, "07", &[&w.cfg.labels.built])]],
+    );
+    built_on_github(&mut gh, &w.cfg, "07");
+    let got = run(&w, gh, &FakeStarter::new(), &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(run_totals(&w), Some(factoryctl::state::Totals::default()));
+}
+
+/// A `usage.json` that cannot be read or written is noted in the session's log and stops
+/// nothing: the session's own event keeps its figures, and the totals that cannot be read are
+/// left out, never shown as zero. The file is left as it was.
+#[test]
+fn usage_file_failures_stop_nothing() {
+    for row in [
+        "not JSON",
+        "another format",
+        "a folder",
+        "cannot be written",
+    ] {
+        let w = world(&["07"]);
+        let file = w.paths.usage();
+        let tmp = file.with_file_name(format!("usage.json.tmp-{}", std::process::id()));
+        match row {
+            "not JSON" => std::fs::write(&file, "{").unwrap(),
+            "another format" => std::fs::write(&file, "{\"format\":2,\"sessions\":[]}").unwrap(),
+            "a folder" => std::fs::create_dir(&file).unwrap(),
+            // The atomic write's temporary file cannot be made: the file reads as no sessions.
+            _ => std::fs::create_dir(&tmp).unwrap(),
+        }
+        let before = std::fs::read(&file).ok();
+        let (a, b) = (result_with(10, 0.5), result_with(20, 1.0));
+        let got = two_sessions(&w, &[&a], &[&b]);
+        assert_eq!(got, end(0, RunEndReason::Built), "row {row}");
+        assert_eq!(
+            session_usages(&w),
+            [Some(usage_with(10, 0.5)), Some(usage_with(20, 1.0))],
+            "row {row}"
+        );
+        assert_eq!(std::fs::read(&file).ok(), before, "row {row}");
+        for n in [0, 1] {
+            let log = w.paths.session_log(
+                "07",
+                parse_time(THIS_RUN).unwrap() + time::Duration::hours(n),
+            );
+            let text = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                text.contains(
+                    "factoryctl-driver: the session's tokens and cost could not be kept in"
+                ) && text.contains("usage.json"),
+                "row {row}: {text}"
+            );
+        }
+        if row == "cannot be written" {
+            // Read as no sessions: totals of none, never of these two.
+            let none = Some(factoryctl::state::Totals::default());
+            assert_eq!(area_totals(&w), none, "row {row}");
+            assert_eq!(run_totals(&w), none, "row {row}");
+            std::fs::remove_dir(&tmp).unwrap();
+        } else {
+            assert_eq!(area_totals(&w), None, "row {row}");
+            assert_eq!(run_totals(&w), None, "row {row}");
+        }
+    }
+}
+
+/// The totals of a run or an area without sessions.
+fn none_used() -> Option<factoryctl::state::Totals> {
+    Some(factoryctl::state::Totals::default())
+}
+
+/// The totals of `n` sessions whose logs had no `result` line that could be read.
+fn unknown(n: u32) -> Option<factoryctl::state::Totals> {
+    Some(factoryctl::state::Totals {
+        sessions: n,
+        unknown: n,
+        usage: Default::default(),
+    })
 }

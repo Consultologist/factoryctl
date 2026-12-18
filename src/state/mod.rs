@@ -8,12 +8,14 @@ pub mod lock;
 pub mod plans;
 pub mod status;
 pub mod stop;
+pub mod usage;
 
 pub use counts::{Counts, Start};
 pub use lock::RunLock;
 pub use plans::{AreaPlans, PlansRecord};
 pub use status::{DriverStatus, Mode};
 pub use stop::{StopMode, clear_stop, read_stop, write_stop};
+pub use usage::{SessionUsage, Totals, Usage, UsageRecord};
 
 use crate::config::BuildConfig;
 use std::io::{self, Write};
@@ -87,6 +89,11 @@ impl StatePaths {
     /// The approved plans each area's sessions were given (0.3.0, #63).
     pub fn plans(&self) -> PathBuf {
         self.dir.join("plans.json")
+    }
+    /// Each session's tokens and cost (0.3.0, #82): beside `sessions.toml`, never in `logs/`, so
+    /// no clean-up of the logs removes it.
+    pub fn usage(&self) -> PathBuf {
+        self.dir.join("usage.json")
     }
     /// What the step after a session needs (0.2.0, Task 14).
     pub fn after_session(&self) -> PathBuf {

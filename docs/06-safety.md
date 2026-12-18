@@ -1889,6 +1889,18 @@ GitHub outage the driver meets itself is waited out within the same cap (Task 15
 cannot prove that the Claude token is accepted (`claude auth status` answers the same for a token
 the service refuses, Task 12).
 
+### Tokens and cost
+
+**0.3.0, #82.** The tokens and the cost in `session_ended`, `area_built`, `run_ended` and `status`
+are Claude Code's own report, in the last `result` line of the session's log
+([04](04-commands.md#tokens-and-cost)). The session runs as the build user and can write any line
+in that log, a `result` line of its own too, so the figures are **for the owner's information
+only: nothing is decided on them.** No limit, wait, count or merge reads them, and a failure to read
+or keep them never stops a run. A figure that is negative, fractional, too large or not a number
+makes the session unknown, never zero, and a model's name is kept only when it is plain, so no
+control character reaches an event or a terminal from it. The cost is an estimate at list prices;
+under a subscription nothing is billed by it.
+
 ## What factoryctl does not protect against
 
 - **A wrong but well-tested change.** The gate checks process, not judgement; the owner reviews the

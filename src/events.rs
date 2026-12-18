@@ -4,7 +4,7 @@
 
 use crate::service::root_step::named;
 use crate::service::shown;
-use crate::state::StatePaths;
+use crate::state::{StatePaths, Totals, Usage};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -347,7 +347,7 @@ pub struct Squashed {
     pub path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     RunStarted {
@@ -384,6 +384,10 @@ pub enum Event {
         /// omitted when empty.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
+        /// The session's tokens and cost, from the last `result` line of its log (0.3.0, #82);
+        /// omitted when unknown (no such line could be read), and in lines from before 0.3.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
     },
     GateWaiting {
         area: String,
@@ -411,6 +415,10 @@ pub enum Event {
         /// is then empty without meaning that none moved. Omitted when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pins_refused: bool,
+        /// The area's tokens and cost, across runs (0.3.0, #82); omitted when `usage.json` could not
+        /// be read, and in lines from before 0.3.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        totals: Option<Totals>,
     },
     StoppedForOwner {
         area: String,
@@ -433,6 +441,10 @@ pub enum Event {
         /// What went wrong, for `setup`: the problems the checks found; omitted when empty.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
+        /// The run's tokens and cost (0.3.0, #82); omitted when `usage.json` could not be read,
+        /// and in lines from before 0.3.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        totals: Option<Totals>,
     },
     /// `grant sessions` gave an area `count` more sessions.
     SessionsGranted { area: String, count: u32 },
@@ -522,7 +534,7 @@ pub enum Event {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     pub format: u32,
     pub time: String,
@@ -703,6 +715,40 @@ fn pr_text(pr: Option<u64>) -> String {
     pr.map(|n| format!(" (PR #{n})")).unwrap_or_default()
 }
 
+/// A session's figures, or several sessions' sum, in words (0.3.0, #82): the tokens, the cost in US
+/// dollars to the cent, and the models.
+pub fn usage_text(u: &Usage) -> String {
+    let models = if u.models.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<String> = u.models.iter().map(|m| shown(m)).collect();
+        format!(" ({})", names.join(", "))
+    };
+    format!(
+        "{} input, {} output, {} cache read and {} cache written tokens, ${:.2}{models}",
+        u.input, u.output, u.cache_read, u.cache_written, u.cost_usd
+    )
+}
+
+/// Several sessions' figures in words: how many, how many of them unknown, and the sum of the
+/// others'.
+pub fn totals_text(t: &Totals) -> String {
+    let n = t.sessions;
+    let sessions = format!("{n} session{}", plural(n as usize));
+    if n == 0 {
+        return "no session".to_string();
+    }
+    if t.unknown >= n {
+        return format!("{sessions}, all unknown");
+    }
+    let unknown = if t.unknown == 0 {
+        String::new()
+    } else {
+        format!(", {} of them unknown", t.unknown)
+    };
+    format!("{sessions}{unknown}: {}", usage_text(&t.usage))
+}
+
 fn detail_text(detail: &str) -> String {
     if detail.is_empty() {
         String::new()
@@ -790,10 +836,14 @@ pub fn render_text(e: &Envelope) -> String {
             exit_code,
             reason,
             detail,
+            usage,
         } => format!(
-            "area {area}: session {session} ended, exit {exit_code}, {}{}",
+            "area {area}: session {session} ended, exit {exit_code}, {}{}; {}",
             reason.as_str(),
-            detail_text(detail)
+            detail_text(detail),
+            usage
+                .as_ref()
+                .map_or_else(|| "tokens and cost unknown".to_string(), usage_text)
         ),
         Event::GateWaiting {
             area,
@@ -814,9 +864,15 @@ pub fn render_text(e: &Envelope) -> String {
             pins,
             pins_unknown,
             pins_refused,
+            totals,
         } => {
-            let built =
-                format!("area {area}: built, PR #{pr} merged as {merge_sha} (head {head_sha})");
+            let used = totals
+                .as_ref()
+                .map(|t| format!("; the area's {}", totals_text(t)))
+                .unwrap_or_default();
+            let built = format!(
+                "area {area}: built, PR #{pr} merged as {merge_sha} (head {head_sha}){used}"
+            );
             if *pins_unknown {
                 format!("{built}; the submodule pins it moved could not be read")
             } else if *pins_refused {
@@ -871,11 +927,19 @@ pub fn render_text(e: &Envelope) -> String {
             exit_code,
             reason,
             detail,
-        } => format!(
-            "run ended, exit {exit_code}, {}{}",
-            reason.as_str(),
-            detail_text(detail)
-        ),
+            totals,
+        } => {
+            let used = match totals {
+                None => String::new(),
+                Some(t) if t.sessions == 0 => "; no session in the run".to_string(),
+                Some(t) => format!("; the run's {}", totals_text(t)),
+            };
+            format!(
+                "run ended, exit {exit_code}, {}{}{used}",
+                reason.as_str(),
+                detail_text(detail)
+            )
+        }
         Event::SessionsGranted { area, count } => {
             format!("area {area}: {count} more sessions granted")
         }

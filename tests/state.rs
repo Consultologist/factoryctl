@@ -631,3 +631,176 @@ fn after_session_without_a_plan_is_as_before() {
     after::save(&p, &after).unwrap();
     assert_eq!(after::load(&p).unwrap(), Some(after));
 }
+
+// ---- usage.json (0.3.0, #82) ----
+
+fn used(input: u64, cost_usd: f64, models: &[&str]) -> Usage {
+    Usage {
+        input,
+        output: input * 2,
+        cache_read: input * 3,
+        cache_written: input * 4,
+        cost_usd,
+        models: models.iter().map(|m| m.to_string()).collect(),
+    }
+}
+
+fn entry(area: &str, session: u32, run: &str, usage: Option<Usage>) -> SessionUsage {
+    SessionUsage {
+        area: area.into(),
+        session,
+        run: run.into(),
+        usage,
+    }
+}
+
+const RUN_1: &str = "2026-11-23T08:00:00Z";
+const RUN_2: &str = "2026-11-24T08:00:00Z";
+
+/// `usage.json` is beside `sessions.toml`, never in `logs/`; no file is no sessions; each entry is
+/// appended, the file is private, and an unknown session stays unknown.
+#[test]
+fn usage_record_round_trip() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    assert_eq!(p.usage(), p.dir.join("usage.json"));
+    assert_eq!(p.usage().parent(), p.counts().parent());
+    assert!(!p.usage().starts_with(p.logs()));
+    assert_eq!(UsageRecord::load(&p).unwrap(), UsageRecord::default());
+    let a = entry("07", 1, RUN_1, Some(used(10, 0.5, &["claude-sonnet-5-5"])));
+    let b = entry("07", 2, RUN_1, None);
+    UsageRecord::append(&p, a.clone()).unwrap();
+    UsageRecord::append(&p, b.clone()).unwrap();
+    let record = UsageRecord::load(&p).unwrap();
+    assert_eq!(record.sessions, [a, b]);
+    let mode = fs::metadata(p.usage()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(p.usage()).unwrap()).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "format": 1,
+            "sessions": [
+                {"area": "07", "session": 1, "run": RUN_1, "usage": {
+                    "input": 10, "output": 20, "cache_read": 30, "cache_written": 40,
+                    "cost_usd": 0.5, "models": ["claude-sonnet-5-5"]}},
+                {"area": "07", "session": 2, "run": RUN_1, "usage": null}
+            ]
+        })
+    );
+}
+
+/// The totals of an area across runs and of a run across areas: an unknown session is counted as
+/// such and adds nothing, never a zero that looks known; the models are joined, sorted, each once.
+#[test]
+fn usage_totals() {
+    let record = UsageRecord {
+        format: 1,
+        sessions: vec![
+            entry("07", 1, RUN_1, Some(used(10, 0.5, &["claude-sonnet-5-5"]))),
+            entry("07", 2, RUN_1, None),
+            entry("08", 1, RUN_1, Some(used(1, 0.25, &["claude-haiku-5"]))),
+            entry(
+                "07",
+                3,
+                RUN_2,
+                Some(used(100, 2.0, &["claude-sonnet-5-5", "claude-fable-5"])),
+            ),
+        ],
+    };
+    assert_eq!(
+        record.area("07"),
+        Totals {
+            sessions: 3,
+            unknown: 1,
+            usage: Usage {
+                input: 110,
+                output: 220,
+                cache_read: 330,
+                cache_written: 440,
+                cost_usd: 2.5,
+                models: vec!["claude-fable-5".into(), "claude-sonnet-5-5".into()],
+            },
+        }
+    );
+    assert_eq!(
+        record.run(RUN_1),
+        Totals {
+            sessions: 3,
+            unknown: 1,
+            usage: Usage {
+                input: 11,
+                output: 22,
+                cache_read: 33,
+                cache_written: 44,
+                cost_usd: 0.75,
+                models: vec!["claude-haiku-5".into(), "claude-sonnet-5-5".into()],
+            },
+        }
+    );
+    assert_eq!(record.area("09"), Totals::default());
+    assert_eq!(record.run("2026-11-25T08:00:00Z"), Totals::default());
+    // Only unknown sessions: all of them counted as unknown, the usage nothing known.
+    let unknown = UsageRecord {
+        format: 1,
+        sessions: vec![entry("07", 1, RUN_1, None), entry("07", 2, RUN_1, None)],
+    };
+    assert_eq!(
+        unknown.area("07"),
+        Totals {
+            sessions: 2,
+            unknown: 2,
+            usage: Usage::default(),
+        }
+    );
+    // Counts saturate.
+    let big = UsageRecord {
+        format: 1,
+        sessions: vec![
+            entry("07", 1, RUN_1, Some(used(u64::MAX / 4, 1.0, &[]))),
+            entry("07", 2, RUN_1, Some(used(u64::MAX / 4, 1.0, &[]))),
+        ],
+    };
+    assert_eq!(big.area("07").usage.cache_written, u64::MAX);
+}
+
+/// What cannot be read in full is an error naming the file, never "no sessions"; and nothing is
+/// appended to it.
+#[test]
+fn usage_record_that_cannot_be_read() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    for (row, text) in [
+        ("empty", ""),
+        ("cut", "{\"format\":1,"),
+        ("no sessions", "{\"format\":1}"),
+        ("another format", "{\"format\":2,\"sessions\":[]}"),
+        ("unknown field", "{\"format\":1,\"sessions\":[],\"x\":1}"),
+        (
+            "unknown field of a session",
+            "{\"format\":1,\"sessions\":[{\"area\":\"07\",\"session\":1,\"run\":\"r\",\"usage\":null,\"x\":1}]}",
+        ),
+        (
+            "a negative count",
+            "{\"format\":1,\"sessions\":[{\"area\":\"07\",\"session\":1,\"run\":\"r\",\"usage\":{\"input\":-1,\"output\":0,\"cache_read\":0,\"cache_written\":0,\"cost_usd\":0,\"models\":[]}}]}",
+        ),
+        (
+            "a negative cost",
+            "{\"format\":1,\"sessions\":[{\"area\":\"07\",\"session\":1,\"run\":\"r\",\"usage\":{\"input\":1,\"output\":0,\"cache_read\":0,\"cache_written\":0,\"cost_usd\":-0.5,\"models\":[]}}]}",
+        ),
+    ] {
+        fs::write(p.usage(), text).unwrap();
+        let e = UsageRecord::load(&p).expect_err(row).to_string();
+        assert!(e.contains("usage.json"), "{row}: {e}");
+        let e = UsageRecord::append(&p, entry("07", 9, RUN_1, None))
+            .expect_err(row)
+            .to_string();
+        assert!(e.contains("usage.json"), "{row}: {e}");
+        assert_eq!(fs::read_to_string(p.usage()).unwrap(), text, "{row}");
+    }
+    fs::remove_file(p.usage()).unwrap();
+    fs::create_dir(p.usage()).unwrap();
+    assert!(UsageRecord::load(&p).is_err(), "a folder");
+}

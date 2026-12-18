@@ -1542,6 +1542,96 @@ struct Turn {
 pub const SETTINGS_NOT_LOADED: &str =
     "Your organization requires remote managed settings to load, but they could not be loaded.";
 
+/// The most models a session's figures may name before they are taken as unknown.
+const MAX_MODELS: usize = 20;
+
+/// The longest name of a model kept, in bytes.
+const MAX_MODEL_NAME: usize = 100;
+
+/// The session's tokens and cost from the last `result` line of its `log` (0.3.0, #82): the
+/// `result` object's `usage` (`input_tokens`, `output_tokens`, `cache_read_input_tokens`,
+/// `cache_creation_input_tokens`), `total_cost_usd` and the names of `modelUsage`, as Claude Code
+/// 2.1.330 writes them (`tests/claude-api/evidence/2.1.330/`; the figures are the whole session's,
+/// summed over its requests, row `after-ok`).
+///
+/// `None`, unknown and never zero, when there is no such line, or the last is broken: a line that
+/// starts with `{` but is not a JSON object or is longer than [`MAX_LOG_LINE`] after the last
+/// `result` may have been one. Also when a figure is missing, not a whole number of 0 or more, or
+/// above [`crate::state::usage::MAX_TOKENS`]; when the cost is not a number of 0 or more up to
+/// [`crate::state::usage::MAX_COST_USD`]; and when `modelUsage` is not an object of at most 20
+/// models, each named by 1 to 100 printable ASCII characters other than a space. A log that cannot
+/// be read is unknown too.
+///
+/// The figures are the session's own report: its process writes the log, so they decide nothing.
+pub fn usage_of(log: &Path) -> Option<crate::state::Usage> {
+    let file = File::open(log).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut last: Option<serde_json::Map<String, serde_json::Value>> = None;
+    loop {
+        let line = match bounded_line(&mut reader) {
+            LogLine::End => break,
+            LogLine::Failed => return None,
+            LogLine::TooLong(first) => {
+                if first == Some(b'{') {
+                    last = None;
+                }
+                continue;
+            }
+            LogLine::Line(l) => l,
+        };
+        if line.first() != Some(&b'{') {
+            continue;
+        }
+        match serde_json::from_slice(&line) {
+            Ok(serde_json::Value::Object(object)) => {
+                if object.get("type").and_then(|v| v.as_str()) == Some("result") {
+                    last = Some(object);
+                }
+            }
+            _ => last = None,
+        }
+    }
+    usage_in(&last?)
+}
+
+/// The figures of one `result` object ([`usage_of`]'s rules).
+fn usage_in(result: &serde_json::Map<String, serde_json::Value>) -> Option<crate::state::Usage> {
+    use crate::state::usage::{MAX_TOKENS, cost_ok};
+    let usage = result.get("usage")?.as_object()?;
+    let count = |key: &str| {
+        usage
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .filter(|n| *n <= MAX_TOKENS)
+    };
+    let cost_usd = result
+        .get("total_cost_usd")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|c| cost_ok(*c))?;
+    let named = result.get("modelUsage")?.as_object()?;
+    if named.len() > MAX_MODELS {
+        return None;
+    }
+    let mut models = Vec::new();
+    for name in named.keys() {
+        let plain = (1..=MAX_MODEL_NAME).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_graphic());
+        if !plain {
+            return None;
+        }
+        models.push(name.clone());
+    }
+    models.sort();
+    Some(crate::state::Usage {
+        input: count("input_tokens")?,
+        output: count("output_tokens")?,
+        cache_read: count("cache_read_input_tokens")?,
+        cache_written: count("cache_creation_input_tokens")?,
+        cost_usd,
+        models,
+    })
+}
+
 /// Why session `reply` ended, from its `log` ([`session_end`]'s `stop`).
 pub fn session_stop(reply: &SessionReply, log: &Path) -> SessionStop {
     session_end(reply, log).stop
