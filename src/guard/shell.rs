@@ -2157,24 +2157,43 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
     }
     // GraphQL by its path (`graphql`, `/graphql`, its full address), whatever the method; and a
     // query that cannot be read is refused also where the path cannot be read.
-    // A path is read as GitHub reads it: exactly `graphql` is GraphQL; any other that names
-    // `graphql` is refused as ambiguous, so that a REST write never reaches the GraphQL checks
-    // alone (#97, S12).
-    // The blunt reading splits a quoted value into words, so there only the first, where gh's
-    // path stands, is read for it.
-    let judged = match parse {
-        Parse::Strict => paths.as_slice(),
-        Parse::Lenient => paths.get(..1).unwrap_or_default(),
-    };
-    if judged.iter().any(|p| graphql_kind(p) == Some(false)) {
+    // An encoded `/`, `?`, `#`, `;` or `.` could move where GitHub cuts the path (#97, S16).
+    if paths.iter().any(|p| {
+        let lower = p.text.to_ascii_lowercase();
+        ["%2f", "%3f", "%23", "%3b", "%2e"]
+            .iter()
+            .any(|e| lower.contains(e))
+    }) {
         return Err(
-            "this gh api path names graphql but is not the GraphQL path: write graphql, or a REST \
-             path that does not name it"
+            "a gh api path with an encoded /, ?, #, ; or . is refused: write the path plainly"
                 .to_string(),
         );
     }
-    let graphql = (parse == Parse::Lenient || paths.len() == 1)
-        && judged.iter().any(|p| graphql_kind(p) == Some(true));
+    // Exactly `graphql` is GraphQL; any other path that names `graphql` is refused as
+    // ambiguous, so that a REST write never reaches the GraphQL checks alone (#97, S12, S16). The
+    // blunt reading splits a quoted value into words, so there every path word is judged, and a
+    // GraphQL call with a REST path among its words is refused too (S17).
+    let ambiguous = || {
+        "this gh api path names graphql but is not the GraphQL path: write graphql, or a REST \
+         path that does not name it"
+            .to_string()
+    };
+    if paths.iter().any(|p| graphql_kind(p) == Some(false)) {
+        return Err(ambiguous());
+    }
+    let named = paths.iter().any(|p| graphql_kind(p) == Some(true));
+    let graphql = match parse {
+        Parse::Strict => named && paths.len() == 1,
+        Parse::Lenient => named,
+    };
+    if graphql
+        && parse == Parse::Lenient
+        && paths
+            .iter()
+            .any(|p| graphql_kind(p).is_none() && p.text.contains('/'))
+    {
+        return Err(ambiguous());
+    }
     // A query that cannot be read, wherever it goes.
     if fields
         .iter()
@@ -2306,34 +2325,26 @@ fn gh_api_shape(path: &str) -> Option<&'static str> {
     GH_API_WRITES.iter().map(|(_, s)| *s).find(|s| *s == shape)
 }
 
-/// The path as GitHub reads it: cut at `?` and `#`, percent-decoded, in lower case, without a
-/// scheme and host, each segment without `;` parameters, `.` and `..` resolved. `Some(true)`
-/// when that is exactly `graphql`; `Some(false)` when the path names `graphql` anywhere else;
-/// `None` for any other path, and for one the guard cannot read (#97, S12).
+/// `Some(true)` when the path is GraphQL's: the raw path, cut at its first `?` or `#`, without a
+/// scheme and host, and without leading and trailing `/`, is exactly `graphql`, in any case.
+/// `Some(false)` when it names `graphql` otherwise (percent-decoded, in any case); `None` for any
+/// other path, and for one the guard cannot read (#97, S16).
 fn graphql_kind(path: &GhWord) -> Option<bool> {
     if path.unreadable {
         return None;
     }
-    let decoded = percent_decoded(&path.text).to_ascii_lowercase();
-    if !decoded.contains("graphql") {
+    if !percent_decoded(&path.text)
+        .to_ascii_lowercase()
+        .contains("graphql")
+    {
         return None;
     }
-    let p = decoded.split(['?', '#']).next().unwrap_or_default();
-    let p = match p.split_once("://") {
+    let raw = path.text.split(['?', '#']).next().unwrap_or_default();
+    let raw = match raw.split_once("://") {
         Some((_, rest)) => rest.split_once('/').map(|(_, p)| p).unwrap_or_default(),
-        None => p,
+        None => raw,
     };
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in p.split('/') {
-        match segment.split(';').next().unwrap_or_default() {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            segment => segments.push(segment),
-        }
-    }
-    Some(segments == ["graphql"])
+    Some(raw.trim_matches('/').eq_ignore_ascii_case("graphql"))
 }
 
 /// `text` with each `%XX` read as its byte; one that is not two hex digits stays.

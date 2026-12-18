@@ -2514,7 +2514,9 @@ fn a_graphql_path_is_read_as_github_reads_it() {
         ),
         ("gh api GraphQL/ -f query='{ viewer { login } }'", true),
         ("gh api 'graphql?x' -f query='{ viewer { login } }'", true),
-        ("gh api x/../graphql -f query='{ viewer { login } }'", true),
+        // Dot segments are not resolved: a path naming graphql that is not exactly it is
+        // refused (S16).
+        ("gh api x/../graphql -f query='{ viewer { login } }'", false),
         ("gh api -X PATCH repos/o/r/issues/7 -f body=x", true),
     ]);
 }
@@ -2636,5 +2638,43 @@ fn input_to_a_pipeline_that_reaches_a_shell_is_read() {
         ("cat <<EOF | grep x\n$x\nEOF", true),
         ("cat <<< 'gh issue close 7' | wc -l", true),
         ("cat <<EOF || bash\nhi\nEOF", true),
+    ]);
+}
+
+/// The GraphQL path is judged on the raw path; an encoded `/`, `?`, `#`, `;` or `.` is refused,
+/// and in the blunt reading any path word naming graphql brings the GraphQL checks (#97, S16-S17).
+#[test]
+fn graphql_on_the_raw_path_and_every_split_word() {
+    check_all(&[
+        (
+            "gh api -X PATCH 'repos/o/r/issues/7%3Fgraphql' -f state=closed",
+            false,
+        ),
+        ("gh api -X PATCH 'repos/o/r/issues/7%23x' -f body=x", false),
+        ("gh api -X PATCH 'repos%2Fo/r/issues/7' -f body=x", false),
+        ("gh api -X GET 'repos/o/r/issues%3b7'", false),
+        ("gh api -X GET 'repos/o/r/%2e%2e/x'", false),
+        (
+            "gh api -X PATCH 'graphql%3F/repos/o/r/issues/7' -f state=closed",
+            false,
+        ),
+        ("gh api './graphql'", false),
+        ("gh api 'graphql;p' -f query='{ a }'", false),
+        ("gh api 'graphql?x' -f query='{ viewer { login } }'", true),
+        ("gh api //graphql// -f query='{ viewer { login } }'", true),
+        ("gh api -X GET 'repos/o/r/issues?q=a%20b'", true),
+        // The blunt reading: whatever word comes first.
+        (
+            "bash -c \"gh api -f x='a b' graphql -f query='mutation { y }'\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api -X PATCH -f body='a b' repos/o/r/issues/7 graphql -f state=closed\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api -f x='a b' graphql -f query='{ y }'\"",
+            true,
+        ),
     ]);
 }
