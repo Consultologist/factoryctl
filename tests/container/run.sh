@@ -3593,46 +3593,74 @@ check "IM. the owner's issue: area 00 merged (area_built), and the run stops onl
 as_root "rm -f /usr/local/lib/fake-gh/rulings/issues.json; sed -i 's/^issues_by = .*/issues_by = \"session\"/' $P_CFG"
 
 # PN (0.3.0 plan 3, #65, #66): PR #12's head a real commit of the bare repository, one commit on
-# m39-build adding the submodule vendor/x of example/Repo.x (`../Repo.x.git`, a content repository).
-# Area 00 merges without a session (as in IM: plans.json has the plan read), through the gate's
-# last checks against GitHub's stand-in, which reads both bare repositories. PN1: the pin is on
-# Repo.x's m39-build: merged, area_built names the pin. PN2: the pin is a commit on another branch
-# only: stopped (submodule_pin), no merge.
-pn_x=$(in_c runuser -u git -- git -C /home/git/example/Repo.x.git rev-parse m39-build)
-pn_y=$(in_c runuser -u git -- sh -c 'set -e; d=$(mktemp -d); git clone -q /home/git/example/Repo.x.git "$d/x"; cd "$d/x"
+# m39-build that pins the submodule vendor/x of example/Repo.x (`../Repo.x.git`, a content
+# repository). Area 00 merges without a session (as in IM: plans.json has the plan read), through
+# the gate's last checks against GitHub's stand-in, which reads both bare repositories. Repo.x's
+# m39-build gets two commits, X1 then X2, after its first, X0; another branch has a commit of its
+# own, XE. For each row m39-build is made to pin vendor/x first (its .gitmodules and the pin), and
+# the PR moves the pin:
+# PN1 from X1 to X2 (forward, on Repo.x's m39-build): merged, area_built names both commits.
+# PN2 from X1 to XE (another branch only): stopped (submodule_pin), "is not on".
+# PN3 from X2 to X0 (back): stopped, "is older than".
+# PN4 from XE to X2 (the old pin not an ancestor): stopped, "is not an ancestor of".
+# m39-build is put back afterwards.
+pn_m0=$(in_c runuser -u git -- git -C /home/git/example/m39.git rev-parse m39-build)
+pn_x0=$(in_c runuser -u git -- git -C /home/git/example/Repo.x.git rev-parse m39-build)
+pn_repox=$(in_c runuser -u git -- sh -c 'set -e; d=$(mktemp -d); git clone -q -b m39-build /home/git/example/Repo.x.git "$d/x"; cd "$d/x"
+    for n in 1 2; do git -c user.name=Other -c user.email=other@example.invalid commit -q --allow-empty -m "Repo.x, X$n"; git rev-parse HEAD; done
+    git push -q origin HEAD:refs/heads/m39-build
+    git checkout -q -b elsewhere HEAD~2
     git -c user.name=Other -c user.email=other@example.invalid commit -q --allow-empty -m "On another branch only"
     git push -q origin HEAD:refs/heads/elsewhere; git rev-parse HEAD; rm -rf "$d"')
-# pn_commit <branch> <commit of Repo.x>: m39-build and the submodule vendor/x at that commit,
-# pushed as <branch>; prints the commit's id
-pn_commit() {
-    in_c runuser -u git -- sh -c 'set -e; d=$(mktemp -d); git clone -q -b m39-build /home/git/example/m39.git "$d/m39"; cd "$d/m39"
+pn_x1=$(sed -n 1p <<<"$pn_repox")
+pn_x2=$(sed -n 2p <<<"$pn_repox")
+pn_xe=$(sed -n 3p <<<"$pn_repox")
+# pn_pin <from> <ref> <commit of Repo.x> [<message>]: <from>, then the submodule vendor/x pinned at
+# that commit, pushed to the bare repository as <ref> (forced); prints the commit's id
+pn_pin() {
+    in_c runuser -u git -- sh -c 'set -e; d=$(mktemp -d); git clone -q /home/git/example/m39.git "$d/m39"; cd "$d/m39"
+        git checkout -q --detach "$1"
         printf "[submodule \"x\"]\n\tpath = vendor/x\n\turl = ../Repo.x.git\n" > .gitmodules
-        git add .gitmodules; git update-index --add --cacheinfo "160000,$2,vendor/x"
-        git -c user.name=Session -c user.email=session@example.invalid commit -q -m "vendor/x at $2"
-        git push -q origin "HEAD:refs/heads/$1"; git rev-parse HEAD; rm -rf "$d"' _ "$1" "$2"
+        git add .gitmodules; git update-index --add --cacheinfo "160000,$3,vendor/x"
+        git -c user.name=Session -c user.email=session@example.invalid commit -q -m "vendor/x at $3"
+        git push -q -f origin "HEAD:refs/heads/$2"; git rev-parse HEAD; rm -rf "$d"' _ "$1" "$2" "$3"
 }
 pn_head() { printf '%s\n' "$1" | docker exec -i "$NAME" sh -c 'cat > /usr/local/lib/fake-gh/rulings/pr-head && chmod 0644 /usr/local/lib/fake-gh/rulings/pr-head'; }
-pn_good=$(pn_commit pin-good "$pn_x")
-pn_bad=$(pn_commit pin-bad "$pn_y")
-say "   PN: Repo.x's m39-build at $pn_x, another branch at $pn_y; PR heads $pn_good (good), $pn_bad (bad)"
-pn_head "$pn_good"
-p_reset
-r_run pn-good
+# pn_row <name> <old pin> <new pin>: m39-build pinning the old, PR #12 the new; the run as <name>
+pn_row() {
+    local base
+    base=$(pn_pin "$pn_m0" m39-build "$2")
+    pn_head "$(pn_pin "$base" "pin-$1" "$3")"
+    p_reset
+    r_run "$1"
+}
+say "   PN: Repo.x's m39-build X0 $pn_x0, X1 $pn_x1, X2 $pn_x2; another branch XE $pn_xe"
+pn_run_ok() { [ "$R_RC" = "$1" ] && p_no_miss; } # pn_run_ok <exit>
+# pn_stop <name> <text>: stopped (submodule_pin) naming vendor/x and the text, no merge, exit 3
+pn_stop() {
+    pn_run_ok 3 && ! r_merged &&
+        grep '"event":"stopped_for_owner"' "$WORK/$1-log.out" | grep '"reason":"submodule_pin"' | grep -F vendor/x | grep -qF "$2"
+}
+pn_row pn-forward "$pn_x1" "$pn_x2"
 pn1() {
-    [ "$R_RC" = 4 ] && r_merged && p_no_miss &&
-        grep '"event":"area_built"' "$WORK/pn-good-log.out" | grep -qF "\"pins\":[{\"path\":\"vendor/x\",\"repository\":\"example/Repo.x\",\"from\":null,\"to\":\"$pn_x\"}]"
+    pn_run_ok 4 && r_merged &&
+        grep '"event":"area_built"' "$WORK/pn-forward-log.out" | grep -qF "\"pins\":[{\"path\":\"vendor/x\",\"repository\":\"example/Repo.x\",\"from\":\"$pn_x1\",\"to\":\"$pn_x2\"}]"
 }
-check "PN1. a pull request adding a submodule pinned on its repository's m39-build: merged (exit 4: area 01 has no session left), area_built names the pin, every read answered" pn1
-pn_head "$pn_bad"
-p_reset
-r_run pn-bad
-pn2() {
-    [ "$R_RC" = 3 ] && ! r_merged && p_no_miss &&
-        grep '"event":"stopped_for_owner"' "$WORK/pn-bad-log.out" | grep '"reason":"submodule_pin"' | grep -F vendor/x | grep -F "$pn_y" | grep -qF "is not on example/Repo.x's branch m39-build"
-}
-check "PN2. the pin a commit on another branch of Repo.x only: stopped (submodule_pin) naming the submodule, the commit and the branch, no merge, exit 3" pn2
+check "PN1. a pin moved forward on Repo.x's m39-build: merged (exit 4: area 01 has no session left), area_built names the pin from the old commit to the new, every read answered" pn1
+pn_row pn-elsewhere "$pn_x1" "$pn_xe"
+check "PN2. a pin moved to a commit on another branch of Repo.x only: stopped (submodule_pin), it is not on Repo.x's m39-build, no merge, exit 3" \
+    pn_stop pn-elsewhere "$pn_xe is not on example/Repo.x's branch m39-build"
+pn_row pn-back "$pn_x2" "$pn_x0"
+check "PN3. a pin moved back to an older commit of Repo.x's m39-build: stopped (submodule_pin), older than the pin it replaces, no merge, exit 3" \
+    pn_stop pn-back "$pn_x0 is older than $pn_x2"
+pn_row pn-apart "$pn_xe" "$pn_x2"
+check "PN4. a pin moved from a commit on another branch to one on m39-build: stopped (submodule_pin), the old not an ancestor of the new, no merge, exit 3" \
+    pn_stop pn-apart "$pn_xe is not an ancestor of $pn_x2"
 as_root 'rm -f /usr/local/lib/fake-gh/rulings/pr-head'
-in_c runuser -u git -- git -C /home/git/example/m39.git branch -q -D pin-good pin-bad
+in_c runuser -u git -- sh -c "git -C /home/git/example/m39.git update-ref refs/heads/m39-build $pn_m0 &&
+    git -C /home/git/example/m39.git branch -q -D pin-pn-forward pin-pn-elsewhere pin-pn-back pin-pn-apart"
+check "PN. m39-build is back at its commit" \
+    [ "$(in_c runuser -u git -- git -C /home/git/example/m39.git rev-parse m39-build)" = "$pn_m0" ]
 
 # BC: a protected file (.github/) changed on main and not on m39-build, before the area's first
 # session (no session counted, no plan record). The plan's file changed on main too, and is left out.

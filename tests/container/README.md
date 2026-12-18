@@ -23,7 +23,7 @@ Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
 `setup` rows, S1 to S6, A1 to A5, plan 4d's, X0 to X6, the 0.2.0 plan's one-build rows, O1
 and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10, plan 2's rows, K1 to K5, PL0
-to PL4, IM and BC, and plan 3's, J1 to J6, PN1 and PN2, E11 to E13, SK, US, LG and TC), and every
+to PL4, IM and BC, and plan 3's, J1 to J6, PN1 to PN4, E11 to E13, SK, US, LG and TC), and every
 connection prints the raw lines it received (indented, after `|`).
 
 **Last run: 2026-12-18, with 0.3.0 plan 3's rows (J1 to J6, K3 after an update, PN1 and PN2, E11 to
@@ -470,13 +470,15 @@ there are what GitHub shows; `m39-build` is made from `main` there. m39's config
   area 01, which has none. Area 00 merges there without a session because of what PL4 left
   (`plans.json` with the third plan read, PR #12 open in the stand-in): a row moved before it that
   removes `plans.json` or changes the plan breaks it.
-- **PN1, PN2** (0.3.0 plan 3, #65, #66; after IM) PR #12's head a real commit of the bare
-  repository (`$F/rulings/pr-head`), one commit on `m39-build` adding the submodule `vendor/x` of
-  `example/Repo.x` (`../Repo.x.git` in `.gitmodules`). Area 00 merges without a session, as in IM,
-  through the gate's last checks, the stand-in reading both bare repositories (Repo.x gets an
-  `m39-build` branch and the driver's ACL). PN1: pinned at Repo.x's `m39-build`: merged, and
-  `area_built` names the pin. PN2: pinned at a commit on another branch of Repo.x only: stopped
-  (`submodule_pin`) naming the submodule, the commit and the branch, no merge.
+- **PN1 to PN4** (0.3.0 plan 3, #65, #66; after IM) PR #12's head a real commit of the bare
+  repository (`$F/rulings/pr-head`), one commit on `m39-build` that moves the pin of the submodule
+  `vendor/x` of `example/Repo.x` (`../Repo.x.git` in `.gitmodules`); before each row `m39-build`
+  itself is made to pin it at the old commit, and it is put back after the rows. Repo.x gets an
+  `m39-build` branch with commits X0, X1, X2, and another branch with XE (made from X0), and the
+  driver's ACL. Area 00 merges without a session, as in IM, through the gate's last checks, the
+  stand-in reading both bare repositories. PN1: X1 to X2, merged, `area_built` names the pin from X1
+  to X2. Stopped (`submodule_pin`), no merge: PN2 X1 to XE ("is not on" Repo.x's `m39-build`), PN3
+  X2 to X0 ("is older than"), PN4 XE to X2 ("is not an ancestor of"). Every read answered.
 - **BC** `.github/workflows/test.yml` changed on `main`, not on `m39-build`, before the area's first
   session: with `stop_on_base_change = true` the run stops (`base_changed`), with `false` it says so
   and the session starts; both name the workflow and not the plan's own file.
