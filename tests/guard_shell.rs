@@ -3139,6 +3139,17 @@ fn ansi_c_escapes_read_as_bash_reads_them() {
         ("$'\\x{62}ash' -c 'gh issue close 7'", false),
         (": $'\\c\\'' ; $'\\x62ash' -c \"$c\"", false),
         (": $'\\c\\\\' ; $'\\x62ash' -c \"$c\"", false),
+        // `\u` and `\U` (the security review of the second #111 fix): 0x80000000 or more adds
+        // nothing and the part goes on; a surrogate or a value past U+10FFFF is no character, and
+        // the command is refused whatever it runs.
+        ("$'ba\\Uffffffffsh' -c \"$c\"", false),
+        ("$'ba\\U80000000sh' -c 'gh issue close 7'", false),
+        ("$'ba\\U0000d800sh' -c 'gh pr view 1'", false),
+        ("$'ba\\ud800sh' -c 'gh pr view 1'", false),
+        ("$'ba\\U00110000sh' -c 'gh pr view 1'", false),
+        ("$'ba\\U7fffffffsh' -c 'gh pr view 1'", false),
+        ("$'ba\\Uffffffffsh' -c 'gh pr view 1'", true),
+        ("$'\\u0062ash' -c 'gh pr view 1'", true),
         // Read as bash, so a harmless command it is given is allowed.
         ("$'\\542ash' -c 'gh pr view 1'", true),
         ("$'\\x{62}ash' -c 'gh pr view 1'", true),

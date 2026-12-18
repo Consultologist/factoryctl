@@ -457,6 +457,13 @@ impl ShellRules {
                  refused"
             ));
         }
+        if unreadable_ansi_c(command) {
+            return Err(
+                "a $'…' with a \\u or \\U escape that is no character (a surrogate, or past \
+                 U+10FFFF) cannot be read: write the word plainly"
+                    .to_string(),
+            );
+        }
         let plain: String = command
             .chars()
             .filter(|c| !matches!(c, '\'' | '"' | '\\'))
@@ -1651,6 +1658,32 @@ fn targets(cmd: &str) -> Vec<String> {
     out
 }
 
+/// What [`ansi_c`] writes for an escape bash turns into bytes that are no character (a surrogate,
+/// or a value past U+10FFFF, from `\u` or `\U`).
+const UNREADABLE: char = '\u{FFFD}';
+
+/// Whether a `$'…'` of `command`, wherever it is (inside other quotes too, so it may refuse more
+/// than bash would read so), decodes to [`UNREADABLE`]: the guard cannot tell what word bash makes
+/// of it, so the command is refused (#97, #111; the security review of the second #111 fix). A
+/// literal U+FFFD inside a `$'…'` is refused the same way.
+fn unreadable_ansi_c(command: &str) -> bool {
+    let c: Vec<char> = command.chars().collect();
+    let mut i = 0;
+    while i + 1 < c.len() {
+        if c.get(i) == Some(&'$') && c.get(i + 1) == Some(&'\'') {
+            let mut w = String::new();
+            let end = ansi_c(&c, i + 2, &mut w);
+            if w.contains(UNREADABLE) {
+                return true;
+            }
+            i = end.max(i + 2);
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// The text of a `$'…'` from `from`, just after its opening quote, decoded into `w` as bash
 /// decodes it; returns where the word goes on, after the closing quote.
 ///
@@ -1663,6 +1696,10 @@ fn targets(cmd: &str) -> Vec<String> {
 /// - an octal escape takes up to three digits, kept to 8 bits (`\400` is a NUL, `\542` is `b`);
 /// - `\x` takes up to two hex digits, or in `\x{…}` every hex digit up to an optional `}`, kept to
 ///   8 bits (`\x{62}` is `b`, `\x{0}` and `\x{}` are a NUL);
+/// - `\u` and `\U` take up to four and eight hex digits: a value of 0x80000000 or more adds
+///   nothing and the part goes on (`$'ba\Uffffffffsh'` is `bash`); a surrogate or a value past
+///   U+10FFFF, which bash writes as bytes that are no character, is [`UNREADABLE`], and a command
+///   holding one is refused ([`unreadable_ansi_c`]);
 /// - `\c` takes the next character as a control character (`\c\\` is one character, 0x1c,
 ///   both backslashes read; `\c\'` reads one backslash and keeps the quote; `\c?` is DEL); a `\c`
 ///   at the span's end is kept as written.
@@ -1731,8 +1768,18 @@ fn ansi_c(c: &[char], from: usize, w: &mut String) -> usize {
                     char::from_u32(n)
                 }
                 'x' => number(&mut i, 16, 2, true).and_then(char::from_u32),
-                'u' => number(&mut i, 16, 4, false).and_then(char::from_u32),
-                'U' => number(&mut i, 16, 8, false).and_then(char::from_u32),
+                'u' | 'U' => {
+                    let most = if e == 'u' { 4 } else { 8 };
+                    match number(&mut i, 16, most, false) {
+                        // No digit: kept as written.
+                        None => None,
+                        // 0x80000000 or more: bash adds nothing, and the part goes on.
+                        Some(n) if n >= 0x8000_0000 => continue,
+                        // A surrogate, or past U+10FFFF: bash writes bytes that are no
+                        // character; the word is marked unreadable, and the command refused.
+                        Some(n) => Some(char::from_u32(n).unwrap_or(UNREADABLE)),
+                    }
+                }
                 'c' => match span.get(i).copied() {
                     // At the span's end: kept as written.
                     None => None,
