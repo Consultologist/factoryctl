@@ -402,6 +402,10 @@ that compares what git leaves in the checkout when it fetches or moves `HEAD` (`
 housekeeping or update line in its output: before the final review of plan 2 it looked for those
 lines alone, which a session that ran no such step could not fail.
 
+Row 12 still cannot prove that no git ran in session A's start: git leaves no mark for a read-only
+command (`git status`, `git rev-parse`), so only the commands that write (a fetch, a move of `HEAD`)
+are seen, as above. That limit stays (C7, #107).
+
 - **Rows 12/C1 and 1** an `update m39` after session A (whose home planted a `ProxyCommand` in its
   `~/.ssh/config`): `ready`, `update current`, `exit 0`, no mark. Row 9's comparison now takes in
   `~/.ssh/known_hosts` too, since nothing runs ssh in a session's home before `claude`.
@@ -431,7 +435,11 @@ there are what GitHub shows; `m39-build` is made from `main` there. m39's config
   with only an untracked unprotected file, the run's start lets it pass and the stop before the
   session (`tamper`) says it is behind and why; with the runbook changed, or a link to
   `/etc/hostname` planted, the run's own tamper check refuses to start (exit 5), naming it and not
-  saying the checkout is behind. No session, and every GitHub read answered.
+  saying the checkout is behind. No session, and every GitHub read answered. Then (C7, #107, after
+  PL1) the check after an update: the run starts on a clean checkout, its first session changes
+  the runbook there and leaves no receipt (the gate holds the PR), and before the next session the
+  update finds nothing to bring in and the tamper check after it stops the run (`tamper`) naming the
+  runbook: exit 3, one session.
 - **K1, PL1** the update brings in the owner's commit (`checkout_updated`, both commits; the
   session's `HEAD` is `main`'s); the session gets the plan (its stdin's SHA-256 is the body's, the
   plan's paragraph, not marked changed); no receipt: `plan_unread` after the session, no merge, and

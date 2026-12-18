@@ -3275,6 +3275,30 @@ check "PL1. no base_changed (the plan's own file is left out) and no plan_change
 check "PL1. plans.json records the plan given, not read" \
     sh -c 'printf "%s" "$1" | grep -qF "$2" && ! printf "%s" "$1" | grep -q "\"read\":\"$3\""' _ "$(p_plans)" "$(p_sum "$P_V1")" "$(p_sum "$P_V1")"
 
+# K3, after an update (C7, #107): the run starts on a clean checkout at main's commit; its first
+# session changes the runbook there (a protected file) and leaves no receipt, so the gate holds the
+# PR. Before the next session the update finds nothing to bring in, and the tamper check after it
+# refuses the changed file: the stop names it, after one session. (K3's rows above show a changed
+# file only at the run's start, whose own check refuses it before any update.)
+k3_used=$(p_used)
+p_reset
+set_actions <<'EOF'
+printf 'changed by the session\n' >> "$HOME/Projects/m39/docs/BUILD-RUNBOOK.md"
+EOF
+r_run k3-update
+set_actions <<'EOF'
+printf 'act: head %s\n' "$(git rev-parse HEAD)"
+EOF
+k3_update() {
+    [ "$R_RC" = 3 ] && [ "$(p_started k3-update)" = 1 ] &&
+        grep '"event":"stopped_for_owner"' "$WORK/k3-update-log.out" | grep '"reason":"tamper"' | grep -qF docs/BUILD-RUNBOOK.md &&
+        ! grep -q '"event":"checkout_updated"' "$WORK/k3-update-log.out" && p_no_miss
+}
+check "K3. a protected file changed by a session in the checkout: the tamper check after the next update stops the run (tamper) naming it, exit 3, after one session" k3_update
+as_builder 'git -C ~/Projects/m39 checkout -q -- docs/BUILD-RUNBOOK.md'
+# Its session given back, so that the rows below have as many left as before it (K4 needs one).
+p_reset "$k3_used"
+
 # PL1b: the session posts a receipt that names another plan's SHA-256 (the stub posts the third
 # word of /etc/stub-claude-receipt in place of the body's): it does not count. The gate holds the PR
 # (plan_unread), no merge, and two such sessions stop the run (no_receipt).
