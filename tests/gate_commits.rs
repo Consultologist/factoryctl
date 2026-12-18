@@ -777,3 +777,90 @@ fn each_tree_is_read_once() {
     assert_eq!(reads.len(), 22, "{reads:?}");
     assert!(reads.values().all(|n| *n == 1), "{reads:?}");
 }
+
+// ---- round 2: a submodule turned into a link; `truncated` read strictly ----
+
+/// A submodule at `external/pf` in the merge base that `C1` turns into a link leading outside; the
+/// head holds `at_head` there. The link is judged by the link rules whatever the submodule rule
+/// says, and named once.
+#[test]
+fn a_submodule_turned_into_a_link() {
+    let (_t, cfg, protected) = m39();
+    let target: &[u8] = b"/etc/passwd";
+    let rows: Vec<(&str, Vec<Value>, Vec<Squashed>)> = vec![
+        (
+            "put back as the submodule by the head",
+            vec![sub("external/pf", OLD)],
+            vec![squashed(C1, "external/pf")],
+        ),
+        (
+            "kept at the head",
+            vec![link("external/pf", target)],
+            vec![squashed(C1, "external/pf")],
+        ),
+        (
+            "removed again by the head",
+            vec![],
+            vec![squashed(C1, "external/pf")],
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, at_head, want) in rows {
+        let mut gh = FakeGh::new();
+        tree(
+            &mut gh,
+            &cfg,
+            PIN_BASE,
+            files(vec![sub("external/pf", OLD)]),
+        );
+        tree(&mut gh, &cfg, C1, files(vec![link("external/pf", target)]));
+        tree(&mut gh, &cfg, HEAD, files(at_head));
+        commits(
+            &mut gh,
+            &cfg,
+            HEAD,
+            vec![listed(C1, &[PIN_BASE]), listed(HEAD, &[C1])],
+        );
+        blob_reads(&mut gh, &cfg, &[target]);
+        base_branch(&mut gh, &cfg, vec![]);
+        let got = protected_commits(&gh, &cfg, &protected, HEAD);
+        if got != Ok(want.clone()) {
+            bad.push(format!("{name}: want {want:?}, got {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Only `truncated: true` is a tree cut short; a missing or non-boolean `truncated` is an answer
+/// that cannot be used: a failed read, not `commit_list_short`.
+#[test]
+fn only_truncated_true_is_cut_short() {
+    let (_t, cfg, protected) = m39();
+    for field in [
+        None,
+        Some(json!("false")),
+        Some(json!(null)),
+        Some(json!(1)),
+    ] {
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &format!("repos/{}/git/commits/{C1}", cfg.repository),
+            Ok(json!({"sha": C1, "tree": {"sha": "tree-odd"}})),
+        );
+        let mut answer = json!({"tree": []});
+        if let Some(f) = &field {
+            answer["truncated"] = f.clone();
+        }
+        gh.on(
+            Method::Get,
+            &format!("repos/{}/git/trees/tree-odd?recursive=1", cfg.repository),
+            Ok(answer),
+        );
+        changed_and_restored(&mut gh, &cfg);
+        match protected_commits(&gh, &cfg, &protected, HEAD) {
+            Err(CommitsProblem::Read(r)) if !r.waits && r.text.contains("truncated") => {}
+            other => panic!("{field:?}: want a failed read, got {other:?}"),
+        }
+    }
+}

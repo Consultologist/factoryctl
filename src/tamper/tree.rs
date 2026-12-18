@@ -110,8 +110,18 @@ pub fn tree_of(
                 e.kind.waits(),
             )
         })?;
-    if tree.get("truncated") != Some(&Value::Bool(false)) {
-        return Err(shape(format!("GitHub's tree of {what} {TRUNCATED}")));
+    // Only `true` is a tree cut short; a missing or non-boolean `truncated` is an answer that
+    // cannot be used. Both are errors: never a tree read in part.
+    match tree.get("truncated") {
+        Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Err(shape(format!("GitHub's tree of {what} {TRUNCATED}")));
+        }
+        _ => {
+            return Err(shape(format!(
+                "GitHub's tree of {what} has no boolean \"truncated\""
+            )));
+        }
     }
     let items = tree
         .get("tree")

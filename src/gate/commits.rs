@@ -6,22 +6,24 @@
 //! commit and put it back in a later one: the net change holds nothing protected, and with a merge
 //! commit or a rebase both commits would enter the integration branch's history, and the base
 //! branch's after the final merge. So the gate lists the commits the head has and the integration
-//! branch's newest commit has not (`compare/<that commit's id>...<head>`, by ids, never a branch's
-//! name), and compares each one's tree on GitHub with its parents' trees. A path whose entry differs
-//! from every parent's is the commit's own change: a merge commit counts for what it changes against
-//! all its parents, so what a session merged in from the integration branch, the owner's, is
-//! nothing. Such a change to a protected path, a submodule entry it adds, removes or moves to
-//! something the head does not hold (R12: a pin the session chose and moved back, which the net
-//! change's pin check never sees), or a symbolic link it adds or changes that leads outside the
-//! project, judged as the links of the net change are ([`leads_out`]), is returned; the gate then
-//! merges the pull request with a squash, so those commits never reach the branch.
+//! branch's newest commit has not (`compare/<that commit's id>...<head>`, by ids, never a
+//! branch's name), and compares each one's tree on GitHub with its parents' trees. A path whose
+//! entry differs from every parent's is the commit's own change: a merge commit counts for what it
+//! changes against all its parents, so what a session merged in from the integration branch, the
+//! owner's, is nothing. Such a change to a protected path, a submodule entry it adds, removes or
+//! moves to something the head does not hold (R12: a pin the session chose and moved back, which
+//! the net change's pin check never sees), or a symbolic link it adds or changes that leads outside
+//! the project, judged as the links of the net change are ([`leads_out`]) whatever the entry was
+//! before (a submodule turned into a link too), is returned; the gate then merges the pull request
+//! with a squash, so those commits never reach the branch.
 //!
 //! Each tree is read once (two reads: the commit, then its tree) and held only while a commit not
 //! yet looked at still needs it, as itself or as a parent; the head's is held throughout.
 //!
 //! A list GitHub cuts short, of more than [`MAX_COMMITS`] commits, or a commit's tree GitHub cuts
-//! short (`truncated`), stops for the owner (`commit_list_short`). A read that fails is read again, and an outage waited out, as every read
-//! of the gate is; an answer that cannot be used is a failed read. Never "nothing found".
+//! short (`truncated: true`), stops for the owner (`commit_list_short`). A read that fails is read
+//! again, and an outage waited out, as every read of the gate is; an answer that cannot be used (a
+//! tree without a boolean `truncated` among them) is a failed read. Never "nothing found".
 
 #![deny(clippy::indexing_slicing)]
 
@@ -51,8 +53,9 @@ pub const MAX_COMMITS: u64 = 250;
 /// A commit's files, as GitHub's tree gives them.
 type Tree = BTreeMap<String, Entry>;
 
-/// The tree of `commit`, one of the commits of the PR head `head` or a parent of one, from `trees` when it is held there, else read and held. A tree GitHub cuts
-/// short stops for the owner (`commit_list_short`): the gate cannot read that commit's own change.
+/// The tree of `commit`, one of the commits of the PR head `head` or a parent of one, from `trees`
+/// when it is held there, else read and held. A tree GitHub cuts short stops for the owner
+/// (`commit_list_short`): the gate cannot read that commit's own change.
 fn tree_once(
     gh: &dyn Gh,
     (repo, head): (&str, &str),
@@ -174,13 +177,17 @@ pub fn protected_commits(
                 .any(|e| e.mode == SUBMODULE);
             if protected.matches(path).is_some() {
                 found.push((at, squashed(&commit.id, path)));
-            } else if submodule {
-                // A submodule entry the commit added, removed or moved: only one the head does not
-                // hold leaves a pin in the history that the net change's check never sees (R12).
-                if now != at_head.get(path) {
-                    found.push((at, squashed(&commit.id, path)));
-                }
-            } else if let Some(entry) = now.filter(|e| e.mode == SYMLINK) {
+                continue;
+            }
+            // A submodule entry the commit added, removed or moved: only one the head does not
+            // hold leaves a pin in the history that the net change's check never sees (R12).
+            if submodule && now != at_head.get(path) {
+                found.push((at, squashed(&commit.id, path)));
+                continue;
+            }
+            // Apart from the pins' rule, not instead of it: a submodule the commit turns into a
+            // link is judged as a link too.
+            if let Some(entry) = now.filter(|e| e.mode == SYMLINK) {
                 let target = match targets.get(&entry.sha) {
                     Some(t) => t.clone(),
                     None => {
