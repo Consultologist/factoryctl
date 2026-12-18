@@ -2,8 +2,8 @@
 //! `log`, `events`, `status` and adapters read this file, so the shape is a public interface
 //! (docs/04, "The events and their fields").
 
-use crate::service::escape_controls;
 use crate::service::root_step::named;
+use crate::service::shown;
 use crate::state::StatePaths;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
@@ -628,7 +628,8 @@ fn id_list(ids: &[u64]) -> String {
 }
 
 /// The files as a stop, an event's text and `status` name them: at most 20, saying which changed on
-/// both sides, with no control character.
+/// both sides, each path raw text escaped as [`shown`] escapes it (a backslash too, at most 300
+/// bytes).
 pub(crate) fn base_change_names(files: &[BaseChange]) -> String {
     let names: Vec<String> = files
         .iter()
@@ -638,7 +639,7 @@ pub(crate) fn base_change_names(files: &[BaseChange]) -> String {
             } else {
                 ""
             };
-            format!("{}{both}", escape_controls(&f.path))
+            format!("{}{both}", shown(&f.path))
         })
         .collect();
     named(&names, ", ")
@@ -647,7 +648,6 @@ pub(crate) fn base_change_names(files: &[BaseChange]) -> String {
 /// One pin's line under `area_built`'s: its path escaped, its repository, both commits and GitHub's
 /// compare link (a new submodule's commit link).
 fn pin_line(p: &Pin) -> String {
-    use crate::service::shown;
     let (path, repo, to) = (shown(&p.path), shown(&p.repository), shown(&p.to));
     match &p.from {
         Some(from) => {

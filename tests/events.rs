@@ -420,6 +420,29 @@ fn base_changed_names_twenty_files() {
     assert!(serde_json::to_string(&e).unwrap().contains("24"));
 }
 
+/// A path is raw text from GitHub: a backslash in it is escaped too, so a name holding the four
+/// characters `\x0a` never reads as an escaped line break, nor a tab as a space.
+#[test]
+fn base_changed_escapes_a_backslash() {
+    for (path, want) in [
+        ("a\\x0a", "a\\x5cx0a"),
+        ("a\n", "a\\x0a"),
+        ("a\tb", "a\\x09b"),
+        ("a\\", "a\\x5c"),
+        ("plain/CLAUDE.md", "plain/CLAUDE.md"),
+    ] {
+        let e = env(Event::BaseChanged {
+            area: "07".into(),
+            files: vec![BaseChange {
+                path: path.into(),
+                both_sides: false,
+            }],
+        });
+        let text = factoryctl::events::render_text(&e);
+        assert!(text.ends_with(&format!(": {want}")), "{path:?}: {text}");
+    }
+}
+
 /// 0.3.0 (#84): the stop's advice gives the steps of docs/03, "Bringing the base branch into the
 /// integration branch".
 #[test]

@@ -20,7 +20,7 @@ use crate::doctor::sys::{BoundedGh, SystemUsers, UserInfo, Users, drain, end_gro
 use crate::github::Gh;
 use crate::guard::CONFIG_DIR;
 use crate::protected::Pattern;
-use crate::service::escape_controls;
+use crate::service::escape_text;
 use crate::session::{MAX_BODY, json_len};
 use crate::state::{RunLock, StateError, lock};
 use crate::tamper::{NotRead, branch_head, file_in, head_commit, head_tree, is_commit};
@@ -531,7 +531,7 @@ pub fn hold(mut cmd: Command, ask: &Ask, limit: Duration) -> Result<Held, String
             let said = stderr.recv_timeout(END_WAIT).unwrap_or_default();
             let said = match said.trim() {
                 "" => String::new(),
-                text => format!(": {}", escape_controls(text)),
+                text => format!(": {}", escape_text(text)),
             };
             return Err(format!(
                 "the helper ended without an answer ({ended}){said}"
@@ -564,14 +564,15 @@ pub fn hold(mut cmd: Command, ask: &Ask, limit: Duration) -> Result<Held, String
 }
 
 /// The answer in `line`, when it is one to `ask` that may be used. What is only ever shown (the
-/// paths that differ, every reason) has its control characters escaped; a refusal is an `Err`.
+/// paths that differ, every reason) is raw text, escaped as [`escape_text`] escapes it, a backslash
+/// too; a refusal is an `Err`.
 fn check_answer(ask: &Ask, line: &[u8]) -> Result<Answer, String> {
     let answer: Answer = serde_json::from_slice(line).map_err(|e| {
-        let e = escape_controls(&e.to_string());
+        let e = escape_text(&e.to_string());
         format!("the helper's answer cannot be understood: {e}")
     })?;
     match (ask, answer) {
-        (_, Answer::Refused(why)) => Err(escape_controls(&why)),
+        (_, Answer::Refused(why)) => Err(escape_text(&why)),
         (Ask::Lock, Answer::Locked) => Ok(Answer::Locked),
         (Ask::Plan { .. }, Answer::Plan { commit, text }) => {
             if !is_commit(&commit) {
@@ -588,8 +589,8 @@ fn check_answer(ask: &Ask, line: &[u8]) -> Result<Answer, String> {
                 names,
             },
         ) => Ok(Answer::Protected {
-            differ: differ.iter().map(|p| escape_controls(p)).collect(),
-            not_compared: not_compared.map(|why| escape_controls(&why)),
+            differ: differ.iter().map(|p| escape_text(p)).collect(),
+            not_compared: not_compared.map(|why| escape_text(&why)),
             names,
         }),
         _ => Err("the helper answered another question than the one asked".to_string()),

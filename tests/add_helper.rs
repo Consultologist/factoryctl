@@ -739,6 +739,29 @@ fn what_is_shown_is_escaped() {
             names: Names::Unread,
         }
     );
+    // The helper's words are raw text: a backslash is escaped, so `\x0a` written out never reads
+    // as an escaped line break.
+    let err = hold(
+        stand_in(&say("{\"refused\":\"no\\\\x0a\"}")),
+        &Ask::Lock,
+        LIMIT,
+    )
+    .unwrap_err();
+    assert_eq!(err, "no\\x5cx0a");
+    let h = held(
+        &say(
+            "{\"protected\":{\"differ\":[\"a\\\\x1b\"],\"not_compared\":\"b\\\\\",\"names\":\"unread\"}}",
+        ),
+        &ask_protected("a"),
+    );
+    assert_eq!(
+        h.answer,
+        Answer::Protected {
+            differ: vec!["a\\x5cx1b".into()],
+            not_compared: Some("b\\x5c".into()),
+            names: Names::Unread,
+        }
+    );
 }
 
 #[test]

@@ -111,8 +111,12 @@ pub fn escape_text(s: &str) -> String {
 }
 
 /// `s` with every control character escaped as [`escape_text`] escapes it (the tab kept), but
-/// the backslash left as it is: for text already escaped once (a child doctor's lines), so it
-/// reads as it was written and no raw control byte gets through.
+/// the backslash left as it is: for text already escaped once (a child doctor's lines, the session
+/// service's control lines), or whose backslashes are its own (a printed shell command, a systemd
+/// unit's name), so it reads as it was written and no raw control byte gets through. Raw text from
+/// outside (a path, GitHub's or a helper's words) is escaped with [`escape_text`] or [`shown`]
+/// instead, so that a name holding the four characters `\x0a` never reads as an escaped line
+/// break.
 pub fn escape_controls(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
