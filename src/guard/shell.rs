@@ -341,14 +341,21 @@ impl ShellRules {
                 .flatten()
                 .map(String::as_str),
         );
-        let texts = [
-            command,
-            &plain,
-            &together(&as_written),
-            &together(&whole_words),
-            &together(&without_quotes),
+        let joined = [
+            together(&as_written),
+            together(&whole_words),
+            together(&without_quotes),
         ];
-        let rules: [fn(&ShellRules, &str) -> Option<String>; 10] = [
+        // Each text's pushes are found once, for every rule that reads them (#97).
+        let texts: Vec<Text> = [command, &plain]
+            .into_iter()
+            .chain(joined.iter().map(String::as_str))
+            .map(|cmd| Text {
+                cmd,
+                pushes: self.push_args(cmd),
+            })
+            .collect();
+        let rules: [fn(&ShellRules, &Text) -> Option<String>; 10] = [
             writing_commands,
             merging,
             tags_and_releases,
@@ -381,6 +388,13 @@ impl ShellRules {
             None => Ok(()),
         }
     }
+}
+
+/// One of the texts the rules read, and the arguments of every `git push` in it
+/// ([`ShellRules::push_args`]).
+struct Text<'a> {
+    cmd: &'a str,
+    pushes: Vec<&'a str>,
 }
 
 /// A git key of `keys` given with `-c`, `--config-env` or `git config`.
@@ -549,40 +563,79 @@ impl ShellRules {
     }
 
     /// The arguments of every `git push` in `cmd`, each cut at the end of its own command.
-    /// They are slices, found one at a time: each can be as long as `cmd`, so copies of
-    /// them all could use up the memory before the guard's deadline.
+    /// They are slices: each can be as long as `cmd`, so copies of them all could use up the
+    /// memory before the guard's deadline. Each push's arguments can run to the end of a long
+    /// line, which holds the later pushes, so the work would grow with the square of its
+    /// length. So a push's slice ends at a later push that it reaches with nothing open: from
+    /// there on it reads as that one, whose own slice holds the rest. Every rule asks whether
+    /// any push's arguments match, so the answer is the same. A text's are found once
+    /// ([`Text`]) (#97).
     ///
     /// An option may take the next word for its value or not, so one `git` can reach several
     /// pushes (`git --no-pager push --force; git push origin x`), and a search from the `git` on
     /// finds only one of them. So each `push` is read backwards to a `git` before it.
-    fn push_args<'a>(&'a self, cmd: &'a str) -> impl Iterator<Item = &'a str> {
-        let pushes = if self.push.is_match(cmd) { cmd } else { "" };
-        let backwards: String = pushes.chars().rev().collect();
-        self.push_word
-            .find_iter(pushes)
-            .filter(move |word| {
+    fn push_args<'a>(&'a self, cmd: &'a str) -> Vec<&'a str> {
+        if !self.push.is_match(cmd) {
+            return Vec::new();
+        }
+        let backwards: String = cmd.chars().rev().collect();
+        let starts: Vec<usize> = self
+            .push_word
+            .find_iter(cmd)
+            .filter(|word| {
                 // Backwards, the text before a place is what comes after it.
                 backwards
-                    .get(pushes.len() - word.end()..)
+                    .get(cmd.len() - word.end()..)
                     .is_some_and(|before| self.push_backwards.is_match(before))
             })
-            .map(|word| own_command(pushes.get(word.end()..).unwrap_or_default()))
+            .map(|word| word.end())
+            .collect();
+        (0..starts.len())
+            .filter_map(|at| {
+                let start = starts.get(at).copied()?;
+                let end = match own_command_end(cmd, &starts, at) {
+                    Reach::End(end) => end,
+                    Reach::Push(later) => starts.get(later).copied()?,
+                };
+                cmd.get(start..end)
+            })
+            .collect()
     }
 }
 
-/// `rest` up to the end of the command it belongs to: the first `;`, `&&`, `||`,
-/// lone `&`, `|` or newline outside quotes and `$(…)` or backtick expansions.
+/// Where [`own_command_end`] stops.
+enum Reach {
+    /// The end of the push's command, in the text.
+    End(usize),
+    /// The start of a later push (its place in the list), with nothing open: from there on it
+    /// reads as that one does.
+    Push(usize),
+}
+
+/// The end of the command that the push at `starts[push]` belongs to: the first `;`, `&&`,
+/// `||`, lone `&`, `|` or newline outside quotes and `$(…)` or backtick expansions.
 /// The `&` of `>&`, `&>` and `N>&M` and the `|` of `>|` are not ends; a `)` that
 /// closes an enclosing subshell is. When the quotes or expansions do not balance,
-/// the whole rest is kept (fail closed).
-fn own_command(rest: &str) -> &str {
+/// the whole rest is kept (fail closed). It stops early at a later push reached with nothing
+/// open.
+fn own_command_end(cmd: &str, starts: &[usize], push: usize) -> Reach {
     // Only ASCII characters matter here, and no byte of another character is one.
-    let bytes = rest.as_bytes();
-    let at = |k: usize| bytes.get(k).copied();
+    let bytes = cmd.as_bytes();
+    let from = starts.get(push).copied().unwrap_or(bytes.len());
+    // The byte at `k`, read as the push's own text, which starts at `from`.
+    let at = |k: usize| (k >= from).then(|| bytes.get(k).copied()).flatten();
     // Open quotes and expansions, innermost last: '\'', '"', '(' or '`'.
     let mut open: Vec<u8> = Vec::new();
-    let mut k = 0;
+    // The next later push.
+    let mut later = push + 1;
+    let mut k = from;
     while let Some(b) = at(k) {
+        while starts.get(later).is_some_and(|&s| s < k) {
+            later += 1;
+        }
+        if open.is_empty() && starts.get(later) == Some(&k) {
+            return Reach::Push(later);
+        }
         let prev = k.checked_sub(1).and_then(at);
         let next = at(k + 1);
         let ends = match (open.last().copied(), b) {
@@ -632,12 +685,12 @@ fn own_command(rest: &str) -> &str {
             (None, _) => false,
         };
         if ends {
-            return rest.get(..k).unwrap_or(rest);
+            return Reach::End(k);
         }
         k += 1;
     }
-    // Balanced or not, what is left is all of `rest`.
-    rest
+    // Balanced or not, what is left is all of the push's command.
+    Reach::End(bytes.len())
 }
 
 /// Rule 1: a redirection (`>`, `>>`, `>|`, `&>`, `&>>`, `N>`, `N>>`) whose target
@@ -756,7 +809,8 @@ fn read_word(c: &[char], start: usize) -> (String, usize) {
 
 /// Rule 2: the text names a protected path or the Claude config, and has a
 /// writing command.
-fn writing_commands(re: &ShellRules, cmd: &str) -> Option<String> {
+fn writing_commands(re: &ShellRules, text: &Text) -> Option<String> {
+    let cmd = text.cmd;
     if !re.writes.is_match(cmd) {
         return None;
     }
@@ -765,29 +819,33 @@ fn writing_commands(re: &ShellRules, cmd: &str) -> Option<String> {
 }
 
 /// Rule 3: merging a pull request, the merges API, or a merging GraphQL mutation.
-fn merging(re: &ShellRules, cmd: &str) -> Option<String> {
+fn merging(re: &ShellRules, text: &Text) -> Option<String> {
+    let cmd = text.cmd;
     let graphql = re.graphql.is_match(cmd) && re.graphql_merge.is_match(cmd);
     (re.merge.is_match(cmd) || graphql).then(|| "merging is the driver's job".to_string())
 }
 
 /// Rule 4: `git tag`, pushing tags, `git update-ref` on a tag, `gh release`.
-fn tags_and_releases(re: &ShellRules, cmd: &str) -> Option<String> {
-    let push_tags = re.push_args(cmd).any(|a| re.push_tags.is_match(a));
+fn tags_and_releases(re: &ShellRules, text: &Text) -> Option<String> {
+    let cmd = text.cmd;
+    let push_tags = text.pushes.iter().any(|a| re.push_tags.is_match(a));
     let update_tag = re.update_ref.is_match(cmd) && cmd.contains("refs/tags/");
     (re.tag.is_match(cmd) || push_tags || update_tag)
         .then(|| "tags and releases are the owner's".to_string())
 }
 
 /// Rule 5: a forced push, by flag or by a `+` refspec.
-fn force_pushes(re: &ShellRules, cmd: &str) -> Option<String> {
-    re.push_args(cmd)
+fn force_pushes(re: &ShellRules, text: &Text) -> Option<String> {
+    text.pushes
+        .iter()
         .any(|a| re.push_force.is_match(a))
         .then(|| "force-pushing rewrites shared history".to_string())
 }
 
 /// Rule 6: a push that deletes branches.
-fn deleting_branches(re: &ShellRules, cmd: &str) -> Option<String> {
-    re.push_args(cmd)
+fn deleting_branches(re: &ShellRules, text: &Text) -> Option<String> {
+    text.pushes
+        .iter()
         .any(|a| re.push_delete.is_match(a))
         .then(|| "deleting branches is refused".to_string())
 }
@@ -795,8 +853,9 @@ fn deleting_branches(re: &ShellRules, cmd: &str) -> Option<String> {
 /// Rule 7: a push, or `git update-ref`, naming a base or an integration branch, or a push
 /// whose branches come from its input, where no rule sees them.
 /// `update-ref` is read over the whole text (it can take its refs on `--stdin`).
-fn base_and_integration_branches(re: &ShellRules, cmd: &str) -> Option<String> {
-    if re.push_args(cmd).any(|args| re.push_stdin.is_match(args)) {
+fn base_and_integration_branches(re: &ShellRules, text: &Text) -> Option<String> {
+    let cmd = text.cmd;
+    if text.pushes.iter().any(|args| re.push_stdin.is_match(args)) {
         return Some(
             "--stdin hides which branches are pushed: name them in the command".to_string(),
         );
@@ -805,14 +864,15 @@ fn base_and_integration_branches(re: &ShellRules, cmd: &str) -> Option<String> {
     re.branches
         .iter()
         .find(|(_, r)| {
-            (update_ref && r.is_match(cmd)) || re.push_args(cmd).any(|args| r.is_match(args))
+            (update_ref && r.is_match(cmd)) || text.pushes.iter().any(|args| r.is_match(args))
         })
         .map(|(reason, _)| reason.clone())
 }
 
 /// Rule 8: `gh api … git/refs` with a method other than GET, one that cannot be read
 /// (`-X "$M"`), or a field, or a GraphQL mutation that moves refs.
-fn refs_through_the_api(re: &ShellRules, cmd: &str) -> Option<String> {
+fn refs_through_the_api(re: &ShellRules, text: &Text) -> Option<String> {
+    let cmd = text.cmd;
     let reason = || "branches move through git push and the driver's merges".to_string();
     if re.graphql.is_match(cmd) && re.graphql_refs.is_match(cmd) {
         return Some(reason());
@@ -830,13 +890,15 @@ fn refs_through_the_api(re: &ShellRules, cmd: &str) -> Option<String> {
 }
 
 /// Rule 9: the driver's commands, or the session socket's folder.
-fn driving_the_build(re: &ShellRules, cmd: &str) -> Option<String> {
+fn driving_the_build(re: &ShellRules, text: &Text) -> Option<String> {
+    let cmd = text.cmd;
     (re.drive.is_match(cmd) || re.run_dir.is_match(cmd))
         .then(|| "driving the build is the owner's".to_string())
 }
 
 /// Rule 10: a `[guard] forbid_commands` entry as a command word.
-fn forbidden_commands(re: &ShellRules, cmd: &str) -> Option<String> {
+fn forbidden_commands(re: &ShellRules, text: &Text) -> Option<String> {
+    let cmd = text.cmd;
     re.forbid
         .iter()
         .find(|(_, r)| r.is_match(cmd))
@@ -854,7 +916,8 @@ fn forbidden_commands(re: &ShellRules, cmd: &str) -> Option<String> {
 /// says. Keys that only run programs (`core.pager`, hooks, filters) are not
 /// refused: a session can run programs anyway. Each class names itself in the
 /// reason; the first class that matches gives it.
-fn git_aliases_and_push_settings(re: &ShellRules, cmd: &str) -> Option<String> {
+fn git_aliases_and_push_settings(re: &ShellRules, text: &Text) -> Option<String> {
+    let cmd = text.cmd;
     [
         (&re.git_aliases, ALIAS_REASON),
         (&re.git_push_target, PUSH_TARGET_REASON),

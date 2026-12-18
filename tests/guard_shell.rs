@@ -1708,6 +1708,11 @@ fn every_push_on_a_line_is_read() {
             "bash -c 'echo \"git --foo\" && git push \"a|b\" --force && echo \" push\"'",
             false,
         ),
+        // One command: the first push's arguments hold the later push and what follows it.
+        ("git push origin x git push origin y --force", false),
+        ("git push origin \"a b\" git push origin --delete y", false),
+        ("git push origin x 'git push' origin y --tags", false),
+        ("git push origin x \"git push\" origin main", false),
         ("git --no-pager push origin x; git push origin y", true),
         (
             "git --no-pager log --oneline | cat; git push origin HEAD",

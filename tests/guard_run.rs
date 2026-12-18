@@ -250,6 +250,18 @@ fn a_huge_command_is_decided_in_time() {
             Some("force-pushing rewrites shared history"),
         ),
         ("many arguments", format!("git diff {names}"), None),
+        // Every push's arguments run to the end of the line, which holds all the later ones
+        // (#97).
+        (
+            "many pushes on one line",
+            "git push origin x ".repeat(SIZE / "git push origin x ".len()),
+            None,
+        ),
+        (
+            "many pushes on one line, then a force push",
+            "git push origin x ".repeat(SIZE / "git push origin x ".len()) + "--force",
+            Some("force-pushing rewrites shared history"),
+        ),
         (
             "a push with many arguments",
             format!("git push origin {names} --force"),
