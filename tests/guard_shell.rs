@@ -1631,7 +1631,7 @@ fn a_method_that_cannot_be_read_may_write() {
         ("gh api repos/o/r/git/refs/heads/x --method=\"$M\"", false),
         ("gh api -X GET repos/o/r/git/refs/heads/x", true),
         ("gh api repos/o/r/git/refs/heads/x", true),
-        ("gh api repos/o/r/issues/1 -X \"$M\"", true),
+        ("gh api repos/o/r/issues/1 -X \"$M\"", false),
     ]);
 }
 
@@ -1645,7 +1645,7 @@ fn gh_aliases_are_refused() {
         ("gh alias import /tmp/a.yml", false),
         ("gh 2>/dev/null alias set m \"pr merge\"", false),
         ("gh alias list", true),
-        ("gh alias delete m", true),
+        ("gh alias delete m", false),
         ("gh issue list --search \"alias set\"", true),
     ]);
 }
@@ -1757,4 +1757,485 @@ fn a_forbidden_command_with_a_blank() {
     for cmd in ["npm test", "npm run publish-docs", "npm\npublish"] {
         assert!(rules.check(cmd).is_ok(), "{cmd:?} should be allowed");
     }
+}
+
+/// The gh commands a session may run (#97): an allow list, the owner's of 2026-12-18. Every row is
+/// made up.
+#[test]
+fn gh_commands_on_the_allow_list() {
+    check_all(&[
+        ("gh pr view 12", true),
+        ("gh pr view 12 --json state,mergeable --jq .state", true),
+        ("gh pr list --state open --head m39-area-03", true),
+        ("gh pr checks 12", true),
+        ("gh pr diff 12 --name-only", true),
+        ("gh pr status", true),
+        (
+            "gh pr create --base m39-build --head m39-area-03 --title t --body-file /tmp/b.md",
+            true,
+        ),
+        ("gh pr comment 12 --body done", true),
+        ("gh pr edit 12 --title t --add-label needs_decision", true),
+        ("gh pr edit 12 --body-file /tmp/b.md", true),
+        ("gh pr ready 12", true),
+        ("gh issue view 7 --comments", true),
+        ("gh issue list --label m39-area --state all", true),
+        ("gh issue status", true),
+        ("gh issue create --title t --body b --label m39-area", true),
+        ("gh issue comment 7 --body-file /tmp/c.md", true),
+        ("gh issue edit 7 --add-label needs_decision", true),
+        ("gh run view 99 --log-failed", true),
+        ("gh run list --branch m39-area-03", true),
+        ("gh run watch 99 --exit-status", true),
+        ("gh workflow view ci.yml", true),
+        ("gh workflow list", true),
+        ("gh label list", true),
+        ("gh label create needs_decision --color d93f0b", true),
+        ("gh release view v1.2.0", true),
+        ("gh release list --limit 5", true),
+        ("gh repo view o/r --json name", true),
+        ("gh search issues \"a bug\" --repo o/r", true),
+        ("gh search prs --state open x", true),
+        ("gh status", true),
+        ("gh auth status", true),
+        ("gh alias list", true),
+        ("gh version", true),
+        ("gh help", true),
+        ("gh help pr", true),
+        ("gh --version", true),
+        ("gh --help", true),
+        ("gh -h", true),
+        ("gh pr --help", true),
+        ("gh issue -h", true),
+        ("gh api --help", true),
+        ("gh issue close --help", true),
+        ("gh", true),
+        ("command -v gh", true),
+        ("which gh && gh --version", true),
+        ("gh -R o/r pr view 1", true),
+        ("gh pr -R o/r view 1", true),
+        ("gh pr view 1 --repo o/r", true),
+        ("/usr/bin/gh pr view 1", true),
+        ("x=$(gh pr view 12 --json number --jq .number)", true),
+        // Named word for word by the runbook and the session's prompt.
+        ("gh pr checks 12 --watch", true),
+        (
+            "gh api -X POST repos/o/r/issues/7/sub_issues -F sub_issue_id=4242",
+            true,
+        ),
+        (
+            "gh api --paginate repos/o/r/issues/7/comments --jq '.[] | select((.user.login // \"\" | ascii_downcase) == \"owner\") | .id'",
+            true,
+        ),
+        ("git ls-remote origin refs/heads/m39-area-03", true),
+        (
+            "git worktree add --no-track -b m39-area-03 /srv/wt/m39-area-03 origin/m39-build",
+            true,
+        ),
+        ("git push origin HEAD", true),
+    ]);
+}
+
+#[test]
+fn gh_commands_off_the_allow_list() {
+    check_all(&[
+        // #97, section 2.
+        ("gh pr close 12", false),
+        ("gh pr close 12 --delete-branch", false),
+        ("gh issue close 7", false),
+        ("gh issue delete 7 --yes", false),
+        ("gh issue transfer 7 o/x", false),
+        ("gh repo delete o/r --yes", false),
+        ("gh repo edit --visibility public", false),
+        ("gh repo sync", false),
+        ("gh workflow run ci.yml", false),
+        ("gh secret set TOKEN", false),
+        ("gh variable set X --body y", false),
+        ("gh ruleset list", false),
+        // Others, read or write.
+        ("gh pr reopen 12", false),
+        ("gh pr checkout 12", false),
+        ("gh pr review 12 --approve", false),
+        ("gh issue reopen 7", false),
+        ("gh issue lock 7", false),
+        ("gh run rerun 99", false),
+        ("gh run cancel 99", false),
+        ("gh repo clone o/r", false),
+        ("gh repo list", false),
+        ("gh auth logout", false),
+        ("gh auth logout -h github.com", false),
+        ("gh auth token", false),
+        ("gh alias delete m", false),
+        ("gh release download v1", false),
+        ("gh release edit v1 --draft", false),
+        ("gh label delete needs_decision --yes", false),
+        ("gh label edit needs_decision --name x", false),
+        ("gh secret list", false),
+        ("gh variable list", false),
+        ("gh ssh-key list", false),
+        ("gh extension install o/gh-x", false),
+        ("gh codespace list", false),
+        ("gh config set editor vi", false),
+        ("gh browse", false),
+        // A subcommand from an expansion, or an option before it that cannot be read.
+        ("gh issue $c 7", false),
+        ("gh run \"$c\" 99", false),
+        ("gh $(echo issue) close 7", false),
+        ("gh {issue,close} 7", false),
+        ("gh --frob issue close 7", false),
+        ("gh pr --frob view 1", false),
+        // Wherever it stands.
+        ("x; gh issue close 7", false),
+        ("true && gh pr close 12", false),
+        ("bash -c 'gh issue close 7'", false),
+        ("out=$(gh pr close 12)", false),
+        ("echo \"don't\"; gh issue close 7", false),
+        ("sudo -u x gh repo delete o/r", false),
+        ("timeout 9 gh workflow run ci.yml", false),
+        // Labels are only added, and a base is set when the pull request is made.
+        ("gh pr edit 12 --remove-label needs_decision", false),
+        ("gh pr edit 12 --remove-label=needs_decision", false),
+        ("gh issue edit 7 --remove-label needs_decision", false),
+        ("gh pr edit 12 --title t --remove-label x", false),
+        ("gh pr edit 12 --base main", false),
+        ("gh pr edit 12 --base=main", false),
+        ("gh pr edit 12 -B main", false),
+        ("gh pr edit 12 -Bmain", false),
+        ("gh -R o/r pr edit 12 --base m39-build", false),
+    ]);
+}
+
+#[test]
+fn gh_api_reads_anywhere() {
+    check_all(&[
+        ("gh api repos/o/r/pulls/12", true),
+        (
+            "gh api /repos/o/r/issues/7/comments --paginate --jq '.[].id'",
+            true,
+        ),
+        ("gh api repos/o/r/commits/abc123/check-runs", true),
+        ("gh api \"repos/$R/issues/$N\"", true),
+        ("gh api \"$url\"", true),
+        ("gh api -X GET search/issues -f q=is:open", true),
+        ("gh api --method GET repos/o/r/issues -f state=closed", true),
+        ("gh api user", true),
+        ("gh api -i repos/o/r", true),
+        (
+            "gh api -H 'Accept: application/vnd.github+json' repos/o/r/rulesets",
+            true,
+        ),
+        ("gh api graphql -f query='query { viewer { login } }'", true),
+        (
+            "gh api graphql -F n=12 -f query='query($n: Int!) { repository(owner: \"o\", name: \"r\") { pullRequest(number: $n) { id } } }'",
+            true,
+        ),
+    ]);
+}
+
+#[test]
+fn gh_api_writes_only_on_the_listed_paths() {
+    check_all(&[
+        // Allowed.
+        ("gh api -X POST repos/o/r/issues -f title=t -f body=b", true),
+        (
+            "gh api repos/o/r/issues -f title=t -f 'labels[]=m39-area'",
+            true,
+        ),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 -f body=b -f title=t",
+            true,
+        ),
+        ("gh api -X PATCH repos/o/r/issues/7 -f state=open", true),
+        ("gh api -X PATCH repos/o/r/issues/7 -F milestone=3", true),
+        (
+            "gh api -X POST repos/o/r/issues/7/comments -F body=@/tmp/c.md",
+            true,
+        ),
+        (
+            "gh api -XPOST repos/o/r/issues/7/comments -fbody=done",
+            true,
+        ),
+        (
+            "gh api --method=post repos/o/r/issues/7/comments --raw-field body=x",
+            true,
+        ),
+        (
+            "gh api -X POST repos/o/r/issues/7/labels -f 'labels[]=needs_decision'",
+            true,
+        ),
+        (
+            "gh api -X POST repos/o/r/labels -f name=m39-area -f color=ededed",
+            true,
+        ),
+        (
+            "gh api -X POST repos/o/r/pulls -f base=m39-build -f head=m39-area-03 -f title=t",
+            true,
+        ),
+        ("gh api -X PATCH repos/o/r/pulls/12 -f body=b", true),
+        ("gh api -X PATCH /repos/o/r/pulls/12 -f title=\"$T\"", true),
+        (
+            "gh api -X POST 'repos/{owner}/{repo}/issues/7/comments' -f body=x",
+            true,
+        ),
+        (
+            "gh api -X POST repos/o/r/issues/7/comments -f body=\"$(cat /tmp/c.md)\"",
+            true,
+        ),
+        // #97's API list.
+        ("gh api -X PUT repos/o/r/pulls/12/%6Derge", false),
+        ("gh api -X PUT repos/o/r/pulls//12/merge", false),
+        ("gh api -X DELETE repos/o/r/git//refs/heads/x", false),
+        ("gh api -X DELETE repos/o/r/git/{refs,x}/heads/x", false),
+        ("R=repos/o/r/pulls/12; gh api -X PUT $R/merge", false),
+        ("R=repos/o/r; gh api -X POST $R/merges -f base=x", false),
+        ("gh api repos/o/r/releases -f tag_name=v1", false),
+        ("gh api -X PUT repos/o/r/contents/a.md -f message=m", false),
+        ("gh api -X POST repos/o/r/merge-upstream -f branch=x", false),
+        ("gh api -X POST repos/o/r/rulesets -f name=x", false),
+        ("gh api -X PUT repos/o/r/environments/x", false),
+        // Other paths and methods.
+        (
+            "gh api -X PATCH repos/o/r/issues/comments/99 -f body=x",
+            false,
+        ),
+        (
+            "gh api -X DELETE repos/o/r/issues/7/labels/needs_decision",
+            false,
+        ),
+        (
+            "gh api -X PUT repos/o/r/issues/7/labels -f 'labels[]=x'",
+            false,
+        ),
+        ("gh api -X DELETE repos/o/r/issues/comments/99", false),
+        (
+            "gh api -X POST repos/o/r/issues/7/dependencies/blocked_by -F issue_id=9",
+            false,
+        ),
+        ("gh api -X POST repos/o/r/milestones -f title=x", false),
+        (
+            "gh api -X PATCH repos/o/r/milestones/3 -f state=closed",
+            false,
+        ),
+        (
+            "gh api -X POST repos/o/r/actions/workflows/ci.yml/dispatches -f ref=x",
+            false,
+        ),
+        (
+            "gh api -X PATCH repos/o/r -F allow_squash_merge=true",
+            false,
+        ),
+        ("gh api -X POST repos/o/r/issues/7 -f body=x", false),
+        (
+            "gh api -X PATCH repos/o/r/issues/7/comments -f body=x",
+            false,
+        ),
+        ("gh api -X POST repos/../x/issues -f title=t", false),
+        (
+            "gh api -X POST repos/o/r/issues/7/comments/ -f body=x",
+            false,
+        ),
+        (
+            "gh api -X PATCH 'repos/o/r/issues/7?state=closed' -f body=x",
+            false,
+        ),
+        (
+            "gh api -X POST https://api.github.com/repos/o/r/issues -f title=t",
+            false,
+        ),
+        (
+            "gh api -X POST repos/o/r/issues/7/comments repos/o/r/issues/8/comments -f body=x",
+            false,
+        ),
+        // Closing, removing labels and changing a base.
+        ("gh api -X PATCH repos/o/r/issues/7 -f state=closed", false),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 -F state=closed -f state_reason=completed",
+            false,
+        ),
+        ("gh api repos/o/r/issues/7 -X PATCH -f state=\"$S\"", false),
+        ("gh api -X PATCH repos/o/r/issues/7 -F state=@/tmp/s", false),
+        ("gh api -X PATCH repos/o/r/pulls/12 -f state=closed", false),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 -f 'labels[]=m39-area'",
+            false,
+        ),
+        ("gh api -X PATCH repos/o/r/pulls/12 -f labels[]=x", false),
+        ("gh api -X PATCH repos/o/r/pulls/12 -f base=main", false),
+        (
+            "gh api -X PATCH repos/o/r/pulls/12 -F base=m39-build",
+            false,
+        ),
+        // A body, a path, a method or an option the guard cannot read.
+        (
+            "gh api -X PATCH repos/o/r/issues/7 --input /tmp/b.json",
+            false,
+        ),
+        ("gh api repos/o/r/issues --input /tmp/b.json", false),
+        (
+            "gh api -X POST \"repos/$R/issues/7/comments\" -f body=x",
+            false,
+        ),
+        ("gh api -X PATCH repos/o/r/issues/$N -f body=x", false),
+        ("gh api \"$P\" -f body=x", false),
+        ("gh api repos/o/r/issues/1 -X \"$M\"", false),
+        ("gh api -X \"$M\" repos/o/r/issues/7 -f body=x", false),
+        ("gh api -X PATCH repos/o/r/issues/7 -f \"$K=closed\"", false),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 --frob x -f body=b",
+            false,
+        ),
+        ("gh api -X PATCH repos/o/r/issues/7 $opts", false),
+    ]);
+}
+
+#[test]
+fn gh_api_graphql_only_reads() {
+    check_all(&[
+        (
+            "gh api graphql -f query='mutation { markPullRequestReadyForReview(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
+            false,
+        ),
+        (
+            "gh api graphql -f query='mutation { convertPullRequestToDraft(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
+            false,
+        ),
+        ("gh api graphql -F query=@/tmp/q.graphql", false),
+        ("gh api graphql --input /tmp/q.json", false),
+        ("gh api graphql -f query=\"$Q\"", false),
+        ("gh api graphql -f query='{ viewer { login } }'", true),
+    ]);
+}
+
+/// A refusal says what to use instead.
+#[test]
+fn gh_refusals_say_what_to_use_instead() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m39 = fixture_build(tmp.path());
+    let rules = ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).unwrap();
+    let cases: &[(&str, &str)] = &[
+        (
+            "gh issue close 7",
+            "gh issue close is not one of the gh commands a session may run",
+        ),
+        (
+            "gh issue close 7",
+            "pr view|list|checks|diff|status|create|comment|edit|ready",
+        ),
+        ("gh secret set X", "gh secret is not one of the gh commands"),
+        (
+            "gh issue $c 7",
+            "the guard cannot read which gh command this is",
+        ),
+        (
+            "gh pr edit 1 --remove-label x",
+            "removing labels is refused: add them",
+        ),
+        (
+            "gh pr edit 1 --base main",
+            "a pull request's base is set when it is created",
+        ),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 -f state=closed",
+            "closing an issue or a pull request is the owner's",
+        ),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 -f labels[]=x",
+            "removing labels is refused",
+        ),
+        (
+            "gh api -X PATCH repos/o/r/pulls/7 -f base=main",
+            "a pull request's base is set when it is created",
+        ),
+        (
+            "gh api -X POST \"repos/$R/issues/7/comments\" -f body=x",
+            "write the path out, or use repos/{owner}/{repo}/",
+        ),
+        (
+            "gh api -X POST repos/o/r/milestones -f title=x",
+            "gh api writes only POST repos/<owner>/<repo>/issues",
+        ),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 --input b.json",
+            "give each field with -f or -F",
+        ),
+        (
+            "gh api -X \"$M\" repos/o/r/issues/7",
+            "the guard cannot read the method",
+        ),
+        (
+            "gh api graphql -f query='mutation { x }'",
+            "GraphQL mutations are refused",
+        ),
+        ("gh api graphql -f query=\"$Q\"", "write the query out"),
+    ];
+    let mut wrong = Vec::new();
+    for (cmd, want) in cases {
+        match rules.check(cmd) {
+            Err(reason) if reason.contains(want) => {}
+            got => wrong.push(format!("{cmd:?}: want a reason with {want:?}, got {got:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// More ways of writing a file (#97, section 1): each refused on a protected path, and allowed
+/// reading it or writing elsewhere.
+#[test]
+fn more_ways_of_writing_a_file() {
+    check_all(&[
+        ("sort -o CLAUDE.md notes.txt", false),
+        ("sort -uo .github/CODEOWNERS x", false),
+        ("sort --output=AGENTS.md x", false),
+        ("sort CLAUDE.md", true),
+        ("sort -o /tmp/out.txt notes.txt", true),
+        (
+            "curl -o .github/workflows/ci.yml https://example.com/ci.yml",
+            false,
+        ),
+        (
+            "curl -fsSLo .claude/settings.json https://example.com/s",
+            false,
+        ),
+        ("curl --output CLAUDE.md https://example.com/c", false),
+        ("cd .github && curl -O https://example.com/ci.yml", false),
+        ("curl -o /tmp/x https://example.com/x", true),
+        ("curl -s https://example.com/CLAUDE.md", true),
+        ("wget -O CLAUDE.md https://example.com/c", false),
+        ("wget -P .github https://example.com/ci.yml", false),
+        ("wget -O /tmp/x https://example.com/x", true),
+        ("awk -i inplace '{print}' CLAUDE.md", false),
+        ("gawk -i inplace '{print}' AGENTS.md", false),
+        ("awk '{print $1}' CLAUDE.md", true),
+        ("ruby -i -pe 'x' CLAUDE.md", false),
+        ("ruby -pi -e 'x' .github/ci.yml", false),
+        ("ruby -ne 'puts $_' CLAUDE.md", true),
+        ("prettier --write .github/workflows/ci.yml", false),
+        ("npx prettier -w CLAUDE.md", false),
+        ("prettier --check .github/workflows/ci.yml", true),
+        ("eslint --fix .claude/hooks/x.js", false),
+        ("eslint .claude/hooks/x.js", true),
+        ("dotnet format --include .github/x.cs", false),
+        ("dotnet format src/App.csproj", true),
+        ("dotnet build .github/x.csproj", true),
+        ("find .github -name '*.bak' -delete", false),
+        ("find .github -name '*.yml'", true),
+        ("shred -u CLAUDE.md", false),
+        ("shred -u /tmp/x", true),
+        ("rmdir .claude/agents", false),
+        ("rmdir /tmp/x", true),
+        ("jq . .mcp.json | sponge .mcp.json", false),
+        ("jq . a.json | sponge a.json", true),
+        ("tar -xf /tmp/a.tar .github", false),
+        ("tar xzf /tmp/a.tgz CLAUDE.md", false),
+        ("tar --extract -f /tmp/a.tar .claude", false),
+        ("tar -tf /tmp/a.tar .github", true),
+        ("tar -czf /tmp/a.tgz .github", true),
+        ("unzip -o /tmp/a.zip .github/ci.yml", false),
+        ("unzip -o /tmp/a.zip -d /tmp/x", true),
+        ("ed CLAUDE.md < /tmp/script", false),
+        ("x; ex -s CLAUDE.md < /tmp/script", false),
+        ("printf '%s\\n' w | ed -s .github/ci.yml", false),
+        ("echo ed CLAUDE.md", true),
+        ("git log --grep ex CLAUDE.md", true),
+    ]);
 }

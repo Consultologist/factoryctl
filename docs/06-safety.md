@@ -537,9 +537,9 @@ checked on Claude Code 2.1.352; on 2.1.330 *to verify* (#74).
 | Refused | How it is recognised |
 |---|---|
 | an edit tool (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) on a protected path | the tool's `file_path` / `notebook_path` matches a protected pattern (see "Paths" below) |
-| a shell command that writes to a protected path | it mentions a protected path **and** a writing command: `>` (not `2>`), `tee`, `sed -i`, `perl -i`, `mv`, `cp`, `rm`, `truncate`, `chmod`, `patch`, `git add/mv/rm/checkout/restore/apply/am` |
+| a shell command that writes to a protected path | it mentions a protected path **and** a writing command: `>` (not `2>`), `tee`, `sed -i`, `perl -i`, `mv`, `cp`, `rm`, `truncate`, `chmod`, `patch`, `touch`, `ln`, `install`, `dd`, `rsync`, `unlink`, `mkdir`, `git add/mv/rm/checkout/restore/apply/am/reset/stash`; and since 0.3.0 (#97, the owner's list of 2026-12-18) `sort -o`/`--output`, `curl -o`/`-O`/`--output`, `wget`, `awk -i inplace`, `ruby -i`, `prettier --write`/`-w`, `eslint --fix`, `dotnet format`, `find … -delete`, `shred`, `rmdir`, `sponge`, `tar -x` (and `tar xf`), `unzip`, and `ed` and `ex` as a command's first word |
 | merging | `gh pr merge`, or `pulls/<n>/merge` in an API call |
-| tags and releases | `git tag`, `git push … --tags` or `refs/tags/`, `gh release` |
+| tags and releases | `git tag`, `git push … --tags` or `refs/tags/`, `gh release` (but `gh release view` and `list`, 0.3.0) |
 | force pushes | `git push` with `--force`, `--force-with-lease`, `-f`, or a `+` refspec. `git send-pack` and `git subtree push` count as `git push`, in this row and in every other one about it |
 | deleting branches (**new, A6**) | `git push` with `--delete`, `-d`, or a `:<branch>` refspec; `--mirror` |
 | pushing to the base branch | `git push` naming the configured base branch (`main`/`master`) |
@@ -616,6 +616,7 @@ guard; they do not replace it.
 | moving a protected ref with plumbing | `git update-ref` naming `refs/tags/`, the base branch or the integration branch (read over the whole command: it can take refs on `--stdin`) |
 | merging or moving refs through GraphQL | `gh api … graphql` with `mergePullRequest`, `enablePullRequestAutoMerge`, `mergeBranch`, `updateRef`, `updateRefs`, `createRef` or `deleteRef` |
 | a subcommand the guard cannot read (rule 12) | `git`, `gh` or `factoryctl` (also `gh pr`, `gh alias`, `git remote` and `git subtree`) whose subcommand is an expansion or a brace list, after any options. Reasoning and option lists: below |
+| a `gh` command off the allow list (0.3.0, #97; Decided, the owner, 2026-12-18) | every `gh` but those listed in "The allow list for `gh`" below, and every `gh api` call but a read or a listed write |
 
 **What a shell rule reads.** Most shell rules (all but rules 1 and 12) read the command as five
 texts, and any of them can refuse. Rule 1 (a redirection's target) and the check of a target for a
@@ -667,6 +668,52 @@ there. A form that needs a deliberate construction is named in "Accepted limits"
 Behind it stand the session's token, which cannot merge, the rulesets (layer 2) and, planned for
 0.3.0's plan 3 (#96, not built yet), GitHub's block on force pushes to area branches.
 
+**The allow list for `gh` (0.3.0, #97; Decided, the owner, 2026-12-18).** A session may run only
+these `gh` commands; every other one is refused, and the refusal names the list:
+
+- `pr view|list|checks|diff|status|create|comment|edit|ready`, `issue
+  view|list|status|create|comment|edit`, `run view|list|watch`, `workflow view|list`, `label
+  list|create`, `release view|list`, `repo view`, `search` (any), `status`, `auth status`, `alias
+  list`, `version`, `help`, and gh's own `--version`, `--help` and `-h` (right after `gh`, a group
+  or a subcommand; `-h` is not help in `gh auth`, `gh config` and `gh repo`, where some
+  subcommands take it for `--hostname`: gh 2.46.0's manual pages);
+- `gh pr edit` and `gh issue edit` without `--remove-label` (a label is only added), and `gh pr
+  edit` without `--base`/`-B` (a pull request's base is set when it is created);
+- `gh api` with GET, anywhere (fields with `-X GET` are a query). `graphql` only with its query
+  written out (`-f query='…'`) and without `mutation`: a query from a file (`-F query=@…`), from
+  `--input` or from a variable is refused;
+- `gh api` writes only `POST repos/<owner>/<repo>/` + `issues`, `issues/<n>/comments`,
+  `issues/<n>/labels`, `issues/<n>/sub_issues` (the runbook files sub-issues), `labels` or `pulls`,
+  and `PATCH …/issues/<n>` or `…/pulls/<n>`; `<owner>` and `<repo>` may be gh's own `{owner}` and
+  `{repo}`, which gh fills in from the checkout. Never `state` other than `open` (closing is the
+  owner's), never `labels` in a PATCH (that replaces them), never `base` in a PATCH of a pull
+  request. A value may come from a file (`-F body=@file`); a body from `--input` is refused, since
+  the guard cannot read it. A write whose path holds an expansion is refused, with the advice to
+  write it out or use `repos/{owner}/{repo}/…`; so is a path with `//`, `%`, `?`, `..` or anything
+  else not in that list (`pulls/12/%6Derge`, `git//refs`).
+
+A subcommand, an option, a method, a write's path, or a write's field name that the guard cannot
+read is refused. The options before the subcommand are read with rule 12's lists, and those before
+`api` count as `gh api`'s own (`gh -X DELETE api …`). Like rule 12, the allow list reads every word
+that names `gh`, wherever it stands (`sudo gh …`, `timeout 9 gh …`, `x; gh …`), in the careful
+reading and in the blunt one. The careful reading's words are read strictly. The blunt reading
+splits a quoted value into words (`-f body='a b'`), so there the group and the subcommand are the
+first words that are one of gh's (gh 2.46.0's manual pages), an unknown `gh api` option is passed
+over, and a write needs one listed path among its words. The gate checks a pull request's base
+itself: it stops for the owner when a pull request is not into the integration branch (table rows
+`retargeted_base_needs_owner` in `tests/gate_decide.rs` and `expected_branches_from_config` in
+`tests/gate_run.rs`).
+
+**Measured (2026-12-18):** on 43,133 real commands from the owner's laptop sessions, the guard with
+the allow list and the new writers refused 616 more than before and allowed 39 more, each of them a
+`gh release view` or `list`, on the owner's word. Of the 616: about 300 are writes through `gh api`
+the owner chose to refuse (a path from a variable, closing an issue, a path not on the list, a body
+from `--input`, a GraphQL mutation), about 60 are `gh` commands off the list (logging in and out,
+running a workflow, secrets, re-running a run, cloning), 8 are commands that name a protected path
+and use a new writer elsewhere, and about 220 are text that names `gh` followed by a word that is no
+gh command: this project's own Rust code and notes written through here-documents (`let gh = …`).
+Those are over-refusals, below.
+
 **Rule 11 gives one of three reasons,** by what it matched: aliases and push settings ("git aliases
 and push settings hide what a command does"); where a push goes, `git remote` included ("this
 changes where a push goes"); or another configuration, home or git directory, `safe.bareRepository`
@@ -699,8 +746,8 @@ under every build user's home.
   (`<worktree>/.claude -> /x`, then a write to `/x/settings.json`);
 - what shell text hides. The older limits: globs (`rm CLAUDE.*`), a protected path named from a
   folder other than the repository root, a path reached through `cd`, variables elsewhere than in a
-  subcommand, aliases defined outside the command, scripts, and GraphQL or API bodies read from a
-  file (the list in `src/guard/shell.rs`). The forms below each need a deliberate construction; by
+  subcommand, aliases defined outside the command, and scripts (the list in `src/guard/shell.rs`;
+  a GraphQL query or an API body from a file is refused since 0.3.0, by the allow list for `gh`). The forms below each need a deliberate construction; by
   the rule for what is fixed (above) they are named, not closed. Each is an example made up for this
   list:
   1. arguments made by an expansion or braces (`git push --fo$(true)rce`, `git push origin
@@ -734,6 +781,18 @@ under every build user's home.
      (`echo x > $(case a in a) echo CLAUDE.md;; esac)`);
   8. an expansion as the subcommand of `git subtree` after its `-P x`, which rule 12 reads as git's
      own `-P`, without a value (`git subtree -P x $c origin main`);
+  9. a program's own code (0.3.0, #97; Decided, the owner, 2026-12-18): `python3 -c "open('CLAUDE.md',
+     'w')…"`, Python from a here-document or standard input, `node -e`. On the 2026-12-18 count,
+     `python -c` was common (several hundred commands, a few dozen of them writing a file) and
+     Python from a here-document far more so; refusing them would refuse ordinary work, and the
+     text cannot show what the code writes;
+  10. a push whose arguments hold a bare variable (`git push origin $b`, `git push "${args[@]}"`;
+      Decided, the owner, 2026-12-18): about 2 in 100 real pushes on that count, so refusing them
+      would refuse ordinary work. A whole argument that is an expansion is still read as a command;
+  11. `gh` arguments made by an expansion: an expansion that becomes options (`a='-X DELETE'; gh api
+      $a/…`, `gh pr edit 1 $flags`), and, inside a quoted command, an option's value with a blank
+      before the group (`bash -c 'gh -H "a b" frob …'`), where the blunt reading passes over words
+      until one of gh's groups;
 - commands that set a branch's upstream (`git branch -u`, `--track`, `git push -u`). They are
   allowed because sessions rely on them: the runbook's `git worktree add -b` tracks the integration
   branch. Git's default push mode will not push to a differently named upstream, and a push to the
@@ -759,6 +818,14 @@ cannot tell them apart:
   `--repo` (`gh pr view 1 "$f" --repo o/git` is allowed; checked);
 - a forbidden command's name inside `<…>` in quotes (`echo "usage: <az login>"`), or alone in
   backticks;
+- text that names `gh` followed by a word that is not an allowed gh command (`let gh = …` in code
+  written through a here-document, `-m "fix: gh output is parsed"`) is refused by the allow list.
+  Write the file with the Write tool, and pass a message or a body with `-F <file>` or
+  `--body-file`;
+- a command that names a protected path and uses one of 0.3.0's writers on another file (`sort -o
+  /tmp/x CLAUDE.md`, `curl -o /tmp/x https://…/CLAUDE.md`), as for the older writers;
+- gh's `--help` or `-h` anywhere but right after `gh`, a group or a subcommand
+  (`gh issue close 7 --help`) is read as the command it follows;
 - a protected file named inside the expansion of another target
   (`> /tmp/$(basename CLAUDE.md).out`).
 

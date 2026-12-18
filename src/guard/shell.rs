@@ -25,8 +25,8 @@
 //! The older limits: globs (`rm CLAUDE.*`), a protected path named relative to a folder other
 //! than the repository root (the runbook named from inside its own folder), a path reached
 //! through `cd` (`cd ~ && rm .claude.json`), variables elsewhere than in a subcommand, aliases
-//! defined outside the command, scripts, and GraphQL or API bodies read from a file. The newer,
-//! each with a made-up example:
+//! defined outside the command, and scripts. (A GraphQL query or an API body from a file is
+//! refused since 0.3.0, by the allow list for `gh`.) The newer, each with a made-up example:
 //! 1. arguments made by an expansion or braces (`git push --fo$(true)rce`,
 //!    `git push origin HEAD:{main,x}`, `git push $'\x2d-force'`, `git push origin $'ma\x69n'`), and
 //!    a protected path made by one (`CL$(true)AUDE.md`);
@@ -54,10 +54,21 @@
 //! 7. after a stray backtick in a here-document, escaped nested backticks in a redirection's
 //!    target, and a `case` pattern's `)` inside `$(…)` in one;
 //! 8. an expansion as the subcommand of `git subtree` after its `-P x`, which rule 12 reads as
-//!    git's own `-P`, without a value (`git subtree -P x $c origin main`).
+//!    git's own `-P`, without a value (`git subtree -P x $c origin main`);
+//! 9. a program's own code (`python3 -c "open('CLAUDE.md','w')"`, Python from a here-document,
+//!    `node -e`), common in ordinary work (#97, the owner, 2026-12-18);
+//! 10. a push whose arguments hold a bare variable (`git push origin $b`), about 2 in 100 real
+//!     pushes (#97);
+//! 11. `gh` arguments made by an expansion that becomes options (`a='-X DELETE'; gh api $a/…`,
+//!     `gh pr edit 1 $flags`), and inside a quoted command an option's value with a blank before
+//!     the group (`bash -c 'gh -H "a b" frob …'`).
+//!
+//! The allow list for `gh` (#97): a session may run only the gh commands in [`GH_ALLOWED`], `gh
+//! api` reads, and the writes in [`GH_API_WRITES`]; see [`gh_api`] and docs/06-safety.md.
 //!
 //! Over-refused although harmless (docs/06-safety.md, "Accepted over-refusals"): prose or a
-//! here-document naming `git`, `gh` or `factoryctl` followed by backticks or a variable; a
+//! here-document naming `git`, `gh` or `factoryctl` followed by backticks or a variable, or `gh`
+//! followed by a word that is not an allowed gh command (`let gh = …`); a
 //! program's name as another command's argument followed by a variable; `gh … --repo o/<a
 //! repository named like a program> … "$f"`; a forbidden command's name inside `<…>` in quotes or
 //! alone in backticks; a protected file named inside the expansion of another target.
@@ -97,6 +108,22 @@ const GIT_OPT: &str = r"\bgit\b[^;&|\n]*\s--";
 const GIT: &str = concat!(r"\bgit", opts!());
 /// [`OPTS`] backwards, character by character.
 const OPTS_BACKWARDS: &str = r#"\s+(?:(?:(?:"[^"]*"|'[^']*'|.\\|\S)*(?:"[^"]*"|'[^']*'|.\\|[^\s-])\s+)?(?:"[^"]*"|'[^']*'|.\\|\S)+-\s+)*"#;
+/// Rule 2's writers that take an option to write, or that write only as a command's first word
+/// (#97): `sort -o`, `curl -o`/`-O`, `awk -i inplace`, `prettier --write`, `eslint --fix`, `dotnet
+/// format`, `find … -delete`, `tar -x` (also `tar xf`), and `ed` and `ex`.
+const OTHER_WRITERS: &str = concat!(
+    r"\bsort\b[^;&|\n]*\s(?:-[A-Za-z0-9]*o|--output\b)",
+    r"|\bcurl\b[^;&|\n]*\s(?:-[A-Za-z0-9]*[oO]|--output\b|--remote-name)",
+    r"|\bg?awk\b[^;&|\n]*\s(?:-i\s*|--include[\s=]+)inplace\b",
+    r"|\bprettier\b[^;&|\n]*\s(?:--write\b|-[A-Za-z]*w\b)",
+    r"|\beslint\b[^;&|\n]*\s--fix(?:$|[\s=\x01])",
+    r"|\bdotnet",
+    opts!(),
+    r"format\b",
+    r"|\bfind\b[^;&|\n]*\s-delete\b",
+    r"|\btar\b[^;&|\n]*\s(?:-[A-Za-z0-9]*x|--extract\b|--get\b)|\btar\s+[A-Za-z]*x[A-Za-z]*(?:$|\s)",
+    r"|(?:^|[\n;&|(){}`\x01!]|\$\(|\b(?:then|do|else|sudo|xargs|exec|command|nohup|env)\s)\s*(?:\S*/)?(?:ed|ex)(?:$|\s)",
+);
 /// The git keys that make a command do something other than it says, in three
 /// classes, each with its own reason (rule 11). Git section and key names are
 /// case-insensitive.
@@ -167,41 +194,7 @@ const PROGRAMS: [Program; 3] = [
         ],
         groups: &["remote", "subtree"],
     },
-    Program {
-        name: "gh",
-        valued: &[
-            "-R",
-            "--repo",
-            "--hostname",
-            "-X",
-            "--method",
-            "-H",
-            "--header",
-            "-q",
-            "--jq",
-            "-t",
-            "--template",
-            "-b",
-            "--body",
-            "-F",
-            "--body-file",
-            "--subject",
-            "-A",
-            "--author-email",
-            "--match-head-commit",
-            "-f",
-            "--field",
-            "--raw-field",
-            "--input",
-            "--cache",
-            "-p",
-            "--preview",
-        ],
-        // Before the subcommand gh skips the word after any option but these, also after
-        // a flag of `gh pr merge` or `gh api`.
-        flags: &["-h", "--help", "--version"],
-        groups: &["pr", "alias"],
-    },
+    GH,
     Program {
         name: "factoryctl",
         valued: &["--color"],
@@ -209,6 +202,42 @@ const PROGRAMS: [Program; 3] = [
         groups: &[],
     },
 ];
+/// `gh`, for rule 12 and the allow list.
+const GH: Program = Program {
+    name: "gh",
+    valued: &[
+        "-R",
+        "--repo",
+        "--hostname",
+        "-X",
+        "--method",
+        "-H",
+        "--header",
+        "-q",
+        "--jq",
+        "-t",
+        "--template",
+        "-b",
+        "--body",
+        "-F",
+        "--body-file",
+        "--subject",
+        "-A",
+        "--author-email",
+        "--match-head-commit",
+        "-f",
+        "--field",
+        "--raw-field",
+        "--input",
+        "--cache",
+        "-p",
+        "--preview",
+    ],
+    // Before the subcommand gh skips the word after any option but these, also after
+    // a flag of `gh pr merge` or `gh api`.
+    flags: &["-h", "--help", "--version"],
+    groups: &["pr", "alias"],
+};
 /// The build's session socket and its runtime folder.
 pub const RUN_DIR: &str = "/run/factoryctl";
 
@@ -226,7 +255,11 @@ pub struct ShellRules {
     run_dir: Regex,
     writes: Regex,
     merge: Regex,
+    /// `git tag`.
     tag: Regex,
+    /// `gh release`, and what follows one that only reads (`view`, `list`).
+    release: Regex,
+    release_read: Regex,
     /// `git push`, `git send-pack` and `git subtree push`.
     push: Regex,
     /// The last word of each, wherever it is.
@@ -383,6 +416,8 @@ impl ShellRules {
             })
             .or_else(|| unreadable_subcommand(&careful))
             .or_else(|| unreadable_subcommand(&blunt))
+            .or_else(|| gh_allow_list(&careful, Parse::Strict))
+            .or_else(|| gh_allow_list(&blunt, Parse::Lenient))
         {
             Some(reason) => Err(reason),
             None => Ok(()),
@@ -499,12 +534,14 @@ impl ShellRules {
             git_config,
             run_dir: re(&format!("{}{AFTER}", regex::escape(RUN_DIR)))?,
             writes: re(&format!(
-                r"(?s)\b(?:tee|mv|cp|rm|truncate|chmod|patch|touch|ln|install|dd|rsync|unlink|mkdir)\b|\bsed\b.*\s(?:-[A-Za-z0-9]*i|--in-place\b)|\bperl\b.*\s-[A-Za-z0-9]*i|{GIT}(?:add|mv|rm|checkout|restore|apply|am|reset|stash)\b"
+                r"(?s)\b(?:tee|mv|cp|rm|truncate|chmod|patch|touch|ln|install|dd|rsync|unlink|mkdir|wget|shred|rmdir|sponge|unzip)\b|\bsed\b.*\s(?:-[A-Za-z0-9]*i|--in-place\b)|\b(?:perl|ruby)\b.*\s-[A-Za-z0-9]*i|{GIT}(?:add|mv|rm|checkout|restore|apply|am|reset|stash)\b|{OTHER_WRITERS}"
             ))?,
             merge: re(&format!(
                 r"\bgh{OPTS}pr{OPTS}merge\b|pulls/(?:[^/\s\x01]|{EXPANSION})+/merge\b|repos/(?:[^\s\x01]|{EXPANSION})*/merges\b"
             ))?,
-            tag: re(&format!(r"{GIT}tag\b|\bgh{OPTS}release\b"))?,
+            tag: re(&format!(r"{GIT}tag\b"))?,
+            release: re(&format!(r"\bgh{OPTS}release\b"))?,
+            release_read: re(&format!(r"^{OPTS}(?:view|list)\b"))?,
             push: re(&format!(r"{GIT}(?:push|send-pack|subtree{OPTS}push)\b"))?,
             push_word: re(r"\s(?:push|send-pack)\b")?,
             push_backwards: re(&format!(
@@ -825,12 +862,17 @@ fn merging(re: &ShellRules, text: &Text) -> Option<String> {
     (re.merge.is_match(cmd) || graphql).then(|| "merging is the driver's job".to_string())
 }
 
-/// Rule 4: `git tag`, pushing tags, `git update-ref` on a tag, `gh release`.
+/// Rule 4: `git tag`, pushing tags, `git update-ref` on a tag, `gh release` other than
+/// `gh release view` and `gh release list`.
 fn tags_and_releases(re: &ShellRules, text: &Text) -> Option<String> {
     let cmd = text.cmd;
     let push_tags = text.pushes.iter().any(|a| re.push_tags.is_match(a));
     let update_tag = re.update_ref.is_match(cmd) && cmd.contains("refs/tags/");
-    (re.tag.is_match(cmd) || push_tags || update_tag)
+    let release = re.release.find_iter(cmd).any(|found| {
+        !cmd.get(found.end()..)
+            .is_some_and(|rest| re.release_read.is_match(rest))
+    });
+    (re.tag.is_match(cmd) || push_tags || update_tag || release)
         .then(|| "tags and releases are the owner's".to_string())
 }
 
@@ -1080,4 +1122,689 @@ impl Program {
             !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'))
         })
     }
+}
+
+/// The gh commands a session may run (#97; the owner's list of 2026-12-18): each group with its
+/// subcommands, and an empty list where any may follow (`search`) or none does (`status`). `gh api`
+/// has rules of its own ([`gh_api`]); every other command is refused.
+const GH_ALLOWED: [(&str, &[&str]); 13] = [
+    (
+        "pr",
+        &[
+            "view", "list", "checks", "diff", "status", "create", "comment", "edit", "ready",
+        ],
+    ),
+    (
+        "issue",
+        &["view", "list", "status", "create", "comment", "edit"],
+    ),
+    ("run", &["view", "list", "watch"]),
+    ("workflow", &["view", "list"]),
+    ("label", &["list", "create"]),
+    ("release", &["view", "list"]),
+    ("repo", &["view"]),
+    ("search", &[]),
+    ("status", &[]),
+    ("auth", &["status"]),
+    ("alias", &["list"]),
+    ("version", &[]),
+    ("help", &[]),
+];
+/// The groups in which some subcommand's `-h` is not help but a value's option (`--hostname` in
+/// `gh auth`, gh 2.46.0's manual pages).
+const GH_H_IS_NOT_HELP: [&str; 3] = ["auth", "config", "repo"];
+/// Every group of gh 2.46.0 (its manual pages), with `co`, its own alias of `pr checkout`.
+const GH_GROUPS: [&str; 30] = [
+    "alias",
+    "api",
+    "auth",
+    "browse",
+    "cache",
+    "co",
+    "codespace",
+    "completion",
+    "config",
+    "extension",
+    "gist",
+    "gpg-key",
+    "help",
+    "issue",
+    "label",
+    "org",
+    "pr",
+    "project",
+    "release",
+    "repo",
+    "ruleset",
+    "run",
+    "search",
+    "secret",
+    "ssh-key",
+    "status",
+    "variable",
+    "version",
+    "workflow",
+    "attestation",
+];
+/// Every subcommand of the groups in [`GH_ALLOWED`] that have a list (gh 2.46.0's manual pages).
+const GH_SUBCOMMANDS: [(&str, &[&str]); 9] = [
+    (
+        "pr",
+        &[
+            "checkout", "checks", "close", "comment", "create", "diff", "edit", "list", "lock",
+            "merge", "ready", "reopen", "review", "status", "unlock", "view",
+        ],
+    ),
+    (
+        "issue",
+        &[
+            "close", "comment", "create", "delete", "develop", "edit", "list", "lock", "pin",
+            "reopen", "status", "transfer", "unlock", "unpin", "view",
+        ],
+    ),
+    (
+        "run",
+        &[
+            "cancel", "delete", "download", "list", "rerun", "view", "watch",
+        ],
+    ),
+    ("workflow", &["disable", "enable", "list", "run", "view"]),
+    ("label", &["clone", "create", "delete", "edit", "list"]),
+    (
+        "release",
+        &[
+            "create",
+            "delete",
+            "delete-asset",
+            "download",
+            "edit",
+            "list",
+            "upload",
+            "view",
+        ],
+    ),
+    (
+        "repo",
+        &[
+            "archive",
+            "clone",
+            "create",
+            "delete",
+            "deploy-key",
+            "edit",
+            "fork",
+            "list",
+            "rename",
+            "set-default",
+            "sync",
+            "unarchive",
+            "view",
+        ],
+    ),
+    (
+        "auth",
+        &[
+            "login",
+            "logout",
+            "refresh",
+            "setup-git",
+            "status",
+            "switch",
+            "token",
+        ],
+    ),
+    ("alias", &["delete", "import", "list", "set"]),
+];
+
+/// How the allow list reads a gh command's words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parse {
+    /// The careful reading's words: each option, value and path as gh gets it.
+    Strict,
+    /// The blunt reading's: a quoted value is split into words, so the group and the subcommand
+    /// are the first words that are one, options are not known by their place, and a write
+    /// needs one listed path among its words.
+    Lenient,
+}
+/// The writes `gh api` may make, as a method and a path after `repos/<owner>/<repo>/`, `<n>` a
+/// number.
+const GH_API_WRITES: [(&str, &str); 8] = [
+    ("POST", "issues"),
+    ("POST", "issues/<n>/comments"),
+    ("POST", "issues/<n>/labels"),
+    ("POST", "issues/<n>/sub_issues"),
+    ("POST", "labels"),
+    ("POST", "pulls"),
+    ("PATCH", "issues/<n>"),
+    ("PATCH", "pulls/<n>"),
+];
+/// The options of `gh api` that take a value, long and short (gh 2.46.0's manual page).
+/// `--repo` is not one of them: gh refuses it there (`gh -R o/r api …`), and the guard reads it as
+/// gh does before any other subcommand.
+const GH_API_VALUED: [(&str, Option<char>); 11] = [
+    ("repo", Some('R')),
+    ("method", Some('X')),
+    ("field", Some('F')),
+    ("raw-field", Some('f')),
+    ("input", None),
+    ("header", Some('H')),
+    ("jq", Some('q')),
+    ("template", Some('t')),
+    ("hostname", None),
+    ("preview", Some('p')),
+    ("cache", None),
+];
+/// Its options that take none.
+const GH_API_FLAGS: [(&str, Option<char>); 6] = [
+    ("include", Some('i')),
+    ("paginate", None),
+    ("slurp", None),
+    ("silent", None),
+    ("verbose", None),
+    ("help", Some('h')),
+];
+
+const GH_UNREADABLE: &str =
+    "the guard cannot read which gh command this is: write the subcommand out as a plain word";
+const GH_MUTATION: &str = "GraphQL mutations are refused: use the gh command (gh pr ready) or \
+     a REST write on the paths /usr/share/doc/factoryctl/docs/06-safety.md lists";
+const GH_CLOSING: &str = "closing an issue or a pull request is the owner's";
+const GH_LABELS: &str = "removing labels is refused: add them with gh issue edit --add-label, or \
+     gh api -X POST repos/<owner>/<repo>/issues/<n>/labels";
+const GH_BASE: &str = "a pull request's base is set when it is created, to the build's \
+     integration branch, and only the owner changes it";
+
+/// A word of a [`Reading`], as the allow list reads it.
+#[derive(Debug)]
+struct GhWord {
+    text: String,
+    /// It holds an expansion, a brace list or an escape, or it is cut.
+    unreadable: bool,
+}
+
+impl GhWord {
+    fn is(&self, text: &str) -> bool {
+        !self.unreadable && self.text == text
+    }
+
+    /// `--help`, or `-h` where it is help.
+    fn is_help(&self, group: Option<&str>) -> bool {
+        self.is("--help")
+            || (self.is("-h") && !group.is_some_and(|g| GH_H_IS_NOT_HELP.contains(&g)))
+    }
+}
+
+/// The allow list for `gh` (#97): every word that names `gh`, in the careful or the blunt reading,
+/// starts a gh command that has to be on the list. Like rule 12, it reads a word wherever it
+/// stands, so `sudo gh …`, `timeout 9 gh …` and `bash -c 'gh …'` are read too.
+fn gh_allow_list(reading: &Reading, parse: Parse) -> Option<String> {
+    let mut words: Vec<GhWord> = Vec::new();
+    for token in reading.words().chain([Token::End]) {
+        match token {
+            Token::Word {
+                text,
+                unreadable,
+                cut,
+            } => words.push(GhWord {
+                text,
+                unreadable: unreadable || cut,
+            }),
+            Token::End => {
+                let refused = words.iter().enumerate().find_map(|(at, word)| {
+                    let after = words.get(at + 1..).unwrap_or_default();
+                    GH.is_named_by(&word.text)
+                        .then(|| gh_command(after, parse).err())
+                        .flatten()
+                });
+                if refused.is_some() {
+                    return refused;
+                }
+                words.clear();
+            }
+        }
+    }
+    None
+}
+
+/// The refusal of a gh command that is not on the list, naming those that are.
+fn gh_not_allowed(group: &str, sub: Option<&str>) -> String {
+    let shown = |w: &str| w.chars().take(40).collect::<String>();
+    let command = match sub {
+        Some(sub) => format!("gh {} {}", shown(group), shown(sub)),
+        None => format!("gh {}", shown(group)),
+    };
+    let allowed: Vec<String> = GH_ALLOWED
+        .iter()
+        .map(|(g, subs)| match subs {
+            [] => g.to_string(),
+            subs => format!("{g} {}", subs.join("|")),
+        })
+        .collect();
+    format!(
+        "{command} is not one of the gh commands a session may run: {}, and gh api (reads, and \
+         the writes /usr/share/doc/factoryctl/docs/06-safety.md lists)",
+        allowed.join(", ")
+    )
+}
+
+/// The options before a group or a subcommand: skips them and gives the word after them, or
+/// `None` when the command ends first. An option whose value may or may not be the next word, or
+/// that cannot be read, refuses.
+fn gh_skip_options<'a>(rest: &mut &'a [GhWord]) -> Result<Option<&'a GhWord>, String> {
+    while let Some((word, more)) = rest.split_first() {
+        *rest = more;
+        if !word.text.starts_with('-') || word.text == "-" {
+            return Ok(Some(word));
+        }
+        // The option's own name: up to a `=`, or its first letter.
+        let name = match word.text.strip_prefix("--") {
+            Some(long) => long.split('=').next().unwrap_or_default(),
+            None => word.text.get(..2).unwrap_or(&word.text),
+        };
+        if word.unreadable && has_expansion(name) {
+            return Err(GH_UNREADABLE.to_string());
+        }
+        match GH.after_option(&word.text) {
+            Next::Word => {}
+            Next::Value => *rest = rest.get(1..).unwrap_or_default(),
+            Next::Either => {
+                return Err(format!(
+                    "the guard cannot read the gh option {}: write the subcommand first",
+                    word.text.chars().take(40).collect::<String>()
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// It may hold an expansion or a brace list.
+fn has_expansion(text: &str) -> bool {
+    text.contains(['$', '`', '{', '\\'])
+}
+
+/// A gh command, from the words after `gh`.
+fn gh_command(words: &[GhWord], parse: Parse) -> Result<(), String> {
+    let mut rest = words;
+    if rest
+        .first()
+        .is_some_and(|w| w.is_help(None) || w.is("--version"))
+    {
+        return Ok(());
+    }
+    let before = words.len();
+    let group = match parse {
+        Parse::Strict => gh_skip_options(&mut rest)?,
+        Parse::Lenient => gh_first_of(&mut rest, &GH_GROUPS),
+    };
+    let Some(group) = group else {
+        return Ok(());
+    };
+    if group.unreadable {
+        return Err(GH_UNREADABLE.to_string());
+    }
+    if group.text == "api" {
+        // gh reads the options before `api` as its own (`gh -X DELETE api …`).
+        let options = words
+            .get(..before.saturating_sub(rest.len() + 1))
+            .unwrap_or_default();
+        return gh_api(options.iter().chain(rest).collect(), parse);
+    }
+    let group = group.text.as_str();
+    if rest.first().is_some_and(|w| w.is_help(None)) {
+        return Ok(());
+    }
+    let Some((_, subs)) = GH_ALLOWED.iter().find(|(g, _)| *g == group) else {
+        return Err(gh_not_allowed(group, None));
+    };
+    if subs.is_empty() {
+        return Ok(());
+    }
+    let sub = match parse {
+        Parse::Strict => gh_skip_options(&mut rest)?,
+        Parse::Lenient => {
+            let all = GH_SUBCOMMANDS
+                .iter()
+                .find(|(g, _)| *g == group)
+                .map(|(_, all)| *all)
+                .unwrap_or(subs);
+            gh_first_of(&mut rest, all)
+        }
+    };
+    let Some(sub) = sub else {
+        return Ok(());
+    };
+    if sub.unreadable {
+        return Err(GH_UNREADABLE.to_string());
+    }
+    let sub = sub.text.as_str();
+    if rest.first().is_some_and(|w| w.is_help(Some(group))) {
+        return Ok(());
+    }
+    if !subs.contains(&sub) {
+        return Err(gh_not_allowed(group, Some(sub)));
+    }
+    if sub == "edit" {
+        // The labels are only added, and a pull request's base is set when it is created.
+        for word in rest {
+            let t = word.text.as_str();
+            if t == "--remove-label" || t.starts_with("--remove-label=") {
+                return Err(GH_LABELS.to_string());
+            }
+            let base = t == "--base" || t.starts_with("--base=") || t.starts_with("-B");
+            if group == "pr" && base {
+                return Err(GH_BASE.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The first word of `rest` that is one of `names`, or a word that is neither an option nor a
+/// known option's value and cannot be read; `rest` goes on after it.
+fn gh_first_of<'a>(rest: &mut &'a [GhWord], names: &[&str]) -> Option<&'a GhWord> {
+    let mut value = false;
+    while let Some((word, more)) = rest.split_first() {
+        *rest = more;
+        let option = word.text.starts_with('-');
+        if !std::mem::replace(
+            &mut value,
+            option && GH.after_option(&word.text) == Next::Value,
+        ) && ((word.unreadable && !option) || names.contains(&word.text.as_str()))
+        {
+            return Some(word);
+        }
+    }
+    None
+}
+
+/// A field of `gh api`.
+#[derive(Debug)]
+struct GhField {
+    /// Its name, without a `[…]` after it; `None` when it cannot be read.
+    key: Option<String>,
+    /// Its value; `None` when it cannot be read, or comes from a file (`-F key=@file`).
+    value: Option<String>,
+}
+
+impl GhField {
+    /// `key=value`, as `word` gives it after `-f` (`typed` false) or `-F`.
+    fn read(text: &str, unreadable: bool, typed: bool) -> GhField {
+        let (key, value) = text.split_once('=').unwrap_or((text, ""));
+        let base = key.split('[').next().unwrap_or_default();
+        // An escape leaves digits where a letter was (`$'\x73tate'` reads `x73tate`), so a name
+        // of letters and `_` alone, in a word that cannot be read, is the name the shell gives.
+        let plain = !base.is_empty()
+            && base.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+            && key
+                .get(base.len()..)
+                .is_some_and(|rest| rest.is_empty() || rest == "[]");
+        GhField {
+            key: (!unreadable || plain).then(|| base.to_string()),
+            value: (!unreadable && !(typed && value.starts_with('@'))).then(|| value.to_string()),
+        }
+    }
+}
+
+/// `gh api`, from the words after `api` and the options before it. A read (GET) may go anywhere;
+/// a write only where [`GH_API_WRITES`] says, never closing, removing labels or changing a base;
+/// GraphQL only without a mutation.
+fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
+    let cannot_read_option = |text: &str| {
+        format!(
+            "the guard cannot read the gh api option {}: write it out",
+            text.chars().take(40).collect::<String>()
+        )
+    };
+    // `None` for a method that cannot be read.
+    let mut methods: Vec<Option<String>> = Vec::new();
+    let mut fields: Vec<GhField> = Vec::new();
+    let mut input = false;
+    let mut paths: Vec<&GhWord> = Vec::new();
+    let mut rest = words.as_slice();
+    while let Some((word, more)) = rest.split_first() {
+        rest = more;
+        let text = word.text.as_str();
+        // The option's name, and its value if joined to it.
+        let (name, joined): (&str, Option<&str>) = if let Some(long) = text.strip_prefix("--") {
+            if long.is_empty() {
+                // `--`: the rest are not options.
+                paths.extend(rest.iter().copied());
+                break;
+            }
+            if word.unreadable && has_expansion(long.split('=').next().unwrap_or_default()) {
+                return Err(cannot_read_option(text));
+            }
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            let Some(name) = GH_API_VALUED
+                .iter()
+                .chain(&GH_API_FLAGS)
+                .map(|(n, _)| *n)
+                .find(|n| *n == name)
+            else {
+                match parse {
+                    Parse::Strict => return Err(cannot_read_option(text)),
+                    Parse::Lenient => continue,
+                }
+            };
+            (name, value)
+        } else if let Some(short) = text.strip_prefix('-').filter(|s| !s.is_empty()) {
+            // Flags, then at most one option with a value, joined or the next word.
+            let mut found = None;
+            for (at, letter) in short.char_indices() {
+                if GH_API_FLAGS.iter().any(|(_, s)| *s == Some(letter)) {
+                    continue;
+                }
+                let Some((name, _)) = GH_API_VALUED.iter().find(|(_, s)| *s == Some(letter)) else {
+                    match parse {
+                        Parse::Strict => return Err(cannot_read_option(text)),
+                        Parse::Lenient => break,
+                    }
+                };
+                let after = short.get(at + letter.len_utf8()..).unwrap_or_default();
+                if word.unreadable && has_expansion(short.get(..at).unwrap_or_default()) {
+                    return Err(cannot_read_option(text));
+                }
+                // pflag reads `-X=DELETE` as `-X DELETE`.
+                let after = after.strip_prefix('=').unwrap_or(after);
+                found = Some((*name, (!after.is_empty()).then_some(after)));
+                break;
+            }
+            if word.unreadable && found.is_none() {
+                return Err(cannot_read_option(text));
+            }
+            match found {
+                Some(found) => found,
+                None => continue,
+            }
+        } else {
+            paths.push(word);
+            continue;
+        };
+        if GH_API_FLAGS.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
+        // The value: joined, or the next word. A missing one cannot be read.
+        let (value, unreadable) = match joined {
+            Some(value) => (value.to_string(), word.unreadable),
+            None => match rest.split_first() {
+                Some((next, more)) => {
+                    rest = more;
+                    (next.text.clone(), next.unreadable)
+                }
+                None => (String::new(), true),
+            },
+        };
+        match name {
+            "method" => methods.push((!unreadable).then(|| value.to_ascii_uppercase())),
+            "field" | "raw-field" => {
+                fields.push(GhField::read(&value, unreadable, name == "field"))
+            }
+            "input" => input = true,
+            _ => {}
+        }
+    }
+    if methods.iter().any(Option::is_none) {
+        return Err(
+            "the guard cannot read the method of this gh api call: write it out (-X POST)"
+                .to_string(),
+        );
+    }
+    let mut methods: Vec<String> = methods.into_iter().flatten().collect();
+    if methods.is_empty() {
+        let method = if fields.is_empty() && !input {
+            "GET"
+        } else {
+            "POST"
+        };
+        methods.push(method.to_string());
+    }
+    let graphql = match parse {
+        Parse::Strict => paths.len() == 1 && paths.first().is_some_and(|p| p.is("graphql")),
+        Parse::Lenient => paths.iter().any(|p| p.is("graphql")),
+    };
+    if graphql {
+        if parse == Parse::Lenient && words.iter().any(|w| w.text.contains("mutation")) {
+            return Err(GH_MUTATION.to_string());
+        }
+        return gh_graphql(&fields, input);
+    }
+    if parse == Parse::Strict && paths.len() > 1 && paths.iter().any(|p| p.unreadable) {
+        return Err(
+            "the guard cannot read which path this gh api call has: write each word out"
+                .to_string(),
+        );
+    }
+    if methods.iter().all(|m| m == "GET") {
+        return Ok(());
+    }
+    if input {
+        return Err(
+            "the guard cannot read a body given with --input: give each field with -f or -F \
+             (a value can come from a file: -F body=@file)"
+                .to_string(),
+        );
+    }
+    let unreadable_path = || {
+        "the guard cannot read the path of this gh api write: write the path out, or use \
+         repos/{owner}/{repo}/…, which gh fills in from the checkout"
+            .to_string()
+    };
+    let writes = |path: &GhWord| {
+        gh_api_shape(&path.text).filter(|shape| {
+            !path.unreadable
+                && methods
+                    .iter()
+                    .all(|m| GH_API_WRITES.contains(&(m.as_str(), *shape)))
+        })
+    };
+    let shape = match (parse, paths.as_slice()) {
+        (Parse::Strict, [path]) if path.unreadable => return Err(unreadable_path()),
+        (Parse::Strict, [path]) => writes(path),
+        (Parse::Strict, _) => {
+            return Err(
+                "a gh api write names one path: the guard cannot read which this is".to_string(),
+            );
+        }
+        (Parse::Lenient, paths) => match paths.iter().find_map(|p| writes(p)) {
+            Some(shape) => Some(shape),
+            None if paths.iter().any(|p| p.unreadable) => return Err(unreadable_path()),
+            None => None,
+        },
+    };
+    let Some(shape) = shape else {
+        return Err(gh_api_writes());
+    };
+    let patch = methods.iter().any(|m| m == "PATCH");
+    for field in &fields {
+        let Some(key) = &field.key else {
+            return Err(
+                "the guard cannot read the name of a gh api field: write it out".to_string(),
+            );
+        };
+        match key.as_str() {
+            "state"
+                if field
+                    .value
+                    .as_ref()
+                    .is_none_or(|v| !v.eq_ignore_ascii_case("open")) =>
+            {
+                return Err(GH_CLOSING.to_string());
+            }
+            "labels" if patch => return Err(GH_LABELS.to_string()),
+            "base" if patch && shape == "pulls/<n>" => return Err(GH_BASE.to_string()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of a write to a path not in [`GH_API_WRITES`].
+fn gh_api_writes() -> String {
+    let writes: Vec<String> = GH_API_WRITES
+        .iter()
+        .map(|(method, shape)| format!("{method} repos/<owner>/<repo>/{shape}"))
+        .collect();
+    format!(
+        "gh api writes only {}; it reads anything with GET",
+        writes.join(", ")
+    )
+}
+
+/// The shape of a write's path in [`GH_API_WRITES`], or `None` when it has another. The owner
+/// and the repository are names, or gh's `{owner}` and `{repo}`.
+fn gh_api_shape(path: &str) -> Option<&'static str> {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let mut parts = path.split('/');
+    let name = |part: Option<&str>, placeholder: &str| {
+        part.is_some_and(|p| {
+            p == placeholder
+                || (!p.is_empty()
+                    && p.chars().any(|c| c != '.')
+                    && p.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        })
+    };
+    if parts.next() != Some("repos")
+        || !name(parts.next(), "{owner}")
+        || !name(parts.next(), "{repo}")
+    {
+        return None;
+    }
+    let shape: Vec<&str> = parts
+        .map(|p| {
+            if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+                "<n>"
+            } else {
+                p
+            }
+        })
+        .collect();
+    let shape = shape.join("/");
+    GH_API_WRITES.iter().map(|(_, s)| *s).find(|s| *s == shape)
+}
+
+/// `gh api graphql`: a query written out, without a mutation.
+fn gh_graphql(fields: &[GhField], input: bool) -> Result<(), String> {
+    let unreadable = || {
+        "the guard cannot read this GraphQL query: write the query out (-f query='…')".to_string()
+    };
+    if input {
+        return Err(unreadable());
+    }
+    for field in fields {
+        match (&field.key, &field.value) {
+            (Some(key), _) if key != "query" => {}
+            (Some(_), Some(query)) => {
+                if query.contains("mutation") {
+                    return Err(GH_MUTATION.to_string());
+                }
+            }
+            _ => return Err(unreadable()),
+        }
+    }
+    Ok(())
 }
