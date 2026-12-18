@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::config::BuildConfig;
 use crate::github::Gh;
 use crate::protected::Protected;
-use crate::tamper::{TamperFailure, tamper_check};
+use crate::tamper::{Checked, TamperFailure, Worktree, check_worktree, tamper_check};
 
 /// Lists the running processes of a user.
 pub trait ProcessProbe {
@@ -121,9 +121,15 @@ fn libc_esrch() -> i32 {
 
 /// The tamper check before a session.
 pub trait Tamper {
-    /// `Ok` with the folder links accepted; otherwise GitHub's tree could not be read, or
-    /// every problem found.
-    fn check(&self) -> Result<Vec<String>, TamperFailure>;
+    /// `Ok` when no session changed the checkout: current, or only behind its base branch, with
+    /// the folder links accepted; otherwise every problem found, or what could not be read from
+    /// GitHub.
+    fn check(&self) -> Result<Checked, TamperFailure>;
+
+    /// `Ok` when every protected file in `area`'s worktree is the owner's, or there is no
+    /// worktree; otherwise as [`Tamper::check`]. `since` is the integration branch's newest commit
+    /// recorded before the area's first session, if there is one: a worktree is never behind it.
+    fn check_worktree(&self, area: &str, since: Option<&str>) -> Result<Worktree, TamperFailure>;
 }
 
 /// The real check: the build's checkout against its base branch on GitHub.
@@ -134,7 +140,7 @@ pub struct RealTamper<'a> {
 }
 
 impl Tamper for RealTamper<'_> {
-    fn check(&self) -> Result<Vec<String>, TamperFailure> {
+    fn check(&self) -> Result<Checked, TamperFailure> {
         tamper_check(
             self.gh,
             &self.cfg.repository,
@@ -143,5 +149,9 @@ impl Tamper for RealTamper<'_> {
             self.protected,
             self.cfg.tamper.folder_links,
         )
+    }
+
+    fn check_worktree(&self, area: &str, since: Option<&str>) -> Result<Worktree, TamperFailure> {
+        check_worktree(self.gh, self.cfg, self.protected, area, since)
     }
 }

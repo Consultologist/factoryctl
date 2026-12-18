@@ -38,6 +38,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 session: 3,
                 log: "logs/area-07-x.jsonl".into(),
                 folder_links: vec![],
+                handed: Handed::Rulings,
                 request_bytes: None,
                 send_buffer: None,
             },
@@ -51,11 +52,40 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 session: 3,
                 log: "logs/area-07-x.jsonl".into(),
                 folder_links: vec![],
+                handed: Handed::Rulings,
                 request_bytes: Some(4210),
                 send_buffer: Some(393216),
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","request_bytes":4210,"send_buffer":393216}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the owner's unread rulings (a 4210-byte request, send buffer 393216)",
+        ),
+        (
+            "session_started_plan",
+            Event::SessionStarted {
+                area: "07".into(),
+                session: 3,
+                log: "logs/area-07-x.jsonl".into(),
+                folder_links: vec![],
+                handed: Handed::Plan,
+                request_bytes: Some(4210),
+                send_buffer: Some(393216),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","handed":"plan","request_bytes":4210,"send_buffer":393216}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the approved plan (a 4210-byte request, send buffer 393216)",
+        ),
+        (
+            "session_started_plan_and_rulings",
+            Event::SessionStarted {
+                area: "07".into(),
+                session: 3,
+                log: "logs/area-07-x.jsonl".into(),
+                folder_links: vec![],
+                handed: Handed::PlanAndRulings,
+                request_bytes: Some(4210),
+                send_buffer: None,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","handed":"plan_and_rulings","request_bytes":4210}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the approved plan and the owner's unread rulings (a 4210-byte request, send buffer unknown)",
         ),
         (
             "session_started_folder_links",
@@ -64,6 +94,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 session: 3,
                 log: "logs/area-07-x.jsonl".into(),
                 folder_links: vec![".venv/lib64".into(), "web/dist".into()],
+                handed: Handed::Rulings,
                 request_bytes: None,
                 send_buffer: None,
             },
@@ -261,7 +292,99 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accept_withdrawn"}"#,
             "2026-11-23 10:15:00Z  the accept request was not used and was withdrawn: give `accept config` again",
         ),
+        (
+            "checkout_updated",
+            Event::CheckoutUpdated {
+                from: "1111111111111111111111111111111111111111".into(),
+                to: "2222222222222222222222222222222222222222".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"checkout_updated","from":"1111111111111111111111111111111111111111","to":"2222222222222222222222222222222222222222"}"#,
+            "2026-11-23 10:15:00Z  checkout updated from 1111111111111111111111111111111111111111 to 2222222222222222222222222222222222222222",
+        ),
+        (
+            "plan_changed",
+            Event::PlanChanged {
+                area: "07".into(),
+                from: Some("aaaa".into()),
+                to: "bbbb".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"plan_changed","area":"07","from":"aaaa","to":"bbbb"}"#,
+            "2026-11-23 10:15:00Z  area 07: its approved plan was replaced, and the next session is told: SHA-256 aaaa before, bbbb now",
+        ),
+        (
+            "plan_changed_from_unknown",
+            Event::PlanChanged {
+                area: "07".into(),
+                from: None,
+                to: "bbbb".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"plan_changed","area":"07","to":"bbbb"}"#,
+            "2026-11-23 10:15:00Z  area 07: its approved plan may have been replaced (which one its earlier sessions had is not known), and the next session is told: SHA-256 bbbb now",
+        ),
+        (
+            "base_changed",
+            Event::BaseChanged {
+                area: "07".into(),
+                files: vec![
+                    BaseChange {
+                        path: ".github/workflows/ci.yml".into(),
+                        both_sides: false,
+                    },
+                    BaseChange {
+                        path: "CLAUDE.md".into(),
+                        both_sides: true,
+                    },
+                ],
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"base_changed","area":"07","files":[{"path":".github/workflows/ci.yml","both_sides":false},{"path":"CLAUDE.md","both_sides":true}]}"#,
+            "2026-11-23 10:15:00Z  area 07: protected files changed on the base branch, and the integration branch does not have the changes: .github/workflows/ci.yml, CLAUDE.md (changed on both sides)",
+        ),
     ]
+}
+
+/// 0.3.0 (#63): what to do about each stop on a plan. A `rulings_too_long` line in an older log is
+/// still read and shown with its advice.
+#[test]
+fn plan_stops_say_what_to_do() {
+    for (reason, word, want) in [
+        (
+            OwnerReason::PlanMissing,
+            "plan_missing",
+            "sudo factoryctl add plan <build> <area> <path>",
+        ),
+        (
+            OwnerReason::PlanMismatch,
+            "plan_mismatch",
+            "sudo factoryctl add plan <build> <area> <path>",
+        ),
+        (
+            OwnerReason::PlanChanged,
+            "plan_changed",
+            "factoryctl accept plan <build> <area>",
+        ),
+        (
+            OwnerReason::RequestTooLong,
+            "request_too_long",
+            "nothing is cut",
+        ),
+        (
+            OwnerReason::RulingsTooLong,
+            "rulings_too_long",
+            "unread rulings",
+        ),
+    ] {
+        let line = format!(
+            r#"{{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"stopped_for_owner","area":"07","pr":null,"reason":"{word}","detail":"why"}}"#
+        );
+        let read: Envelope = serde_json::from_str(&line).unwrap();
+        assert!(
+            matches!(&read.event, Event::StoppedForOwner { reason: r, .. } if *r == reason),
+            "{word}: {read:?}"
+        );
+        assert_eq!(serde_json::to_string(&read).unwrap(), line, "{word}");
+        let text = factoryctl::events::render_text(&read);
+        assert!(text.contains(want), "{word}: {text}");
+    }
 }
 
 #[test]
@@ -271,6 +394,41 @@ fn event_json_shape() {
         assert_eq!(got, json, "row {name}");
         let back: Envelope = serde_json::from_str(json).unwrap();
         assert_eq!(back.event, ev, "round trip {name}");
+    }
+}
+
+/// 0.3.0 (#84): the event's text names at most 20 files, and no control character of a path gets
+/// through; the event itself holds them all.
+#[test]
+fn base_changed_names_twenty_files() {
+    let files: Vec<BaseChange> = (0..25)
+        .map(|n| BaseChange {
+            path: format!(".github/f\n{n:02}"),
+            both_sides: false,
+        })
+        .collect();
+    let e = env(Event::BaseChanged {
+        area: "07".into(),
+        files,
+    });
+    let text = factoryctl::events::render_text(&e);
+    assert!(text.ends_with(".github/f\\x0a19 and 5 more"), "{text}");
+    assert!(!text.contains('\n'), "{text}");
+    assert!(serde_json::to_string(&e).unwrap().contains("24"));
+}
+
+/// 0.3.0 (#84): the stop's advice gives the steps of docs/03, "Bringing the base branch into the
+/// integration branch".
+#[test]
+fn base_changed_advice() {
+    let a = OwnerReason::BaseChanged.advice();
+    for want in [
+        "pull request from the base branch into the integration branch",
+        "a merge commit, not a squash or a rebase",
+        "checks",
+        "run the build again",
+    ] {
+        assert!(a.contains(want), "no {want:?} in {a}");
     }
 }
 
@@ -312,6 +470,7 @@ fn reason_words() {
         (OwnerReason::CommentsChanged, "comments_changed"),
         (OwnerReason::NoReceipt, "no_receipt"),
         (OwnerReason::IssueAmbiguous, "issue_ambiguous"),
+        (OwnerReason::IssueMissing, "issue_missing"),
         (OwnerReason::ClaudeAccount, "claude_account"),
         (OwnerReason::SessionFailing, "session_failing"),
     ];
@@ -339,6 +498,7 @@ fn reason_words() {
         (WaitReason::Draft, "draft"),
         (WaitReason::Checks, "checks"),
         (WaitReason::RulingUnread, "ruling_unread"),
+        (WaitReason::PlanUnread, "plan_unread"),
         (WaitReason::Changed, "changed"),
         (WaitReason::ChecksFailed, "checks_failed"),
         (WaitReason::MergeFailed, "merge_failed"),
@@ -505,7 +665,8 @@ fn several_builds_reason() {
     );
 }
 
-/// 0.2.0, Task 14: the three new events, their JSON and their text; each is notified.
+/// 0.2.0, Task 14: the three new events, and `accept plan`'s (0.3.0, #63), their JSON and their text;
+/// each is notified.
 #[test]
 fn comment_events() {
     use factoryctl::events::{Envelope, Event, render_text};
@@ -526,6 +687,24 @@ fn comment_events() {
             },
             r##""event":"comments_accepted","area":"07","ids":["101","D1","#47->#49"]"##,
             "area 07: comment changes accepted: 101, D1, #47->#49",
+        ),
+        (
+            Event::PlanAccepted {
+                area: "07".into(),
+                from: Some("aaaa".into()),
+                to: "bbbb".into(),
+            },
+            r#""event":"plan_accepted","area":"07","from":"aaaa","to":"bbbb"}"#,
+            "area 07: its replaced plan was accepted: SHA-256 aaaa before, bbbb now",
+        ),
+        (
+            Event::PlanAccepted {
+                area: "07".into(),
+                from: None,
+                to: "bbbb".into(),
+            },
+            r#""event":"plan_accepted","area":"07","to":"bbbb"}"#,
+            "area 07: its replaced plan was accepted: SHA-256 not known before, bbbb now",
         ),
         (
             Event::RulingsAfterMerge {
@@ -555,11 +734,18 @@ fn comment_events() {
         OwnerReason::CommentsChanged,
         OwnerReason::NoReceipt,
         OwnerReason::IssueAmbiguous,
+        OwnerReason::IssueMissing,
         OwnerReason::ClaudeAccount,
         OwnerReason::SessionFailing,
     ] {
         assert!(!r.advice().is_empty(), "{r:?}");
     }
+    // A closed issue still counts as the area's.
+    let advice = OwnerReason::IssueAmbiguous.advice();
+    assert!(
+        advice.contains("retitle all but one, or take the area label off"),
+        "{advice}"
+    );
     assert!(
         OwnerReason::CommentsChanged
             .advice()
@@ -610,4 +796,44 @@ fn config_accepted_old_event_still_renders() {
         "{}",
         render_text(&back)
     );
+}
+
+/// 0.3.0 (#72): the advice of a `tamper` stop fits each of its details: a changed file, a
+/// checkout or worktree that is behind, and one that could not be brought up to date.
+#[test]
+fn tamper_advice_fits_every_detail() {
+    let a = OwnerReason::Tamper.advice();
+    for word in [
+        "checkout or worktree",
+        "behind",
+        "up to date",
+        "changed",
+        "restore",
+    ] {
+        assert!(a.contains(word), "{a} lacks {word}");
+    }
+}
+
+/// What a session was handed, worked out from the body sent. Rulings alone are not written, so that
+/// line is as it was before plans.
+#[test]
+fn handed_from_the_body() {
+    use factoryctl::session::{Body, Ruling, SentPlan};
+    let plan = SentPlan {
+        path: "docs/p.md".into(),
+        sha256: "0".repeat(64),
+        text: "x".into(),
+        changed: false,
+    };
+    let ruling = Ruling {
+        id: 1,
+        text: "x".into(),
+    };
+    for (plan, rulings, want) in [
+        (None, vec![ruling.clone()], Handed::Rulings),
+        (Some(plan.clone()), vec![], Handed::Plan),
+        (Some(plan), vec![ruling], Handed::PlanAndRulings),
+    ] {
+        assert_eq!(Body { plan, rulings }.handed(), want);
+    }
 }

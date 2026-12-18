@@ -3,12 +3,14 @@
 
 use super::{Env, Read, Style, plain};
 use crate::config::BuildConfig;
-use crate::events::{Envelope, FORMAT, render_text};
+use crate::driver::{BaseChange, base_changes};
+use crate::events::{Envelope, FORMAT, base_change_names, render_text};
 use crate::gate::built::{Built, is_built};
 use crate::github::area::{
     CheckRuns, area_branch, area_issues, area_pr, check_runs, numbers, pr_detail, repo, str_of,
 };
 use crate::github::{Gh, GhError, Method, enc, parse_time};
+use crate::protected::Protected;
 use crate::state::{Counts, DriverStatus, Mode, read_stop};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -80,11 +82,21 @@ pub struct IntegrationPart {
     pub error: Option<String>,
 }
 
+/// The protected files changed on the base branch that the integration branch does not have (0.3.0,
+/// #84), for the whole build.
+#[derive(Debug, Serialize)]
+pub struct BaseChangesPart {
+    /// All of them; `null` when they could not be read.
+    pub files: Option<Vec<BaseChange>>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Status {
     pub driver: DriverPart,
     pub areas: Vec<AreaPart>,
     pub integration: IntegrationPart,
+    pub base_changes: BaseChangesPart,
 }
 
 fn take<T>(into: &mut BTreeMap<String, String>, user: &str, field: &str, r: Read<T>) -> Option<T> {
@@ -240,8 +252,7 @@ fn checks_summary(cfg: &BuildConfig, runs: &CheckRuns) -> &'static str {
 
 /// `compare/<base>...<head>`: `/` stays between a branch's segments, each segment is encoded.
 fn compare_path(cfg: &BuildConfig, base: &str, head: &str) -> String {
-    let segs = |b: &str| b.split('/').map(enc).collect::<Vec<_>>().join("/");
-    format!("{}/compare/{}...{}", repo(cfg), segs(base), segs(head))
+    crate::github::history::compare_path(&cfg.repository, base, head)
 }
 
 /// How many commits the area branch is behind the integration branch; a 404 (no branch) is none.
@@ -303,7 +314,7 @@ fn area_inner(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<AreaPart, Gh
     if issues.len() > 1 {
         part.state = "unreadable";
         part.error = Some(format!(
-            "more than one issue is the area's ({}): close or retitle all but one",
+            "more than one issue is the area's ({}): retitle all but one, or take the area label off",
             numbers(&issues)
         ));
         return Ok(part);
@@ -378,6 +389,16 @@ fn integration_part(gh: &dyn Gh, cfg: &BuildConfig) -> IntegrationPart {
     }
 }
 
+fn base_changes_part(gh: &dyn Gh, cfg: &BuildConfig) -> BaseChangesPart {
+    let read = Protected::for_build(cfg)
+        .and_then(|protected| base_changes(gh, cfg, &protected).map_err(|(why, _)| why));
+    let (files, error) = match read {
+        Ok(files) => (Some(files), None),
+        Err(e) => (None, Some(e)),
+    };
+    BaseChangesPart { files, error }
+}
+
 /// Gathers the whole status.
 pub fn gather(env: &Env, gh: &dyn Gh, user: &str) -> Status {
     let areas = env
@@ -403,6 +424,7 @@ pub fn gather(env: &Env, gh: &dyn Gh, user: &str) -> Status {
         driver: driver_part(env, user),
         areas,
         integration: integration_part(gh, env.cfg),
+        base_changes: base_changes_part(gh, env.cfg),
     }
 }
 
@@ -591,5 +613,17 @@ pub fn run(
         ),
         _ => writeln!(out, "Integration branch {}: unknown", i.branch),
     }
+    .map_err(io)?;
+    let changes = &status.base_changes;
+    let said = match (&changes.error, &changes.files) {
+        (Some(e), _) => style.red(&format!("could not read: {}", plain(e))),
+        (None, Some(files)) if !files.is_empty() => style.yellow(&plain(&base_change_names(files))),
+        _ => "none".to_string(),
+    };
+    writeln!(
+        out,
+        "Protected files changed on {} that {} does not have: {said}",
+        i.base, i.branch
+    )
     .map_err(io)
 }

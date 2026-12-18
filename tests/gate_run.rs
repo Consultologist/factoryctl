@@ -12,6 +12,7 @@ use factoryctl::gate::run::{Clock, GateOutcome, run_gate};
 use factoryctl::github::fake::{FakeGh, comment, comments_answer, edited, first_page};
 use factoryctl::github::{GhError, Method, parse_time};
 use factoryctl::protected::Protected;
+use factoryctl::state::StatePaths;
 use factoryctl::state::comments::{AreaRecord, Known};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -204,7 +205,15 @@ fn fields(method: &str, sha: &str) -> Vec<(String, String)> {
 }
 
 fn run(gh: &FakeGh, clock: &FakeClock, cfg: &BuildConfig, protected: &Protected) -> GateOutcome {
-    run_gate(gh, clock, cfg, protected, AREA, &record())
+    run_gate(
+        gh,
+        clock,
+        cfg,
+        protected,
+        AREA,
+        &record(),
+        &StatePaths::for_build(cfg),
+    )
 }
 
 /// A GitHub read that failed or could not be understood: the owner is needed, never a merge.
@@ -1069,7 +1078,7 @@ fn clock_does_not_matter() {
 }
 
 /// One issue per area (decision 17): a second matching issue, higher or lower, open or closed,
-/// stops the gate (`issue_ambiguous`); the recorded issue closed or replaced stops it
+/// stops the gate (`issue_ambiguous`), naming who created each; the recorded issue closed or replaced stops it
 /// (`comments_changed`).
 #[test]
 fn one_issue_per_area_in_the_gate() {
@@ -1101,14 +1110,23 @@ fn one_issue_per_area_in_the_gate() {
             OwnerReason::CommentsChanged,
         ),
     ];
-    for (name, issues, reason) in rows {
+    for (name, mut issues, reason) in rows {
+        for i in issues.as_array_mut().unwrap() {
+            i["user"] = json!({"login": "session-bot", "type": "User"});
+        }
         let mut script = Script::good(&cfg);
         script.issues = vec![Ok(issues)];
         let mut gh = script.fake(&cfg);
         gh.on_comments(&first_page(9), Ok(comments_answer(vec![], vec![])));
         let got = run(&gh, &FakeClock::new(), &cfg, &protected);
         match &got {
-            GateOutcome::NeedsOwner(r, _) if *r == reason => {}
+            GateOutcome::NeedsOwner(r, detail) if *r == reason => {
+                let ambiguous = reason == OwnerReason::IssueAmbiguous;
+                let named = detail.matches("(created by session-bot)").count();
+                assert_eq!(named, if ambiguous { 2 } else { 0 }, "{name}: {detail}");
+                let advice = "; retitle all but one, or take the area label off, then run again";
+                assert_eq!(detail.contains(advice), ambiguous, "{name}: {detail}");
+            }
             other => panic!("{name}: want {reason:?}, got {other:?}"),
         }
         assert!(puts(&gh).is_empty(), "{name}: no merge call");
@@ -1142,6 +1160,7 @@ fn interrupted_reread_is_no_stop() {
         &protected,
         AREA,
         &record(),
+        &StatePaths::for_build(&cfg),
     );
     assert!(
         matches!(&got, GateOutcome::NotYet(WaitReason::RulingUnread, s) if s.contains("interrupted")),
@@ -1285,5 +1304,133 @@ fn outage_at_the_last_poll() {
             _ => panic!("{kind:?}: {got:?}"),
         }
         assert!(puts(&gh).is_empty());
+    }
+}
+
+// ---- the approved plan (0.3.0, plan 2, Task 8) ----
+
+use factoryctl::config::{ApprovedPlan, Plans};
+use factoryctl::github::Gh;
+use factoryctl::github::comments::CommentsVars;
+use factoryctl::state::{AreaPlans, PlansRecord};
+
+/// The fixture with `plans_by = "owner"` and the plan `aa...` approved for area 03; its state folder.
+fn with_plan() -> (tempfile::TempDir, BuildConfig, Protected, StatePaths) {
+    let (tmp, mut cfg, protected) = m39();
+    let plan = ApprovedPlan {
+        path: "docs/plans/area-03.md".into(),
+        sha256: "aa".repeat(32),
+        commit: None,
+    };
+    cfg.areas.plans = Plans::ByOwner {
+        stop_on_change: false,
+        approved: [(AREA.to_string(), plan)].into(),
+    };
+    let paths = StatePaths::for_build(&cfg);
+    paths.ensure().unwrap();
+    (tmp, cfg, protected, paths)
+}
+
+/// `plans.json` says that a session read `sha256` in area 03.
+fn plan_is_read(paths: &StatePaths, sha256: &str) {
+    let mut record = PlansRecord::default();
+    let plans = AreaPlans {
+        given: Some(sha256.into()),
+        read: Some(sha256.into()),
+        session: 1,
+        ..Default::default()
+    };
+    record.areas.insert(AREA.into(), plans);
+    record.save(paths).unwrap();
+}
+
+/// A green pull request waits while the plan read is not the one the config approves, or the config
+/// approves none, and merges once it is; a record that cannot be read stops, never merges.
+#[test]
+fn unread_plan_holds_the_merge() {
+    let (_t, mut cfg, protected, paths) = with_plan();
+    let gh = good(&cfg);
+    let held = |cfg: &BuildConfig, name: &str, want: &str| {
+        let got = run(&gh, &FakeClock::new(), cfg, &protected);
+        match &got {
+            GateOutcome::NotYet(WaitReason::PlanUnread, s) if s.contains(want) => {}
+            other => panic!("{name}: want plan_unread with {want:?}, got {other:?}"),
+        }
+        assert!(puts(&gh).is_empty(), "{name}: no merge call");
+    };
+    held(&cfg, "no record", &"aa".repeat(32));
+    plan_is_read(&paths, &"bb".repeat(32));
+    held(&cfg, "another read", &"aa".repeat(32));
+
+    std::fs::write(paths.plans(), "{").unwrap();
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(
+        matches!(&got, GateOutcome::NeedsOwner(OwnerReason::Config, s) if s.contains("plans.json")),
+        "{got:?}"
+    );
+    assert!(puts(&gh).is_empty());
+
+    plan_is_read(&paths, &"aa".repeat(32));
+    let entry = match &mut cfg.areas.plans {
+        Plans::ByOwner { approved, .. } => approved.remove(AREA).unwrap(),
+        Plans::BySession => panic!(),
+    };
+    held(&cfg, "no entry", "no plan for area 03");
+    if let Plans::ByOwner { approved, .. } = &mut cfg.areas.plans {
+        approved.insert(AREA.into(), entry);
+    }
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(matches!(got, GateOutcome::Merged { .. }), "{got:?}");
+}
+
+/// Does `act` at the read of the pull request just before the merge call: the third, after the two
+/// around the facts.
+struct AtLastRead<'a> {
+    gh: &'a FakeGh,
+    reads: Cell<u32>,
+    act: &'a dyn Fn(),
+}
+
+impl Gh for AtLastRead<'_> {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Answer {
+        if method == Method::Get && path == DETAIL {
+            self.reads.set(self.reads.get() + 1);
+            if self.reads.get() == 3 {
+                (self.act)();
+            }
+        }
+        self.gh.call(method, path, fields)
+    }
+    fn comments_page(&self, vars: &CommentsVars) -> Answer {
+        self.gh.comments_page(vars)
+    }
+}
+
+/// The plan read is looked at again just before the merge call: what the state says by then decides.
+#[test]
+fn plan_checked_again_just_before_the_merge() {
+    let (_t, cfg, protected, paths) = with_plan();
+    let other = || plan_is_read(&paths, &"bb".repeat(32));
+    let cut = || std::fs::write(paths.plans(), "{").unwrap();
+    let same = || {};
+    let rows: [(&str, &dyn Fn()); 3] = [("same", &same), ("another", &other), ("cut", &cut)];
+    for (name, act) in rows {
+        plan_is_read(&paths, &"aa".repeat(32));
+        let fake = good(&cfg);
+        let gh = AtLastRead {
+            gh: &fake,
+            reads: Cell::new(0),
+            act,
+        };
+        let clock = FakeClock::new();
+        let got = run_gate(&gh, &clock, &cfg, &protected, AREA, &record(), &paths);
+        assert_eq!(gh.reads.get(), 3, "{name}");
+        let right = match name {
+            "same" => matches!(got, GateOutcome::Merged { .. }),
+            "another" => matches!(got, GateOutcome::NotYet(WaitReason::PlanUnread, _)),
+            _ => matches!(got, GateOutcome::NeedsOwner(OwnerReason::Config, _)),
+        };
+        assert!(right, "{name}: {got:?}");
+        assert_eq!(puts(&fake).len(), usize::from(name == "same"), "{name}");
     }
 }

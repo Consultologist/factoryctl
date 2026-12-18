@@ -126,6 +126,28 @@ fn plan_gives_the_text_and_the_commit_of_one_read_of_the_branch() {
     assert_eq!(paths, [branch("main"), tree("t1"), blob]);
 }
 
+/// `Debug` gives the length of the plan's text, never the text: in the answer, and in what holds it.
+#[test]
+fn the_plans_text_is_not_in_debug() {
+    let says = Answer::Plan {
+        commit: COMMIT.into(),
+        text: "SECRET-PLAN".into(),
+    };
+    let held = held(
+        &format!(
+            "printf '%s\\n' '{}'; cat",
+            serde_json::to_string(&says).unwrap()
+        ),
+        &ask_plan(),
+    );
+    assert_eq!(held.answer, says);
+    for shown in [format!("{says:?}"), format!("{held:?}")] {
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(shown.contains(COMMIT), "{shown}");
+        assert!(shown.contains("text_bytes: 11"), "{shown}");
+    }
+}
+
 #[test]
 fn plan_not_a_plain_file_is_refused_before_its_content_is_read() {
     for (mode, want) in [
@@ -177,25 +199,25 @@ fn plan_content_that_cannot_be_used_is_refused() {
     }
 }
 
-/// The limit is on the JSON, not on the text: 131072 bytes pass, one more does not, and
-/// characters that JSON escapes count as they are written.
+/// The helper answers with any plan its answer can hold, for root to measure with the request it
+/// goes in; a longer one, which no request takes, is refused before the answer is too long.
 #[test]
-fn plan_over_the_request_limit_is_refused() {
-    let fits = "x".repeat(131072 - 2);
+fn plan_too_long_to_answer_is_refused() {
+    let fits = "x".repeat(ANSWER_MAX / 2 - 2);
     assert!(matches!(
         answer(&ask_plan(), &cfg(), &with_plan(fits.as_bytes())),
         Answer::Plan { .. }
     ));
-    refused(
-        &with_plan(format!("{fits}x").as_bytes()),
-        PLAN,
-        "131073 bytes as JSON",
-    );
-    refused(
-        &with_plan("\"x".repeat(50_000).as_bytes()),
-        PLAN,
-        "150002 bytes as JSON",
-    );
+    for (text, size) in [
+        (format!("{fits}x"), 524_289),
+        ("\"x".repeat(200_000), 600_002),
+    ] {
+        refused(
+            &with_plan(text.as_bytes()),
+            PLAN,
+            &format!("is {size} bytes as JSON, over the 131072 a session request takes"),
+        );
+    }
 }
 
 #[test]

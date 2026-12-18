@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
-use super::{GateFacts, GateStep, Rulings, decide, rulings_of};
+use super::{GateFacts, GateStep, PlanRead, Rulings, decide, plan_read, rulings_of};
 use crate::config::BuildConfig;
 use crate::events::{OwnerReason, WaitReason};
 use crate::github::area::{
@@ -24,6 +24,7 @@ use crate::github::comments::{IssueLook, look};
 use crate::github::{Gh, Method};
 use crate::protected::Protected;
 use crate::session::{Interrupt, WATCH_EVERY};
+use crate::state::StatePaths;
 use crate::state::comments::AreaRecord;
 
 /// The time between two reads of the check runs (M39's).
@@ -163,7 +164,8 @@ impl ReadFail {
 
 /// Runs the gate for `area`, against `record`, what the driver knows of the owner's comments on
 /// the area's issue: it merges only when every owner comment is the same as one marked read. It
-/// reads the comments itself on every poll and never writes the record.
+/// reads the comments itself on every poll and never writes the record. With approved plans, it merges
+/// only when the state in `paths` says that a session read the plan approved now.
 pub fn run_gate(
     gh: &dyn Gh,
     clock: &dyn Clock,
@@ -171,6 +173,7 @@ pub fn run_gate(
     protected: &Protected,
     area: &str,
     record: &AreaRecord,
+    paths: &StatePaths,
 ) -> GateOutcome {
     let limit = time::Duration::minutes(i64::from(cfg.gate.check_minutes));
     let t0 = clock.now();
@@ -178,7 +181,7 @@ pub fn run_gate(
     loop {
         // The facts are gathered fresh each time, so a moved head is read at its new SHA. `t0`
         // stays: a head that keeps moving, like checks that never finish, ends in `NotYet`.
-        let waiting = match gather(gh, cfg, area, record) {
+        let waiting = match gather(gh, cfg, area, record, paths) {
             Err(read) => Waiting::Read(read),
             Ok(Pass::Moved(n)) => Waiting::Gate(
                 WaitReason::Changed,
@@ -188,11 +191,13 @@ pub fn run_gate(
                 ),
             ),
             Ok(Pass::Read(facts)) => match decide(&facts, &cfg.gate, &cfg.labels, protected) {
-                GateStep::Merge { pr, sha } => match merge(gh, cfg, &facts, pr, &sha) {
-                    Ok(outcome) => return outcome,
-                    // The re-read before the merge failed: nothing was merged, read again.
-                    Err(read) => Waiting::Read(read),
-                },
+                GateStep::Merge { pr, sha } => {
+                    match merge(gh, cfg, area, paths, &facts, pr, &sha) {
+                        Ok(outcome) => return outcome,
+                        // The re-read before the merge failed: nothing was merged, read again.
+                        Err(read) => Waiting::Read(read),
+                    }
+                }
                 GateStep::NotYet(r, s) => return GateOutcome::NotYet(r, s),
                 // A change GitHub may only be late to show: everything is gathered afresh at the
                 // next poll, twice, before it stops.
@@ -287,6 +292,7 @@ fn gather(
     cfg: &BuildConfig,
     area: &str,
     record: &AreaRecord,
+    paths: &StatePaths,
 ) -> Result<Pass, ReadFail> {
     let mut facts = GateFacts {
         pr: None,
@@ -294,6 +300,7 @@ fn gather(
         runs: Vec::new(),
         runs_total: 0,
         rulings: Rulings::Read,
+        plan: plan_read(cfg, paths, area),
         expected_base: cfg.integration_branch.clone(),
         expected_head: area_branch(cfg, area),
     };
@@ -344,11 +351,14 @@ pub fn read_rulings(
 
 /// Merges PR `n` at `sha`, once. The PR is read again first: if its head or branches moved since
 /// the facts were read, or it became a draft or was labelled needs-decision, nothing is merged.
-/// If that read fails, nothing is merged either and the error is returned, for the caller to read
+/// The plan read is looked at again too, in the state files as they are then.
+/// If GitHub's read fails, nothing is merged either and the error is returned, for the caller to read
 /// again at the next poll.
 fn merge(
     gh: &dyn Gh,
     cfg: &BuildConfig,
+    area: &str,
+    paths: &StatePaths,
     facts: &GateFacts,
     n: u64,
     sha: &str,
@@ -361,15 +371,18 @@ fn merge(
         ));
     };
     let now = read_detail(gh, cfg, n)?;
-    Ok(merge_checked(gh, cfg, approved, &now, n, sha))
+    let plan = plan_read(cfg, paths, area);
+    Ok(merge_checked(gh, cfg, approved, &now, plan, n, sha))
 }
 
-/// The merge after the re-read `now` of PR `n`, approved as `approved` at `sha`.
+/// The merge after the re-read `now` of PR `n`, approved as `approved` at `sha`, and of whether the
+/// area's plan was read.
 fn merge_checked(
     gh: &dyn Gh,
     cfg: &BuildConfig,
     approved: &PrDetail,
     now: &PrDetail,
+    plan: PlanRead,
     n: u64,
     sha: &str,
 ) -> GateOutcome {
@@ -388,6 +401,11 @@ fn merge_checked(
             OwnerReason::NeedsDecision,
             format!("PR #{n} is labelled {}", cfg.labels.needs_decision),
         );
+    }
+    match plan {
+        PlanRead::Yes => {}
+        PlanRead::No(text) => return GateOutcome::NotYet(WaitReason::PlanUnread, text),
+        PlanRead::Unknown(text) => return GateOutcome::NeedsOwner(OwnerReason::Config, text),
     }
     let path = format!("repos/{}/pulls/{n}/merge", cfg.repository);
     let fields = [

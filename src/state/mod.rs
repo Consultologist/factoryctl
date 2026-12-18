@@ -5,11 +5,13 @@ pub mod after;
 pub mod comments;
 pub mod counts;
 pub mod lock;
+pub mod plans;
 pub mod status;
 pub mod stop;
 
-pub use counts::Counts;
+pub use counts::{Counts, Start};
 pub use lock::RunLock;
+pub use plans::{AreaPlans, PlansRecord};
 pub use status::{DriverStatus, Mode};
 pub use stop::{StopMode, clear_stop, read_stop, write_stop};
 
@@ -81,6 +83,10 @@ impl StatePaths {
     /// The owner's comments as last seen (0.2.0, Task 14).
     pub fn comments(&self) -> PathBuf {
         self.dir.join("comments.json")
+    }
+    /// The approved plans each area's sessions were given (0.3.0, #63).
+    pub fn plans(&self) -> PathBuf {
+        self.dir.join("plans.json")
     }
     /// What the step after a session needs (0.2.0, Task 14).
     pub fn after_session(&self) -> PathBuf {

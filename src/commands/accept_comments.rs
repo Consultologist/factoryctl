@@ -33,8 +33,8 @@ fn read_now(env: &Env, gh: &dyn Gh, area: &str) -> Result<Now, String> {
         .map_err(|e| format!("finding the issue of area {area}: {e}; nothing was saved"))?;
     if issues.len() > 1 {
         return Err(format!(
-            "issues {} all match area {area}: this command cannot choose; close or retitle all \
-             but one, then run the build again (nothing was saved)",
+            "issues {} all match area {area}: this command cannot choose; retitle all but one, \
+             or take the area label off, then run the build again (nothing was saved)",
             numbers(&issues)
         ));
     }

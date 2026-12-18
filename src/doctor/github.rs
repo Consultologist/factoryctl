@@ -9,17 +9,21 @@ use time::{Duration, OffsetDateTime};
 use crate::config::BuildConfig;
 use crate::doctor::report::Report;
 use crate::doctor::sys::DoctorGh;
-use crate::github::{Gh, GhError, Method, enc, get_all, parse_time};
+use crate::github::{Gh, GhError, Method, base64_decode, enc, get_all, parse_time};
 
 /// An interaction limit ending sooner than this is a warning.
 const LIMIT_WARN_DAYS: i64 = 30;
 
 /// The GitHub section: when `gh`'s program did not pass its check, one `✗ github` line saying
-/// it was not run; else the rows.
+/// it was not run; else the rows, then those of the settings that act from 0.3.0
+/// ([`areas::rows`](super::areas::rows)).
 pub fn section(gh: &DoctorGh, cfg: &BuildConfig, now: OffsetDateTime, r: &mut Report) {
     match gh {
         DoctorGh::NotRun(why) => r.fail("github", why),
-        DoctorGh::Bounded(_) => driver_rows(gh, cfg, now, r),
+        DoctorGh::Bounded(_) => {
+            driver_rows(gh, cfg, now, r);
+            super::areas::rows(gh, cfg, r);
+        }
     }
 }
 
@@ -470,43 +474,6 @@ fn grants_checks_write(text: &str) -> bool {
     compact.contains("checks:write") || compact.contains("write-all")
 }
 
-/// Standard base64 with padding; GitHub's line breaks are skipped. Anything else is `None`.
-pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    let mut padding = 0;
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => {
-                padding += 1;
-                continue;
-            }
-            b'\n' | b'\r' => continue,
-            _ => return None,
-        };
-        if padding > 0 {
-            return None;
-        }
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    if padding > 2 || bits >= 6 {
-        return None;
-    }
-    Some(out)
-}
-
 fn integration_branch(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
     let name = "integration branch";
     let branch = &cfg.integration_branch;
@@ -558,19 +525,6 @@ fn labels(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64_round_trips() {
-        assert_eq!(base64_decode("aGk=").as_deref(), Some(&b"hi"[..]));
-        assert_eq!(
-            base64_decode("aGkh\naGk=\n").as_deref(),
-            Some(&b"hi!hi"[..])
-        );
-        assert_eq!(base64_decode("").as_deref(), Some(&b""[..]));
-        assert!(base64_decode("!!!").is_none());
-        assert!(base64_decode("aG=k").is_none());
-        assert!(base64_decode("a").is_none());
-    }
 
     #[test]
     fn checks_write_text_match() {

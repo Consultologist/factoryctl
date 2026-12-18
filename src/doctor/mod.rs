@@ -1,6 +1,7 @@
 //! `factoryctl doctor <build>`: checks everything the build depends on. Fully as root; the
 //! driver user's half alone as the driver user; anyone else is told how to run it.
 
+pub mod areas;
 pub mod drop;
 pub mod github;
 pub mod local;
@@ -21,8 +22,9 @@ use std::process::ExitCode;
 use sys::{BoundedGh, CHILD_TIMEOUT, DoctorGh, Sys, SystemRunner, SystemUsers, Users};
 
 /// `run`'s read-only checks, one line each in `READ_ONLY_CHECKS` order: `✓ <name>`, or one
-/// `✗ <name>: <problem>` per problem (a build user's process too, as for `run`). A problem
-/// under a name not in the list is still written, after them, never dropped.
+/// `✗ <name>: <problem>` per problem (a build user's process too, as for `run`), and one
+/// `! <name>: <warning>` per warning, which fails nothing. A problem under a name not in the
+/// list is still written, after them, never dropped.
 pub fn run_rows(
     p: &Preflight,
     env: &dyn Fn(&str) -> Option<String>,
@@ -36,7 +38,11 @@ pub fn run_rows(
             r.pass(name, "");
         }
         for n in mine {
-            r.fail(name, &n.problem);
+            if n.warning {
+                r.warn(name, &n.problem);
+            } else {
+                r.fail(name, &n.problem);
+            }
         }
     }
     for n in found

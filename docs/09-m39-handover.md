@@ -25,7 +25,7 @@ Every behaviour of the M39 tooling that factoryctl must keep (or deliberately ch
 **Start-up**
 - [ ] refuses to start (exit 5) without the runbook, `claude`, or `gh` access to the repository
 - [ ] fetches and fast-forwards the configured `base_branch` (`main` in M39) when the checkout is on
-      it and clean
+      it and clean (since 0.3.0 not at `run`'s start, where a checkout only behind passes, but before each session's tamper check, through the session socket)
 - [ ] creates the integration branch from `origin/main` if missing
 - [ ] requires `pull_request`, `required_status_checks` and `non_fast_forward` rules on `main` and
       the integration branch
@@ -84,10 +84,22 @@ the M39 test samples pass.
   `factoryctl run`/`stop`/`session`.
 - `run` also requires the `deletion` rule and a tag ruleset, refuses `ANTHROPIC_API_KEY` and a
   config either user can write, and holds a lock.
-- The tamper check also covers the area's worktree and the build user's `~/.claude/`. **Not built yet**
-  for the worktree (found reading the code, 2026-12-16, #67): the driver's tamper check reads the
-  checkout against the base branch only (`RealTamper`, `driver::probe`), so no worktree is compared
-  today ([03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)).
+- The tamper check also covers the area's worktree (against the integration branch; built in 0.3.0,
+  #92) and the build user's `~/.claude/` (the root step). A worktree only behind the integration
+  branch, after the owner merged into it during the area, passes; a session's merge of the
+  integration branch into its worktree that is not pushed stops the run once the owner changes a
+  protected file on the integration branch again
+  ([03](03-build-model.md#if-an-area-is-in-progress), [06](06-safety.md#6-the-tamper-check-before-every-session)).
+- **The fetch and fast-forward come before the tamper check (0.3.0, #72):** M39's driver and
+  0.2.x's session service fast-forwarded the checkout after the check, at the start of the session,
+  so a protected change on the base branch stopped the next session until the checkout was
+  fast-forwarded by hand. The driver now sends an update through the session socket first, and a
+  checkout only behind the base branch is not tampering
+  ([03](03-build-model.md#a-protected-change-on-the-base-branch)).
+- **With approved plans or the owner's issues (0.3.0, #62, #63, #64)**, the session gets the owner's
+  plan and leaves a receipt for it after every session, and an area starts only on the owner's issue
+  (M39: the first session filed every issue and each area's session wrote its plan, which stays the
+  behaviour with `"session"`).
 - The gate: required checks must be `success` (M39 accepted `skipped` and `neutral`); a file list
   shorter than `changed_files` stops the build; an owner comment not yet read by a session that
   finished (and left a receipt, 0.2.0) holds the merge, by exact comment, never by time; a change

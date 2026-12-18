@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::comments::Actor;
 use super::{Gh, GhError, Method, enc, get_all, get_pages};
 use crate::config::BuildConfig;
+use crate::service::escape_into;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AreaIssue {
@@ -15,6 +17,8 @@ pub struct AreaIssue {
     pub labels: Vec<String>,
     /// Open, not closed.
     pub open: bool,
+    /// Who created it; `None` when GitHub names nobody.
+    pub author: Option<Actor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +100,17 @@ fn labels_of(v: &Value, what: &str) -> Result<Vec<String>, GhError> {
         .collect()
 }
 
+/// An issue's `user`. Missing, null, or without a text `login` and `type` is nobody, never an error:
+/// nobody is never the owner, and an area must not be hidden by it.
+fn author_of(issue: &Value) -> Option<Actor> {
+    let user = issue.get("user")?;
+    let text = |key: &str| user.get(key).and_then(Value::as_str).map(str::to_string);
+    Some(Actor {
+        login: text("login")?,
+        kind: text("type")?,
+    })
+}
+
 pub(crate) fn repo(cfg: &BuildConfig) -> String {
     format!("repos/{}", cfg.repository)
 }
@@ -158,11 +173,13 @@ pub fn issues_by_area(
             "closed" => false,
             other => return Err(err(format!("issue #{number}: unknown state \"{other}\""))),
         };
+        let author = author_of(&item);
         for a in areas {
             found.entry(a.clone()).or_default().push(AreaIssue {
                 number,
                 labels: labels.clone(),
                 open,
+                author: author.clone(),
             });
         }
     }
@@ -175,6 +192,31 @@ pub fn issues_by_area(
 /// Every issue of `area` ([`issues_by_area`]), by number.
 pub fn area_issues(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Vec<AreaIssue>, GhError> {
     Ok(issues_by_area(gh, cfg)?.remove(area).unwrap_or_default())
+}
+
+/// Who created `issue`, for a message: the login, escaped, with the account's type unless it is a
+/// `User`.
+pub fn creator(issue: &AreaIssue) -> String {
+    let Some(author) = &issue.author else {
+        return "someone GitHub does not name".to_string();
+    };
+    let mut out = String::new();
+    escape_into(&mut out, author.login.as_bytes(), usize::MAX);
+    if author.kind != "User" {
+        out.push_str(" (");
+        escape_into(&mut out, author.kind.as_bytes(), usize::MAX);
+        out.push(')');
+    }
+    out
+}
+
+/// `#a (created by x), #b (created by y)`, for a stop on several issues.
+pub fn numbers_and_creators(issues: &[AreaIssue]) -> String {
+    issues
+        .iter()
+        .map(|i| format!("#{} (created by {})", i.number, creator(i)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `issue #a, #b` for a stop naming several issues.

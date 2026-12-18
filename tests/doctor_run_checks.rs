@@ -17,7 +17,7 @@ use factoryctl::github::Method;
 use factoryctl::github::fake::FakeGh;
 use factoryctl::session::{Interrupt, SessionRun, SessionStarter, StartError};
 use factoryctl::state::{RunLock, StatePaths, StopMode, write_stop};
-use factoryctl::tamper::TamperFailure;
+use factoryctl::tamper::{Checked, TamperFailure, Worktree};
 use serde_json::{Value, json};
 
 const R: &str = "repos/Consultologist/Consultologist-Blazor";
@@ -63,7 +63,7 @@ impl SessionStarter for PanickingStarter {
         &self,
         _: &str,
         _: &str,
-        _: &[factoryctl::session::Ruling],
+        _: &factoryctl::session::Body,
         _: &Path,
         _: &dyn Fn() -> Option<Interrupt>,
         _now: &dyn Fn() -> String,
@@ -110,8 +110,28 @@ impl ProcessProbe for Manager {
 struct Untampered;
 
 impl Tamper for Untampered {
-    fn check(&self) -> Result<Vec<String>, TamperFailure> {
-        Ok(vec![])
+    fn check(&self) -> Result<Checked, TamperFailure> {
+        Ok(Checked::Current { links: vec![] })
+    }
+
+    fn check_worktree(&self, _: &str, _: Option<&str>) -> Result<Worktree, TamperFailure> {
+        Ok(Worktree::Current)
+    }
+}
+
+/// A checkout that is only behind its base branch.
+struct OnlyBehind;
+
+impl Tamper for OnlyBehind {
+    fn check(&self) -> Result<Checked, TamperFailure> {
+        Ok(Checked::Behind {
+            head: "c000000000000000000000000000000000000001".to_string(),
+            links: vec![],
+        })
+    }
+
+    fn check_worktree(&self, _: &str, _: Option<&str>) -> Result<Worktree, TamperFailure> {
+        Ok(Worktree::Current)
     }
 }
 
@@ -310,6 +330,30 @@ fn all_pass_gives_every_name() {
         .collect();
     assert_eq!(String::from_utf8(buf).unwrap(), want);
     assert_eq!(READ_ONLY_CHECKS.len(), 17);
+}
+
+/// A checkout that is only behind is a warning: `!`, never `✗` nor `✓`, and doctor passes.
+#[test]
+fn tamper_behind_is_a_warning() {
+    let w = World::new();
+    let gh = good_gh(&w.cfg);
+    let mut p = w.preflight(&gh);
+    p.tamper = &OnlyBehind;
+    let mut buf = Vec::new();
+    let mut r = Report::new(&mut buf, plain());
+    run_rows(&p, &no_env, &GOOD_META, &mut r);
+    assert!(!r.failed());
+    let want: String = READ_ONLY_CHECKS
+        .iter()
+        .map(|n| match *n {
+            "tamper" => format!(
+                "! tamper: behind {}: the next session's update brings it up to date\n",
+                w.cfg.base_branch
+            ),
+            n => format!("✓ {n}\n"),
+        })
+        .collect();
+    assert_eq!(String::from_utf8(buf).unwrap(), want);
 }
 
 /// Task 17: doctor's `user manager` row fails while the build user lingers or has a user

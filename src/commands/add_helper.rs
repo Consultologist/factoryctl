@@ -13,21 +13,17 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::config::{BuildConfig, load_build};
 use crate::doctor::drop::{clean_command, driver_account, drop_to, own_exe};
-use crate::doctor::github::base64_decode;
 use crate::doctor::sys::{BoundedGh, SystemUsers, UserInfo, Users, drain, end_group, still_runs};
-use crate::github::{Gh, Method, enc};
+use crate::github::Gh;
 use crate::guard::CONFIG_DIR;
 use crate::protected::Pattern;
 use crate::service::escape_controls;
-use crate::session::MAX_RULINGS_BODY;
+use crate::session::{MAX_BODY, json_len};
 use crate::state::{RunLock, StateError, lock};
-use crate::tamper::{
-    SUBMODULE, SYMLINK, branch_head, git_blob_sha, head_commit, head_tree, is_commit,
-};
+use crate::tamper::{NotRead, branch_head, file_in, head_commit, head_tree, is_commit};
 
 /// How long root waits for the child's answer.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -69,7 +65,7 @@ impl Ask {
 }
 
 /// The child's one line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Answer {
     /// The run lock is held, and nothing more was asked.
@@ -89,6 +85,31 @@ pub enum Answer {
     Refused(String),
 }
 
+/// The length of a plan's text only: it is never printed, not even in a test's failure.
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Answer::Locked => f.write_str("Locked"),
+            Answer::Plan { commit, text } => f
+                .debug_struct("Plan")
+                .field("commit", commit)
+                .field("text_bytes", &text.len())
+                .finish(),
+            Answer::Protected {
+                differ,
+                not_compared,
+                names,
+            } => f
+                .debug_struct("Protected")
+                .field("differ", differ)
+                .field("not_compared", not_compared)
+                .field("names", names)
+                .finish(),
+            Answer::Refused(why) => f.debug_tuple("Refused").field(why).finish(),
+        }
+    }
+}
+
 /// What a pattern names on the base and the integration branch (the base branch alone when there is
 /// no integration branch yet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +122,8 @@ pub enum Names {
     /// A folder, on a branch that was read, though it is written without the trailing `/`: it would
     /// match nothing in that folder.
     Folder,
-    /// Not known: a branch could not be read, and the other showed no such folder.
+    /// Not known: the base branch could not be read (the integration branch is then not read at
+    /// all), or the integration branch could not be read and the base branch showed no such folder.
     Unread,
 }
 
@@ -140,80 +162,32 @@ fn read_plan(path: &str, cfg: &BuildConfig, gh: &dyn Gh) -> Result<(String, Stri
         branch_head(gh, repo, base).map_err(|e| format!("cannot read branch {base}: {e}"))?;
     let commit = head_commit(base, &head)?;
     let files = head_tree(gh, repo, base, &head).map_err(|(e, _)| e)?;
-    let Some(entry) = files.get(path) else {
-        let under = format!("{path}/");
-        return Err(if files.keys().any(|f| f.starts_with(&under)) {
-            format!("{path} is a folder on {base}; name the plan's file")
-        } else {
+    let bytes = file_in(gh, repo, &files, path, base).map_err(|e| match e {
+        NotRead::Absent => {
             format!("{path} is not found on {base}; merge the plan there first, then try again")
-        });
-    };
-    match entry.mode.as_str() {
-        "100644" | "100755" => {}
-        SYMLINK => {
-            return Err(format!(
-                "{path} is a symbolic link on {base}; name the file it leads to"
-            ));
         }
-        SUBMODULE => {
-            return Err(format!(
-                "{path} is a submodule on {base}; a plan is a file of the build's repository"
-            ));
-        }
-        other => {
-            return Err(format!(
-                "{path} has the unknown mode {other} on {base}; a plan is a plain file"
-            ));
-        }
-    }
-    let blob = gh
-        .call(
-            Method::Get,
-            &format!("repos/{repo}/git/blobs/{}", enc(&entry.sha)),
-            &[],
-        )
-        .map_err(|e| format!("cannot read {path} on {base}: {e}"))?;
-    let bytes = (blob.get("encoding").and_then(Value::as_str) == Some("base64"))
-        .then(|| blob.get("content").and_then(Value::as_str))
-        .flatten()
-        .and_then(base64_decode)
-        .ok_or_else(|| {
-            format!(
-                "GitHub gave no readable content for {path} on {base} (a file may be too large \
-                 for it); make the plan shorter, or try again"
-            )
-        })?;
-    if git_blob_sha(&bytes) != entry.sha {
-        return Err(format!(
-            "what GitHub gave for {path} is not the file {base} names (its git hash differs); \
-             try again"
-        ));
-    }
+        NotRead::Why(why, _) => why,
+    })?;
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{path} on {base} is not UTF-8; save it as UTF-8 text"))?;
     check_plan_text(&text).map_err(|why| format!("{path} on {base} {why}"))?;
     Ok((commit, text))
 }
 
-/// A plan's text can be sent to a session: it is not empty, and as JSON it is at most the
-/// [`MAX_RULINGS_BODY`] bytes a session request takes.
+/// A plan's text is not empty, and fits in an [`Answer`]. Whether a session request takes it is
+/// root's to measure, with the whole request; what is refused here is far over that.
 fn check_plan_text(text: &str) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("is empty; write the plan first".to_string());
     }
     let size = json_len(&text);
-    if size > MAX_RULINGS_BODY {
+    if size > ANSWER_MAX / 2 {
         return Err(format!(
-            "is {size} bytes as JSON, over the {MAX_RULINGS_BODY} a session request takes; make \
+            "is {size} bytes as JSON, over the {MAX_BODY} a session request takes; make \
              the plan shorter"
         ));
     }
     Ok(())
-}
-
-/// The length of `value` as compact JSON; one that cannot be written is over every limit.
-fn json_len(value: &impl Serialize) -> usize {
-    serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
 }
 
 /// What `pattern` names on the base and the integration branch, and the files it matches that are

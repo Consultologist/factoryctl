@@ -17,7 +17,8 @@ use crate::init::install::{
 };
 use crate::protected::{FIXED, Pattern, Protected};
 use crate::service::{escape_controls, home::check_tool};
-use crate::setup::shell::shell_quote;
+use crate::session::{MAX_BODY, room_for_rulings};
+use crate::setup::shell::{add_line, shell_quote};
 use std::cell::Cell;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -29,6 +30,9 @@ const NOTHING: &str = "Nothing was changed.";
 
 /// The most differing files `add protected` names; the rest are counted.
 const DIFFER_SHOWN: usize = 50;
+
+/// With fewer bytes than this left for the area's unread rulings, `add plan` says how many.
+const ROOM_WARNED: usize = 32768;
 
 /// What `add` takes from the command line, without clap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,23 +69,14 @@ impl AddCommand {
         }
     }
 
-    /// The command to copy into a shell, each value quoted where it must be, and after `--` when
-    /// one could be read as a flag.
+    /// The command to copy into a shell.
     fn line(&self) -> String {
-        let values = match self {
-            AddCommand::Area { id, .. } => vec![id],
-            AddCommand::Plan { area, path, .. } => vec![area, path],
-            AddCommand::Protected { pattern, .. } => vec![pattern],
+        let values: &[&str] = match self {
+            AddCommand::Area { id, .. } => &[id],
+            AddCommand::Plan { area, path, .. } => &[area, path],
+            AddCommand::Protected { pattern, .. } => &[pattern],
         };
-        let mut line = format!("sudo factoryctl {} {}", self.name(), self.build());
-        if values.iter().any(|v| v.starts_with('-')) {
-            line.push_str(" --");
-        }
-        for v in values {
-            line.push(' ');
-            line.push_str(&shell_quote(v));
-        }
-        line
+        add_line(self.name(), self.build(), values)
     }
 
     /// What the helper reads from GitHub for it.
@@ -303,6 +298,7 @@ fn edit(cmd: &AddCommand, old: &str, cfg: &BuildConfig, answer: &Answer) -> Resu
 
 /// The plan's entry. The hash is worked out here, from the text the helper read: the pin is the
 /// content, so the same file with the same content keeps its entry, whatever the newest commit is.
+/// A plan the driver could not send is refused, and one that leaves little for rulings says so (#91).
 fn edit_plan(
     old: &str,
     cfg: &BuildConfig,
@@ -326,6 +322,16 @@ fn edit_plan(
             shell_quote(area)
         ));
     }
+    let base = &cfg.base_branch;
+    let room = room_for_rulings(&cfg.name, area, path, plan).map_err(|too_long| {
+        format!("{path} on {base} cannot be sent to a session: {too_long}. Make the plan shorter")
+    })?;
+    let room = (room < ROOM_WARNED).then(|| {
+        format!(
+            "This plan leaves {room} of the {MAX_BODY} bytes a session request takes for the \
+             area's unread rulings. If they need more, the run stops for you."
+        )
+    });
     let new = ApprovedPlan {
         path: path.to_string(),
         sha256: sha256_hex(plan.as_bytes()),
@@ -333,12 +339,14 @@ fn edit_plan(
     };
     let was = approved.get(area);
     if was.is_some_and(|was| was.path == new.path && was.sha256 == new.sha256) {
+        let mut shown = vec![format!(
+            "{path} on {base} is the plan area {area} already has (SHA-256 {}).",
+            new.sha256
+        )];
+        shown.extend(room);
         return Ok(Edit {
             text: old.to_string(),
-            shown: vec![format!(
-                "{path} on {} is the plan area {area} already has (SHA-256 {}).",
-                cfg.base_branch, new.sha256
-            )],
+            shown,
         });
     }
     let (text, _) = set_plan(old, area, &new)?;
@@ -350,6 +358,7 @@ fn edit_plan(
         shown.push(format!("  old: {}, SHA-256 {}", was.path, was.sha256));
     }
     shown.push(format!("  new: {path}, SHA-256 {}", new.sha256));
+    shown.extend(room);
     Ok(Edit { text, shown })
 }
 
@@ -364,20 +373,43 @@ fn edit_protected(
     names: Names,
 ) -> Result<Edit, String> {
     let parsed = Pattern::parse(pattern)?;
-    if let Some(by) = Protected::for_build(cfg)?.covering(&parsed) {
+    // A folder written without its `/` names a file of that name only, so what would protect the
+    // folder is the pattern with its `/` (#90).
+    let folder = names == Names::Folder && !parsed.dir;
+    let asked = if folder {
+        Pattern::parse(&format!("{pattern}/"))?
+    } else {
+        parsed.clone()
+    };
+    if let Some(by) = Protected::for_build(cfg)?.covering(&asked) {
+        let plan_of = match &cfg.areas.plans {
+            Plans::ByOwner { approved, .. } => {
+                approved.iter().find(|(_, plan)| plan.path == by.text)
+            }
+            Plans::BySession => None,
+        };
         let whose = if FIXED.contains(&by.text.as_str()) {
-            "the fixed set every build has"
+            "the fixed set every build has".to_string()
         } else if by.text == cfg.runbook {
-            "the build's runbook"
+            "the build's runbook".to_string()
+        } else if let Some((area, _)) = plan_of {
+            format!("area {area}'s approved plan")
         } else {
-            "[protected] extra"
+            "[protected] extra".to_string()
+        };
+        // Whether it is a folder was not read, and a pattern without its `/` covers no folder.
+        let unsure = if names == Names::Unread && !parsed.dir && !by.dir {
+            " if it is a file; whether it is a folder could not be checked, and a folder is \
+             protected only when it is written with a / at its end"
+        } else {
+            ""
         };
         return Err(format!(
-            "\"{pattern}\" is already protected by \"{}\" ({whose})",
+            "\"{pattern}\" is already protected by \"{}\" ({whose}){unsure}",
             by.text
         ));
     }
-    if names == Names::Folder {
+    if folder {
         let folder = AddCommand::Protected {
             build: cfg.name.clone(),
             pattern: format!("{pattern}/"),
@@ -400,9 +432,18 @@ fn edit_protected(
             ));
         }
     } else if names == Names::Nothing {
+        // A folder that comes later is protected only by a pattern with its `/` (#90).
+        let later = if parsed.dir {
+            "It protects the folder if it comes later.".to_string()
+        } else {
+            format!(
+                "It protects a file of that name if one comes later; a folder must be written \
+                 with a / at its end ({pattern}/)."
+            )
+        };
         shown.push(format!(
             "\"{pattern}\" matches no file on {base} or on {integration} (or {integration} does not \
-             exist yet): check its spelling. It protects the path if it comes later."
+             exist yet): check its spelling. {later}"
         ));
     } else if differ.is_empty() {
         shown.push(format!(

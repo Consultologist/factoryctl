@@ -1,4 +1,4 @@
-use factoryctl::config::{BuildConfig, ConfigError, HomeLookup, load_build};
+use factoryctl::config::{ApprovedPlan, BuildConfig, ConfigError, HomeLookup, Plans, load_build};
 use factoryctl::guard::shell::ShellRules;
 use factoryctl::protected::{Pattern, Protected};
 use std::path::PathBuf;
@@ -70,6 +70,47 @@ fn extra_patterns_are_added() {
     let p = Protected::for_build(&cfg).expect("patterns parse");
     assert!(p.matches("scripts/m39-build/run-areas.sh").is_some());
     assert!(p.matches("a/secrets.env").is_some());
+}
+
+/// A plan the owner approved is protected by being named in `[areas.plans]`, whatever
+/// `stop_on_plan_change` says: the guard, the gate and the tamper check read this list.
+#[test]
+fn approved_plans_are_protected() {
+    let mut cfg = m39().unwrap();
+    let path = "docs/plans/area-07.md";
+    let matched = |cfg: &BuildConfig, at: &str| {
+        let p = Protected::for_build(cfg).expect("patterns parse");
+        p.matches(at).map(|x| x.text.clone())
+    };
+    assert_eq!(matched(&cfg, path), None);
+    for stop_on_change in [false, true] {
+        let plan = ApprovedPlan {
+            path: path.into(),
+            sha256: "a".repeat(64),
+            commit: None,
+        };
+        cfg.areas.plans = Plans::ByOwner {
+            stop_on_change,
+            approved: [("07".to_string(), plan)].into(),
+        };
+        assert_eq!(matched(&cfg, path).as_deref(), Some(path));
+        assert_eq!(matched(&cfg, "docs/plans/area-08.md"), None);
+        assert_eq!(matched(&cfg, "x/docs/plans/area-07.md"), None);
+    }
+    cfg.areas.plans = Plans::ByOwner {
+        stop_on_change: false,
+        approved: [(
+            "07".to_string(),
+            ApprovedPlan {
+                path: "docs/*.md".into(),
+                sha256: "a".repeat(64),
+                commit: None,
+            },
+        )]
+        .into(),
+    };
+    let err = Protected::for_build(&cfg).unwrap_err();
+    assert!(err.contains("07") && err.contains("docs/*.md"), "{err}");
 }
 
 #[test]

@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::github::{Gh, GhError, Method, enc};
+use super::{SUBMODULE, SYMLINK, git_blob_sha};
+use crate::github::{Gh, GhError, Method, base64_decode, enc};
 
 /// One file (or submodule) in a git tree: `mode` as git gives it (`100644`, `100755`,
 /// `120000`, `160000`) and the object's SHA-1.
@@ -24,19 +25,23 @@ pub fn branch_tree(
     repo: &str,
     branch: &str,
 ) -> Result<BTreeMap<String, Entry>, String> {
-    branch_tree_read(gh, repo, branch).map_err(|(e, _)| e)
+    branch_tree_read(gh, repo, branch)
+        .map(|(_, files)| files)
+        .map_err(|(e, _)| e)
 }
 
-/// [`branch_tree`], each error with whether it is waited out (a GitHub call that failed as
-/// unreachable or busy, 0.2.0, Task 15); an answer that cannot be used never is.
+/// [`branch_tree`] with the [`branch_head`] answer it was read from, each error with whether it
+/// is waited out (a GitHub call that failed as unreachable or busy, 0.2.0, Task 15); an answer
+/// that cannot be used never is.
 pub(super) fn branch_tree_read(
     gh: &dyn Gh,
     repo: &str,
     branch: &str,
-) -> Result<BTreeMap<String, Entry>, (String, bool)> {
+) -> Result<(Value, BTreeMap<String, Entry>), (String, bool)> {
     let head = branch_head(gh, repo, branch)
         .map_err(|e| (format!("cannot read branch {branch}: {e}"), e.kind.waits()))?;
-    head_tree(gh, repo, branch, &head)
+    let files = head_tree(gh, repo, branch, &head)?;
+    Ok((head, files))
 }
 
 /// GitHub's answer for a branch, which [`head_commit`] and [`head_tree`] read: one read of the
@@ -78,6 +83,18 @@ pub(crate) fn head_tree(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("GitHub's answer for branch {branch} has no tree sha"))
         .map_err(shape)?;
+    tree_of(gh, repo, tree_sha, branch)
+}
+
+/// The files of the tree `tree_sha`, as [`branch_tree`] gives them; `what` names it in messages
+/// (a branch, a commit). Each error with whether it is waited out.
+pub fn tree_of(
+    gh: &dyn Gh,
+    repo: &str,
+    tree_sha: &str,
+    what: &str,
+) -> Result<BTreeMap<String, Entry>, (String, bool)> {
+    let shape = |e: String| (e, false);
     let tree = gh
         .call(
             Method::Get,
@@ -86,24 +103,24 @@ pub(crate) fn head_tree(
         )
         .map_err(|e| {
             (
-                format!("cannot read the tree of {branch}: {e}"),
+                format!("cannot read the tree of {what}: {e}"),
                 e.kind.waits(),
             )
         })?;
     if tree.get("truncated") != Some(&Value::Bool(false)) {
-        return Err(shape(format!("GitHub's tree of {branch} is truncated")));
+        return Err(shape(format!("GitHub's tree of {what} is truncated")));
     }
     let items = tree
         .get("tree")
         .and_then(Value::as_array)
-        .ok_or_else(|| format!("GitHub's tree of {branch} has no tree array"))
+        .ok_or_else(|| format!("GitHub's tree of {what} has no tree array"))
         .map_err(shape)?;
     let mut map = BTreeMap::new();
     for item in items {
         let field = |name: &str| {
             item.get(name).and_then(Value::as_str).ok_or_else(|| {
                 shape(format!(
-                    "GitHub's tree of {branch} has an entry without {name}"
+                    "GitHub's tree of {what} has an entry without {name}"
                 ))
             })
         };
@@ -126,10 +143,108 @@ pub(crate) fn head_tree(
             }
             other => {
                 return Err(shape(format!(
-                    "GitHub's tree of {branch} has an entry of unknown type {other:?} at {path}"
+                    "GitHub's tree of {what} has an entry of unknown type {other:?} at {path}"
                 )));
             }
         }
     }
     Ok(map)
+}
+
+/// The files of commit `commit`: `GET git/commits/<sha>` for its tree, then [`tree_of`]. Any
+/// GitHub error, a commit without a tree sha, or a truncated tree is an error; each with whether
+/// it is waited out.
+pub fn commit_tree(
+    gh: &dyn Gh,
+    repo: &str,
+    commit: &str,
+) -> Result<BTreeMap<String, Entry>, (String, bool)> {
+    let answer = gh
+        .call(
+            Method::Get,
+            &format!("repos/{repo}/git/commits/{}", enc(commit)),
+            &[],
+        )
+        .map_err(|e| (format!("cannot read commit {commit}: {e}"), e.kind.waits()))?;
+    let tree_sha = answer
+        .pointer("/tree/sha")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                format!("GitHub's answer for commit {commit} has no tree sha"),
+                false,
+            )
+        })?;
+    tree_of(gh, repo, tree_sha, commit)
+}
+
+/// Why a file could not be taken from a tree on GitHub.
+pub(crate) enum NotRead {
+    /// The tree has no such path.
+    Absent,
+    /// Why, and whether it is an outage, waited out.
+    Why(String, bool),
+}
+
+/// The bytes of the plain file `path` in `files`, the whole tree of `on` (a branch or a commit, as
+/// messages name it). The tree tells a file from a link, which GitHub's contents endpoint does not.
+pub(crate) fn file_in(
+    gh: &dyn Gh,
+    repo: &str,
+    files: &BTreeMap<String, Entry>,
+    path: &str,
+    on: &str,
+) -> Result<Vec<u8>, NotRead> {
+    let why = |text: String| NotRead::Why(text, false);
+    let Some(entry) = files.get(path) else {
+        let under = format!("{path}/");
+        return Err(if files.keys().any(|f| f.starts_with(&under)) {
+            why(format!("{path} is a folder on {on}; name the plan's file"))
+        } else {
+            NotRead::Absent
+        });
+    };
+    match entry.mode.as_str() {
+        "100644" | "100755" => {}
+        SYMLINK => {
+            return Err(why(format!(
+                "{path} is a symbolic link on {on}; name the file it leads to"
+            )));
+        }
+        SUBMODULE => {
+            return Err(why(format!(
+                "{path} is a submodule on {on}; a plan is a file of the build's repository"
+            )));
+        }
+        other => {
+            return Err(why(format!(
+                "{path} has the unknown mode {other} on {on}; a plan is a plain file"
+            )));
+        }
+    }
+    let blob = gh
+        .call(
+            Method::Get,
+            &format!("repos/{repo}/git/blobs/{}", enc(&entry.sha)),
+            &[],
+        )
+        .map_err(|e| NotRead::Why(format!("cannot read {path} on {on}: {e}"), e.kind.waits()))?;
+    let bytes = (blob.get("encoding").and_then(Value::as_str) == Some("base64"))
+        .then(|| blob.get("content").and_then(Value::as_str))
+        .flatten()
+        .and_then(base64_decode)
+        .ok_or_else(|| {
+            why(format!(
+                "GitHub gave no readable content for {path} on {on} (a file may be too large for \
+                 it); make the plan shorter, or try again"
+            ))
+        })?;
+    if git_blob_sha(&bytes) != entry.sha {
+        return Err(why(format!(
+            "what GitHub gave for {path} is not the file {on} names (its git hash differs); try \
+             again"
+        )));
+    }
+    Ok(bytes)
 }

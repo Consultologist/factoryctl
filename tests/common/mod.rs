@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
 use factoryctl::config::{BuildConfig, HomeLookup, load_build};
-use factoryctl::session::{Interrupt, Ruling, SessionRun, SessionStarter, StartError};
+use factoryctl::session::{
+    Body, Interrupt, Ruling, SessionRun, SessionStarter, StartError, UpdateRun, Updated,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -79,6 +81,10 @@ pub fn no_watch() -> Option<Interrupt> {
 type ScriptedSession = (Result<SessionRun, StartError>, Vec<String>);
 /// A scripted doctor's lines and exit code, or its error.
 pub type DoctorAnswer = Result<(Vec<String>, i32), String>;
+/// What [`FakeStarter::at_session`] runs.
+type AtSession = Box<dyn FnOnce() + Send>;
+/// A scripted `update`'s result.
+pub type UpdateAnswer = Result<UpdateRun, StartError>;
 
 /// A scripted `SessionStarter` for the driver's tests: each `session` call takes the next
 /// scripted run (and writes its lines to the log), each `doctor` call the next scripted answer;
@@ -87,8 +93,8 @@ pub struct FakeStarter {
     runs: std::sync::Mutex<std::collections::VecDeque<ScriptedSession>>,
     doctors: std::sync::Mutex<std::collections::VecDeque<DoctorAnswer>>,
     calls: std::sync::Mutex<Vec<(String, String)>>,
-    /// The rulings each `session` call was given, in order.
-    rulings: std::sync::Mutex<Vec<Vec<Ruling>>>,
+    /// The body each `session` call was given, in order.
+    bodies: std::sync::Mutex<Vec<Body>>,
     /// When set, any `doctor` call panics: a test proving no doctor connection is made.
     doctor_panics: std::sync::atomic::AtomicBool,
     /// Scripted answers of `doctor_watched`; when none is left, it asks `doctor`.
@@ -98,6 +104,12 @@ pub struct FakeStarter {
     /// Whether the last session call could not reach the socket: an unscripted doctor request
     /// cannot reach it either.
     unreachable: std::sync::atomic::AtomicBool,
+    /// Scripted answers of `update`; when none is left, the checkout was up to date already.
+    updates: std::sync::Mutex<std::collections::VecDeque<UpdateAnswer>>,
+    /// How many times `update` was called.
+    update_calls: std::sync::atomic::AtomicUsize,
+    /// Run once, as the next `session` call starts.
+    at_session: std::sync::Mutex<Option<AtSession>>,
 }
 
 impl FakeStarter {
@@ -106,12 +118,39 @@ impl FakeStarter {
             runs: Default::default(),
             doctors: Default::default(),
             calls: Default::default(),
-            rulings: Default::default(),
+            bodies: Default::default(),
             doctor_panics: Default::default(),
             doctor_runs: Default::default(),
             doctor_watched_calls: Default::default(),
             unreachable: Default::default(),
+            updates: Default::default(),
+            update_calls: Default::default(),
+            at_session: Default::default(),
         }
+    }
+
+    /// As the next `session` call starts, `f` is run: for what happens after the update before
+    /// the session (an accept request given then goes with the session, not with the update).
+    pub fn at_session(&self, f: impl FnOnce() + Send + 'static) {
+        *self.at_session.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// The next `update` call answers `answer`, with nothing accepted.
+    pub fn push_update(&self, answer: Result<Updated, String>) {
+        self.push_update_run(Ok(UpdateRun {
+            accepted: None,
+            answer,
+        }));
+    }
+
+    /// The next `update` call returns `run`.
+    pub fn push_update_run(&self, run: UpdateAnswer) {
+        self.updates.lock().unwrap().push_back(run);
+    }
+
+    /// How many times `update` was called.
+    pub fn update_count(&self) -> usize {
+        self.update_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The next `doctor_watched` call answers `run`.
@@ -163,9 +202,15 @@ impl FakeStarter {
         self.calls.lock().unwrap().clone()
     }
 
+    /// The body every session call so far was given, in order.
+    pub fn bodies(&self) -> Vec<Body> {
+        self.bodies.lock().unwrap().clone()
+    }
+
     /// The rulings every session call so far was given, in order.
     pub fn rulings(&self) -> Vec<Vec<Ruling>> {
-        self.rulings.lock().unwrap().clone()
+        let bodies = self.bodies.lock().unwrap();
+        bodies.iter().map(|b| b.rulings.clone()).collect()
     }
 }
 
@@ -180,7 +225,7 @@ impl SessionStarter for FakeStarter {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         _watch: &dyn Fn() -> Option<Interrupt>,
         _now: &dyn Fn() -> String,
@@ -189,7 +234,10 @@ impl SessionStarter for FakeStarter {
             .lock()
             .unwrap()
             .push((build.to_string(), area.to_string()));
-        self.rulings.lock().unwrap().push(rulings.to_vec());
+        self.bodies.lock().unwrap().push(body.clone());
+        if let Some(f) = self.at_session.lock().unwrap().take() {
+            f();
+        }
         let Some((run, lines)) = self.runs.lock().unwrap().pop_front() else {
             return Err(StartError::NotConnected(format!(
                 "FakeStarter: no session scripted for {build} {area}"
@@ -211,6 +259,24 @@ impl SessionStarter for FakeStarter {
             }
         }
         run
+    }
+
+    fn update(
+        &self,
+        _build: &str,
+        _watch: &dyn Fn() -> Option<Interrupt>,
+        _now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.update_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.updates
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Ok(UpdateRun {
+                accepted: None,
+                answer: Ok(Updated::Current),
+            }))
     }
 
     fn send_buffer(&self) -> Option<usize> {

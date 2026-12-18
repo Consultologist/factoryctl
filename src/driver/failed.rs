@@ -15,11 +15,10 @@ use super::{
     Driver, Halt, Run, Step, emit, emit_as, interrupt_reason, obey, owner, spend_request,
     wait as wait_minutes_pause,
 };
-use crate::events::{Event, OwnerReason, RunEndReason, WaitWhy, minutes_text, rfc3339};
-use crate::session::{
-    AccountError, DoctorFailure, Interrupt, SessionEnd, SessionReply, SessionRun, SessionStop,
-};
+use crate::events::{BaseChange, Event, OwnerReason, RunEndReason, WaitWhy, minutes_text, rfc3339};
+use crate::session::{AccountError, DoctorFailure, Interrupt, SessionEnd, SessionStop};
 use crate::state::{Counts, DriverStatus, StateError, StopMode, read_stop};
+use crate::tamper::Worktree;
 
 /// A session shorter than this, that did no work, is a quick failure.
 pub const QUICK: Duration = Duration::from_secs(180);
@@ -48,6 +47,11 @@ pub(super) struct Rows {
     /// Why the area's previous session in this run was waited out, when it was: a wait for the
     /// same reason is not notified again.
     pub last_why: Option<WaitWhy>,
+    /// What was already noted about the area's worktree in this run, each once (#92).
+    pub worktree_noted: Vec<Worktree>,
+    /// The base branch's changes last told before the area's first session in this run, not told
+    /// again while they stay the same (#84).
+    pub base_told: Vec<BaseChange>,
 }
 
 impl Rows {
@@ -199,6 +203,13 @@ pub(super) fn after_failure(
     }
 }
 
+/// Gives `area`'s last session back in `c`, and in the record of the plan it was given, which is saved
+/// here, before `c` is.
+fn give_back(d: &Driver, c: &mut Counts, area: &str) -> Result<(), StateError> {
+    c.refund_session(area);
+    super::plan::give_back(d, area, c.used(area))
+}
+
 /// One update of `sessions.toml`: the session given back when `uncounted`, and `charge`
 /// minutes charged to the area's waits (at most what is left). What was left before, and after.
 fn settle(d: &Driver, area: &str, uncounted: bool, charge: u64) -> Result<(u64, u64), StateError> {
@@ -206,7 +217,7 @@ fn settle(d: &Driver, area: &str, uncounted: bool, charge: u64) -> Result<(u64, 
     Counts::update(d.paths, |c| {
         let before = c.wait_left(area, cap);
         if uncounted {
-            c.refund_session(area);
+            give_back(d, c, area)?;
         }
         let charge = charge.min(before);
         c.charge_wait(area, u32::try_from(charge).unwrap_or(u32::MAX));
@@ -285,7 +296,7 @@ fn wait_out(
     let settled = Counts::update(d.paths, |c| {
         let before = c.wait_left(area, cap);
         if w.uncounted {
-            c.refund_session(area);
+            give_back(d, c, area)?;
         }
         let fits = w.minutes <= before;
         // Every session given back is charged a slice, even when the run then stops.
@@ -562,14 +573,7 @@ fn diagnose(d: &Driver, log: &std::path::Path) -> Step<(String, Option<Interrupt
     let answer = d
         .starter
         .doctor_watched(&d.cfg.name, &watch, &|| super::now_text(d));
-    let spent = spend_request(
-        d,
-        log,
-        &Ok(SessionRun {
-            reply: SessionReply::Closed,
-            accepted: answer.accepted.clone(),
-        }),
-    )?;
+    let spent = spend_request(d, log, answer.accepted.clone())?;
     let b = &d.cfg.name;
     let mut interrupted = None;
     let mut text = match answer.result {

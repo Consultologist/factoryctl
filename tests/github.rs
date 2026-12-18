@@ -280,6 +280,38 @@ mod area_lookups {
         assert_eq!(found[0].labels, ["m39-area", "needs-decision"]);
     }
 
+    /// Who created an issue (0.3.0, #64): an account GitHub does not name, or names in part, is
+    /// nobody, and never an error that hides the area.
+    #[test]
+    fn issue_author() {
+        let (_t, cfg) = cfg();
+        let rows = [
+            (
+                json!({"login": "owner", "type": "User", "id": 1}),
+                Some(("owner", "User")),
+            ),
+            (
+                json!({"login": "x[bot]", "type": "Bot"}),
+                Some(("x[bot]", "Bot")),
+            ),
+            (json!(null), None),
+            (json!("owner"), None),
+            (json!({"login": "owner"}), None),
+            (json!({"type": "User"}), None),
+            (json!({"login": null, "type": "User"}), None),
+        ];
+        for (user, want) in rows {
+            let mut gh = FakeGh::new();
+            let issue = json!({"number": 5, "title": "M39 build, area 00: x", "labels": [],
+                "state": "open", "user": user});
+            ok(&mut gh, &issues_path(&cfg), json!([issue]));
+            let found = area_issues(&gh, &cfg, "00").unwrap();
+            let got = found[0].author.as_ref();
+            let got = got.map(|a| (a.login.as_str(), a.kind.as_str()));
+            assert_eq!(got, want, "{user}");
+        }
+    }
+
     #[test]
     fn no_issue_is_empty() {
         let (_t, cfg) = cfg();
@@ -920,4 +952,318 @@ fn gh_forms() {
     assert!(!e.kind.waits());
     assert_eq!(parse_answer("").unwrap(), Value::Null);
     assert_eq!(parse_answer(r#"{"a":1}"#).unwrap(), json!({"a": 1}));
+}
+
+mod history {
+    use factoryctl::github::fake::FakeGh;
+    use factoryctl::github::history::{
+        LINE_COMMITS, Line, Place, merge_base, on_first_parent_line, place_on,
+    };
+    use factoryctl::github::{GhError, GhErrorKind, Method};
+    use serde_json::{Value, json};
+
+    const C: &str = "1111111111111111111111111111111111111111";
+    const M: &str = "2222222222222222222222222222222222222222";
+
+    fn enc_path() -> String {
+        format!("repos/o/r/compare/{C}...m39/integration?per_page=1")
+    }
+
+    fn place(answer: Result<Value, GhError>) -> Result<Place, GhError> {
+        let mut gh = FakeGh::new();
+        gh.on(Method::Get, &enc_path(), answer);
+        place_on(&gh, "o/r", C, "m39/integration")
+    }
+
+    fn err(status: Option<u16>, kind: GhErrorKind) -> GhError {
+        GhError {
+            status,
+            message: "x".into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn place_by_status() {
+        let rows = [
+            (json!({"status": "identical", "behind_by": 0}), Place::Same),
+            (json!({"status": "ahead", "behind_by": 0}), Place::Behind),
+            (json!({"status": "ahead", "behind_by": 2}), Place::NotOn),
+            (json!({"status": "behind", "behind_by": 0}), Place::NotOn),
+            (json!({"status": "diverged", "behind_by": 1}), Place::NotOn),
+            (json!({"status": "other"}), Place::NotOn),
+        ];
+        for (answer, want) in rows {
+            assert_eq!(place(Ok(answer.clone())).unwrap(), want, "{answer}");
+        }
+    }
+
+    #[test]
+    fn place_404_is_not_on() {
+        assert_eq!(
+            place(Err(err(Some(404), GhErrorKind::Other))).unwrap(),
+            Place::NotOn
+        );
+    }
+
+    #[test]
+    fn place_404_that_waits_is_an_error() {
+        for kind in [GhErrorKind::Busy, GhErrorKind::Unreachable] {
+            let e = place(Err(err(Some(404), kind))).unwrap_err();
+            assert_eq!(e.kind, kind);
+        }
+    }
+
+    #[test]
+    fn place_odd_answers_are_errors() {
+        for answer in [
+            json!({}),
+            json!({"status": 3}),
+            json!({"status": null}),
+            json!({"status": "ahead"}),
+            json!({"status": "ahead", "behind_by": "0"}),
+        ] {
+            assert!(place(Ok(answer.clone())).is_err(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn place_failures_keep_their_kind() {
+        for (status, kind) in [
+            (Some(502), GhErrorKind::Busy),
+            (None, GhErrorKind::Unreachable),
+            (Some(403), GhErrorKind::Rejected),
+            (Some(500), GhErrorKind::Other),
+        ] {
+            let e = place(Err(err(status, kind))).unwrap_err();
+            assert_eq!(e.kind, kind);
+            assert_eq!(e.kind.waits(), kind.waits());
+        }
+    }
+
+    #[test]
+    fn place_asks_for_no_commits() {
+        let mut gh = FakeGh::new();
+        gh.on(Method::Get, &enc_path(), Ok(json!({"status": "identical"})));
+        place_on(&gh, "o/r", C, "m39/integration").unwrap();
+        assert!(gh.has(Method::Get, &enc_path()));
+    }
+
+    #[test]
+    fn branch_segments_are_encoded() {
+        let mut gh = FakeGh::new();
+        let p = format!("repos/o/r/compare/{C}...a%20b/c%23d?per_page=1");
+        gh.on(Method::Get, &p, Ok(json!({"status": "identical"})));
+        assert_eq!(place_on(&gh, "o/r", C, "a b/c#d").unwrap(), Place::Same);
+    }
+
+    fn base_path() -> String {
+        "repos/o/r/compare/main...m39/integration?per_page=1".to_string()
+    }
+
+    #[test]
+    fn merge_base_gives_the_commit() {
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &base_path(),
+            Ok(json!({"merge_base_commit": {"sha": M}})),
+        );
+        assert_eq!(
+            merge_base(&gh, "o/r", "main", "m39/integration").unwrap(),
+            M
+        );
+    }
+
+    #[test]
+    fn merge_base_odd_answers_are_errors() {
+        for answer in [
+            json!({}),
+            json!({"merge_base_commit": {}}),
+            json!({"merge_base_commit": {"sha": 7}}),
+            json!({"merge_base_commit": {"sha": "main"}}),
+            json!({"merge_base_commit": {"sha": "A".repeat(40)}}),
+            json!({"merge_base_commit": {"sha": &M[..39]}}),
+        ] {
+            let mut gh = FakeGh::new();
+            gh.on(Method::Get, &base_path(), Ok(answer.clone()));
+            assert!(
+                merge_base(&gh, "o/r", "main", "m39/integration").is_err(),
+                "{answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_base_failure_keeps_its_kind() {
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &base_path(),
+            Err(err(Some(503), GhErrorKind::Busy)),
+        );
+        let e = merge_base(&gh, "o/r", "main", "m39/integration").unwrap_err();
+        assert!(e.kind.waits());
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &base_path(),
+            Err(err(Some(404), GhErrorKind::Other)),
+        );
+        assert!(
+            !merge_base(&gh, "o/r", "main", "m39/integration")
+                .unwrap_err()
+                .kind
+                .waits()
+        );
+    }
+
+    // ---- the first-parent line ----
+
+    /// Commit number `n`.
+    fn id(n: usize) -> String {
+        format!("{n:040x}")
+    }
+
+    fn listed(n: usize, parents: &[usize]) -> Value {
+        let parents: Vec<Value> = parents.iter().map(|p| json!({"sha": id(*p)})).collect();
+        json!({"sha": id(n), "parents": parents})
+    }
+
+    /// Commits `from` to `to` (left out), each the child of the next.
+    fn straight(from: usize, to: usize) -> Vec<Value> {
+        (from..to).map(|n| listed(n, &[n + 1])).collect()
+    }
+
+    /// Asks whether commit `n` is on the line of commit 1; with the pages read.
+    fn line(pages: &[Result<Value, GhError>], n: usize) -> (Result<Line, GhError>, usize) {
+        let mut gh = FakeGh::new();
+        for (i, page) in pages.iter().enumerate() {
+            let path = format!(
+                "repos/o/r/commits?sha={}&per_page=100&page={}",
+                id(1),
+                i + 1
+            );
+            gh.on(Method::Get, &path, page.clone());
+        }
+        let got = on_first_parent_line(&gh, "o/r", &id(n), &id(1));
+        (got, gh.calls().len())
+    }
+
+    #[test]
+    fn line_on_one_page() {
+        // 1 merges 3 into 2; 3 came from 4, and 2 and 4 from 5, the first commit.
+        let page = [Ok(json!([
+            listed(1, &[2, 3]),
+            listed(3, &[4]),
+            listed(4, &[5]),
+            listed(2, &[5]),
+            listed(5, &[]),
+        ]))];
+        for (n, want) in [
+            (1, Line::On),
+            (2, Line::On),
+            (3, Line::Off),
+            (4, Line::Off),
+            (5, Line::On),
+            (9, Line::Off),
+        ] {
+            assert_eq!(line(&page, n).0.unwrap(), want, "commit {n}");
+        }
+    }
+
+    #[test]
+    fn line_over_two_pages() {
+        let mut second = straight(101, 150);
+        second.push(listed(150, &[]));
+        let pages = [Ok(Value::Array(straight(1, 101))), Ok(Value::Array(second))];
+        for (n, want, reads) in [
+            (100, Line::On, 1),
+            // Named as a parent on the first page: no need for its own entry.
+            (101, Line::On, 1),
+            (102, Line::On, 2),
+            (150, Line::On, 2),
+            (999, Line::Off, 2),
+        ] {
+            let (got, calls) = line(&pages, n);
+            assert_eq!((got.unwrap(), calls), (want, reads), "commit {n}");
+        }
+    }
+
+    /// GitHub lists a side branch's commits among the line's: the line's next commit may be a
+    /// page away, or listed before its child.
+    #[test]
+    fn line_waits_for_a_parent_not_read_yet() {
+        let mut first = vec![listed(1, &[500, 2]), listed(501, &[])];
+        first.extend(straight(2, 100));
+        let second = json!([listed(500, &[501]), listed(100, &[501])]);
+        let pages = [Ok(Value::Array(first)), Ok(second)];
+        assert_eq!(line(&pages, 501).0.unwrap(), Line::On);
+        assert_eq!(line(&pages, 50).0.unwrap(), Line::Off);
+    }
+
+    #[test]
+    fn line_stops_at_the_bound() {
+        let pages: Vec<_> = (0..11)
+            .map(|p| Ok(Value::Array(straight(1 + p * 100, 101 + p * 100))))
+            .collect();
+        assert_eq!(LINE_COMMITS, 1000);
+        let (got, calls) = line(&pages, 1001);
+        assert_eq!((got.unwrap(), calls), (Line::On, 10));
+        let (got, calls) = line(&pages, 1002);
+        assert_eq!((got.unwrap(), calls), (Line::TooFar, 10));
+    }
+
+    #[test]
+    fn line_odd_answers_are_errors() {
+        let circle: Vec<Value> = [listed(1, &[2]), listed(2, &[1])].into();
+        for (name, page) in [
+            ("not a list", json!({"commits": []})),
+            ("empty", json!([])),
+            ("without the newest", json!([listed(2, &[])])),
+            ("no parents", json!([{"sha": id(1)}])),
+            (
+                "parents not a list",
+                json!([{"sha": id(1), "parents": id(7)}]),
+            ),
+            (
+                "a parent without its id",
+                json!([{"sha": id(1), "parents": [{}]}]),
+            ),
+            (
+                "a parent's id odd",
+                json!([{"sha": id(1), "parents": [{"sha": "main"}]}]),
+            ),
+            ("no id", json!([listed(1, &[7]), {"parents": []}])),
+            ("the list ends before the line", json!([listed(1, &[2])])),
+            ("a circle", Value::Array(circle)),
+        ] {
+            assert!(line(&[Ok(page)], 9).0.is_err(), "{name}");
+        }
+        // A whole first page without the newest commit, which comes on the second.
+        let pages = [
+            Ok(Value::Array(straight(2, 102))),
+            Ok(json!([listed(1, &[2])])),
+        ];
+        assert!(line(&pages, 2).0.is_err());
+        // A second page that does not go on.
+        let pages = [Ok(Value::Array(straight(1, 101))), Ok(json!([]))];
+        assert!(line(&pages, 999).0.is_err());
+    }
+
+    #[test]
+    fn line_failures_keep_their_kind() {
+        let first = Ok(Value::Array(straight(1, 101)));
+        for (status, kind) in [
+            (Some(502), GhErrorKind::Busy),
+            (None, GhErrorKind::Unreachable),
+            (Some(403), GhErrorKind::Rejected),
+            (Some(404), GhErrorKind::Other),
+        ] {
+            let fails = || Err(err(status, kind));
+            assert_eq!(line(&[fails()], 9).0.unwrap_err().kind, kind);
+            let got = line(&[first.clone(), fails()], 999).0;
+            assert_eq!(got.unwrap_err().kind, kind);
+        }
+    }
 }

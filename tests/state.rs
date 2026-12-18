@@ -175,6 +175,44 @@ fn allowed_uses_grants() {
     assert!(!c.allowed("a", 8));
 }
 
+/// The commit an area started from (final review, I1): the first record marks the other areas
+/// with sessions as unrecorded, so a record that is gone afterwards is told apart from one never
+/// kept; it survives a reload and a grant.
+#[test]
+fn area_start_records() {
+    const AT: &str = "0123456789abcdef0123456789abcdef01234567";
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    p.ensure().unwrap();
+    let mut c = Counts::default();
+    c.record_session("old");
+    assert_eq!(c.start("new"), Start::NotYet);
+    assert_eq!(c.start("old"), Start::Unrecorded);
+    c.record_start("new", AT);
+    c.record_session("new");
+    c.save(&p).unwrap();
+    Counts::update(&p, |c| -> Result<(), StateError> {
+        c.grant("new", 1);
+        Ok(())
+    })
+    .unwrap();
+    let mut c = Counts::load(&p).unwrap();
+    assert_eq!(c.start("new"), Start::Recorded(AT.to_string()));
+    assert_eq!(c.start("old"), Start::Unrecorded);
+    assert_eq!(c.start("never"), Start::NotYet);
+    c.record_session("later");
+    assert_eq!(c.start("later"), Start::Missing);
+    c.record_start("old", AT);
+    assert_eq!(c.start("old"), Start::Recorded(AT.to_string()));
+    fs::write(
+        p.counts(),
+        "[areas.\"x\"]\nused = 1\nintegration_at_start = \"main\"\n",
+    )
+    .unwrap();
+    let c = Counts::load(&p).unwrap();
+    assert_eq!(c.start("x"), Start::Unreadable("main".to_string()));
+}
+
 #[test]
 fn corrupt_counts_refused() {
     let t = tempfile::tempdir().unwrap();
@@ -416,4 +454,180 @@ fn atomic_write_syncs_the_folder() {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(r.is_err(), "the folder was not synced");
     assert_eq!(fs::read(dir.join("x")).unwrap(), b"one");
+}
+
+const PLAN_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PLAN_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// `plans.json`: no file is no records, each hash may be absent, the file is private, and an area
+/// that is in no config stays in it.
+#[test]
+fn plans_record_round_trip() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    assert_eq!(PlansRecord::load(&p).unwrap(), PlansRecord::default());
+    let mut record = PlansRecord::default();
+    record.areas.insert(
+        "07".into(),
+        AreaPlans {
+            given: Some(PLAN_A.into()),
+            read: None,
+            accepted: Some(PLAN_B.into()),
+            replaced: true,
+            session: 3,
+        },
+    );
+    record.save(&p).unwrap();
+    assert_eq!(PlansRecord::load(&p).unwrap(), record);
+    assert_eq!(record.area("08"), AreaPlans::default());
+    let mode = fs::metadata(p.plans()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let text = fs::read_to_string(p.plans()).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "format": 1,
+            "areas": { "07": {
+                "given": PLAN_A, "accepted": PLAN_B, "replaced": true, "session": 3 } }
+        })
+    );
+}
+
+/// What cannot be read in full is an error naming the file, never "no records".
+#[test]
+fn plans_record_that_cannot_be_read() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    for (row, text) in [
+        ("empty", ""),
+        ("cut", "{\"format\":1,"),
+        ("no areas", "{\"format\":1}"),
+        ("another format", "{\"format\":2,\"areas\":{}}"),
+        ("unknown field", "{\"format\":1,\"areas\":{},\"x\":1}"),
+        (
+            "unknown field of an area",
+            "{\"format\":1,\"areas\":{\"07\":{\"gave\":\"a\"}}}",
+        ),
+    ] {
+        fs::write(p.plans(), text).unwrap();
+        let e = PlansRecord::load(&p).expect_err(row).to_string();
+        assert!(e.contains("plans.json"), "{row}: {e}");
+    }
+    fs::remove_file(p.plans()).unwrap();
+    fs::create_dir(p.plans()).unwrap();
+    assert!(PlansRecord::load(&p).is_err(), "a folder");
+}
+
+/// When the config's plan counts as replaced: against the plan last given, and with none recorded
+/// against the sessions counted. Only its own hash counts as accepted.
+#[test]
+fn plan_replaced_table() {
+    use factoryctl::state::plans::Replaced;
+    let (a, b) = (Some(PLAN_A), Some(PLAN_B));
+    let yes = |from: Option<&str>, accepted| {
+        Some(Replaced {
+            from: from.map(str::to_string),
+            accepted,
+        })
+    };
+    // (given, accepted, the session it was given to, sessions counted, what the config's plan B is)
+    for (given, accepted, session, sessions, want) in [
+        (None, None, 0, 0, None),
+        (b, None, 3, 3, None),
+        (b, a, 3, 3, None),
+        (a, None, 3, 3, yes(a, false)),
+        (a, a, 3, 3, yes(a, false)),
+        (a, b, 3, 3, yes(a, true)),
+        // That session was given back, after an earlier one.
+        (b, None, 3, 2, None),
+        (a, None, 3, 2, yes(a, false)),
+        // No session is counted: none was given a plan that counts.
+        (a, None, 1, 0, None),
+        (None, None, 0, 1, yes(None, false)),
+        (None, b, 0, 1, yes(None, true)),
+        // Sessions ran since without an approved plan.
+        (b, None, 3, 4, yes(None, false)),
+        (a, None, 3, 4, yes(None, false)),
+        (b, b, 3, 4, yes(None, true)),
+    ] {
+        let record = AreaPlans {
+            given: given.map(str::to_string),
+            read: None,
+            accepted: accepted.map(str::to_string),
+            replaced: false,
+            session,
+        };
+        assert_eq!(
+            record.replaced_by(PLAN_B, sessions),
+            want,
+            "given {given:?} to {session}, accepted {accepted:?}, {sessions} sessions"
+        );
+    }
+}
+
+/// When the config's plan B counts as read: it is the one last read, it replaces none, and no session
+/// was given one that replaced another since (`replaced`), whatever else holds.
+#[test]
+fn plan_read_table() {
+    let (a, b) = (Some(PLAN_A), Some(PLAN_B));
+    // (given, read, the session it was given to, sessions counted, whether plan B is read with
+    // `replaced` false and with it true)
+    for (given, read, session, sessions, replaced, want) in [
+        (None, None, 0, 0, [false, false]),
+        (b, None, 1, 1, [false, false]),
+        (b, a, 2, 2, [false, false]),
+        (b, b, 1, 1, [true, false]),
+        // Given again to a session not counted yet.
+        (b, b, 2, 1, [true, false]),
+        // Read, then replaced by A for a session that read nothing, then put back.
+        (a, b, 2, 2, [false, false]),
+        // Read, then sessions without an approved plan.
+        (b, b, 1, 2, [false, false]),
+    ]
+    .into_iter()
+    .flat_map(|(g, r, n, s, [no, yes])| [(g, r, n, s, false, no), (g, r, n, s, true, yes)])
+    {
+        let record = AreaPlans {
+            given: given.map(str::to_string),
+            read: read.map(str::to_string),
+            accepted: None,
+            replaced,
+            session,
+        };
+        let name = format!(
+            "given {given:?} to {session}, read {read:?}, {sessions} sessions, replaced {replaced}"
+        );
+        assert_eq!(record.is_read(PLAN_B, sessions), want, "{name}");
+        // Reading it changes that and `replaced`, and nothing else.
+        let after = record.after_reading(PLAN_B);
+        let expected = AreaPlans {
+            read: b.map(str::to_string),
+            replaced: false,
+            ..record
+        };
+        assert_eq!(after, expected, "{name}");
+    }
+}
+
+/// An `after-session.json` from before plans still loads, and one without a plan is written as
+/// before.
+#[test]
+fn after_session_without_a_plan_is_as_before() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    let old = "{\n  \"area\": \"07\",\n  \"session\": 2,\n  \"snapshot\": {\n    \"issue\": null,\n    \
+               \"owner\": [],\n    \"all_ids\": []\n  },\n  \"exit\": 0\n}\n";
+    fs::write(p.after_session(), old).unwrap();
+    let mut after = after::load(&p).unwrap().unwrap();
+    assert_eq!(after.plan, None);
+    after::save(&p, &after).unwrap();
+    assert_eq!(fs::read_to_string(p.after_session()).unwrap(), old);
+    after.plan = Some(after::GivenPlan {
+        sha256: PLAN_A.into(),
+        changed: true,
+    });
+    after::save(&p, &after).unwrap();
+    assert_eq!(after::load(&p).unwrap(), Some(after));
 }

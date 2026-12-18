@@ -302,6 +302,13 @@ pub enum AcceptMode {
         /// The area whose issue changed
         area: String,
     },
+    /// Accept the plan that replaced an area's approved plan after its sessions began, which stopped the run (stop_on_plan_change = true); it shows both plans' SHA-256, and if you did not replace the plan, do not accept it (run as the driver user, at a terminal, with no driver running)
+    Plan {
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+        build: String,
+        /// The area whose plan was replaced
+        area: String,
+    },
 }
 
 #[derive(clap::Args)]

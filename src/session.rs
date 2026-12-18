@@ -1,7 +1,8 @@
 //! The driver's side of the session socket (docs/04, `factoryctl session`).
 //!
 //! The driver user connects to the build's root-owned socket; systemd starts `factoryctl
-//! session` as the build user for the connection. The request is one line; the reply is lines.
+//! session` as the build user for the connection. The request is one line, and after a session's the
+//! [`Body`] it announces; the reply is lines.
 //! A line starting `factoryctl: ` is a control line, every other line is output. The first line
 //! is the root step's (`ready`, `accepted <nonce> <paths>` or `refused <reason>`), sent before
 //! the session starts, so the session cannot write it. `<nonce>` (32 lowercase hex characters)
@@ -17,8 +18,11 @@
 //! review still face. Merging stays the gate's, from GitHub. Every other line, control-shaped or
 //! not, is output and goes to the log as it is.
 
-use crate::events::SessionEndReason;
+use crate::events::{Handed, SessionEndReason};
+use crate::fingerprint::sha256_hex;
+use crate::service::{control_line, escape_controls};
 use crate::state::is_nonce;
+use crate::tamper::is_commit;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::fs::{File, OpenOptions};
@@ -64,50 +68,145 @@ impl std::fmt::Debug for Ruling {
     }
 }
 
-/// The most bytes the rulings' JSON body may hold (review B3, R3-10): nothing reads the
+/// The plan the owner approved for an area, handed to each of its sessions with the request (0.3.0,
+/// #63): the file's path in the repository, the SHA-256 of `text`'s bytes, and the text in full.
+/// `changed` when an earlier session of the area was given another plan, or may have been. The
+/// text goes where a [`Ruling`]'s goes, and nowhere else.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SentPlan {
+    pub path: String,
+    pub sha256: String,
+    pub text: String,
+    pub changed: bool,
+}
+
+/// The text's length only: it is never printed, not even in a test's failure.
+impl std::fmt::Debug for SentPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SentPlan")
+            .field("path", &self.path)
+            .field("sha256", &self.sha256)
+            .field("text_bytes", &self.text.len())
+            .field("changed", &self.changed)
+            .finish()
+    }
+}
+
+/// What a session is handed with its request: the area's approved plan, if it has one, and the
+/// owner's unread rulings by rising id. As JSON, one object: `plan` is left out when there is none,
+/// `rulings` is always there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Body {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<SentPlan>,
+    pub rulings: Vec<Ruling>,
+}
+
+impl Body {
+    /// Nothing to hand over: the request is then its line alone.
+    pub fn is_empty(&self) -> bool {
+        self.plan.is_none() && self.rulings.is_empty()
+    }
+
+    /// What it hands over, for the `session_started` event.
+    pub fn handed(&self) -> Handed {
+        match (&self.plan, self.rulings.is_empty()) {
+            (None, _) => Handed::Rulings,
+            (Some(_), true) => Handed::Plan,
+            (Some(_), false) => Handed::PlanAndRulings,
+        }
+    }
+}
+
+/// The most bytes a request's JSON body may hold (review B3, R3-10): nothing reads the
 /// connection until the wrapper does, after the root step, so the whole request must fit in the
 /// socket's buffers (a write stalled after 219,264 bytes on the laptop, 2026-12-01). A longer body
-/// is never cut: the run stops for the owner (`rulings_too_long`).
-pub const MAX_RULINGS_BODY: usize = 131072;
+/// is never cut: the run stops for the owner (`request_too_long`).
+pub const MAX_BODY: usize = 131072;
 
-/// The `SO_SNDBUF` the driver asks for before it sends a request with rulings (R3-10): at least
+/// The `SO_SNDBUF` the driver asks for before it sends a request with a body (R3-10): at least
 /// the longest request, with room. The kernel may give less (`net.core.wmem_max`; on the server,
 /// *to verify*); the request is sent anyway, and the answer read after a failed write (B3).
 pub const SEND_BUFFER: usize = 196608;
 
-/// How long writing a request with rulings may take: the service reads it only once the root
+/// How long writing a request with a body may take: the service reads it only once the root
 /// step is done, so a request larger than the buffer waits for that.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The rulings' JSON body, as sent: `[{"id":<n>,"text":"<text>"}, …]`, compact, in the order
-/// given (the driver gives them by rising id).
-pub fn rulings_body(rulings: &[Ruling]) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(rulings).map_err(|e| format!("the rulings cannot be written as JSON: {e}"))
+/// Why a request cannot be sent: its body would be over the limit. The sizes of its parts as JSON,
+/// in bytes, `plan` 0 when there is none; the names and brackets around them count too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooLong {
+    pub plan: usize,
+    pub rulings: usize,
+    pub limit: usize,
 }
 
-/// The whole session request: `session <build> <area>\n` with no rulings (as before 0.2.0), or
-/// `session <build> <area> rulings <bytes>\n` and then exactly `<bytes>` bytes of
-/// [`rulings_body`]. A body over [`MAX_RULINGS_BODY`] is an error, never cut.
-pub fn session_request(build: &str, area: &str, rulings: &[Ruling]) -> Result<String, String> {
-    check_word("build", build)?;
-    check_word("area", area)?;
-    if rulings.is_empty() {
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.plan > 0 {
+            write!(
+                f,
+                "the approved plan takes {} bytes of JSON and the unread rulings {}",
+                self.plan, self.rulings
+            )?;
+        } else {
+            write!(f, "the unread rulings take {} bytes of JSON", self.rulings)?;
+        }
+        write!(
+            f,
+            ", which with the JSON around them is over the {} bytes a session request takes",
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for TooLong {}
+
+/// The length of `value` as compact JSON; one that cannot be written is over every limit.
+pub(crate) fn json_len(value: &impl Serialize) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
+}
+
+/// The whole session request: `session <build> <area>\n` with nothing to hand over, or
+/// `session <build> <area> body <bytes>\n` and then exactly `<bytes>` bytes, [`Body`] as compact
+/// JSON. A body over [`MAX_BODY`] is an error, never cut. The build's and the area's names are the
+/// sender's to check ([`SocketStarter::session_with`]).
+pub fn session_request(build: &str, area: &str, body: &Body) -> Result<String, TooLong> {
+    if body.is_empty() {
         return Ok(format!("session {build} {area}\n"));
     }
-    let body = rulings_body(rulings)?;
-    if body.len() > MAX_RULINGS_BODY {
-        return Err(format!(
-            "session request refused: the rulings' body is {} bytes, over the \
-             {MAX_RULINGS_BODY} a session request takes",
-            body.len()
-        ));
+    match serde_json::to_string(body) {
+        Ok(json) if json.len() <= MAX_BODY => Ok(format!(
+            "session {build} {area} body {}\n{json}",
+            json.len()
+        )),
+        _ => Err(TooLong {
+            plan: body.plan.as_ref().map_or(0, json_len),
+            rulings: json_len(&body.rulings),
+            limit: MAX_BODY,
+        }),
     }
-    // serde_json writes UTF-8.
-    let body = String::from_utf8(body).map_err(|e| format!("the rulings are not UTF-8: {e}"))?;
-    Ok(format!(
-        "session {build} {area} rulings {}\n{body}",
-        body.len()
-    ))
+}
+
+/// The bytes the plan `text` at `path` leaves for an area's unread rulings: [`MAX_BODY`] less the
+/// body of the request the driver would send with this plan and no rulings (0.3.0, #91). Measured with
+/// `changed` false, the longer of the two, so a plan that has room here fits in both.
+pub fn room_for_rulings(build: &str, area: &str, path: &str, text: &str) -> Result<usize, TooLong> {
+    let body = Body {
+        plan: Some(SentPlan {
+            path: path.to_string(),
+            sha256: sha256_hex(text.as_bytes()),
+            text: text.to_string(),
+            changed: false,
+        }),
+        rulings: Vec::new(),
+    };
+    let request = session_request(build, area, &body)?;
+    let sent = request.split_once('\n').map_or(0, |(_, json)| json.len());
+    Ok(MAX_BODY.saturating_sub(sent))
 }
 
 /// What the kernel gives a Unix stream socket that asks for [`SEND_BUFFER`] as its `SO_SNDBUF`
@@ -170,6 +269,10 @@ impl Interrupt {
 
 /// How long `doctor` may stay silent before the driver gives up on it.
 pub const DOCTOR_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a whole `update` request may take (0.3.0, #72): more than the limits of the service's
+/// own git calls together (330 s), and the root step before them.
+pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const CONTROL: &[u8] = b"factoryctl: ";
 
@@ -302,12 +405,18 @@ pub enum StartError {
     NotConnected(String),
     /// Something failed after the request was sent: a session may have run. Never retried.
     AfterConnect(String),
+    /// The root step refused an `update` request (its first line, sent before anything of the
+    /// build user's ran, so trusted): the reason as given. A session's refusal is
+    /// [`SessionReply::Refused`], never this.
+    Refused(String),
 }
 
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StartError::NotConnected(e) | StartError::AfterConnect(e) => f.write_str(e),
+            StartError::NotConnected(e) | StartError::AfterConnect(e) | StartError::Refused(e) => {
+                f.write_str(e)
+            }
         }
     }
 }
@@ -317,20 +426,20 @@ pub trait SessionStarter {
     /// `now` is the driver's clock as an RFC 3339 time: it stamps the root step's `accepted`
     /// line when the line is read (0.2.2, #58).
     ///
-    /// Runs one session of `area`, handing it the owner's unread `rulings` (none: the request is
-    /// as before 0.2.0), writing its output to `log` as it arrives. `watch` is called at least
+    /// Runs one session of `area`, handing it `body` (with nothing in it, the request is its line
+    /// alone), writing its output to `log` as it arrives. `watch` is called at least
     /// every [`WATCH_EVERY`] while the session runs; once it gives `Some`, the session is ended
     /// and the call returns `Interrupted`.
     fn session(
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError>;
-    /// The `SO_SNDBUF` a request with rulings gets ([`send_buffer_given`]), for the
+    /// The `SO_SNDBUF` a request with a body gets ([`send_buffer_given`]), for the
     /// `session_started` event; `None` when it cannot be told.
     fn send_buffer(&self) -> Option<usize> {
         None
@@ -352,6 +461,86 @@ pub trait SessionStarter {
             result: self.doctor(build).map_err(DoctorFailure::Failed),
         }
     }
+    /// Brings the build's checkout up to its base branch, before the tamper check (0.3.0, #72):
+    /// prune, fetch, and a fast-forward when the checkout is on the base branch and clean. It
+    /// carries a pending accept request as a session does, and `watch` is looked at while it
+    /// runs. The whole request takes at most [`UPDATE_TIMEOUT`]. By default nothing is sent and
+    /// the call fails.
+    fn update(
+        &self,
+        _build: &str,
+        _watch: &dyn Fn() -> Option<Interrupt>,
+        _now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        Err(StartError::NotConnected(
+            "this starter sends no update request".to_string(),
+        ))
+    }
+}
+
+/// What an `update` request did (0.3.0, #72). It is the build user's side's own word, sent after
+/// the root step's line, and a session's leftover process could have written it: only a hint (docs/06,
+/// review C8, as [`SessionReply::LateRefused`]). It decides nothing but whether to try again and
+/// what to log; whether the checkout is right is the tamper check's to say, from GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Updated {
+    /// The fast-forward moved the checkout's `HEAD` between these commits.
+    Moved { from: String, to: String },
+    /// The fetch worked and there was nothing to move.
+    Current,
+    /// `git fetch` failed, so nothing was moved: why.
+    FetchFailed(String),
+    /// The fetch worked, but the checkout was not fast-forwarded: why.
+    NotMoved(String),
+}
+
+impl Updated {
+    /// Its control line, the reason escaped and cut as every control line's ([`control_line`]).
+    pub fn line(&self) -> String {
+        match self {
+            Updated::Moved { from, to } => {
+                control_line("updated ", format!("{from} {to}").as_bytes())
+            }
+            Updated::Current => control_line("update current", b""),
+            Updated::FetchFailed(why) => control_line("update fetch-failed ", why.as_bytes()),
+            Updated::NotMoved(why) => control_line("update not-moved ", why.as_bytes()),
+        }
+    }
+
+    /// The answer a whole line (its `\n` included) holds: exactly one of the forms
+    /// [`Updated::line`] writes, with two different full commit ids, or a reason that is not blank
+    /// and holds no raw control character. `None` for anything else. A reason stays escaped.
+    fn parse(line: &[u8]) -> Option<Updated> {
+        if let Some(ids) = control(line, "updated") {
+            let (from, to) = ids.split_once(' ')?;
+            return (is_commit(from) && is_commit(to) && from != to).then(|| Updated::Moved {
+                from: from.to_string(),
+                to: to.to_string(),
+            });
+        }
+        let text = control(line, "update")?;
+        if text == "current" {
+            return Some(Updated::Current);
+        }
+        let (word, why) = text.split_once(' ')?;
+        if why.trim().is_empty() || why.contains('\t') || escape_controls(why) != why {
+            return None;
+        }
+        match word {
+            "fetch-failed" => Some(Updated::FetchFailed(why.to_string())),
+            "not-moved" => Some(Updated::NotMoved(why.to_string())),
+            _ => None,
+        }
+    }
+}
+
+/// An `update` request: what the root step accepted on the connection, if it did (whatever came
+/// after), and the answer, or why there was none (a late refusal, the time limit, the driver's
+/// watch, a connection that ended). No answer is never [`Updated::Current`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRun {
+    pub accepted: Option<Accepted>,
+    pub answer: Result<Updated, String>,
 }
 
 /// A watched `doctor` request: what the root step accepted on the connection, if it did
@@ -561,7 +750,7 @@ impl SocketStarter {
 impl SocketStarter {
     /// [`SessionStarter::session`] with how the request is sent given (a seam for tests).
     ///
-    /// With rulings, it asks for `send.buffer` as the socket's `SO_SNDBUF` and notes in the log
+    /// With a body, it asks for `send.buffer` as the socket's `SO_SNDBUF` and notes in the log
     /// when the kernel gave less than the request (it is sent anyway). A write that fails or
     /// times out is not the end (review B3): what the service sent is still read, so a refusal,
     /// or an accept request the root step acted on, is never lost. Only when the service sent
@@ -571,17 +760,19 @@ impl SocketStarter {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
         send: SendOptions,
     ) -> Result<SessionRun, StartError> {
-        let request = session_request(build, area, rulings).map_err(StartError::NotConnected)?;
-        let mut stream = self.open()?;
-        let shown = self.path.display().to_string();
+        check_word("build", build).map_err(StartError::NotConnected)?;
+        check_word("area", area).map_err(StartError::NotConnected)?;
+        let request = session_request(build, area, body)
+            .map_err(|e| StartError::NotConnected(format!("session request refused: {e}")))?;
+        let stream = self.open()?;
         let mut notes = Vec::new();
-        if !rulings.is_empty() {
+        if !body.is_empty() {
             match ask_send_buffer(&stream, send.buffer) {
                 Ok(given) if given < request.len() => notes.push(format!(
                     "factoryctl-driver: the socket's send buffer is {given} bytes, less than the \
@@ -595,29 +786,17 @@ impl SocketStarter {
                 )),
             }
         }
-        let timeout = if rulings.is_empty() {
+        let timeout = if body.is_empty() {
             CONNECT_TIMEOUT
         } else {
             send.timeout
         };
-        let failed_write = match send_request_within(&mut stream, &request, &shown, timeout) {
-            Ok(()) => None,
-            Err(StartError::NotConnected(e)) => Some(e),
-            Err(e) => return Err(e),
-        };
-        // From here the request was sent, or its write failed: the service's answer is read
-        // either way.
-        stream.set_read_timeout(Some(WATCH_EVERY)).map_err(|e| {
-            StartError::AfterConnect(format!("cannot set a read timeout on {shown}: {e}"))
-        })?;
-        let hangup = stream.try_clone().map_err(|e| {
-            StartError::AfterConnect(format!("cannot keep a second handle on {shown}: {e}"))
-        })?;
-        let got = Rc::new(Cell::new(0usize));
-        let reader = BufReader::new(Counted {
-            inner: stream,
-            got: Rc::clone(&got),
-        });
+        let Sent {
+            reader,
+            got,
+            hangup,
+            failed_write,
+        } = self.send_to_read(stream, &request, timeout, WATCH_EVERY)?;
         if let Some(e) = failed_write {
             return self.after_failed_write(reader, &got, &hangup, &e, notes, log, watch, now);
         }
@@ -676,6 +855,55 @@ impl SocketStarter {
     }
 }
 
+/// A request sent, or whose write failed, and the connection ready for its answer to be read.
+struct Sent {
+    reader: BufReader<Counted<UnixStream>>,
+    /// The bytes read so far: none after a failed write means the service was not reached.
+    got: Rc<Cell<usize>>,
+    /// A second handle, to hang up with.
+    hangup: UnixStream,
+    /// Why the write failed, if it did: what the service sent before it closed is still read.
+    failed_write: Option<String>,
+}
+
+impl SocketStarter {
+    /// Writes `request` within `timeout` and makes the connection ready to read, each read ending
+    /// after `read_timeout` at most. A write that fails is not an error here (review B3).
+    fn send_to_read(
+        &self,
+        mut stream: UnixStream,
+        request: &str,
+        timeout: Duration,
+        read_timeout: Duration,
+    ) -> Result<Sent, StartError> {
+        let shown = self.path.display().to_string();
+        let failed_write = match send_request_within(&mut stream, request, &shown, timeout) {
+            Ok(()) => None,
+            Err(StartError::NotConnected(e)) => Some(e),
+            Err(e) => return Err(e),
+        };
+        // From here the request was sent, or its write failed: the service's answer is read
+        // either way.
+        stream.set_read_timeout(Some(read_timeout)).map_err(|e| {
+            StartError::AfterConnect(format!("cannot set a read timeout on {shown}: {e}"))
+        })?;
+        let hangup = stream.try_clone().map_err(|e| {
+            StartError::AfterConnect(format!("cannot keep a second handle on {shown}: {e}"))
+        })?;
+        let got = Rc::new(Cell::new(0usize));
+        let reader = BufReader::new(Counted {
+            inner: stream,
+            got: Rc::clone(&got),
+        });
+        Ok(Sent {
+            reader,
+            got,
+            hangup,
+            failed_write,
+        })
+    }
+}
+
 /// The most bytes of the answer kept after a failed write.
 const FAILED_WRITE_KEPT: usize = 64 * 1024;
 
@@ -713,6 +941,123 @@ fn log_error(log: &Path, e: io::Error) -> StartError {
 }
 
 impl SocketStarter {
+    /// Sends a watched request that has a time limit (`doctor`, `update`) and reads its reply:
+    /// the run's `watch` first, then `limit` for the whole request. Every complete line but the
+    /// final control line goes to `line`, without its `\n` and kept to [`DOCTOR_LINE_BYTES`]
+    /// bytes, the root step's first line included. The reply is `Interrupted` at either end: with
+    /// the watch's own answer beside it, or `None` when it was the limit. After a write that failed,
+    /// what the service sent is still read, as for a session: only nothing at all is `NotConnected`.
+    #[allow(clippy::too_many_arguments)]
+    fn watched_request(
+        &self,
+        stream: UnixStream,
+        request: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+        limit: Duration,
+        line: &mut dyn FnMut(Vec<u8>),
+    ) -> Result<(SessionRun, Option<Interrupt>), StartError> {
+        let shown = self.path.display().to_string();
+        let Sent {
+            reader,
+            got,
+            hangup,
+            failed_write,
+        } = self.send_to_read(stream, request, CONNECT_TIMEOUT, WATCH_EVERY.min(limit))?;
+        let started = Instant::now();
+        let interrupted = Cell::new(None);
+        // Either ends the reply as interrupted; which one it was is kept.
+        let watching = || {
+            if let Some(i) = watch() {
+                interrupted.set(Some(i));
+                return Some(i);
+            }
+            (started.elapsed() >= limit).then_some(Interrupt::Abort)
+        };
+        let mut partial = Vec::new();
+        let mut sink = |bytes: &[u8]| -> io::Result<()> {
+            let room = DOCTOR_LINE_BYTES.saturating_sub(partial.len());
+            let ends = bytes.ends_with(b"\n");
+            let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+            partial.extend_from_slice(&body[..body.len().min(room)]);
+            if ends {
+                line(std::mem::take(&mut partial));
+            }
+            Ok(())
+        };
+        let read = read_reply(reader, &mut sink, Some(&watching), now);
+        let _ = hangup.shutdown(Shutdown::Both);
+        if let Some(e) = failed_write.filter(|_| got.get() == 0) {
+            return Err(StartError::NotConnected(e));
+        }
+        let outcome = read.map_err(|e| {
+            StartError::AfterConnect(format!("reading the reply from {shown}: {e}"))
+        })?;
+        Ok((outcome.run, interrupted.get()))
+    }
+
+    /// [`SessionStarter::update`] with the whole request's time limit given. The answer is the
+    /// last line before `exit 0`: any other exit code, or any other line there, is no answer. Nor is
+    /// a line over [`MAX_CONTROL_LINE`], which the service never writes: it is neither read nor quoted.
+    pub fn update_within(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+        limit: Duration,
+    ) -> Result<UpdateRun, StartError> {
+        check_word("build", build).map_err(StartError::NotConnected)?;
+        self.update_on(self.open()?, build, watch, now, limit)
+    }
+
+    /// [`SocketStarter::update_within`] on a connection already open, `build` already checked to
+    /// be one word (a seam for tests).
+    pub fn update_on(
+        &self,
+        stream: UnixStream,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+        limit: Duration,
+    ) -> Result<UpdateRun, StartError> {
+        let mut last = Vec::new();
+        let mut keep = |line: Vec<u8>| last = line;
+        let request = format!("update {build}\n");
+        let (run, ended) = self.watched_request(stream, &request, watch, now, limit, &mut keep)?;
+        last.push(b'\n');
+        let shown = self.path.display();
+        let answer = match run.reply {
+            SessionReply::Refused(reason) => return Err(StartError::Refused(reason)),
+            SessionReply::Exited(_) if last.len() > MAX_CONTROL_LINE => Err(format!(
+                "the build user's side answered the update request with a line longer than a \
+                 control line's {MAX_CONTROL_LINE} bytes ({shown})"
+            )),
+            SessionReply::Exited(0) => Updated::parse(&last).ok_or_else(|| {
+                format!("the build user's side gave no answer to the update request ({shown})")
+            }),
+            // A refusal of the wrapper's comes here: systemd adds the exit line after it.
+            SessionReply::Exited(code) => Err(match control(&last, "refused") {
+                Some(reason) => update_late_refused(reason),
+                None => format!("the update request ended with exit {code} ({shown})"),
+            }),
+            SessionReply::LateRefused(reason) => Err(update_late_refused(&reason)),
+            SessionReply::Interrupted(_) => Err(match ended {
+                Some(i) => format!("the driver ended the update ({})", i.word()),
+                None => format!(
+                    "the update request gave no answer within {} seconds ({shown})",
+                    limit.as_secs_f64()
+                ),
+            }),
+            SessionReply::Closed => Err(format!(
+                "the update request ended without an exit line ({shown})"
+            )),
+        };
+        Ok(UpdateRun {
+            accepted: run.accepted,
+            answer,
+        })
+    }
+
     /// [`SessionStarter::doctor_watched`] with the whole request's time limit given.
     pub fn doctor_watched_within(
         &self,
@@ -728,75 +1073,48 @@ impl SocketStarter {
         if let Err(e) = check_word("build", build) {
             return failed(e);
         }
-        let stream = match self.connect(&format!("doctor {build}\n")) {
-            Ok(s) => s,
+        let mut lines = Vec::new();
+        let mut keep = |line: Vec<u8>| lines.push(String::from_utf8_lossy(&line).into_owned());
+        let request = format!("doctor {build}\n");
+        let answered = self
+            .open()
+            .and_then(|s| self.watched_request(s, &request, watch, now, limit, &mut keep));
+        let (run, ended) = match answered {
+            Ok(r) => r,
             Err(e) => return failed(e.to_string()),
         };
-        let shown = self.path.display().to_string();
-        if let Err(e) = stream.set_read_timeout(Some(WATCH_EVERY.min(limit))) {
-            return failed(format!("cannot set a read timeout on {shown}: {e}"));
-        }
-        let hangup = match stream.try_clone() {
-            Ok(h) => h,
-            Err(e) => return failed(format!("cannot keep a second handle on {shown}: {e}")),
-        };
-        let started = Instant::now();
-        let timed_out = Cell::new(false);
-        let interrupted = Cell::new(None);
-        // The run's watch first, then the request's own time limit: either ends the reply as
-        // interrupted, and which one it was is kept.
-        let watching = || {
-            if let Some(i) = watch() {
-                interrupted.set(Some(i));
-                return Some(i);
-            }
-            if started.elapsed() >= limit {
-                timed_out.set(true);
-                return Some(Interrupt::Abort);
-            }
-            None
-        };
-        let mut lines = Vec::new();
-        let mut partial = Vec::new();
-        let mut sink = |bytes: &[u8]| -> io::Result<()> {
-            let room = DOCTOR_LINE_BYTES.saturating_sub(partial.len());
-            let ends = bytes.ends_with(b"\n");
-            let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-            partial.extend_from_slice(&body[..body.len().min(room)]);
-            if ends {
-                let line = std::mem::take(&mut partial);
-                lines.push(String::from_utf8_lossy(&line).into_owned());
-            }
-            Ok(())
-        };
-        let read = read_reply(BufReader::new(stream), &mut sink, Some(&watching), now);
-        let _ = hangup.shutdown(Shutdown::Both);
-        let outcome = match read {
-            Ok(o) => o,
-            Err(e) => return failed(format!("reading the doctor reply from {shown}: {e}")),
-        };
-        let result = match outcome.run.reply {
+        let result = match run.reply {
             SessionReply::Exited(code) => {
                 if !lines.is_empty() {
                     lines.remove(0);
                 }
                 Ok((lines, code))
             }
-            SessionReply::Interrupted(_) => match interrupted.get() {
+            SessionReply::Interrupted(_) => match ended {
                 Some(i) => Err(DoctorFailure::Interrupted(i)),
                 None => Err(DoctorFailure::TimedOut),
             },
             SessionReply::Refused(reason) => Err(DoctorFailure::Refused(reason)),
             SessionReply::LateRefused(reason) => Err(DoctorFailure::LateRefused(reason)),
             SessionReply::Closed => Err(DoctorFailure::Failed(format!(
-                "the build user's doctor ended without an exit line ({shown})"
+                "the build user's doctor ended without an exit line ({})",
+                self.path.display()
             ))),
         };
         DoctorRun {
-            accepted: outcome.run.accepted,
+            accepted: run.accepted,
             result,
         }
     }
+}
+
+/// An `update` request refused after the root step's line: the build user's side's own word, so
+/// unverified, with any raw control character escaped.
+fn update_late_refused(reason: &str) -> String {
+    format!(
+        "the build user's side refused the update request (its own line, unverified): refused {}",
+        escape_controls(reason)
+    )
 }
 
 impl SessionStarter for SocketStarter {
@@ -804,20 +1122,12 @@ impl SessionStarter for SocketStarter {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        self.session_with(
-            build,
-            area,
-            rulings,
-            log,
-            watch,
-            now,
-            SendOptions::default(),
-        )
+        self.session_with(build, area, body, log, watch, now, SendOptions::default())
     }
 
     fn send_buffer(&self) -> Option<usize> {
@@ -835,6 +1145,15 @@ impl SessionStarter for SocketStarter {
         now: &dyn Fn() -> String,
     ) -> DoctorRun {
         self.doctor_watched_within(build, watch, now, DOCTOR_TIMEOUT)
+    }
+
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.update_within(build, watch, now, UPDATE_TIMEOUT)
     }
 }
 

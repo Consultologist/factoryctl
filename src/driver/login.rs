@@ -13,7 +13,7 @@ use super::failed::{github_wait, pause};
 use super::{Driver, Step, interrupt, obey, owner, spend_request};
 use crate::config::BuildConfig;
 use crate::events::{OwnerReason, WaitWhy};
-use crate::session::{DoctorFailure, DoctorRowReason, SessionReply, SessionRun};
+use crate::session::{DoctorFailure, DoctorRowReason};
 use crate::state::DriverStatus;
 
 /// Task 7's row: the sessions' Claude account brings no organisation policy (decision 19). The
@@ -229,14 +229,7 @@ pub(super) fn login_check(
         let answer = d
             .starter
             .doctor_watched(&d.cfg.name, &watch, &|| super::now_text(d));
-        let spent = spend_request(
-            d,
-            &log,
-            &Ok(SessionRun {
-                reply: SessionReply::Closed,
-                accepted: answer.accepted.clone(),
-            }),
-        )?;
+        let spent = spend_request(d, &log, answer.accepted.clone())?;
         if let Err(e) = spent {
             return owner(d, area, OwnerReason::Config, e);
         }
