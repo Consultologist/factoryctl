@@ -679,18 +679,20 @@ these `gh` commands; every other one is refused, and the refusal names the list:
   after `gh`, a group or a subcommand (`gh pr --help`). Anywhere else the command is read as usual:
   `-h` is not help in `gh auth`, `gh config` and `gh repo`, where some subcommands take it for
   `--hostname` (gh 2.46.0's manual pages), so `gh auth -h <host> logout` is `gh auth logout`;
-- `gh auth status` without `-t`/`--show-token` (in any spelling, or in a cluster of short options),
-  which prints the token;
-- a `gh` with no subcommand only as its command's first word (`gh`, `gh pr`), where it prints
-  help. After another word (`xargs gh`, `which gh`, `command -v gh`) it is refused: that program
-  could give it a subcommand the guard never sees;
+- `gh auth status` without `-t`/`--show-token` (in any spelling, in a cluster of short options, or
+  anywhere after `gh` in a `gh auth` command), which prints the token;
+- `gh` only as the **first word of its command** (after `;`, `&&`, `|`, a newline, or inside
+  `$(…)`). In the careful reading a `gh` after another word of its command is refused, whatever
+  follows (`xargs gh …`, `find -exec gh …`, `parallel gh …`, `timeout 60 gh …`, `GH_PAGER=cat gh
+  …`, `which gh`): that program may give it words the guard never sees;
 - `gh pr edit` and `gh issue edit` without `--remove-label` (a label is only added), and `gh pr
   edit` without `--base`/`-B` (a pull request's base is set when it is created);
 - `gh api` with GET, anywhere (fields with `-X GET` are a query). GraphQL (the path `graphql`, or a
-  path or address whose last part is `graphql`, whatever the method) only with its query written
-  out (`-f query='…'`) and without `mutation`: a query from a file (`-F query=@…`), from `--input`
-  or from a variable is refused, and so is a query field holding `mutation` on any path, and an
-  unreadable query on a path that cannot be read. A method override is refused: a header whose
+  path or address whose last part is `graphql`, read as GitHub would: before `?` or `#`, without a
+  trailing `/`, percent-decoded, in any case, without a scheme and host; whatever the method) only
+  with its query written out (`-f query='…'`) and without `mutation`. On any path, a query field
+  holding `mutation` is refused, and so is one that cannot be read: from a file (`-F query=@…`,
+  `@-`), from a variable, or with no value; so is `--input` on GraphQL. A method override is refused: a header whose
   name holds `method` (`X-HTTP-Method-Override`, any case, `-H` or `--header`), a header whose name
   cannot be read, and a `_method` field;
 - `gh api` writes only `POST repos/<owner>/<repo>/` + `issues`, `issues/<n>/comments`,
@@ -706,8 +708,8 @@ these `gh` commands; every other one is refused, and the refusal names the list:
 A subcommand, an option, a method, a write's path, or a write's field name that the guard cannot
 read is refused. The options before the subcommand are read with rule 12's lists, and those before
 `api` count as `gh api`'s own (`gh -X DELETE api …`). Like rule 12, the allow list reads every word
-that names `gh`, wherever it stands (`sudo gh …`, `timeout 9 gh …`, `x; gh …`), in the careful
-reading and in the blunt one. The careful reading's words are read strictly. The blunt reading
+that names `gh`, wherever it stands, in the careful reading and in the blunt one; in the careful
+one a `gh` that is not its command's first word is refused (above). The careful reading's words are read strictly. The blunt reading
 splits a quoted value into words (`-f body='a b'`), so there the group and the subcommand are the
 first words that are one of gh's (gh 2.46.0's manual pages), an unknown `gh api` option is passed
 over, and a write needs one listed path among its words. The gate checks a pull request's base
@@ -842,8 +844,9 @@ cannot tell them apart:
   /tmp/x CLAUDE.md`, `curl -o /tmp/x https://…/CLAUDE.md`), as for the older writers;
 - gh's `--help` or `-h` anywhere but as the last word (`gh issue close --help 7`) is read as the
   command it is in;
-- `which gh`, `command -v gh` and other commands that name `gh` as their last word: a bare `gh`
-  after another word is refused (use `gh --version`);
+- a command that names `gh` after its first word, in the careful reading: `which gh`, `command -v
+  gh`, `timeout 60 gh run watch 1`, `GH_PAGER=cat gh pr view 1` and prose in a here-document
+  (`we use gh to …`). Run `gh` as the command itself (`gh --version`, `gh run watch 1`);
 - a command that names `GH_TOKEN` or `GITHUB_TOKEN` in text (`grep -r GH_TOKEN src/`) is refused
   by rule 13;
 - a protected file named inside the expansion of another target

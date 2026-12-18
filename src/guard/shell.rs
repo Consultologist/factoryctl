@@ -1335,8 +1335,9 @@ const GH_UNREADABLE: &str =
     "the guard cannot read which gh command this is: write the subcommand out as a plain word";
 const GH_MUTATION: &str = "GraphQL mutations are refused: use the gh command (gh pr ready) or \
      a REST write on the paths /usr/share/doc/factoryctl/docs/06-safety.md lists";
-const GH_NOTHING: &str = "a gh without its subcommand only prints help, and another program \
-     could give it one the guard never sees (xargs gh): name the subcommand";
+const GH_LED: &str = "the guard reads a gh command only as the first word of its command: run \
+     gh itself, not through another program (xargs, find -exec, timeout), which could give it \
+     words the guard never sees";
 const GH_TOKEN_SHOWN: &str = "gh auth status --show-token prints the session's token: leave it out";
 const GH_OVERRIDE: &str =
     "a method override is refused: give the method with -X, as the guard reads it";
@@ -1370,7 +1371,8 @@ impl GhWord {
 
 /// The allow list for `gh` (#97): every word that names `gh`, in the careful or the blunt reading,
 /// starts a gh command that has to be on the list. Like rule 12, it reads a word wherever it
-/// stands, so `sudo gh …`, `timeout 9 gh …` and `bash -c 'gh …'` are read too.
+/// stands, so `bash -c 'gh …'` is read too; in the careful reading a `gh` after another word of
+/// its command (`xargs gh …`, `timeout 9 gh …`) is refused.
 fn gh_allow_list(reading: &Reading, parse: Parse) -> Option<String> {
     let mut words: Vec<GhWord> = Vec::new();
     for token in reading.words().chain([Token::End]) {
@@ -1460,6 +1462,11 @@ fn has_expansion(text: &str) -> bool {
 
 /// A gh command, from the words after `gh`.
 fn gh_command(words: &[GhWord], parse: Parse, led: bool) -> Result<(), String> {
+    // After another word of its command (`xargs gh`, `find -exec gh`, `timeout 9 gh`), that program
+    // may give it words the guard never sees.
+    if parse == Parse::Strict && led {
+        return Err(GH_LED.to_string());
+    }
     let mut rest = words;
     // A help flag, or `--version`, as the last word only prints: `-h` is a value's option in
     // some subcommands (`gh auth -h <host> logout`), so anywhere else the command is still read.
@@ -1474,15 +1481,10 @@ fn gh_command(words: &[GhWord], parse: Parse, led: bool) -> Result<(), String> {
         Parse::Lenient => gh_first_of(&mut rest, &GH_GROUPS),
     };
     let Some(group) = group else {
-        // Alone, it prints help. After another word (`xargs gh`, `which gh`), that program may
-        // give it a subcommand. The blunt reading loses a quoted word after `gh`
-        // (`"see gh <command>"`), and a redirection after it is no word
-        // (`` `gh <command>` `` in a here-document), so these are refused only when led, and
-        // only in the careful reading.
-        return match (parse, led) {
-            (Parse::Strict, true) => Err(GH_NOTHING.to_string()),
-            _ => Ok(()),
-        };
+        // Alone, it prints help. The blunt reading loses a quoted word after `gh`
+        // (`"see gh <command>"`), and a redirection after it is no word (`` `gh <command>` `` in a
+        // here-document).
+        return Ok(());
     };
     if group.unreadable {
         return Err(GH_UNREADABLE.to_string());
@@ -1499,6 +1501,10 @@ fn gh_command(words: &[GhWord], parse: Parse, led: bool) -> Result<(), String> {
         && word.is_help(None)
     {
         return Ok(());
+    }
+    // Wherever the option stands (`gh auth -t status`), before the subcommand is known.
+    if group == "auth" && words.iter().any(shows_the_token) {
+        return Err(GH_TOKEN_SHOWN.to_string());
     }
     let Some((_, subs)) = GH_ALLOWED.iter().find(|(g, _)| *g == group) else {
         return Err(gh_not_allowed(group, None));
@@ -1518,10 +1524,7 @@ fn gh_command(words: &[GhWord], parse: Parse, led: bool) -> Result<(), String> {
         }
     };
     let Some(sub) = sub else {
-        return match (parse, led) {
-            (Parse::Strict, true) => Err(GH_NOTHING.to_string()),
-            _ => Ok(()),
-        };
+        return Ok(());
     };
     if sub.unreadable {
         return Err(GH_UNREADABLE.to_string());
@@ -1534,9 +1537,6 @@ fn gh_command(words: &[GhWord], parse: Parse, led: bool) -> Result<(), String> {
     }
     if !subs.contains(&sub) {
         return Err(gh_not_allowed(group, Some(sub)));
-    }
-    if (group, sub) == ("auth", "status") && rest.iter().any(shows_the_token) {
-        return Err(GH_TOKEN_SHOWN.to_string());
     }
     if sub == "edit" {
         // The labels are only added, and a pull request's base is set when it is created.
@@ -1592,7 +1592,11 @@ struct GhField {
 impl GhField {
     /// `key=value`, as `word` gives it after `-f` (`typed` false) or `-F`.
     fn read(text: &str, unreadable: bool, typed: bool) -> GhField {
-        let (key, value) = text.split_once('=').unwrap_or((text, ""));
+        // Without a `=` there is no value to read (`-f query`).
+        let (key, value, has_value) = match text.split_once('=') {
+            Some((key, value)) => (key, value, true),
+            None => (text, "", false),
+        };
         let base = key.split('[').next().unwrap_or_default();
         // An escape leaves digits where a letter was (`$'\x73tate'` reads `x73tate`), so a name
         // of letters and `_` alone, in a word that cannot be read, is the name the shell gives.
@@ -1603,7 +1607,8 @@ impl GhField {
                 .is_some_and(|rest| rest.is_empty() || rest == "[]");
         GhField {
             key: (!unreadable || plain).then(|| base.to_string()),
-            value: (!unreadable && !(typed && value.starts_with('@'))).then(|| value.to_string()),
+            value: (has_value && !unreadable && !(typed && value.starts_with('@')))
+                .then(|| value.to_string()),
         }
     }
 }
@@ -1743,11 +1748,11 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
         Parse::Strict => paths.len() == 1 && paths.first().is_some_and(|p| is_graphql(p)),
         Parse::Lenient => paths.iter().any(|p| is_graphql(p)),
     };
-    let unread_path = paths.iter().any(|p| p.unreadable);
-    let unread_query = fields
+    // A query that cannot be read, wherever it goes.
+    if fields
         .iter()
-        .any(|f| f.key.as_deref() == Some("query") && f.value.is_none());
-    if unread_path && unread_query {
+        .any(|f| f.key.as_deref() == Some("query") && f.value.is_none())
+    {
         return Err(GH_QUERY_UNREAD.to_string());
     }
     if graphql {
@@ -1874,11 +1879,42 @@ fn gh_api_shape(path: &str) -> Option<&'static str> {
     GH_API_WRITES.iter().map(|(_, s)| *s).find(|s| *s == shape)
 }
 
-/// The path goes to GraphQL: `graphql`, or a path or an address whose last part is, before
-/// any `?`.
+/// The path goes to GraphQL: `graphql`, or a path or an address whose last part is, read as
+/// GitHub would: before any `?` or `#`, without a trailing `/`, percent-decoded, in lower case,
+/// without a scheme and host.
 fn is_graphql(path: &GhWord) -> bool {
-    let p = path.text.split('?').next().unwrap_or_default();
+    let p = path.text.split(['?', '#']).next().unwrap_or_default();
+    let p = percent_decoded(p).to_ascii_lowercase();
+    let p = match p.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map(|(_, p)| p).unwrap_or_default(),
+        None => p.as_str(),
+    };
+    let p = p.trim_end_matches('/');
     !path.unreadable && (p == "graphql" || p.ends_with("/graphql"))
+}
+
+/// `text` with each `%XX` read as its byte; one that is not two hex digits stays.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut k = 0;
+    while let Some(&b) = bytes.get(k) {
+        let hex = bytes
+            .get(k + 1..k + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (b, hex) {
+            (b'%', Some(decoded)) => {
+                out.push(decoded);
+                k += 3;
+            }
+            _ => {
+                out.push(b);
+                k += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A header that overrides the method (`X-HTTP-Method-Override`, in any case), or one whose name

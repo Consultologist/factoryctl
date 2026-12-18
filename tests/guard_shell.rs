@@ -2368,3 +2368,59 @@ fn the_tokens_names_are_refused() {
         ("gh auth status", true),
     ]);
 }
+
+/// In the careful reading, a `gh` after another word of its command is refused, whatever follows:
+/// that program may give it more words (#97, S4).
+#[test]
+fn a_gh_led_by_another_word_is_refused() {
+    check_all(&[
+        ("echo 7 | xargs gh issue close", false),
+        ("echo 7 | xargs gh issue view", false),
+        ("find . -name x -exec gh pr view {} \\;", false),
+        ("parallel gh pr view ::: 1 2", false),
+        ("timeout 60 gh run watch 99", false),
+        ("GH_PAGER=cat gh pr view 12", false),
+        ("gh pr view 12", true),
+        ("x; gh pr view 12", true),
+        ("true && gh run watch 99", true),
+        ("x=$(gh pr view 12 --json number)", true),
+    ]);
+}
+
+/// The token is not shown whatever stands before `status` (#97, S5).
+#[test]
+fn gh_auth_status_options_anywhere() {
+    check_all(&[
+        ("gh --show-token auth status", false),
+        ("gh auth -t status", false),
+        ("gh auth --show-token=1 status", false),
+        ("gh auth status --hostname github.com", true),
+    ]);
+}
+
+/// A GraphQL path is read as gh sends it, and a query field that cannot be read is refused
+/// wherever it goes (#97, S6).
+#[test]
+fn a_graphql_path_however_written() {
+    check_all(&[
+        ("gh api -X GET /GraphQL -f query='mutation { x }'", false),
+        ("gh api -X GET /graphql/ -f query='mutation { x }'", false),
+        (
+            "gh api -X GET '/graphql#x' -f query='mutation { x }'",
+            false,
+        ),
+        ("gh api -X GET /graph%71l -f query='mutation { x }'", false),
+        (
+            "gh api -X GET HTTPS://API.GITHUB.COM/GRAPHQL -f query='mutation { x }'",
+            false,
+        ),
+        ("gh api -X GET repos/o/r/issues -F query=@/tmp/q", false),
+        ("gh api -X GET repos/o/r/issues -F query=@-", false),
+        ("gh api -X GET repos/o/r/issues -f query", false),
+        ("gh api -X GET repos/o/r/issues -f q=x", true),
+        (
+            "gh api -X GET /GraphQL -f query='{ viewer { login } }'",
+            true,
+        ),
+    ]);
+}
