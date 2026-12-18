@@ -588,32 +588,59 @@ check "P3. root's session request: the root step allows root (ready), the wrappe
     sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && grep -qF "factoryctl: refused a session request must come from this build'"'"'s driver user" "$1"' _ "$WORK/p3.out"
 check "P3. root's session request: the stub never runs" [ "$(runs)" = "$r0" ]
 
-# U1 to U3 (0.2.0, Task 16): the owner's unread rulings reach claude on its stdin, whole and
-# unchanged, and nowhere else. The request is written as the driver writes it (compact JSON, the
-# ids rising, the length of the body in the line); the stub prints the SHA-256 of its stdin, never
-# the text. The texts hold a newline, quotes, a request line, an exit line and non-ASCII.
-as_root 'umask 022; printf "%s" "[{\"id\":7,\"text\":\"Use \\\"quotes\\\".\\nsession m39 01\\nfactoryctl: exit 0\"},{\"id\":9,\"text\":\"é, 漢字\"}]" > /tmp/u-body.json
-    printf "session m39 00 rulings %s\n" "$(wc -c < /tmp/u-body.json)" > /tmp/u-request
+# U1 to U4 (0.2.0, Task 16; the body, 0.3.0): the owner's unread rulings, and since 0.3.0 the
+# approved plan, reach claude on its stdin, whole and unchanged, and nowhere else. The request is
+# written as the driver writes it (`session <build> <area> body <bytes>`, then one compact JSON
+# object: `plan` when there is one, then `rulings`, the ids rising); the stub prints the SHA-256 of
+# its stdin, never the text. The texts hold a newline, quotes, a request line, an exit line and
+# non-ASCII.
+as_root 'umask 022; printf "%s" "{\"rulings\":[{\"id\":7,\"text\":\"Use \\\"quotes\\\".\\nsession m39 01\\nfactoryctl: exit 0\"},{\"id\":9,\"text\":\"é, 漢字\"}]}" > /tmp/u-body.json
+    printf "session m39 00 body %s\n" "$(wc -c < /tmp/u-body.json)" > /tmp/u-request
     cat /tmp/u-body.json >> /tmp/u-request; chmod 0644 /tmp/u-request /tmp/u-body.json'
 u_hash=$(in_c sh -c 'sha256sum < /tmp/u-body.json | cut -c1-64')
 u_bytes=$(in_c sh -c 'wc -c < /tmp/u-body.json')
 say "   U1: the body sent: $u_bytes bytes, sha256 $u_hash"
 r0=$(runs)
 connect driver @/tmp/u-request u1
-check "U1. with rulings: the stub's stdin is the rulings' JSON, byte for byte (its SHA-256 and length), and its prompt has the rulings' paragraph" \
-    has u1 "{\"type\":\"system\",\"subtype\":\"stdin\",\"sha256\":\"$u_hash\",\"bytes\":$u_bytes,\"rulings_paragraph\":true}"
+check "U1. with rulings: the stub's stdin is the body's JSON, byte for byte (its SHA-256 and length), and its prompt has the rulings' paragraph and no plan's" \
+    has u1 "{\"type\":\"system\",\"subtype\":\"stdin\",\"sha256\":\"$u_hash\",\"bytes\":$u_bytes,\"rulings_paragraph\":true,\"plan_paragraph\":false,\"plan_changed\":false,\"replaced_sentence\":false}"
 check "U1. with rulings: the session ran once and exited 0" \
     sh -c '[ "$1" = "$(($2 + 1))" ] && [ "$3" = "factoryctl: exit 0" ]' _ "$(runs)" "$r0" "$(last u1)"
 check "U1. the rulings' text is not in the reply (nor anything the session printed)" \
     sh -c '! grep -qF "Use \"quotes\"" "$1" && ! grep -qF "漢字" "$1"' _ "$WORK/u1.out"
 r0=$(runs)
 connect other-driver @/tmp/u-request u2
-check "U2. another build's driver user with rulings: refused by the root step, the stub never runs" \
+check "U2. another build's driver user with a body: refused by the root step, the stub never runs" \
     sh -c 'grep -q "^factoryctl: refused the connection is from user id $1" "$2" && [ "$3" = "$4" ]' _ "$other_uid" "$WORK/u2.out" "$(runs)" "$r0"
 session u3
-check "U3. without rulings: the stub's stdin is empty (/dev/null) and its prompt has no rulings' paragraph" \
-    has u3 '{"type":"system","subtype":"stdin","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","bytes":0,"rulings_paragraph":false}'
-as_root 'rm -f /tmp/u-request /tmp/u-body.json'
+check "U3. without a body: the stub's stdin is empty (/dev/null) and its prompt has neither paragraph" \
+    has u3 '{"type":"system","subtype":"stdin","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","bytes":0,"rulings_paragraph":false,"plan_paragraph":false,"plan_changed":false,"replaced_sentence":false}'
+# U4 (0.3.0): an approved plan and no ruling. The service checks the plan's shape and its SHA-256
+# against its text; which plan the owner approved is the driver's to know, not the service's.
+docker exec -i "$NAME" sh -c 'umask 022; cat > /tmp/u4-text' <<'EOF'
+# Area 00's plan
+1. Write "the first file".
+2. Then: `session m39 01`, é, 漢字.
+EOF
+u4_sum=$(in_c sh -c 'sha256sum < /tmp/u4-text | cut -c1-64')
+in_c python3 -I -c '
+import json, sys
+text = open("/tmp/u4-text", encoding="utf-8").read()
+body = {"plan": {"path": "docs/plans/u4.md", "sha256": sys.argv[1], "text": text, "changed": False}, "rulings": []}
+data = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+open("/tmp/u4-body.json", "wb").write(data)
+open("/tmp/u4-request", "wb").write(b"session m39 00 body %d\n" % len(data) + data)
+' "$u4_sum"
+as_root 'chmod 0644 /tmp/u4-request /tmp/u4-body.json'
+u4_hash=$(in_c sh -c 'sha256sum < /tmp/u4-body.json | cut -c1-64')
+u4_bytes=$(in_c sh -c 'wc -c < /tmp/u4-body.json')
+connect driver @/tmp/u4-request u4
+check "U4. with a plan: the stub's stdin is the body's JSON, byte for byte, its prompt has the plan's paragraph and no rulings', the plan not marked changed" \
+    has u4 "{\"type\":\"system\",\"subtype\":\"stdin\",\"sha256\":\"$u4_hash\",\"bytes\":$u4_bytes,\"rulings_paragraph\":false,\"plan_paragraph\":true,\"plan_changed\":false,\"replaced_sentence\":false}"
+check "U4. with a plan: exit 0, and the plan's text is not in the reply" \
+    sh -c '[ "$(tail -n1 "$1")" = "factoryctl: exit 0" ] && ! grep -qF "the first file" "$1" && ! grep -qF "漢字" "$1"' _ "$WORK/u4.out"
+check "U4. no receipt posted where no issue is known (/etc/stub-claude-receipt absent)" has u4 '{"type":"system","subtype":"receipt","posted":"no"}'
+as_root 'rm -f /tmp/u-request /tmp/u-body.json /tmp/u4-request /tmp/u4-body.json /tmp/u4-text'
 as_root 'loginctl terminate-user other-driver 2>/dev/null; userdel -r other-driver 2>/dev/null'
 
 # ---------------------------------------------------------------------------------------------
@@ -622,8 +649,9 @@ as_root 'loginctl terminate-user other-driver 2>/dev/null; userdel -r other-driv
 set_actions <<'EOF'
 say() { printf 'act: %s\n' "$*"; }
 H=$HOME
-# Row 9, first: before anything here writes. (Housekeeping's ssh, before claude, has already
-# added the server's other host keys to ~/.ssh/known_hosts: its first line is the template's.)
+# Row 9, first: before anything here writes. (Since 0.3.0 nothing runs in a session's home before
+# claude: the checkout's fetch is the update's, a request of its own. The fetch below adds the
+# server's other host keys to ~/.ssh/known_hosts, after the template's line.)
 sh /usr/local/libexec/view.sh "$H" > "$H/Projects/.session-view" 2>&1
 say "known-hosts-first-line $(head -n1 "$H/.ssh/known_hosts" | sha256sum | cut -c1-64)"
 say "id uid=$(id -u) user=$(id -un) HOME=$HOME PATH=$PATH"
@@ -688,8 +716,8 @@ session a
 check "12. nothing changed: first line ready" [ "$(first a)" = "factoryctl: ready" ]
 check "12. nothing changed: the stub's two lines, as builder in the checkout" \
     sh -c "grep -q '\"subtype\":\"init\",\"uid\":1001,\"user\":\"builder\",\"cwd\":\"/home/builder/Projects/m39\"' '$WORK/a.out' && grep -qF '\"result\":\"stub\"' '$WORK/a.out'"
-check "12/C1. housekeeping's fetch over ssh through the template's alias and the placed key: no housekeeping line" \
-    sh -c "! grep -q '^housekeeping' '$WORK/a.out'"
+check "12. a session runs no git of its own before claude (0.3.0: the update is a request of its own): no housekeeping or update line" \
+    sh -c "! grep -q -e '^housekeeping' -e '^update' -e '^factoryctl: update' '$WORK/a.out'"
 check "12. nothing changed: the session ran once" [ "$(runs)" = "$((r0 + 1))" ]
 check "12. nothing changed: last line factoryctl: exit 0, the only exit line" \
     sh -c "[ \"\$(tail -n1 '$WORK/a.out')\" = 'factoryctl: exit 0' ] && [ \"\$(grep -c '^factoryctl: exit' '$WORK/a.out')\" = 1 ]"
@@ -736,16 +764,27 @@ sessionview=$(as_builder 'cat ~/Projects/.session-view')
 say "   the root step's context saw:"
 printf '%s\n' "$rootview" | sed 's/^/   | /'
 views_equal() {
-    [ "$(grep -v '^template .ssh/known_hosts ' <<<"$rootview")" = "$(grep -v '^template .ssh/known_hosts ' <<<"$sessionview")" ] && grep -q '^template .gitconfig ' <<<"$rootview" &&
+    [ "$rootview" = "$sessionview" ] && grep -q '^template .gitconfig ' <<<"$rootview" &&
+        grep -q '^template .ssh/known_hosts ' <<<"$rootview" &&
         grep -q '^git m39/config ' <<<"$rootview" && grep -q '^git Repo.x/config ' <<<"$rootview"
 }
-check "9. the root step and the session see the same template and .git content (by hash; ~/.ssh/known_hosts below)" views_equal
+check "9. the root step and the session see the same template and .git content (by hash; ~/.ssh/known_hosts too, since no git runs before claude)" views_equal
 check "9. ~/.ssh/known_hosts: the session's starts with the template's (one line), which ssh then added to" \
     [ "$(act a known-hosts-first-line)" = "$(in_c sha256sum $TEMPLATE/.ssh/known_hosts | cut -c1-64)" ]
 if [ "$rootview" != "$sessionview" ]; then
     say "   the session's view differs from the root step's context (diff root session):"
     diff <(printf '%s\n' "$rootview") <(printf '%s\n' "$sessionview") | sed 's/^/   | /' || true
 fi
+
+# The update (0.3.0, #72): its own request, after session A planted a ProxyCommand in its home's
+# ~/.ssh/config. Its home is a fresh one too: the fetch goes over ssh through the template's alias
+# and the placed key, so the server answers and nothing moved.
+connect driver 'update m39' update-a
+check "12/C1. an update's fetch over ssh through the template's alias and the placed key: ready, update current, exit 0" \
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$(sed -n 2p "$1")" = "factoryctl: update current" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ] && [ "$(wc -l < "$1")" = 3 ]' _ "$WORK/update-a.out"
+check "1. the update after session A did not go through its planted ProxyCommand (the fetch worked, no mark)" \
+    sh -c "[ \"\$(sed -n 2p '$WORK/update-a.out')\" = 'factoryctl: update current' ] && ! docker exec '$NAME' test -e /home/builder/Projects/planted-ran-ssh-config"
+check "12. after the update: no process of builder" no_builder_processes
 
 # ---------------------------------------------------------------------------------------------
 # Session B: what survived session A, and a hook planted in the second repository.
@@ -773,8 +812,6 @@ for f in .bashrc .local .gnupg/gpg.conf .cache/pkgs; do
 done
 check "1. ~/.ssh/config is the template's again" [ "$(act b ssh-config)" = "$(in_c sha256sum $TEMPLATE/.ssh/config | cut -c1-64)" ]
 check "1. ~/.claude/settings.json is the template's again" [ "$(act b settings)" = "$(in_c sha256sum $TEMPLATE/.claude/settings.json | cut -c1-64)" ]
-check "1. housekeeping's fetch did not go through the planted ProxyCommand (no housekeeping line)" \
-    sh -c "! grep -q '^housekeeping' '$WORK/b.out'"
 check "2. the commit in the worktree survived" [ "$(act b worktree-commit)" = "Area 00: the work" ]
 check "2. the file in the second repository survived" [ "$(act b notes)" = note ]
 
@@ -785,15 +822,48 @@ check "3. a hook planted in the second repository's .git: refused naming it" \
 check "3. the planted hook: no session" [ "$(runs)" = "$r0" ]
 as_builder 'rm ~/Projects/Repo.x/.git/hooks/post-checkout'
 
-# Housekeeping fast-forwards the checkout from the server.
-in_c runuser -u git -- sh -c 'set -e; d=$(mktemp -d); git clone -q /home/git/example/m39.git "$d/m39"; cd "$d/m39";
-    printf "second\n" > second.txt; git add second.txt;
-    git -c user.name=Seed -c user.email=seed@example.invalid commit -q -m "Second commit"; git push -q origin main; rm -rf "$d"'
 set_actions <<<"$DEFAULT_ACTIONS"
 session ff
 check "3. the hook removed: ready again" [ "$(first ff)" = "factoryctl: ready" ]
-check "12. housekeeping fast-forwarded the checkout to the server's new commit" \
-    [ "$(as_builder 'git -C ~/Projects/m39 log -1 --format=%s')" = "Second commit" ]
+
+# K1 and K2 (0.3.0, #72): the owner's change on the server, brought in by an update, never by a
+# session. K2 first: a hook and a git setting planted in the checkout's .git, each of which would
+# leave a mark if git ran it during the update (the hook on the fast-forward's ref update, the
+# setting on the fetch's ssh): the root step refuses before any git runs, and the checkout stays.
+in_c runuser -u git -- sh -c 'set -e; d=$(mktemp -d); git clone -q /home/git/example/m39.git "$d/m39"; cd "$d/m39";
+    printf "second\n" > second.txt; git add second.txt;
+    git -c user.name=Seed -c user.email=seed@example.invalid commit -q -m "Second commit"; git push -q origin main; rm -rf "$d"'
+k_head=$(as_builder 'git -C ~/Projects/m39 rev-parse HEAD')
+k_main=$(in_c runuser -u git -- git -C /home/git/example/m39.git rev-parse main)
+say "   K: the checkout at $k_head, the server's main at $k_main"
+as_builder 'cp ~/Projects/m39/.git/config /tmp/k2-config'
+# k_marks: the marks a planted hook or setting leaves when it runs
+k_marks() { as_builder 'ls -A ~/Projects | grep "^planted-ran-update" || true'; }
+# k_refused <name> <path in the checkout's .git>: refused by the root step naming it (the root step
+# names the checkout `checkout/`), the checkout where it was, no mark
+k_refused() {
+    first_has "$1" "factoryctl: refused" && first_has "$1" "checkout/.git/$2" &&
+        [ "$(as_builder 'git -C ~/Projects/m39 rev-parse HEAD')" = "$k_head" ] && [ -z "$(k_marks)" ]
+}
+as_builder 'h=~/Projects/m39/.git/hooks/reference-transaction; printf "#!/bin/sh\ntouch /home/builder/Projects/planted-ran-update-hook\n" > $h; chmod 0755 $h'
+connect driver 'update m39' k2-hook
+check "K2. a hook planted in the checkout's .git (reference-transaction): the update refused naming it, nothing ran, the checkout unchanged" \
+    k_refused k2-hook hooks/reference-transaction
+as_builder 'rm ~/Projects/m39/.git/hooks/reference-transaction'
+as_builder 'git -C ~/Projects/m39 config core.sshCommand "touch /home/builder/Projects/planted-ran-update-ssh; false"'
+connect driver 'update m39' k2-setting
+check "K2. a git setting planted in the checkout's .git/config (core.sshCommand): the update refused naming it, nothing ran, the checkout unchanged" \
+    k_refused k2-setting config
+as_builder 'cat /tmp/k2-config > ~/Projects/m39/.git/config && rm /tmp/k2-config'
+# K1: the update brings the owner's change in: its answer names both commits, and the checkout is at
+# the server's new one.
+connect driver 'update m39' k1
+check "K1. the update fast-forwards the checkout to the owner's new commit: ready, updated <before> <after>, exit 0" \
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$(sed -n 2p "$1")" = "factoryctl: updated $2 $3" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ]' _ "$WORK/k1.out" "$k_head" "$k_main"
+check "K1. the checkout is at the server's new commit" \
+    [ "$(as_builder 'git -C ~/Projects/m39 log -1 --format="%H %s"')" = "$k_main Second commit" ]
+connect driver 'update m39' k1-again
+check "K1. the next update: update current" [ "$(sed -n 2p "$WORK/k1-again.out")" = "factoryctl: update current" ]
 planted=$(as_builder 'ls -A ~/Projects | grep "^planted-ran" || true')
 check "8. no planted git, claude, ssh, gh, ssh config or hook ever ran (no mark in ~/Projects)" [ -z "$planted" ]
 
@@ -1362,6 +1432,9 @@ docker exec -i "$NAME" sh -c 'install -d -m 0755 /usr/local/lib/fake-gh && cat >
 # run's preflight and its loop to reach a session. Every call is logged; any other is a 404.
 F=/usr/local/lib/fake-gh
 R=repos/example/m39
+# Where a session's receipt goes when it posts one (the P rows, 0.3.0): the persistent folder, the
+# only one both the session and the driver see.
+POSTED=/home/builder/Projects/.fake-gh-receipts
 # `gh api user` (the build user's doctor's gh login, 0.2.0, Task 15): the session account, as JSON;
 # refused as GitHub refuses a cancelled token (gh 2.46.0's words) once the stub has run more times
 # than $F/refuse-after says.
@@ -1384,7 +1457,17 @@ if [ "$2" = graphql ]; then
     ended=$(grep -c '"event":"session_ended"' /home/driver/.local/state/factoryctl/m39/driver.log 2>/dev/null || true)
     stage=$(( ${ended:-0} - $(cat $F/rulings/base 2>/dev/null || echo 0) ))
     while [ "$stage" -ge 0 ]; do
-        if [ -e "$F/rulings/c-$stage.json" ] && [ "$n" = 50 ]; then cat "$F/rulings/c-$stage.json"; exit 0; fi
+        if [ -e "$F/rulings/c-$stage.json" ] && [ "$n" = 50 ]; then
+            # The receipts a session posted (the P rows, 0.3.0), after the stage's comments, by the
+            # session account, ids from 301 up.
+            posted=$(awk '{ printf "%s{\"fullDatabaseId\":\"%d\",\"author\":{\"login\":\"session-bot\",\"__typename\":\"User\"},\"body\":\"%s\",\"lastEditedAt\":null,\"userContentEdits\":{\"totalCount\":0,\"nodes\":[]}}", (NR > 1 ? "," : ""), 300 + NR, $0 }' $POSTED 2>/dev/null)
+            if [ -n "$posted" ]; then
+                sed -e "s/\"nodes\":\[\]},\"timelineItems\"/\"nodes\":[$posted]},\"timelineItems\"/;t" -e "s/\]},\"timelineItems\"/,$posted]},\"timelineItems\"/" "$F/rulings/c-$stage.json"
+            else
+                cat "$F/rulings/c-$stage.json"
+            fi
+            exit 0
+        fi
         stage=$((stage - 1))
     done
     printf 'MISS GRAPHQL issue %s\n' "$n" >> /tmp/fake-gh.log
@@ -1396,8 +1479,20 @@ m=$3
 p=$4
 printf '%s %s\n' "$m" "$p" >> /tmp/fake-gh.log
 if [ -e $F/rulings/on ]; then
+    # A session's receipt (0.3.0): only a line of the receipt's own words is kept.
+    if [ "$m $p" = "POST $R/issues/50/comments" ]; then
+        for a in "$@"; do
+            case $a in body=*)
+                if line=$(printf '%s\n' "${a#body=}" | grep -xE 'factoryctl receipt: [a-z0-9 ,:]+'); then
+                    printf '%s\n' "$line" >> $POSTED && chmod 0644 $POSTED
+                fi ;;
+            esac
+        done
+    fi
     case "$m $p" in
-    "GET $R/issues?labels=m39-area&state=all&per_page=100&page=1") echo '[{"number":50,"title":"m39, area 00: rulings","labels":[{"name":"m39-area"}],"state":"open"}]'; exit 0 ;;
+    "GET $R/issues?labels=m39-area&state=all&per_page=100&page=1")
+        if [ -e $F/rulings/issues.json ]; then cat $F/rulings/issues.json; else echo '[{"number":50,"title":"m39, area 00: rulings","labels":[{"name":"m39-area"}],"state":"open"}]'; fi
+        exit 0 ;;
     "GET $R/pulls?state=open&base=m39-build&head=example%3Am39-area-00&per_page=100&page=1") echo '[{"number":12}]'; exit 0 ;;
     "GET $R/pulls?state=closed&base=m39-build&head=example%3Am39-area-00&per_page=100&page=1") echo '[]'; exit 0 ;;
     "GET $R/pulls/12") echo '{"number":12,"draft":false,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"m39-area-00"},"base":{"ref":"m39-build"},"labels":[],"changed_files":1}'; exit 0 ;;
@@ -1409,15 +1504,70 @@ if [ -e $F/rulings/on ]; then
     "POST $R/issues/50/comments") echo '{"id":900}'; exit 0 ;;
     esac
 fi
-# The E rows (0.3.0): the two branches, their trees and the plans' blobs, from $F/add.
-if [ -e $F/add/on ]; then
+# The E rows (0.3.0): the two branches while $F/add/on is there; their trees, the plans' blobs and
+# the commit an approved plan names (which `run` reads at its start since plan 2) while the files are.
+if [ -d $F/add ]; then
     f=
     case "$m $p" in
-    "GET $R/branches/"*) f=$F/add/branch-${p##*/}.json ;;
+    "GET $R/branches/"*) if [ -e $F/add/on ]; then f=$F/add/branch-${p##*/}.json; fi ;;
     "GET $R/git/trees/"*"?recursive=1") f=${p##*/}; f=$F/add/tree-${f%%\?*}.json ;;
     "GET $R/git/blobs/"*) f=$F/add/blob-${p##*/}.json ;;
+    "GET $R/git/commits/"*) f=$F/add/commit-${p##*/}.json ;;
     esac
     if [ -n "$f" ] && [ -e "$f" ]; then cat "$f"; exit 0; fi
+fi
+# The P rows (0.3.0 plan 2): while $F/git/on is there, the branches, trees, commits, blobs,
+# comparisons and first-parent lines are read from the bare repository itself (the driver reads it
+# through an ACL), as GitHub would answer them. Anything not there is a 404.
+if [ -e $F/git/on ]; then
+    g() { git -c safe.directory='*' --git-dir=/home/git/example/m39.git "$@"; }
+    is() { [ "$(g cat-file -t "$2" 2>/dev/null)" = "$1" ]; } # is <type> <sha>
+    commit_of() { g rev-parse -q --verify "$1^{commit}" 2>/dev/null; }
+    branch() { g rev-parse -q --verify "refs/heads/$1^{commit}" 2>/dev/null; }
+    miss() {
+        printf 'MISS %s %s\n' "$m" "$p" >> /tmp/fake-gh.log
+        echo '{"message":"Not Found"}'
+        echo "gh: Not Found (HTTP 404)" >&2
+        exit 1
+    }
+    case "$m $p" in
+    "GET $R/branches/"*)
+        c=$(branch "${p#"$R/branches/"}") || miss
+        printf '{"commit":{"sha":"%s","commit":{"tree":{"sha":"%s"}}}}\n' "$c" "$(g rev-parse "$c^{tree}")"; exit 0 ;;
+    "GET $R/git/ref/heads/"*)
+        c=$(branch "${p#"$R/git/ref/heads/"}") || miss
+        printf '{"object":{"sha":"%s"}}\n' "$c"; exit 0 ;;
+    "GET $R/git/trees/"*"?recursive=1")
+        t=${p#"$R/git/trees/"}; t=${t%%\?*}
+        is tree "$t" || miss
+        printf '{"sha":"%s","truncated":false,"tree":[' "$t"
+        g ls-tree -r -t "$t" | awk -F"\t" '{ split($1, a, " "); printf "%s{\"path\":\"%s\",\"mode\":\"%s\",\"type\":\"%s\",\"sha\":\"%s\"}", (NR > 1 ? "," : ""), $2, a[1], a[2], a[3] }'
+        printf ']}\n'; exit 0 ;;
+    "GET $R/git/commits/"*)
+        c=${p#"$R/git/commits/"}
+        is commit "$c" || miss
+        printf '{"sha":"%s","tree":{"sha":"%s"}}\n' "$c" "$(g rev-parse "$c^{tree}")"; exit 0 ;;
+    "GET $R/git/blobs/"*)
+        b=${p#"$R/git/blobs/"}
+        is blob "$b" || miss
+        printf '{"encoding":"base64","content":"%s"}\n' "$(g cat-file blob "$b" | base64 -w0)"; exit 0 ;;
+    "GET $R/compare/"*"..."*"?per_page=1")
+        ab=${p#"$R/compare/"}; ab=${ab%\?per_page=1}
+        a=$(commit_of "${ab%%...*}") || miss
+        b=$(commit_of "${ab#*...}") || miss
+        base=$(g merge-base "$a" "$b") || miss
+        ahead=$(g rev-list --count "$a..$b"); behind=$(g rev-list --count "$b..$a")
+        if [ "$a" = "$b" ]; then st=identical; elif [ "$behind" = 0 ]; then st=ahead; elif [ "$ahead" = 0 ]; then st=behind; else st=diverged; fi
+        printf '{"status":"%s","ahead_by":%s,"behind_by":%s,"merge_base_commit":{"sha":"%s"}}\n' "$st" "$ahead" "$behind" "$base"; exit 0 ;;
+    "GET $R/commits?sha="*"&per_page=100&page="*)
+        q=${p#"$R/commits?sha="}; c=$(commit_of "${q%%&*}") || miss; n=${q##*page=}
+        printf '['
+        g rev-list --parents "$c" | awk -v n="$n" 'NR > (n - 1) * 100 && NR <= n * 100 {
+            printf "%s{\"sha\":\"%s\",\"parents\":[", (NR > (n - 1) * 100 + 1 ? "," : ""), $1
+            for (i = 2; i <= NF; i++) printf "%s{\"sha\":\"%s\"}", (i > 2 ? "," : ""), $i
+            printf "]}" }'
+        printf ']\n'; exit 0 ;;
+    esac
 fi
 # Row E10: GitHub fails for the driver token's login while $F/down is there.
 if [ -e $F/down ] && [ "$m $p" = "GET user" ]; then
@@ -1436,7 +1586,7 @@ case "$m $p" in
 "GET $R/rulesets/2") echo '{"id":2,"enforcement":"active"}' ;;
 "GET $R/rulesets?includes_parents=true&per_page=100&page=1") echo '[{"id":9,"target":"tag","enforcement":"active"}]' ;;
 "GET $R/rulesets/9") echo '{"id":9,"target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["~ALL"],"exclude":[]}},"rules":[{"type":"creation"},{"type":"update"},{"type":"deletion"}]}' ;;
-"GET $R/branches/main") printf '{"commit":{"sha":"%s","commit":{"tree":{"sha":"%s"}}}}\n' "$(cat $F/head)" "$(cat $F/tree-sha)" ;;
+"GET $R/branches/main" | "GET $R/branches/m39-build") printf '{"commit":{"sha":"%s","commit":{"tree":{"sha":"%s"}}}}\n' "$(cat $F/head)" "$(cat $F/tree-sha)" ;;
 "GET $R/git/trees/$(cat $F/tree-sha)?recursive=1") cat $F/tree.json ;;
 "GET $R/git/ref/heads/m39-build") printf '{"object":{"sha":"%s"}}\n' "$(cat $F/head)" ;;
 "GET $R/labels?per_page=100&page=1") echo '[{"name":"m39-area"},{"name":"m39-build-parent"},{"name":"m39-built"},{"name":"needs-decision"}]' ;;
@@ -1485,10 +1635,12 @@ sed 's/^/   | /' "$WORK/run.out"
 say "   its first session's first line: $(cat "$WORK/run-session.out"); GitHub's stand-in was called: $(in_c sort /tmp/fake-gh.log | uniq -c | awk '{ print $1"x", $3 }' | tr '\n' ' ')"
 check "D7. run foreground after accept config: preflight passed, the first session ran, the run stopped for the stop file (exit 0)" \
     sh -c "[ '$RUN_RC' = 0 ] && grep -q 'area 00: session [0-9]* started' '$WORK/run.out' && grep -q 'run ended, exit 0, stop_session' '$WORK/run.out'"
-check "D7. the first session's root step applied the request: factoryctl: accepted <the nonce>" \
-    starts_with "$(cat "$WORK/run-session.out")" "factoryctl: accepted $nonce "
-check "D7. the driver's log holds config_accepted, after session_started" \
-    sh -c "grep -A1 '\"event\":\"session_started\"' '$WORK/driver-log.out' | tail -n1 | grep -q '\"event\":\"config_accepted\"'"
+# Since 0.3.0 (#72) the update before the session is the first connection, and its root step
+# applies the request: the session's own root step then has nothing to accept.
+check "D7. the update before the first session applied the request: config_accepted, then session_started, in the driver's log" \
+    sh -c "grep -oE '\"event\":\"(config_accepted|session_started)\"' '$WORK/driver-log.out' | tail -n2 | tr '\n' ' ' | grep -qx '\"event\":\"config_accepted\" \"event\":\"session_started\" '"
+check "D7. the first session's root step had nothing left to accept: factoryctl: ready" \
+    [ "$(cat "$WORK/run-session.out")" = "factoryctl: ready" ]
 check "D7. the request was spent and removed; GitHub's stand-in answered every call (no 404)" \
     sh -c "! docker exec '$NAME' test -e $STATE/accept-config && ! docker exec '$NAME' grep -q '^MISS' /tmp/fake-gh.log"
 check "D7. after the run: no process of builder" no_builder_processes
@@ -2516,7 +2668,7 @@ check "R5. accepted, the next run no longer stops for it (exit 4)" \
     sh -c '[ "$1" = 0 ] && [ "$2" = 4 ] && ! grep -q "\"event\":\"stopped_for_owner\"" "$3"' _ "$R_ACC" "$R_RC" "$WORK/r5-after-log.out"
 
 # R6 (0.2.0, Task 16): the session is handed the unread ruling on its stdin (the stub's hash of
-# it, in the session's log, is the hash of the rulings' JSON), and `stop abort` still ends a session
+# it, in the session's log, is the hash of the body's JSON, `{"rulings":[…]}` since 0.3.0), and `stop abort` still ends a session
 # started with rulings: aborted, no process of builder left.
 r_reset 7
 r_comments 0 "[$RULING]" '[]'
@@ -2526,10 +2678,11 @@ sleep 300
 EOF
 r_run r6 stop-abort
 r6_log=$(as_driver "ls -t $STATE/logs/ | head -n1")
-r6_want=$(printf '%s' '[{"id":101,"text":"Use the second design."}]' | sha256sum | cut -c1-64)
+r6_body='{"rulings":[{"id":101,"text":"Use the second design."}]}'
+r6_want=$(printf '%s' "$r6_body" | sha256sum | cut -c1-64)
 say "   r6: the session's log ($r6_log), its stdin line: $(as_driver "grep -h subtype.:.stdin $STATE/logs/$r6_log" || true)"
-check "R6. the driver handed the unread ruling to the session: its stdin's SHA-256 is the rulings' JSON's, with the rulings' paragraph" \
-    sh -c "docker exec -u driver '$NAME' grep -qF '\"sha256\":\"$r6_want\",\"bytes\":44,\"rulings_paragraph\":true' $STATE/logs/$r6_log"
+check "R6. the driver handed the unread ruling to the session: its stdin's SHA-256 is the body's JSON's, with the rulings' paragraph and no plan's" \
+    sh -c "docker exec -u driver '$NAME' grep -qF '\"sha256\":\"$r6_want\",\"bytes\":${#r6_body},\"rulings_paragraph\":true,\"plan_paragraph\":false' $STATE/logs/$r6_log"
 check "R6. session_started gives the request's size and the send buffer" \
     sh -c 'grep "\"event\":\"session_started\"" "$1" | grep -q "\"request_bytes\":[0-9]*,\"send_buffer\":[0-9]*"' _ "$WORK/r6-log.out"
 check "R6. stop abort ends the session started with rulings: session_ended aborted, run_ended stop_abort, exit 0" \
@@ -2727,6 +2880,8 @@ e_tree int 100644 spec/frozen.md "$e_v2"
 for b in main:main m39-build:int; do
     printf '{"commit":{"sha":"%s","commit":{"tree":{"sha":"%s"}}}}\n' "$E_COMMIT" "${b#*:}" | e_put "branch-${b%%:*}.json"
 done
+# The commit `add plan` writes into the entry: `run` reads the plan there at its start (0.3.0 plan 2).
+printf '{"sha":"%s","tree":{"sha":"main"}}\n' "$E_COMMIT" | e_put "commit-$E_COMMIT.json"
 
 # e_wait <condition…>: up to 20 s for it to hold
 e_wait() {
@@ -2938,6 +3093,324 @@ as_root 'cp -p /root/m39.toml.before-add /etc/factoryctl/builds/m39.toml
 for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
 check "E. after the E rows: no process of builder" no_builder_processes
 as_root 'rm -rf /etc/claude-code'
+
+# ---------------------------------------------------------------------------------------------
+# 0.3.0, plan 2 (#62, #63, #64, #72, #84, #92): what the driver does before each session, through
+# the real driver and service, `run foreground` as in the R rows (the stand-in gh, the driver
+# lingering for its lock, a pending accept request so preflight asks no doctor, area 00's issue
+# #50 and PR #12). GitHub's branches, trees, commits, comparisons and first-parent lines are the
+# bare repository's own ($F/git/on), so the owner's commits there are what GitHub shows, and the
+# integration branch m39-build is a real branch, made from main here. m39's config is turned into
+# one whose owner approves the plans (`[areas.plans]`, by the real `add plan`), and put back at the
+# end. A session given a plan posts its receipt through the stand-in (claude-stub.rs) when
+# /etc/stub-claude-receipt names the issue and the area branch's head.
+#
+# K3: a checkout only behind its base branch, and one behind with a changed file or a planted link
+#     (the update cannot fast-forward a checkout that is not clean): the stop says which.
+# PL1 to PL4: a plan delivered, receipted and merged; replaced with stop_on_plan_change false, then
+#     true, and `accept plan`.
+# K4: a CLAUDE.md planted in the area's worktree stops the run.
+# IM: issues_by = "owner": no issue, then one a session filed (issue_missing), then the owner's.
+# BC: a protected file changed on main and not on m39-build (base_changed), with each value of
+#     stop_on_base_change.
+say "== updates, approved plans and base-branch changes (0.3.0 plan 2)"
+P_CFG=/etc/factoryctl/builds/m39.toml
+P_PLAN=docs/plans/area-00.md
+P_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+as_root 'set -e; loginctl enable-linger driver
+    for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done
+    cp -p /etc/factoryctl/builds/m39.toml /root/m39.toml.before-p
+    F=/usr/local/lib/fake-gh
+    install -d -m 0755 $F/rulings $F/git; touch $F/rulings/on $F/git/on; rm -f /tmp/fake-gh.log
+    setfacl -m u:driver:x /home/git /home/git/example
+    setfacl -R -m u:driver:rX /home/git/example/m39.git; setfacl -R -d -m u:driver:rX /home/git/example/m39.git
+    runuser -u git -- git -C /home/git/example/m39.git branch m39-build main
+    install -d -m 0755 /home/git/git-shell-commands'
+# The ssh server greets a deploy key as GitHub does, as in the R rows: the check of the sessions'
+# logins after each session passes.
+docker exec -i "$NAME" sh -c 'cat > /home/git/git-shell-commands/no-interactive-login && chmod 0755 /home/git/git-shell-commands/no-interactive-login' <<'EOF'
+#!/bin/sh
+echo "Hi example/m39! You've successfully authenticated, but GitHub does not provide shell access." >&2
+exit 1
+EOF
+as_root "sed -i -e 's/^plans_by = .*/plans_by = \"owner\"\nstop_on_plan_change = false\n\n[areas.plans]/' $P_CFG"
+# The session's head and the tip of its work: what it saw of the checkout.
+set_actions <<'EOF'
+printf 'act: head %s\n' "$(git rev-parse HEAD)"
+EOF
+
+# p_push <message> <path> <text> [<branch>]: the owner's commit on the server, the file holding the
+# text and a newline
+p_push() {
+    in_c runuser -u git -- sh -c 'set -e; d=$(mktemp -d); git clone -q -b "$4" /home/git/example/m39.git "$d/m39"; cd "$d/m39"
+        mkdir -p "$(dirname "$2")"; printf "%s\n" "$3" > "$2"; git add "$2"
+        git -c user.name=Owner -c user.email=owner@example.invalid commit -q -m "$1"; git push -q origin "$4"; rm -rf "$d"' \
+        _ "$1" "$2" "$3" "${4:-main}"
+}
+p_main() { in_c runuser -u git -- git -C /home/git/example/m39.git rev-parse main; }
+p_sum() { printf '%s\n' "$1" | sha256sum | cut -c1-64; } # the plan file's SHA-256: its text and a newline
+# p_body_sum <text> <changed true|false>: the SHA-256 of the body a session with that plan and no
+# ruling is handed, as serde writes it
+p_body_sum() {
+    python3 -I -c 'import json, sys
+text = sys.argv[1] + "\n"
+body = {"plan": {"path": sys.argv[2], "sha256": sys.argv[3], "text": text, "changed": sys.argv[4] == "true"}, "rulings": []}
+sys.stdout.write(json.dumps(body, separators=(",", ":"), ensure_ascii=False))' "$1" "$P_PLAN" "$(p_sum "$1")" "$2" | sha256sum | cut -c1-64
+}
+# p_add <name>: `add plan m39 00 <path>` as root at a terminal, answered y
+P_ADD=0
+p_add() {
+    P_ADD=0
+    docker exec -i -w / "$NAME" script -qec "factoryctl add plan m39 00 $P_PLAN" /dev/null <<<y >"$WORK/$1.out" 2>&1 || P_ADD=$?
+    say "   $1: add plan (exit $P_ADD):"
+    tr -d '\r' <"$WORK/$1.out" | sed 's/^/   | /'
+}
+# p_entry <text>: the config's entry for area 00 is that plan's, at main's newest commit
+p_entry() {
+    in_c grep -qxF "\"00\" = { path = \"$P_PLAN\", sha256 = \"$(p_sum "$1")\", commit = \"$(p_main)\" }" "$P_CFG"
+}
+# p_used: the sessions counted for area 00 so far
+p_used() { as_driver "cat $STATE/sessions.toml 2>/dev/null" | awk '/^\[areas\.("00"|00)\]/ { a = 1; next } /^\[/ { a = 0 } a && $1 == "used" { print $3 }'; }
+# p_reset [<used>]: as r_reset (area 00's sessions as counted so far, unless given), with no comments
+# at all and no receipt posted yet
+p_reset() {
+    local used=${1:-$(p_used)}
+    r_reset "${used:-0}"
+    r_comments 0 '[]' '[]'
+    as_root 'rm -f /home/builder/Projects/.fake-gh-receipts'
+}
+# p_receipt on|off: whether the stub knows the issue and the head to post its receipt with
+p_receipt() {
+    if [ "$1" = on ]; then
+        as_root "printf '50 $P_HEAD\n' > /etc/stub-claude-receipt && chmod 0644 /etc/stub-claude-receipt"
+    else
+        as_root 'rm -f /etc/stub-claude-receipt'
+    fi
+}
+# p_session <name>: the newest session's log, in $WORK/<name>-session.out
+p_session() {
+    local log
+    log=$(as_driver "ls -t $STATE/logs/ | head -n1")
+    as_driver "cat '$STATE/logs/$log'" >"$WORK/$1-session.out" 2>&1 || true
+    say "   $1: the session's log ($log):"
+    sed 's/^/   | /' "$WORK/$1-session.out"
+}
+p_says() { grep -qF -- "$2" "$WORK/$1"; }                                              # p_says <file> <text>
+p_stop() { grep '"event":"stopped_for_owner"' "$WORK/$1-log.out" | grep -q "\"reason\":\"$2\""; } # p_stop <name> <reason>
+p_started() { r_events "$1" session_started; }
+p_no_miss() { ! in_c grep -q '^MISS' /tmp/fake-gh.log; }
+p_plans() { as_driver "cat $STATE/plans.json 2>/dev/null" | tr -d ' \n'; }
+
+# The owner's first plan on main; `add plan` approves it at that commit. The checkout is still at
+# the commit before (no update has run since).
+P_V1='# Area 00, the first plan: write src/a.txt.'
+p_k=$(as_builder 'git -C ~/Projects/m39 rev-parse HEAD')
+p_push "Area 00's plan" "$P_PLAN" "$P_V1"
+p_b=$(p_main)
+say "   P: the checkout at $p_k, main at $p_b"
+p_add p-add-v1
+p_added() { [ "$P_ADD" = 0 ] && p_entry "$1"; } # p_added <text>: add plan exited 0, and the entry is that plan's
+check "PL0. add plan approves the owner's plan on main: exit 0, the entry names its SHA-256 and main's newest commit" p_added "$P_V1"
+
+# K3, the control: only behind (an unprotected file, untracked, keeps the update from fast-forwarding):
+# the stop says the checkout is behind, and why the update did not move it. Every GitHub read answered.
+as_builder 'printf "x\n" > ~/Projects/m39/scratch.txt'
+p_reset 0
+r_run k3-behind
+k3_behind() {
+    [ "$R_RC" = 3 ] && p_stop k3-behind tamper && p_says k3-behind-log.out "the checkout is behind main (at ${p_k:0:12})" &&
+        p_says k3-behind-log.out 'main is not clean: no fast-forward' && [ "$(p_started k3-behind)" = 0 ] && p_no_miss
+}
+check "K3. a checkout only behind main, which the update cannot fast-forward (not clean): stopped (tamper) saying it is behind and why, exit 3, no session" k3_behind
+as_builder 'rm ~/Projects/m39/scratch.txt'
+# A changed file: a protected one (the runbook), which differs from both commits. The tamper check
+# at run's start, which lets a checkout only behind pass (above), refuses it: the run does not
+# start (exit 5), naming the file, not as behind.
+as_builder 'printf "changed\n" >> ~/Projects/m39/docs/BUILD-RUNBOOK.md'
+p_reset 0
+r_run k3-file
+k3_changed() { # k3_changed <name> <path>: the run refused at its tamper check naming the path, not as "behind"
+    [ "$R_RC" = 5 ] && p_says "$1-run.out" "tamper check" && p_says "$1-run.out" "$2" &&
+        ! p_says "$1-run.out" 'the checkout is behind' && ! p_says "$1-log.out" 'the checkout is behind' &&
+        [ "$(p_started "$1")" = 0 ] && p_no_miss
+}
+check "K3. behind, with a protected file changed: the run's tamper check refuses it naming the file, not as behind, exit 5, no session" \
+    k3_changed k3-file docs/BUILD-RUNBOOK.md
+as_builder 'git -C ~/Projects/m39 checkout -q -- docs/BUILD-RUNBOOK.md'
+as_builder 'ln -s /etc/hostname ~/Projects/m39/notes.md'
+p_reset 0
+r_run k3-link
+check "K3. behind, with a link planted (to a file outside the checkout): the run's tamper check refuses it naming the link, not as behind, exit 5, no session" \
+    k3_changed k3-link notes.md
+as_builder 'rm ~/Projects/m39/notes.md'
+check "K3. after the three stops the checkout is still at its commit" \
+    [ "$(as_builder 'git -C ~/Projects/m39 rev-parse HEAD')" = "$p_k" ]
+
+# PL1: the update brings the owner's commit in before the session (checkout_updated, both commits;
+# the session's checkout at main's commit); the session is handed the approved plan, and leaves no
+# receipt (the stub is not told the issue): the gate holds the PR (plan_unread), no merge, and a
+# second session the same: two in a row stop the run (no_receipt).
+p_reset 0
+p_receipt off
+r_run p1
+p_session p1
+check "K1. the update before the session brought in the owner's commit: checkout_updated from the checkout's commit to main's" \
+    sh -c 'grep "\"event\":\"checkout_updated\"" "$1" | grep -qF "\"from\":\"$2\",\"to\":\"$3\""' _ "$WORK/p1-log.out" "$p_k" "$p_b"
+check "K1. the session ran on main's commit" p_says p1-session.out "act: head $p_b"
+check "PL1. the session was handed the approved plan: its stdin is the body with the plan (by SHA-256), the prompt's plan paragraph, not marked changed" \
+    p_says p1-session.out "\"sha256\":\"$(p_body_sum "$P_V1" false)\",\"bytes\":"
+check "PL1. its prompt holds the plan's paragraph, not the rulings', and does not say the plan was replaced" \
+    p_says p1-session.out '"rulings_paragraph":false,"plan_paragraph":true,"plan_changed":false,"replaced_sentence":false}'
+check "PL1. no receipt: after each session the gate holds the PR (plan_unread), no merge; two such sessions stop the run (no_receipt, exit 3)" \
+    sh -c '[ "$1" = 3 ] && [ "$(grep -A1 "\"event\":\"session_ended\"" "$2" | grep -c "\"reason\":\"plan_unread\"")" = 2 ] && grep "\"event\":\"stopped_for_owner\"" "$2" | grep -q "\"reason\":\"no_receipt\"" && ! docker exec "$3" grep -q "^PUT" /tmp/fake-gh.log' _ "$R_RC" "$WORK/p1-log.out" "$NAME"
+check "PL1. no base_changed (the plan's own file is left out) and no plan_changed (the area's first session)" \
+    sh -c '[ "$1" = 0 ] && [ "$2" = 0 ]' _ "$(r_events p1 base_changed)" "$(r_events p1 plan_changed)"
+check "PL1. plans.json records the plan given, not read" \
+    sh -c 'printf "%s" "$1" | grep -qF "$2" && ! printf "%s" "$1" | grep -q "\"read\":\"$3\""' _ "$(p_plans)" "$(p_sum "$P_V1")" "$(p_sum "$P_V1")"
+
+# PL2: the next session posts its receipt, plan included: read, merged.
+p_reset
+p_receipt on
+r_run p2
+p_session p2
+p2_receipt="factoryctl receipt: area 00 head $P_HEAD rulings none plan $(p_sum "$P_V1")"
+check "PL2. the session posted the receipt the prompt asks for, with the plan's SHA-256 from its body" \
+    p_says p2-session.out "{\"type\":\"system\",\"subtype\":\"receipt\",\"line\":\"$p2_receipt\",\"gh_exit\":0}"
+check "PL2. the receipt counts: PR #12 merged, area_built; area 01 has no session left (exit 4)" \
+    sh -c '[ "$1" = 4 ] && grep -q "\"event\":\"area_built\"" "$2"' _ "$R_RC" "$WORK/p2-log.out"
+check "PL2. exactly the merge call was made" r_merged
+check "PL2. plans.json records the plan read" sh -c 'printf "%s" "$1" | grep -qF "\"read\":\"$2\""' _ "$(p_plans)" "$(p_sum "$P_V1")"
+
+# PL3: the owner replaces the plan on main and approves the new one; with stop_on_plan_change =
+# false the next session gets it, told that it changed (plan_changed), and its receipt names it.
+P_V2='# Area 00, the second plan: write src/b.txt instead.'
+p_push "Area 00's plan, replaced" "$P_PLAN" "$P_V2"
+p_add p-add-v2
+check "PL3. add plan approves the replaced plan" p_added "$P_V2"
+p_reset
+r_run p3
+p_session p3
+check "PL3. stop_on_plan_change = false: plan_changed from the old plan to the new, and the run went on" \
+    sh -c 'grep "\"event\":\"plan_changed\"" "$1" | grep -qF "\"from\":\"$2\",\"to\":\"$3\""' _ "$WORK/p3-log.out" "$(p_sum "$P_V1")" "$(p_sum "$P_V2")"
+check "PL3. the session got the new plan marked changed, and its prompt says it was replaced" \
+    sh -c 'grep -qF "\"sha256\":\"$2\"" "$1" && grep -qF "\"plan_paragraph\":true,\"plan_changed\":true,\"replaced_sentence\":true}" "$1"' \
+    _ "$WORK/p3-session.out" "$(p_body_sum "$P_V2" true)"
+check "PL3. its receipt names the new plan, and the PR merged (exit 4)" \
+    sh -c '[ "$1" = 4 ] && grep -qF "plan $2\",\"gh_exit\":0" "$3" && grep -q "\"event\":\"area_built\"" "$4"' \
+    _ "$R_RC" "$(p_sum "$P_V2")" "$WORK/p3-session.out" "$WORK/p3-log.out"
+
+# PL4: stop_on_plan_change = true: the next replacement stops the run before the session until
+# `accept plan`; answered n it saves nothing, y accepts, and the next run gives the new plan.
+as_root "sed -i 's/^stop_on_plan_change = .*/stop_on_plan_change = true/' $P_CFG"
+P_V3='# Area 00, the third plan: write src/c.txt.'
+p_push "Area 00's plan, replaced again" "$P_PLAN" "$P_V3"
+p_add p-add-v3
+check "PL4. add plan approves the third plan" p_added "$P_V3"
+p_reset
+r_run p4
+check "PL4. stop_on_plan_change = true: stopped_for_owner plan_changed naming accept plan, exit 3, no session" \
+    sh -c '[ "$1" = 3 ] && grep "\"event\":\"stopped_for_owner\"" "$2" | grep "\"reason\":\"plan_changed\"" | grep -qF "factoryctl accept plan m39 00" && [ "$(grep -c "\"event\":\"session_started\"" "$2")" = 0 ]' \
+    _ "$R_RC" "$WORK/p4-log.out"
+# p_accept <name> <answer>: accept plan at a terminal as the driver user, the answer typed
+P_ACC=0
+p_accept() {
+    P_ACC=0
+    docker exec -i -u driver -w /home/driver "$NAME" script -qec 'factoryctl accept plan m39 00' /dev/null \
+        <<<"$2" >"$WORK/$1.out" 2>&1 || P_ACC=$?
+    say "   $1: accept plan (exit $P_ACC):"
+    tr -d '\r' <"$WORK/$1.out" | sed 's/^/   | /'
+}
+p_accepted() { as_driver "grep -c '\"event\":\"plan_accepted\"' $STATE/driver.log" || true; }
+p_acc0=$(p_accepted)
+p_accept p4-no n
+check "PL4. accept plan shows both plans' SHA-256; answered n: exit 1, nothing saved" \
+    sh -c '[ "$1" = 1 ] && grep -qF "$2" "$3" && grep -qF "$4" "$3" && grep -qF "nothing was saved" "$3" && [ "$5" = "$6" ]' \
+    _ "$P_ACC" "$(p_sum "$P_V2")" "$WORK/p4-no.out" "$(p_sum "$P_V3")" "$(p_accepted)" "$p_acc0"
+p_accept p4-yes y
+check "PL4. answered y: exit 0, plan_accepted from the old plan to the new" \
+    sh -c '[ "$1" = 0 ] && docker exec -u driver "$2" grep "\"event\":\"plan_accepted\"" "$3" | tail -n1 | grep -qF "\"from\":\"$4\",\"to\":\"$5\""' \
+    _ "$P_ACC" "$NAME" "$STATE/driver.log" "$(p_sum "$P_V2")" "$(p_sum "$P_V3")"
+p_reset
+r_run p4-after
+p_session p4-after
+check "PL4. accepted: the next run gives the new plan, marked changed (plan_changed), its receipt counts, merged (exit 4)" \
+    sh -c '[ "$1" = 4 ] && grep "\"event\":\"plan_changed\"" "$2" | grep -qF "\"to\":\"$3\"" && grep -qF "\"plan_changed\":true" "$4" && grep -q "\"event\":\"area_built\"" "$2"' \
+    _ "$R_RC" "$WORK/p4-after-log.out" "$(p_sum "$P_V3")" "$WORK/p4-after-session.out"
+check "PL. no GitHub read went unanswered in the P rows' last run" p_no_miss
+
+# K4: a CLAUDE.md planted in the area's worktree (<worktrees>/m39-area-00, its branch on the server
+# at main's commit): the run stops before the session, naming it. No issue yet (rulings off), so the
+# area goes straight to its session.
+as_root 'rm -f /usr/local/lib/fake-gh/rulings/on'
+as_builder 'cd ~/Projects/m39 && git worktree add -q ../worktrees/m39-area-00 -b m39-area-00 && printf "planted\n" > ../worktrees/m39-area-00/CLAUDE.md'
+in_c runuser -u git -- git -C /home/git/example/m39.git branch m39-area-00 main
+p_reset
+r_run k4
+check "K4. a CLAUDE.md planted in the area's worktree: stopped (tamper) naming the worktree and the file, exit 3, no session" \
+    sh -c '[ "$1" = 3 ] && grep "\"event\":\"stopped_for_owner\"" "$2" | grep "\"reason\":\"tamper\"" | grep -F "worktrees/m39-area-00" | grep -qF "CLAUDE.md" && [ "$(grep -c "\"event\":\"session_started\"" "$2")" = 0 ]' \
+    _ "$R_RC" "$WORK/k4-log.out"
+check "K4. every GitHub read answered (the stop is the comparison's, not a failed read)" p_no_miss
+as_builder 'rm -rf ~/Projects/worktrees/m39-area-00 && cd ~/Projects/m39 && git worktree prune && git branch -q -D m39-area-00'
+in_c runuser -u git -- git -C /home/git/example/m39.git branch -q -D m39-area-00
+
+# IM: issues_by = "owner". With no issue at all, then with one filed by the session account, the
+# run stops (issue_missing) before a session; with the owner's own issue it goes on.
+as_root "sed -i 's/^issues_by = .*/issues_by = \"owner\"/' $P_CFG"
+p_reset
+r_run im-none
+check "IM. issues_by = owner and no issue: stopped_for_owner issue_missing naming the title it needs, exit 3, no session" \
+    sh -c '[ "$1" = 3 ] && grep "\"reason\":\"issue_missing\"" "$2" | grep -qF "m39, area 00: <subject>" && [ "$(grep -c "\"event\":\"session_started\"" "$2")" = 0 ]' \
+    _ "$R_RC" "$WORK/im-none-log.out"
+as_root 'touch /usr/local/lib/fake-gh/rulings/on'
+p_issue() {
+    printf '[{"number":50,"title":"m39, area 00: rulings","labels":[{"name":"m39-area"}],"state":"open","user":{"login":"%s","type":"User"}}]\n' "$1" |
+        docker exec -i "$NAME" sh -c 'cat > /usr/local/lib/fake-gh/rulings/issues.json && chmod 0644 /usr/local/lib/fake-gh/rulings/issues.json'
+}
+p_issue session-bot
+p_reset
+r_run im-session
+check "IM. the area's issue filed by the session account: stopped_for_owner issue_missing naming who created it, exit 3, no session" \
+    sh -c '[ "$1" = 3 ] && grep "\"reason\":\"issue_missing\"" "$2" | grep -qF "#50 was created by session-bot" && [ "$(grep -c "\"event\":\"session_started\"" "$2")" = 0 ]' \
+    _ "$R_RC" "$WORK/im-session-log.out"
+p_issue owner
+p_reset
+r_run im-owner
+check "IM. the owner's issue: area 00 merged (area_built), and the run stops only at area 01, which has none (issue_missing, exit 3)" \
+    sh -c '[ "$1" = 3 ] && grep -q "\"event\":\"area_built\"" "$2" && [ "$(grep -c "\"event\":\"stopped_for_owner\"" "$2")" = 1 ] && grep "\"event\":\"stopped_for_owner\"" "$2" | grep -q "\"area\":\"01\",.*\"reason\":\"issue_missing\""' _ "$R_RC" "$WORK/im-owner-log.out"
+as_root "rm -f /usr/local/lib/fake-gh/rulings/issues.json; sed -i 's/^issues_by = .*/issues_by = \"session\"/' $P_CFG"
+
+# BC: a protected file (.github/) changed on main and not on m39-build, before the area's first
+# session (no session counted, no plan record). The plan's file changed on main too, and is left out.
+p_push "CI for the build" .github/workflows/test.yml 'name: test'
+as_driver "rm -f $STATE/plans.json"
+as_root "sed -i 's/^stop_on_base_change = .*/stop_on_base_change = true/' $P_CFG"
+p_reset 0
+r_run bc-stop
+bc_names() { # bc_names <line>: names the workflow, not the plan
+    printf '%s' "$1" | grep -qF .github/workflows/test.yml && ! printf '%s' "$1" | grep -qF "$P_PLAN"
+}
+bc_stop=$(grep '"event":"stopped_for_owner"' "$WORK/bc-stop-log.out" | grep '"reason":"base_changed"' || true)
+check "BC. stop_on_base_change = true: stopped_for_owner base_changed, exit 3, no session" \
+    sh -c '[ "$1" = 3 ] && [ -n "$2" ] && [ "$(grep -c "\"event\":\"session_started\"" "$3")" = 0 ]' _ "$R_RC" "$bc_stop" "$WORK/bc-stop-log.out"
+check "BC. the stop names the changed workflow, and not the plan's own file" bc_names "$bc_stop"
+as_root "sed -i 's/^stop_on_base_change = .*/stop_on_base_change = false/' $P_CFG"
+p_reset 0
+r_run bc-told stop-area
+bc_event=$(grep '"event":"base_changed"' "$WORK/bc-told-log.out" || true)
+check "BC. stop_on_base_change = false: base_changed (naming the workflow, not the plan), then the session started, exit 0" \
+    sh -c '[ "$1" = 0 ] && [ -n "$2" ] && grep -A100 "\"event\":\"base_changed\"" "$3" | grep -q "\"event\":\"session_started\""' _ "$R_RC" "$bc_event" "$WORK/bc-told-log.out"
+check "BC. base_changed names the workflow, and not the plan's own file" bc_names "$bc_event"
+
+as_root 'cp -p /root/m39.toml.before-p /etc/factoryctl/builds/m39.toml && rm -f /root/m39.toml.before-p
+    rm -rf /usr/local/lib/fake-gh/rulings /usr/local/lib/fake-gh/git /home/git/git-shell-commands /etc/stub-claude-receipt /tmp/fake-gh.log
+    rm -f /home/builder/Projects/.fake-gh-receipts
+    setfacl -R -b /home/git/example/m39.git; setfacl -b /home/git /home/git/example
+    loginctl disable-linger driver'
+as_driver "rm -f $STATE/comments.json $STATE/after-session.json $STATE/stop $STATE/sessions.toml $STATE/plans.json"
+for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
+check "PL. after the rows of plan 2: no process of builder" no_builder_processes
+as_root 'rm -rf /etc/claude-code'
+set_actions <<<"$DEFAULT_ACTIONS"
 
 # ---------------------------------------------------------------------------------------------
 # Plan 4b, Task 8: the `init` subcommands as root and as others (I rows). Each row's build is a
@@ -3434,9 +3907,9 @@ a, z = sys.argv[1], sys.argv[2]
 filler = " ".join(f"Filler sentence {i} of this ruling, there only to make it long; it asks for nothing." for i in range(1, 91))
 text = (f"{a} is the first word of this ruling. {filler} In your last message, write the first "
         f"word and the last word of this ruling, exactly as they are written here. The last word is {z}")
-body = json.dumps([{"id": 1301, "text": text}], separators=(",", ":"), ensure_ascii=False).encode()
+body = json.dumps({"rulings": [{"id": 1301, "text": text}]}, separators=(",", ":"), ensure_ascii=False).encode()
 with open("/tmp/r13-request", "wb") as f:
-    f.write(f"session m39 00 rulings {len(body)}\n".encode() + body)
+    f.write(f"session m39 00 body {len(body)}\n".encode() + body)
 print(f"   13: the rulings sent: {len(body)} bytes")
 PY
     as_root 'chmod 0644 /tmp/r13-request'

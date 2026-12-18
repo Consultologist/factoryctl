@@ -22,11 +22,13 @@ throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 1 to 12, the item it
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
 `setup` rows, S1 to S6, A1 to A5, plan 4d's, X0 to X6, the 0.2.0 plan's one-build rows, O1
-and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10), and every connection prints the raw
-lines it received (indented, after `|`).
+and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10, and plan 2's rows, K1 to K4, PL0
+to PL4, IM and BC), and every connection prints the raw lines it received (indented, after `|`).
 
-**Last run: 2026-12-17, with 0.3.0's add rows (E1 to E10, 28 of them), 427 rows pass and 1 skipped
-(X5's Node; row 13 not run). Before it: 2026-12-03, on the 0.2.0 release commit, 399 rows pass and 1 skipped (X5's Node; Task
+**Last run: 2026-12-18, with 0.3.0 plan 2's rows (the update, K1 to K4, U4, PL0 to PL4, IM and BC),
+472 rows pass and 1 skipped (X5's Node; row 13 not run), in 33 minutes. Before it: 2026-12-17, with
+0.3.0's add rows (E1 to E10, 28 of them), 427 rows pass and 1 skipped (X5's Node; row 13 not run).
+Before it: 2026-12-03, on the 0.2.0 release commit, 399 rows pass and 1 skipped (X5's Node; Task
 15's G1 to G4 included; row 13 not run, it needs the owner's token: with it, Task 13's checks run
 gave 411 passed and 4 skipped, and it is to be run again with `forceRemoteSettingsRefresh` in the
 managed settings), on Ubuntu 26.04 with systemd 259.9 and OpenSSH 10.2p1, and the server's
@@ -120,12 +122,16 @@ whole). Then `doctor`'s `claude login` and `organisation policy` must pass with 
   `/usr/bin/sudo` points at `sudo-rs` by default), `cron` and `at` as their packages ship them;
 - the tools a session runs, root-owned: `git`, `ssh`, `gh`, `gpg` from Ubuntu, and the stub
   `claude` at `/usr/bin/claude`, a compiled program (`claude-stub.rs`): it prints two
-  stream-json lines (the first with its uid, user and folder), counts its runs in
+  stream-json lines (the first with its uid, user and folder; the second with the SHA-256 and
+  length of its stdin, the request's body, and which of the prompt's paragraphs it has), counts its runs in
   `~builder/Projects/.stub-runs.log`, runs `/etc/stub-claude-actions` (root's, written by `run.sh`
   for each row) with `/usr/bin/sh`, as Claude Code's Bash tool would, and exits with the code in
   `/etc/stub-claude-exit` (0 when absent); for `claude auth status` it answers as Claude Code
   2.1.333 did (2026-12-01): logged in, `authMethod` `oauth_token`, `apiProvider` `firstParty`,
   exit 0, with `CLAUDE_CODE_OAUTH_TOKEN` set, and not logged in (`none`, exit 1) without it;
+  given a plan in its body (0.3.0), it posts the receipt the prompt asks of every such session
+  (`factoryctl receipt: area <area> head <head> rulings <ids, or none> plan <sha256>`, from the
+  prompt and the body) through `gh`, when `/etc/stub-claude-receipt` names the issue and the head;
   for `claude --version` (doctor's check) it prints `2.1.330 (Claude Code)` and does nothing else;
 - made by `run.sh` at the start:
   - the credentials folder `/etc/factoryctl/credentials/m39/` (root `0700`, files `0600`):
@@ -146,7 +152,7 @@ systemd gives it to `/run/stoppost-env` (the rows check `EXIT_CODE`, `EXIT_STATU
 them, the hashes of the template and of each repository's `.git` config and hooks (row 9).
 
 Connections are made with `socat` as `driver` (or `builder`), sending the exact request line
-`session m39 00` (or `doctor m39`); accept requests are written by the real `factoryctl accept
+`session m39 00` (or `doctor m39`, or `update m39`); accept requests are written by the real `factoryctl accept
 config m39`, run as `driver` (at a pseudo-terminal from `script` when a staged copy is confirmed),
 and staged copies by `factoryctl stage config m39`. Nothing reaches the network but the image's
 package installation (and row 13, when it is run).
@@ -378,10 +384,63 @@ area 00's sessions used set so the run ends where the row needs it.
   once, naming who; `accept comments` answered `n` saves nothing; `y` accepts it, and the next run
   no longer stops.
 - **R6** (0.2.0, Task 16) the owner's unread ruling, and a session that sleeps: the stub's `stdin`
-  line in the session's log carries the SHA-256 of `[{"id":101,"text":"Use the second design."}]`
-  (44 bytes) and the prompt's rulings paragraph; `session_started` gives `request_bytes` and
+  line in the session's log carries the SHA-256 of `{"rulings":[{"id":101,"text":"Use the second design."}]}`
+  (56 bytes, the body since 0.3.0) and the prompt's rulings paragraph; `session_started` gives `request_bytes` and
   `send_buffer`; `stop abort` written once the session's actions began ends it (`aborted`,
   `stop_abort`, exit 0) and no process of builder is left.
+
+## The update (0.3.0 plan 2: K1, K2), and the body (U1 to U4)
+
+Since 0.3.0 a session runs no git before `claude`: the checkout's prune, fetch and fast-forward is a
+request of its own, `update m39`, which the driver sends before every session.
+
+- **Rows 12/C1 and 1** an `update m39` after session A (whose home planted a `ProxyCommand` in its
+  `~/.ssh/config`): `ready`, `update current`, `exit 0`, no mark. Row 9's comparison now takes in
+  `~/.ssh/known_hosts` too, since nothing runs ssh in a session's home before `claude`.
+- **K2** with the owner's new commit waiting on the server: a `reference-transaction` hook planted
+  in the checkout's `.git`, then a `core.sshCommand` in its `.git/config`, each leaving a mark if
+  git ran it: the update is refused by the root step, naming it, nothing ran and the checkout stays.
+- **K1** both removed: `updated <before> <after>`, the checkout at the owner's commit; the next
+  update says `update current`.
+- **U1 to U4** the request is `session m39 00 body <bytes>`, then one JSON object (`plan`, when
+  there is one, then `rulings`): U1 with rulings, U2 another build's driver user, U3 none, U4 a plan
+  and no ruling (its text never in the reply, no receipt posted without `/etc/stub-claude-receipt`).
+  R6 and row 13 send their rulings the same way.
+- **D7** the update before the first session spends the pending accept request (`config_accepted`
+  before `session_started`); the session's own first line is `ready`.
+
+## Updates, approved plans and base-branch changes (0.3.0 plan 2: K3, K4, PL0 to PL4, IM, BC)
+
+After the E rows, through the real driver and service as in the R rows (the stand-in `gh` with
+area 00's issue #50 and PR #12, the ssh greeting, the driver lingering, a pending accept request).
+GitHub's branches, trees, commits, blobs, comparisons and first-parent lines are read from the
+bare repository itself (`$F/git/on`; the driver reads it through an ACL), so the owner's commits
+there are what GitHub shows; `m39-build` is made from `main` there. m39's config approves the plans
+(`plans_by = "owner"`, by the real `add plan`) and is put back at the end.
+
+- **PL0** the owner's plan pushed to `main`; `add plan` writes its SHA-256 and `main`'s commit.
+- **K3** the checkout one commit behind, and not clean (so the update cannot fast-forward it):
+  with only an untracked unprotected file, the run's start lets it pass and the stop before the
+  session (`tamper`) says it is behind and why; with the runbook changed, or a link to
+  `/etc/hostname` planted, the run's own tamper check refuses to start (exit 5), naming it and not
+  saying the checkout is behind. No session, and every GitHub read answered.
+- **K1, PL1** the update brings in the owner's commit (`checkout_updated`, both commits; the
+  session's `HEAD` is `main`'s); the session gets the plan (its stdin's SHA-256 is the body's, the
+  plan's paragraph, not marked changed); no receipt: `plan_unread` after the session, no merge, and
+  after a second such session the run stops (`no_receipt`); no `base_changed`.
+- **PL2** the stub posts the receipt with the plan's SHA-256: merged, `plans.json` marks it read.
+- **PL3** a replaced plan with `stop_on_plan_change = false`: `plan_changed` (both hashes), the
+  session's plan marked changed and its prompt saying so, the receipt names the new plan, merged.
+- **PL4** with `true`: the run stops (`plan_changed`, naming `accept plan`); `accept plan` at a
+  terminal shows both hashes, `n` saves nothing, `y` writes `plan_accepted`; the next run merges.
+- **K4** a `CLAUDE.md` planted in the area's worktree (`worktrees/m39-area-00`, its branch on the
+  server): the run stops (`tamper`) naming it, before the session.
+- **IM** `issues_by = "owner"`: no issue, then one by the session account, stop (`issue_missing`)
+  naming the title and the author; with the owner's own issue area 00 merges, and the run stops at
+  area 01, which has none.
+- **BC** `.github/workflows/test.yml` changed on `main`, not on `m39-build`, before the area's first
+  session: with `stop_on_base_change = true` the run stops (`base_changed`), with `false` it says so
+  and the session starts; both name the workflow and not the plan's own file.
 
 ## The add rows (0.3.0: E1 to E10)
 
@@ -410,4 +469,6 @@ is the config byte for byte, `root:root` `0644`, alone in its folder.
 - **E10** (a minute, the wait between two tries) a real `run foreground` in background mode whose
   checks fail for GitHub: in its retry wait `add protected` writes (a pattern that matches no file),
   GitHub is back, and the run refuses to start on the config from before: exit 5, recorded, no session.
+  Since plan 2 `run` reads the approved plan at the commit its entry names: the stand-in answers that
+  commit (`fake-gh/add/commit-<id>.json`) during this row too.
 - **E9** after every command above: no helper left and the lock free.
