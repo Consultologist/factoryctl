@@ -294,6 +294,9 @@ pub struct ShellRules {
     api_method: Regex,
     api_field: Regex,
     drive: Regex,
+    /// `GH_TOKEN` and `GITHUB_TOKEN` as words, and `${!prefix*}`, which lists the names.
+    token: Regex,
+    token_names: Regex,
     /// The command and its regex.
     forbid: Vec<(String, Regex)>,
 }
@@ -388,7 +391,7 @@ impl ShellRules {
                 pushes: self.push_args(cmd),
             })
             .collect();
-        let rules: [fn(&ShellRules, &Text) -> Option<String>; 10] = [
+        let rules: [fn(&ShellRules, &Text) -> Option<String>; 11] = [
             writing_commands,
             merging,
             tags_and_releases,
@@ -399,6 +402,7 @@ impl ShellRules {
             driving_the_build,
             forbidden_commands,
             git_aliases_and_push_settings,
+            the_tokens_names,
         ];
         match apart
             .into_iter()
@@ -582,6 +586,8 @@ impl ShellRules {
                 r#"(?:^|[\s/;&|(`'"])factoryctl{OPTS}(?:run|stop|stage|accept|grant|add|delete|session)\b"#
             ))?,
             forbid,
+            token: re(r"\b(?:GH_TOKEN|GITHUB_TOKEN)\b")?,
+            token_names: re(r"\$\{!([A-Za-z_][A-Za-z0-9_]*)[*@]\}")?,
         })
     }
 
@@ -968,6 +974,26 @@ fn git_aliases_and_push_settings(re: &ShellRules, text: &Text) -> Option<String>
     .iter()
     .find(|(r, _)| r.is_match(cmd))
     .map(|(_, reason)| reason.to_string())
+}
+
+/// Rule 13 (0.3.0, #97): the session's GitHub token named, as a word (`$GH_TOKEN`,
+/// `${GITHUB_TOKEN}`, `printenv GH_TOKEN`) or by a prefix that lists it (`${!GH_*}`). GitHub is
+/// reached through gh, whose commands the guard reads; a program that reads its own environment
+/// is a limit (docs/06-safety.md).
+fn the_tokens_names(re: &ShellRules, text: &Text) -> Option<String> {
+    let cmd = text.cmd;
+    let lists = re.token_names.captures_iter(cmd).any(|c| {
+        c.get(1).is_some_and(|prefix| {
+            ["GH_TOKEN", "GITHUB_TOKEN"]
+                .iter()
+                .any(|name| name.starts_with(prefix.as_str()))
+        })
+    });
+    (re.token.is_match(cmd) || lists).then(|| {
+        "the session's GitHub token is not for commands to name: reach GitHub through gh, whose \
+         commands the guard reads"
+            .to_string()
+    })
 }
 
 /// Rule 12: a `git`, `gh` or `factoryctl` whose subcommand, or that of `gh pr`,

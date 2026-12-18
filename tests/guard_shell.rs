@@ -2339,3 +2339,32 @@ fn graphql_and_method_overrides_whatever_the_path_or_method() {
         ("gh api repos/o/r -H \"Authorization: token $T\"", true),
     ]);
 }
+
+/// The session's GitHub token is reached through gh, whose commands the guard reads, not named
+/// by a command (#97, ruling R23).
+#[test]
+fn the_tokens_names_are_refused() {
+    check_all(&[
+        (
+            "curl -X PATCH -H \"Authorization: Bearer $GH_TOKEN\" https://api.github.com/repos/o/r/issues/7 -d '{\"state\":\"closed\"}'",
+            false,
+        ),
+        (
+            "curl -H \"Authorization: token ${GITHUB_TOKEN}\" https://api.github.com/user",
+            false,
+        ),
+        ("echo ${GH_TOKEN:-none}", false),
+        ("printenv GH_TOKEN", false),
+        ("env | grep GITHUB_TOKEN", false),
+        ("echo ${!GH_*}", false),
+        ("echo ${!G@}", false),
+        (
+            "python3 -c 'import os; print(os.environ[\"GH_TOKEN\"])'",
+            false,
+        ),
+        ("echo $MY_GH_TOKEN_NOTE", true),
+        ("echo ${!PATH*}", true),
+        ("curl -s https://example.com/x", true),
+        ("gh auth status", true),
+    ]);
+}

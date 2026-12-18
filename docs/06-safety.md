@@ -616,6 +616,7 @@ guard; they do not replace it.
 | moving a protected ref with plumbing | `git update-ref` naming `refs/tags/`, the base branch or the integration branch (read over the whole command: it can take refs on `--stdin`) |
 | merging or moving refs through GraphQL | `gh api … graphql` with `mergePullRequest`, `enablePullRequestAutoMerge`, `mergeBranch`, `updateRef`, `updateRefs`, `createRef` or `deleteRef` |
 | a subcommand the guard cannot read (rule 12) | `git`, `gh` or `factoryctl` (also `gh pr`, `gh alias`, `git remote` and `git subtree`) whose subcommand is an expansion or a brace list, after any options. Reasoning and option lists: below |
+| the session's GitHub token named (rule 13; 0.3.0, #97; Decided, the owner, 2026-12-18) | `GH_TOKEN` or `GITHUB_TOKEN` as a word anywhere in the command (`$GH_TOKEN`, `${GITHUB_TOKEN:-x}`, `printenv GH_TOKEN`, `os.environ["GH_TOKEN"]`), or `${!prefix*}`/`${!prefix@}` with a prefix of either name: GitHub is reached through `gh`, whose commands the guard reads, not with the token in another program (`curl -H "Authorization: Bearer $GH_TOKEN" …`) |
 | a `gh` command off the allow list (0.3.0, #97; Decided, the owner, 2026-12-18) | every `gh` but those listed in "The allow list for `gh`" below, and every `gh api` call but a read or a listed write |
 
 **What a shell rule reads.** Most shell rules (all but rules 1 and 12) read the command as five
@@ -803,6 +804,11 @@ under every build user's home.
       $a/…`, `gh pr edit 1 $flags`), and, inside a quoted command, an option's value with a blank
       before the group (`bash -c 'gh -H "a b" frob …'`), where the blunt reading passes over words
       until one of gh's groups;
+  12. a program that reads its own environment (Python, Node, a compiled tool), and `env`,
+      `printenv` or `export -p` with no name, which print every variable, can use or show the
+      session's token without naming it, and so reach GitHub outside the allow list. The token's
+      own permissions (issues and pull requests write, contents and metadata read, on the build's
+      repositories only; layer 1) are the real bound;
 - commands that set a branch's upstream (`git branch -u`, `--track`, `git push -u`). They are
   allowed because sessions rely on them: the runbook's `git worktree add -b` tracks the integration
   branch. Git's default push mode will not push to a differently named upstream, and a push to the
@@ -838,6 +844,8 @@ cannot tell them apart:
   command it is in;
 - `which gh`, `command -v gh` and other commands that name `gh` as their last word: a bare `gh`
   after another word is refused (use `gh --version`);
+- a command that names `GH_TOKEN` or `GITHUB_TOKEN` in text (`grep -r GH_TOKEN src/`) is refused
+  by rule 13;
 - a protected file named inside the expansion of another target
   (`> /tmp/$(basename CLAUDE.md).out`).
 
