@@ -1653,8 +1653,24 @@ fn targets(cmd: &str) -> Vec<String> {
 
 /// The text of a `$'…'` from `from`, just after its opening quote, decoded into `w` as bash
 /// decodes it; returns where the word goes on, after the closing quote.
+///
+/// A decoded NUL ends what the part adds: bash drops the rest of that `$'…'` part, up to its
+/// closing quote, and the word goes on after it (#111; ruling R35; checked with /bin/bash's
+/// `printf %s`: `$'ba\0x'sh` and `$'bash\0x'` both give `bash`). The escapes after it are still
+/// read, so an escaped quote does not end the part early. A `\c` with the closing quote (or
+/// nothing) after it is kept as written, as bash keeps it, and the quote still ends the part.
 fn ansi_c(c: &[char], from: usize, w: &mut String) -> usize {
     let mut i = from;
+    // Set at a decoded NUL: nothing more of this part is added.
+    let mut ended = false;
+    let push = |w: &mut String, ended: &mut bool, ch: char| {
+        if ch == '\0' {
+            *ended = true;
+        }
+        if !*ended {
+            w.push(ch);
+        }
+    };
     // Up to `most` digits of `radix` from `i`, as a character.
     let number = |i: &mut usize, radix: u32, most: usize| -> Option<char> {
         let mut n: u32 = 0;
@@ -1677,11 +1693,11 @@ fn ansi_c(c: &[char], from: usize, w: &mut String) -> usize {
             return i;
         }
         if ch != '\\' {
-            w.push(ch);
+            push(w, &mut ended, ch);
             continue;
         }
         let Some(&e) = c.get(i) else {
-            w.push(ch);
+            push(w, &mut ended, ch);
             break;
         };
         i += 1;
@@ -1702,18 +1718,21 @@ fn ansi_c(c: &[char], from: usize, w: &mut String) -> usize {
             'x' => number(&mut i, 16, 2),
             'u' => number(&mut i, 16, 4),
             'U' => number(&mut i, 16, 8),
-            'c' => {
-                let x = c.get(i).copied();
-                i += 1;
-                x.and_then(|x| char::from_u32(u32::from(x) & 0x1f))
-            }
+            'c' => match c.get(i).copied() {
+                // Kept as written: the quote ends the part.
+                None | Some('\'') => None,
+                Some(x) => {
+                    i += 1;
+                    char::from_u32(u32::from(x) & 0x1f)
+                }
+            },
             _ => None,
         };
         match decoded {
-            Some(d) => w.push(d),
+            Some(d) => push(w, &mut ended, d),
             None => {
-                w.push(ch);
-                w.push(e);
+                push(w, &mut ended, ch);
+                push(w, &mut ended, e);
             }
         }
     }

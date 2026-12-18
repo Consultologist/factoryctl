@@ -13,7 +13,7 @@ factoryctl (0.3.0-1) unstable; urgency=medium
     add area, add plan and add protected edit one entry of the config. A
     refusal of a build config names its line or its key and the rule broken,
     never a value of the file, wherever it is written.
-  * The guard (#88, #97, #108 to #110): every Bash command is read five ways,
+  * The guard (#88, #97, #108 to #111): every Bash command is read five ways,
     and a git, gh or factoryctl whose subcommand cannot be read is refused;
     gh runs only from an allow list (closing an issue or a pull request, a
     label's removal and a base change are refused); more ways of writing a

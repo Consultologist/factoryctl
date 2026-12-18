@@ -3092,6 +3092,34 @@ fn a_runner_named_through_quotes_is_found() {
     ]);
 }
 
+/// A NUL decoded inside `$'…'` (`\0`, `\000`, `\x00`, `\u0000`, `\U00000000`, `\c@`) ends what
+/// that `$'…'` part adds, as bash drops the rest of the part up to its closing quote, and the word
+/// goes on after it (#97, #111; ruling R35; checked with /bin/bash's printf %s: `$'ba\0x'sh` and
+/// `$'bash\0x'` both give `bash`). The escapes after the NUL are still read, so an escaped quote
+/// does not end the part early.
+#[test]
+fn a_nul_in_ansi_c_quotes_ends_that_part() {
+    check_all(&[
+        ("$'bash\\0x' -c 'gh issue close 7'", false),
+        ("$'ba\\0x'sh -c 'gh issue close 7'", false),
+        ("$'ba\\x73h\\x00' -c 'gh issue close 7'", false),
+        ("$'ba\\x00zz'sh -c 'gh issue close 7'", false),
+        ("$'\\x73h\\c@' -c 'gh issue close 7'", false),
+        ("$'\\x73h\\U00000000' -c 'gh issue close 7'", false),
+        ("$'\\x73h\\u0000z' -c 'gh issue close 7'", false),
+        ("$'ba\\000zz'sh -c 'gh issue close 7'", false),
+        ("$'ba\\0\\'x'sh -c 'gh issue close 7'", false),
+        ("$'ba\\0'sh -c 'gh issue close 7'", false),
+        ("$'bash\\0x' -c \"$c\"", false),
+        // Read as bash, so the command it is given is read too: a harmless one is allowed.
+        ("$'ba\\0'sh -c 'gh pr view 1'", true),
+        ("$'bash\\0x' -c 'gh pr view 1'", true),
+        // A `\c` before the closing quote is not an escape (bash keeps `\c` as written), so the
+        // quote still ends the part and what follows is read as the shell reads it.
+        ("$'\\c' ; bash -c \"$c\"", false),
+    ]);
+}
+
 /// Backslash-newlines are not joined inside a quoted here-document's body, as bash does not join
 /// them (#97, round 4).
 #[test]
