@@ -932,6 +932,8 @@ impl ShellRules {
     /// there on it reads as that one, whose own slice holds the rest. Every rule asks whether
     /// any push's arguments match, so the answer is the same. A text's are found once
     /// ([`Text`]) (#97).
+    /// later pushes (`git push "$(` repeated); then it still grows with the square, and a long
+    /// enough line fails closed at the guard's deadline.
     ///
     /// An option may take the next word for its value or not, so one `git` can reach several
     /// pushes (`git --no-pager push --force; git push origin x`), and a search from the `git` on
@@ -2041,10 +2043,16 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
     let mut fields: Vec<GhField> = Vec::new();
     let mut input = false;
     let mut paths: Vec<&GhWord> = Vec::new();
+    // The blunt reading splits a quoted query into words: those after `query=`, up to the next
+    // option, are its query, not paths.
+    let mut in_query = false;
     let mut rest = words.as_slice();
     while let Some((word, more)) = rest.split_first() {
         rest = more;
         let text = word.text.as_str();
+        if text.starts_with('-') && text != "-" {
+            in_query = false;
+        }
         // The option's name, and its value if joined to it.
         let (name, joined): (&str, Option<&str>) = if let Some(long) = text.strip_prefix("--") {
             if long.is_empty() {
@@ -2101,7 +2109,9 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
                 None => continue,
             }
         } else {
-            paths.push(word);
+            if !in_query {
+                paths.push(word);
+            }
             continue;
         };
         if GH_API_FLAGS.iter().any(|(n, _)| *n == name) {
@@ -2121,7 +2131,9 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
         match name {
             "method" => methods.push((!unreadable).then(|| value.to_ascii_uppercase())),
             "field" | "raw-field" => {
-                fields.push(GhField::read(&value, unreadable, name == "field"))
+                let field = GhField::read(&value, unreadable, name == "field");
+                in_query = parse == Parse::Lenient && field.key.as_deref() == Some("query");
+                fields.push(field);
             }
             "input" => input = true,
             "header" if overrides_the_method(&value, unreadable) => {
@@ -2181,17 +2193,11 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
     if paths.iter().any(|p| graphql_kind(p) == Some(false)) {
         return Err(ambiguous());
     }
+    // GraphQL only when every path word is exactly graphql; one beside any other is ambiguous
+    // (S18).
     let named = paths.iter().any(|p| graphql_kind(p) == Some(true));
-    let graphql = match parse {
-        Parse::Strict => named && paths.len() == 1,
-        Parse::Lenient => named,
-    };
-    if graphql
-        && parse == Parse::Lenient
-        && paths
-            .iter()
-            .any(|p| graphql_kind(p).is_none() && p.text.contains('/'))
-    {
+    let graphql = named && paths.iter().all(|p| graphql_kind(p) == Some(true));
+    if named && !graphql {
         return Err(ambiguous());
     }
     // A query that cannot be read, wherever it goes.
@@ -2207,6 +2213,9 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
         }
         if parse == Parse::Lenient && words.iter().any(|w| w.text.contains("mutation")) {
             return Err(GH_MUTATION.to_string());
+        }
+        if !methods.iter().all(|m| m == "GET" || m == "POST") {
+            return Err("GraphQL is read with GET or POST only".to_string());
         }
         return gh_graphql(&fields, input);
     }

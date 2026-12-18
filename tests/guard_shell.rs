@@ -2672,9 +2672,42 @@ fn graphql_on_the_raw_path_and_every_split_word() {
             "bash -c \"gh api -X PATCH -f body='a b' repos/o/r/issues/7 graphql -f state=closed\"",
             false,
         ),
+        // A split value before the path leaves its words as paths beside graphql (S18).
         (
             "bash -c \"gh api -f x='a b' graphql -f query='{ y }'\"",
+            false,
+        ),
+    ]);
+}
+
+/// In the blunt reading a call is GraphQL only when every path word is exactly graphql, the
+/// split words of its query aside; GraphQL takes only GET and POST (#97, S18).
+#[test]
+fn graphql_only_when_every_path_word_is_graphql() {
+    check_all(&[
+        (
+            "bash -c \"gh api -X PATCH user -f body='a graphql'\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api -X PATCH user -f query='a graphql'\"",
+            false,
+        ),
+        ("bash -c \"gh api user graphql -f query='{ x }'\"", false),
+        (
+            "bash -c \"gh api -X DELETE graphql -f query='{ x }'\"",
+            false,
+        ),
+        ("gh api -X PATCH graphql -f query='{ x }'", false),
+        ("gh api -X PUT /graphql -f query='{ x }'", false),
+        (
+            "bash -c \"gh api graphql -f query='{ viewer { login } }'\"",
             true,
         ),
+        (
+            "gh api graphql -f query='{ viewer { login } }' -F n=1",
+            true,
+        ),
+        ("gh api -X GET graphql -f query='{ x }'", true),
     ]);
 }
