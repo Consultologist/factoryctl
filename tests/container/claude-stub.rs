@@ -36,8 +36,9 @@
 //!   body=<line>` (`gh` is GitHub's stand-in in these rows), the repository from the prompt. The
 //!   issue's number and the area branch's head, which a real session reads from GitHub, are in
 //!   `/etc/stub-claude-receipt` (root's, `<n> <head>`, written by `run.sh`); without that file no
-//!   receipt is posted, as by a session that never got to it. A `receipt` line says what was
-//!   posted and `gh`'s exit code.
+//!   receipt is posted, as by a session that never got to it. A third word in it is posted as the
+//!   plan's SHA-256 in place of the body's: a session that names the wrong plan. A `receipt` line
+//!   says what was posted and `gh`'s exit code.
 //!
 //! It never prints a token: the actions print their hashes only.
 
@@ -162,10 +163,15 @@ fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
 fn receipt(out: &mut std::io::Stdout, prompt: &str, body: &str, plan: &str) {
     let facts = std::fs::read_to_string("/etc/stub-claude-receipt").unwrap_or_default();
     let facts: Vec<&str> = facts.split_whitespace().collect();
-    let (Some(area), Some(repository), [issue, head]) = (
+    let (issue, head, plan) = match facts.as_slice() {
+        [issue, head] => (*issue, *head, plan),
+        [issue, head, wrong] => (*issue, *head, *wrong),
+        _ => ("", "", plan),
+    };
+    let (Some(area), Some(repository), false) = (
         between(prompt, "You are running area ", " "),
         between(prompt, "gh api --paginate repos/", "/issues/"),
-        facts.as_slice(),
+        issue.is_empty(),
     ) else {
         let _ = writeln!(out, "{{\"type\":\"system\",\"subtype\":\"receipt\",\"posted\":\"no\"}}");
         return;

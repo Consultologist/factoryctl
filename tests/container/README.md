@@ -22,11 +22,12 @@ throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 1 to 12, the item it
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
 `setup` rows, S1 to S6, A1 to A5, plan 4d's, X0 to X6, the 0.2.0 plan's one-build rows, O1
-and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10, and plan 2's rows, K1 to K4, PL0
+and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10, and plan 2's rows, K1 to K5, PL0
 to PL4, IM and BC), and every connection prints the raw lines it received (indented, after `|`).
 
-**Last run: 2026-12-18, with 0.3.0 plan 2's rows (the update, K1 to K4, U4, PL0 to PL4, IM and BC),
-472 rows pass and 1 skipped (X5's Node; row 13 not run), in 33 minutes. Before it: 2026-12-17, with
+**Last run: 2026-12-17, with 0.3.0 plan 2's rows (the update, K1 to K5, U4, PL0 to PL4 with PL1b,
+IM and BC) and its final review's fixes, 478 rows pass and 1 skipped (X5's Node; row 13 not run), in
+38 minutes. Before it: 2026-12-17, with
 0.3.0's add rows (E1 to E10, 28 of them), 427 rows pass and 1 skipped (X5's Node; row 13 not run).
 Before it: 2026-12-03, on the 0.2.0 release commit, 399 rows pass and 1 skipped (X5's Node; Task
 15's G1 to G4 included; row 13 not run, it needs the owner's token: with it, Task 13's checks run
@@ -392,7 +393,11 @@ area 00's sessions used set so the run ends where the row needs it.
 ## The update (0.3.0 plan 2: K1, K2), and the body (U1 to U4)
 
 Since 0.3.0 a session runs no git before `claude`: the checkout's prune, fetch and fast-forward is a
-request of its own, `update m39`, which the driver sends before every session.
+request of its own, `update m39`, which the driver sends before every session. Row 12's check of
+that compares what git leaves in the checkout when it fetches or moves `HEAD` (`FETCH_HEAD` and
+`HEAD`'s reflog: inode, size, change time) before and after session A, besides finding no
+housekeeping or update line in its output: before the final review of plan 2 it looked for those
+lines alone, which a session that ran no such step could not fail.
 
 - **Rows 12/C1 and 1** an `update m39` after session A (whose home planted a `ProxyCommand` in its
   `~/.ssh/config`): `ready`, `update current`, `exit 0`, no mark. Row 9's comparison now takes in
@@ -409,7 +414,7 @@ request of its own, `update m39`, which the driver sends before every session.
 - **D7** the update before the first session spends the pending accept request (`config_accepted`
   before `session_started`); the session's own first line is `ready`.
 
-## Updates, approved plans and base-branch changes (0.3.0 plan 2: K3, K4, PL0 to PL4, IM, BC)
+## Updates, approved plans and base-branch changes (0.3.0 plan 2: K3 to K5, PL0 to PL4, IM, BC)
 
 After the E rows, through the real driver and service as in the R rows (the stand-in `gh` with
 area 00's issue #50 and PR #12, the ssh greeting, the driver lingering, a pending accept request).
@@ -428,6 +433,9 @@ there are what GitHub shows; `m39-build` is made from `main` there. m39's config
   session's `HEAD` is `main`'s); the session gets the plan (its stdin's SHA-256 is the body's, the
   plan's paragraph, not marked changed); no receipt: `plan_unread` after the session, no merge, and
   after a second such session the run stops (`no_receipt`); no `base_changed`.
+- **PL1b** the stub posts a receipt naming another plan's SHA-256 (a third word in
+  `/etc/stub-claude-receipt`): it does not count, `plan_unread` after each session, no merge, the
+  run stops after two (`no_receipt`), and `plans.json` does not mark the plan read.
 - **PL2** the stub posts the receipt with the plan's SHA-256: merged, `plans.json` marks it read.
 - **PL3** a replaced plan with `stop_on_plan_change = false`: `plan_changed` (both hashes), the
   session's plan marked changed and its prompt saying so, the receipt names the new plan, merged.
@@ -437,10 +445,17 @@ there are what GitHub shows; `m39-build` is made from `main` there. m39's config
   server): the run stops (`tamper`) naming it, before the session.
 - **IM** `issues_by = "owner"`: no issue, then one by the session account, stop (`issue_missing`)
   naming the title and the author; with the owner's own issue area 00 merges, and the run stops at
-  area 01, which has none.
+  area 01, which has none. Area 00 merges there without a session because of what PL4 left
+  (`plans.json` with the third plan read, PR #12 open in the stand-in): a row moved before it that
+  removes `plans.json` or changes the plan breaks it.
 - **BC** `.github/workflows/test.yml` changed on `main`, not on `m39-build`, before the area's first
   session: with `stop_on_base_change = true` the run stops (`base_changed`), with `false` it says so
   and the session starts; both name the workflow and not the plan's own file.
+- **K5** (the final review of plan 2) the owner tightens `CLAUDE.md` on `m39-build`; the area's
+  first session records `m39-build`'s newest commit in `sessions.toml` (`integration_at_start`);
+  then, as that session could have with a normal push, the area's branch and worktree are made from
+  the commit before it. The next run stops before its session (`tamper`), naming both commits and
+  the rebase, though the worktree is only behind; every GitHub read answered.
 
 ## The add rows (0.3.0: E1 to E10)
 

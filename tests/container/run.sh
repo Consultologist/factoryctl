@@ -712,12 +712,16 @@ say "row1-written $(ls -A "$H" | tr '\n' ' ')"
 setsid sleep 300 &
 EOF
 r0=$(runs)
+# What git leaves in the checkout when it fetches (FETCH_HEAD) or moves HEAD (its reflog): the
+# same before and after the session, so no git of the wrapper's fetched or fast-forwarded.
+git_marks() { as_builder 'cd ~/Projects/m39/.git && for f in FETCH_HEAD logs/HEAD; do stat -c "%n %i %s %z" "$f" 2>/dev/null || echo "$f none"; done'; }
+marks0=$(git_marks)
 session a
 check "12. nothing changed: first line ready" [ "$(first a)" = "factoryctl: ready" ]
 check "12. nothing changed: the stub's two lines, as builder in the checkout" \
     sh -c "grep -q '\"subtype\":\"init\",\"uid\":1001,\"user\":\"builder\",\"cwd\":\"/home/builder/Projects/m39\"' '$WORK/a.out' && grep -qF '\"result\":\"stub\"' '$WORK/a.out'"
-check "12. a session runs no git of its own before claude (0.3.0: the update is a request of its own): no housekeeping or update line" \
-    sh -c "! grep -q -e '^housekeeping' -e '^update' -e '^factoryctl: update' '$WORK/a.out'"
+check "12. a session runs no git of its own before claude (0.3.0: the update is a request of its own): the checkout's FETCH_HEAD and HEAD's reflog unchanged, no housekeeping or update line" \
+    sh -c '[ -n "$1" ] && [ "$1" = "$2" ] && ! grep -q -e "^housekeeping" -e "^update" -e "^factoryctl: update" "$3"' _ "$marks0" "$(git_marks)" "$WORK/a.out"
 check "12. nothing changed: the session ran once" [ "$(runs)" = "$((r0 + 1))" ]
 check "12. nothing changed: last line factoryctl: exit 0, the only exit line" \
     sh -c "[ \"\$(tail -n1 '$WORK/a.out')\" = 'factoryctl: exit 0' ] && [ \"\$(grep -c '^factoryctl: exit' '$WORK/a.out')\" = 1 ]"
@@ -2726,7 +2730,10 @@ w_failing() {
 }
 # w_wait_minutes <n>: the build's wait_minutes, in its root-owned config
 w_wait_minutes() { as_root "sed -i 's/^wait_minutes = .*/wait_minutes = $1/' /etc/factoryctl/builds/m39.toml"; }
-w_counts() { as_driver "cat $STATE/sessions.toml" | tr -d ' \n"'; }
+# The counts of sessions.toml, without the commit each area started from (the final review of
+# plan 2, I1: recorded before an area's first session, a commit id that differs from run to run;
+# K5 checks it).
+w_counts() { as_driver "cat $STATE/sessions.toml" | grep -v -e '^starts_recorded = ' -e '^integration_at_start = ' | tr -d ' \n"'; }
 w_unread() { docker exec -u driver "$NAME" cat "$STATE/comments.json" | tr -d ' \n' | grep -q '"id":101,.*"read":false'; }
 # w_run <name> [stop]: run foreground; with `stop`, once a wait has begun, `status` is saved in
 # $WORK/<name>-status.out and `stop session` given (the seconds from it to the run's end in
@@ -3268,6 +3275,21 @@ check "PL1. no base_changed (the plan's own file is left out) and no plan_change
 check "PL1. plans.json records the plan given, not read" \
     sh -c 'printf "%s" "$1" | grep -qF "$2" && ! printf "%s" "$1" | grep -q "\"read\":\"$3\""' _ "$(p_plans)" "$(p_sum "$P_V1")" "$(p_sum "$P_V1")"
 
+# PL1b: the session posts a receipt that names another plan's SHA-256 (the stub posts the third
+# word of /etc/stub-claude-receipt in place of the body's): it does not count. The gate holds the PR
+# (plan_unread), no merge, and two such sessions stop the run (no_receipt).
+P_WRONG=$(p_sum 'not the approved plan')
+p_reset
+as_root "printf '50 $P_HEAD $P_WRONG\n' > /etc/stub-claude-receipt && chmod 0644 /etc/stub-claude-receipt"
+r_run p1w
+p_session p1w
+check "PL1b. the session posted a receipt naming another plan's SHA-256" \
+    p_says p1w-session.out "plan $P_WRONG\",\"gh_exit\":0"
+check "PL1b. a receipt with the wrong plan hash: after each session the gate holds the PR (plan_unread), no merge; two such sessions stop the run (no_receipt, exit 3)" \
+    sh -c '[ "$1" = 3 ] && [ "$(grep -A1 "\"event\":\"session_ended\"" "$2" | grep -c "\"reason\":\"plan_unread\"")" = 2 ] && grep "\"event\":\"stopped_for_owner\"" "$2" | grep -q "\"reason\":\"no_receipt\"" && ! docker exec "$3" grep -q "^PUT" /tmp/fake-gh.log' _ "$R_RC" "$WORK/p1w-log.out" "$NAME"
+check "PL1b. plans.json does not record the plan read" \
+    sh -c '! printf "%s" "$1" | grep -q "\"read\":\"$2\""' _ "$(p_plans)" "$(p_sum "$P_V1")"
+
 # PL2: the next session posts its receipt, plan included: read, merged.
 p_reset
 p_receipt on
@@ -3374,6 +3396,10 @@ check "IM. the area's issue filed by the session account: stopped_for_owner issu
     _ "$R_RC" "$WORK/im-session-log.out"
 p_issue owner
 p_reset
+# Area 00 merges here without a session, only because of what PL4 left: plans.json records the
+# third plan as read (PL4's last receipt; p_reset removed the receipts themselves) and the stand-in
+# still has PR #12 open. plans_by is still "owner", so a row that removes plans.json or changes the
+# plan before this one breaks it.
 r_run im-owner
 check "IM. the owner's issue: area 00 merged (area_built), and the run stops only at area 01, which has none (issue_missing, exit 3)" \
     sh -c '[ "$1" = 3 ] && grep -q "\"event\":\"area_built\"" "$2" && [ "$(grep -c "\"event\":\"stopped_for_owner\"" "$2")" = 1 ] && grep "\"event\":\"stopped_for_owner\"" "$2" | grep -q "\"area\":\"01\",.*\"reason\":\"issue_missing\""' _ "$R_RC" "$WORK/im-owner-log.out"
@@ -3400,6 +3426,34 @@ bc_event=$(grep '"event":"base_changed"' "$WORK/bc-told-log.out" || true)
 check "BC. stop_on_base_change = false: base_changed (naming the workflow, not the plan), then the session started, exit 0" \
     sh -c '[ "$1" = 0 ] && [ -n "$2" ] && grep -A100 "\"event\":\"base_changed\"" "$3" | grep -q "\"event\":\"session_started\""' _ "$R_RC" "$bc_event" "$WORK/bc-told-log.out"
 check "BC. base_changed names the workflow, and not the plan's own file" bc_names "$bc_event"
+
+# K5 (final review of plan 2, I1): the commit an area started from bounds how far behind its
+# worktree may be. The owner tightens CLAUDE.md on m39-build; the area's first session records
+# m39-build's newest commit; then (as that session could have, with a normal push) the area's
+# branch and worktree are made from the commit before it. The next session stops (tamper), naming
+# both commits, though the worktree is only behind.
+k5_old=$(in_c runuser -u git -- git -C /home/git/example/m39.git rev-parse m39-build)
+p_push "The owner tightens CLAUDE.md" CLAUDE.md 'newer rules' m39-build
+k5_new=$(in_c runuser -u git -- git -C /home/git/example/m39.git rev-parse m39-build)
+as_driver "rm -f $STATE/plans.json"
+p_reset 0
+r_run k5-first stop-area
+check "K5. before the area's first session the driver records m39-build's newest commit (integration_at_start), and the session starts" \
+    sh -c '[ "$1" -ge 1 ] && printf "%s\n" "$2" | grep -qxF "integration_at_start = \"$3\""' \
+    _ "$(p_started k5-first)" "$(as_driver "cat $STATE/sessions.toml")" "$k5_new"
+as_builder "cd ~/Projects/m39 && git worktree add -q --no-track -b m39-area-00 ../worktrees/m39-area-00 $k5_old"
+in_c runuser -u git -- git -C /home/git/example/m39.git branch m39-area-00 "$k5_old"
+# The area's branch is read from the repository itself (the R rows' fixed answer for it is off);
+# sessions.toml is kept, record included.
+as_root 'rm -f /usr/local/lib/fake-gh/rulings/on /tmp/fake-gh.log'
+as_driver "rm -f $STATE/comments.json $STATE/after-session.json $STATE/stop"
+r_run k5-older
+check "K5. the area's branch made from an older commit than the one recorded: stopped (tamper) naming both commits and the rebase, exit 3, no session" \
+    sh -c '[ "$1" = 3 ] && grep "\"event\":\"stopped_for_owner\"" "$2" | grep "\"reason\":\"tamper\"" | grep -F "$3" | grep -F "$4" | grep -qF "Rebase m39-area-00 onto m39-build" && [ "$(grep -c "\"event\":\"session_started\"" "$2")" = 0 ]' \
+    _ "$R_RC" "$WORK/k5-older-log.out" "$k5_old" "$k5_new"
+check "K5. every GitHub read answered (the stop is the bound's, not a failed read)" p_no_miss
+as_builder 'rm -rf ~/Projects/worktrees/m39-area-00 && cd ~/Projects/m39 && git worktree prune && git branch -q -D m39-area-00'
+in_c runuser -u git -- sh -c "git -C /home/git/example/m39.git branch -q -D m39-area-00 && git -C /home/git/example/m39.git update-ref refs/heads/m39-build $k5_old $k5_new"
 
 as_root 'cp -p /root/m39.toml.before-p /etc/factoryctl/builds/m39.toml && rm -f /root/m39.toml.before-p
     rm -rf /usr/local/lib/fake-gh/rulings /usr/local/lib/fake-gh/git /home/git/git-shell-commands /etc/stub-claude-receipt /tmp/fake-gh.log
