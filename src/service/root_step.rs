@@ -23,14 +23,14 @@ use crate::fingerprint::{
 };
 use crate::service::above::instruction_files_above;
 use crate::service::repos::find_repositories;
-use crate::service::{build_from_env, control_line, peer_allowed, peer_uid_of};
+use crate::service::{build_from_env, control_line, escape_into, peer_allowed, peer_uid_of};
 use crate::session::worded_refusal;
 use crate::session_settings::{
     SETTINGS_ROOT, check as check_settings, searchable_by_others, source_dir,
 };
 use crate::state::{AcceptRequest, StatePaths, is_nonce, random_hex, read_accept_request};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -558,16 +558,24 @@ pub fn decide(i: RootInputs) -> RootDecision {
     }
 }
 
-/// What changed from `baseline` to `now`, as shown to people, a standard worktree added or
-/// removed left out.
-fn changes(baseline: &Fingerprint, now: &Fingerprint, shape: &Shape) -> Vec<String> {
+/// What changed from `baseline` to `now`, `<key> (added|removed|changed)`, keys as they are, a
+/// standard worktree added or removed left out.
+fn raw_changes(baseline: &Fingerprint, now: &Fingerprint, shape: &Shape) -> Vec<String> {
     let standard = standard_worktrees(baseline, now, shape);
     fingerprint::compare(baseline, now)
-        .iter()
+        .into_iter()
         .filter(|c| {
             let key = c.rsplit_once(" (").map_or(c.as_str(), |(k, _)| k);
             !worktree_of(key).is_some_and(|n| standard.contains(n))
         })
+        .collect()
+}
+
+/// What changed from `baseline` to `now`, as shown to people, a standard worktree added or
+/// removed left out.
+fn changes(baseline: &Fingerprint, now: &Fingerprint, shape: &Shape) -> Vec<String> {
+    raw_changes(baseline, now, shape)
+        .iter()
         .map(|k| shown(k))
         .collect()
 }
@@ -635,16 +643,16 @@ fn compared(
     shape: &Shape,
 ) -> (Option<Fingerprint>, Vec<String>) {
     let paths = |baseline: &Fingerprint, rehashed: &[String]| {
-        let mut paths = changes(baseline, now, shape);
-        paths.extend(
-            rehashed
-                .iter()
-                .map(|k| format!("{} (rehashed for format 3)", shown(k))),
-        );
-        if paths.is_empty() {
-            paths.push("no change".into());
+        let notes: Vec<String> = rehashed
+            .iter()
+            .map(|k| format!("{} (rehashed for format 3)", shown(k)))
+            .collect();
+        let summary = summarise_changes(&raw_changes(baseline, now, shape), &notes);
+        if summary.entries.is_empty() {
+            vec!["no change".into()]
+        } else {
+            summary.lines()
         }
-        paths
     };
     match prior {
         Prior::None => (None, vec!["first baseline".into()]),
@@ -769,6 +777,120 @@ fn standard_shape(f: &Fingerprint, n: &str, shape: &Shape) -> bool {
         }
     }
     seen == files.len()
+}
+
+/// The most bytes of entries the accepted line carries: the line's 4096 less its head
+/// (`factoryctl: accepted <nonce> `, 53 bytes), the closing `and N more entries` and a margin.
+/// An entry that would pass it is counted instead, so the line is never cut inside a path.
+const ACCEPT_ENTRIES_BUDGET: usize = 3900;
+
+/// What an accept names: at most [`MAX_NAMED`] entries, and how many entries were left out.
+/// One function for the log's accepted line and the journal's accepted entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSummary {
+    /// The entries, shown (`~/…`, escaped), in the order they are read.
+    pub entries: Vec<String>,
+    /// How many entries are not named.
+    pub more: usize,
+}
+
+impl ChangeSummary {
+    /// The entries, then `and N more entries` when some are left out.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = self.entries.clone();
+        if self.more > 0 {
+            lines.push(format!("and {} more entries", self.more));
+        }
+        lines
+    }
+}
+
+/// The folders a key lies in, outermost first: `a/b/c` is in `a` and `a/b`.
+fn folders_of(key: &str) -> impl Iterator<Item = &str> {
+    key.match_indices('/')
+        .filter_map(move |(at, _)| key.get(..at))
+}
+
+/// The accepted line's entries. `changes` are the differences as [`fingerprint::compare`] writes
+/// them (`<key> (added)`, `(removed)`, `(changed)`; keys as they are); `notes` are entries
+/// already shown (a rehashed file). A folder wholly added, or wholly removed (it and every path
+/// under it), is one entry with the count of paths under it, `~/x (added, 412 paths)`; the
+/// outermost such folder stands for the folders and files in it. A folder with any other change
+/// under it is not folded: its paths are named. Read order: changed and removed single paths,
+/// then folded folders, then the added single paths and the notes, so a cut falls on the
+/// least telling entries and a changed file is never hidden by a folder. At most [`MAX_NAMED`]
+/// entries and [`ACCEPT_ENTRIES_BUDGET`] bytes are named; the rest are counted.
+pub fn summarise_changes(changes: &[String], notes: &[String]) -> ChangeSummary {
+    let parsed: Vec<(&str, &str)> = changes
+        .iter()
+        .map(|c| {
+            let (key, kind) = c.rsplit_once(" (").unwrap_or((c.as_str(), ""));
+            (key, kind.strip_suffix(')').unwrap_or(kind))
+        })
+        .collect();
+    // For each folder on the way to a change: how many paths under it were added, removed or
+    // changed.
+    let mut under: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
+    for (key, kind) in &parsed {
+        for folder in folders_of(key) {
+            let n = under.entry(folder).or_default();
+            match *kind {
+                "added" => n.0 += 1,
+                "removed" => n.1 += 1,
+                _ => n.2 += 1,
+            }
+        }
+    }
+    // A folder that is itself added or removed, with only that under it.
+    let folded: BTreeMap<&str, (&str, usize)> = parsed
+        .iter()
+        .filter_map(|(key, kind)| {
+            let (added, removed, other) = *under.get(key)?;
+            let (what, count) = match *kind {
+                "added" if removed == 0 && other == 0 => ("added", added),
+                "removed" if added == 0 && other == 0 => ("removed", removed),
+                _ => return None,
+            };
+            (count > 0).then_some((*key, (what, count)))
+        })
+        .collect();
+    let inside_folded = |key: &str| folders_of(key).any(|f| folded.contains_key(f));
+    let (mut first, mut folders, mut last) = (Vec::new(), Vec::new(), Vec::new());
+    for (key, kind) in &parsed {
+        if inside_folded(key) {
+            continue;
+        }
+        if let Some((what, count)) = folded.get(key) {
+            let paths = if *count == 1 { "path" } else { "paths" };
+            folders.push(format!("{} ({what}, {count} {paths})", shown(key)));
+        } else if *kind == "added" {
+            last.push(format!("{} (added)", shown(key)));
+        } else {
+            first.push(format!("{} ({kind})", shown(key)));
+        }
+    }
+    let all: Vec<String> = first
+        .into_iter()
+        .chain(folders)
+        .chain(last)
+        .chain(notes.iter().cloned())
+        .collect();
+    let mut entries = Vec::new();
+    let mut bytes = 0;
+    for entry in &all {
+        // The line escapes its body again, so measure each entry as it will be written there.
+        let mut escaped = String::new();
+        escape_into(&mut escaped, entry.as_bytes(), usize::MAX);
+        if entries.len() == MAX_NAMED || bytes + escaped.len() + 2 > ACCEPT_ENTRIES_BUDGET {
+            break;
+        }
+        bytes += escaped.len() + 2;
+        entries.push(entry.clone());
+    }
+    ChangeSummary {
+        more: all.len() - entries.len(),
+        entries,
+    }
 }
 
 /// The first `MAX_NAMED` items joined by `sep`, then `and N more`.

@@ -1293,7 +1293,7 @@ fn changed_with_request_accepted() {
     assert_eq!(
         line,
         format!(
-            "factoryctl: accepted {nonce} ~/.claude/rules/new.md (added), ~/.claude/settings.json (changed)\n"
+            "factoryctl: accepted {nonce} ~/.claude/settings.json (changed), ~/.claude/rules/new.md (added)\n"
         )
     );
     assert_eq!(code, ExitCode::SUCCESS);
@@ -2543,8 +2543,8 @@ fn staged_install_accepted() {
     assert_eq!(
         line,
         format!(
-            "factoryctl: accepted {nonce} ~/.claude/rules/new.md (added), \
-             ~/.claude/settings.json (changed)\n"
+            "factoryctl: accepted {nonce} ~/.claude/settings.json (changed), \
+             ~/.claude/rules/new.md (added)\n"
         )
     );
     assert_eq!(code, ExitCode::SUCCESS);
@@ -2639,8 +2639,8 @@ fn accept_config_hash_matches_the_root_step() {
     assert_eq!(
         line,
         format!(
-            "factoryctl: accepted {} ~/.claude/rules/new.md (added), \
-             ~/.claude/settings.json (changed)\n",
+            "factoryctl: accepted {} ~/.claude/settings.json (changed), \
+             ~/.claude/rules/new.md (added)\n",
             request.nonce
         )
     );
@@ -3124,7 +3124,7 @@ fn direct_template_edit_refused_then_named_on_accept() {
     assert_eq!(
         w.run().0,
         format!(
-            "factoryctl: accepted {nonce} ~/.bashrc (added), ~/.claude/settings.json (changed)\n"
+            "factoryctl: accepted {nonce} ~/.claude/settings.json (changed), ~/.bashrc (added)\n"
         )
     );
 }
@@ -3739,4 +3739,240 @@ fn installed_baseline_not_recorded_names_the_way_to_set_the_staged_copy_aside() 
         )),
         "{got:?}"
     );
+}
+
+// ---- the accepted-baseline line (#75) ----
+
+fn dir() -> Entry {
+    Entry::Dir {
+        mode: 0o755,
+        uid: 1000,
+        gid: 1000,
+    }
+}
+
+/// The paths of an accept of `now` over `before`.
+fn accepted_paths(before: Fingerprint, now: Fingerprint) -> Vec<String> {
+    match decide(RootInputs {
+        now: Ok(now),
+        baseline: baseline(before),
+        request: Ok(Some(req(NONCE))),
+        ..clean()
+    }) {
+        RootDecision::Accept { paths, .. } => paths,
+        other => panic!("not accepted: {other:?}"),
+    }
+}
+
+fn tree(entries: Vec<(String, Entry)>) -> Fingerprint {
+    Fingerprint(entries.into_iter().collect())
+}
+
+/// `n` files under `template/.claude/plugins`, the folder itself, and a `settings.json`.
+fn plugins(n: usize, sha: &str) -> Vec<(String, Entry)> {
+    let mut v = vec![
+        ("template/.claude/settings.json".to_string(), file(sha)),
+        ("template/.claude/plugins".to_string(), dir()),
+    ];
+    for i in 0..n {
+        v.push((
+            format!("template/.claude/plugins/cache/p{i:03}"),
+            file("aa"),
+        ));
+    }
+    v
+}
+
+#[test]
+fn accepted_added_folder_is_one_entry() {
+    let before = tree(vec![("template/.claude/settings.json".into(), file("aa"))]);
+    let got = accepted_paths(before, tree(plugins(411, "aa")));
+    assert_eq!(got, vec!["~/.claude/plugins (added, 411 paths)"]);
+}
+
+#[test]
+fn accepted_removed_folder_is_one_entry() {
+    let now = tree(vec![("template/.claude/settings.json".into(), file("aa"))]);
+    let got = accepted_paths(tree(plugins(3, "aa")), now);
+    assert_eq!(got, vec!["~/.claude/plugins (removed, 3 paths)"]);
+}
+
+#[test]
+fn accepted_one_path_is_singular_and_empty_folder_is_plain() {
+    let before = tree(vec![("template/.claude/settings.json".into(), file("aa"))]);
+    let got = accepted_paths(before.clone(), tree(plugins(1, "aa")));
+    assert_eq!(got, vec!["~/.claude/plugins (added, 1 path)"]);
+    let got = accepted_paths(before, tree(plugins(0, "aa")));
+    assert_eq!(got, vec!["~/.claude/plugins (added)"]);
+}
+
+#[test]
+fn accepted_changed_file_is_named_beside_a_folded_folder() {
+    let before = tree(vec![("template/.claude/settings.json".into(), file("aa"))]);
+    let got = accepted_paths(before, tree(plugins(5, "bb")));
+    assert_eq!(
+        got,
+        vec![
+            "~/.claude/settings.json (changed)",
+            "~/.claude/plugins (added, 5 paths)"
+        ]
+    );
+}
+
+#[test]
+fn accepted_folder_with_a_changed_path_is_not_folded() {
+    let mut before = plugins(2, "aa");
+    before.retain(|(k, _)| k != "template/.claude/plugins/cache/p001");
+    let mut now = plugins(2, "aa");
+    for (k, e) in &mut now {
+        if k == "template/.claude/plugins/cache/p000" {
+            *e = file("zz");
+        }
+    }
+    // Both exist before; one is changed, one added: nothing under `plugins` is folded.
+    let got = accepted_paths(tree(before), tree(now));
+    assert_eq!(
+        got,
+        vec![
+            "~/.claude/plugins/cache/p000 (changed)",
+            "~/.claude/plugins/cache/p001 (added)"
+        ]
+    );
+}
+
+#[test]
+fn accepted_folder_in_a_folder_folds_the_outermost() {
+    let mut now = vec![
+        ("template/.claude/settings.json".to_string(), file("aa")),
+        ("template/.claude/plugins".to_string(), dir()),
+        ("template/.claude/plugins/cache".to_string(), dir()),
+        ("template/.claude/plugins/cache/x".to_string(), dir()),
+        ("template/.claude/plugins/cache/x/f".to_string(), file("aa")),
+        ("template/.claude/plugins/g".to_string(), file("aa")),
+    ];
+    let before = tree(vec![("template/.claude/settings.json".into(), file("aa"))]);
+    let got = accepted_paths(before, tree(now.clone()));
+    assert_eq!(got, vec!["~/.claude/plugins (added, 4 paths)"]);
+    // A folder added under a folder that already existed is the folded one.
+    let before = tree(vec![
+        ("template/.claude/settings.json".into(), file("aa")),
+        ("template/.claude/plugins".into(), dir()),
+    ]);
+    now.retain(|(k, _)| k != "template/.claude/plugins/g");
+    let got = accepted_paths(before, tree(now));
+    assert_eq!(got, vec!["~/.claude/plugins/cache (added, 2 paths)"]);
+}
+
+#[test]
+fn accepted_folded_names_are_escaped() {
+    let before = tree(vec![]);
+    let now = tree(vec![
+        ("template/a\nb".into(), dir()),
+        ("template/a\nb/f".into(), file("aa")),
+    ]);
+    let got = accepted_paths(before.clone(), now.clone());
+    assert_eq!(got, vec!["~/a\nb (added, 1 path)"]);
+    // The line escapes it, as it escapes every name.
+    let line = render(&decide(RootInputs {
+        now: Ok(now),
+        baseline: baseline(before),
+        request: Ok(Some(req(NONCE))),
+        ..clean()
+    }));
+    assert_eq!(
+        line,
+        format!("factoryctl: accepted {NONCE} ~/a\\x0ab (added, 1 path)\n")
+    );
+}
+
+#[test]
+fn accepted_more_than_twenty_entries_end_in_and_n_more() {
+    let before = tree(vec![]);
+    let now = tree(
+        (0..25)
+            .map(|n| (format!("template/f{n:02}"), file("aa")))
+            .collect(),
+    );
+    let got = accepted_paths(before, now);
+    assert_eq!(got.len(), 21);
+    assert_eq!(got[19], "~/f19 (added)");
+    assert_eq!(got[20], "and 5 more entries");
+}
+
+#[test]
+fn accepted_changed_files_come_before_folders_and_added_files() {
+    let mut before = vec![];
+    let mut now = vec![("template/dir".to_string(), dir())];
+    for n in 0..30 {
+        now.push((format!("template/dir/f{n:02}"), file("aa")));
+        now.push((format!("template/a{n:02}"), file("aa")));
+    }
+    for n in 0..3 {
+        before.push((format!("template/c{n}"), file("aa")));
+        now.push((format!("template/c{n}"), file("bb")));
+    }
+    before.push(("template/gone".to_string(), file("aa")));
+    let got = accepted_paths(tree(before), tree(now));
+    assert_eq!(
+        got[..6],
+        [
+            "~/c0 (changed)",
+            "~/c1 (changed)",
+            "~/c2 (changed)",
+            "~/gone (removed)",
+            "~/dir (added, 30 paths)",
+            "~/a00 (added)"
+        ]
+    );
+    assert_eq!(got.len(), 21);
+    // 4 + 1 + 30 added files = 35 entries, 20 named.
+    assert_eq!(got[20], "and 15 more entries");
+}
+
+#[test]
+fn accepted_line_of_long_names_never_ends_inside_a_path() {
+    let before = tree(vec![]);
+    let now = tree(
+        (0..20)
+            .map(|n| (format!("template/{}{n:02}", "é".repeat(140)), file("aa")))
+            .collect(),
+    );
+    let d = decide(RootInputs {
+        now: Ok(now),
+        baseline: baseline(before),
+        request: Ok(Some(req(NONCE))),
+        ..clean()
+    });
+    let line = render(&d);
+    one_line(&line);
+    assert!(!line.contains('…'), "{line:?}");
+    let body = line
+        .strip_prefix(&format!("factoryctl: accepted {NONCE} "))
+        .unwrap();
+    let tail = body.rsplit_once(", ").unwrap().1;
+    assert!(
+        tail.starts_with("and ") && tail.ends_with(" more entries\n"),
+        "{tail:?}"
+    );
+    for entry in body
+        .trim_end()
+        .split(", ")
+        .filter(|e| !e.starts_with("and "))
+    {
+        assert!(entry.ends_with(" (added)"), "{entry:?}");
+    }
+}
+
+#[test]
+fn accepted_summary_is_one_function() {
+    let s = factoryctl::service::root_step::summarise_changes(
+        &[
+            "a (changed)".into(),
+            "d (added)".into(),
+            "d/x (added)".into(),
+        ],
+        &[],
+    );
+    assert_eq!(s.entries, vec!["a (changed)", "d (added, 1 path)"]);
+    assert_eq!(s.more, 0);
 }
