@@ -466,6 +466,23 @@ fn gate(
     second: &str,
     conclusion: &str,
 ) {
+    gate_bare(gh, cfg, area, merge, second, conclusion);
+    // No submodule at the head (nor at the head some tests move it to), nor in a merge of it found
+    // afterwards.
+    common::pins::no_pins(gh, cfg, HEAD);
+    common::pins::no_pins(gh, cfg, HEAD2);
+    common::pins::merged_no_pins(gh, cfg, MERGE_SHA, HEAD);
+}
+
+/// [`gate`] without the answers for the submodule pins.
+fn gate_bare(
+    gh: &mut FakeGh,
+    cfg: &BuildConfig,
+    area: &str,
+    merge: Vec<Result<Value, GhError>>,
+    second: &str,
+    conclusion: &str,
+) {
     let (n, pr) = (issue_no(area), pr_no(area));
     gh.on(
         Method::Get,
@@ -742,7 +759,9 @@ fn session_then_merge() {
             area: "07".into(),
             pr: 17,
             merge_sha: MERGE_SHA.into(),
-            head_sha: HEAD.into()
+            head_sha: HEAD.into(),
+            pins: vec![],
+            pins_unknown: false,
         }));
     assert!(evs.iter().any(|e| e.event
         == Event::SessionEnded {
@@ -1463,7 +1482,9 @@ fn merge_failed_retried_once() {
             area: "07".into(),
             pr: 17,
             merge_sha: MERGE_SHA.into(),
-            head_sha: HEAD.into()
+            head_sha: HEAD.into(),
+            pins: vec![],
+            pins_unknown: false,
         }));
     let sent = parts.notifier.sent.lock().unwrap().clone();
     assert!(
@@ -6596,6 +6617,8 @@ fn merge_outage() {
                                 pr: 17,
                                 merge_sha: MERGE_SHA.into(),
                                 head_sha: HEAD.into(),
+                                pins: vec![],
+                                pins_unknown: false,
                             }
                     });
                     let labelled = calls
@@ -10735,4 +10758,161 @@ fn base_change_comes_after_the_plan() {
     let parts = parts_with(vec![Err(TamperFailure::Problems(vec!["changed".into()]))]);
     run(&w, gh, &finishing(1), &parts, None);
     assert_eq!(owner_event(&w).0, OwnerReason::Tamper);
+}
+
+// ---- submodule pins in `area_built` (0.3.0, plan 3, Task 1: #66) ----
+
+const PIN_REPO: &str = "Consultologist/consultologist-package-format";
+const PIN_AT: &str = "external/package-format";
+const PIN_OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PIN_NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const PIN_MODULES: &[u8] = b"[submodule \"external/package-format\"]\n\tpath = external/package-format\n\turl = git@github.com:Consultologist/consultologist-package-format.git\n";
+
+/// The merge `MERGE_SHA` of `HEAD` moved `PIN_AT` from `PIN_OLD` to `PIN_NEW`, which is at the head
+/// of the content repository's integration branch.
+fn pin_moved(gh: &mut FakeGh, cfg: &BuildConfig) {
+    use common::pins::{compare, file, merged, status, sub};
+    merged(
+        gh,
+        cfg,
+        MERGE_SHA,
+        HEAD,
+        vec![sub(PIN_AT, PIN_OLD)],
+        vec![sub(PIN_AT, PIN_NEW), file(".gitmodules", PIN_MODULES)],
+        &[PIN_MODULES],
+    );
+    compare(
+        gh,
+        PIN_REPO,
+        PIN_NEW,
+        &cfg.integration_branch,
+        status("identical", 0),
+    );
+    compare(gh, PIN_REPO, PIN_OLD, PIN_NEW, status("ahead", 0));
+}
+
+/// The one `area_built` of `w`'s log, and its text.
+fn the_area_built(w: &World) -> (Event, String) {
+    let built: Vec<Envelope> = events(w)
+        .into_iter()
+        .filter(|e| matches!(e.event, Event::AreaBuilt { .. }))
+        .collect();
+    assert_eq!(built.len(), 1, "{built:?}");
+    let text = factoryctl::events::render_text(&built[0]);
+    (built[0].event.clone(), text)
+}
+
+fn pin_event(pins_unknown: bool) -> Event {
+    Event::AreaBuilt {
+        area: "07".into(),
+        pr: 17,
+        merge_sha: MERGE_SHA.into(),
+        head_sha: HEAD.into(),
+        pins: if pins_unknown {
+            vec![]
+        } else {
+            vec![factoryctl::gate::pins::Pin {
+                path: PIN_AT.into(),
+                repository: PIN_REPO.into(),
+                from: Some(PIN_OLD.into()),
+                to: PIN_NEW.into(),
+            }]
+        },
+        pins_unknown,
+    }
+}
+
+/// The gate's merge: `area_built` names the pin it moved, one line of text each with GitHub's
+/// compare link.
+#[test]
+fn area_built_names_the_pins_a_merge_moved() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    pin_moved(&mut gh, &w.cfg);
+    gate_bare(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![merged_ok()],
+        "src/b.rs",
+        "success",
+    );
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let (event, text) = the_area_built(&w);
+    assert_eq!(event, pin_event(false));
+    assert!(
+        text.ends_with(&format!(
+            "\n  {PIN_AT} ({PIN_REPO}): {PIN_OLD} to {PIN_NEW}, https://github.com/{PIN_REPO}/compare/{PIN_OLD}...{PIN_NEW}"
+        )),
+        "{text}"
+    );
+}
+
+/// A merge found afterwards and marked then (no open PR, a merged one without the built label):
+/// its pins are read from the merge and named the same way; when they cannot be read, the event
+/// says so.
+#[test]
+fn area_built_names_the_pins_of_a_merge_found_afterwards() {
+    for readable in [true, false] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+        gh.on(
+            Method::Get,
+            &pulls_path(&w.cfg, "07", "open"),
+            Ok(json!([])),
+        );
+        built_on_github(&mut gh, &w.cfg, "07");
+        let merged = json!({"number": 17, "merge_commit_sha": MERGE_SHA, "head": {"sha": HEAD}});
+        gh.on(Method::Get, &format!("{R}/pulls/17"), Ok(merged));
+        for to in ["labels", "comments"] {
+            gh.on(
+                Method::Post,
+                &format!("{R}/issues/47/{to}"),
+                Ok(json!({"id": 1})),
+            );
+        }
+        if readable {
+            pin_moved(&mut gh, &w.cfg);
+        }
+        let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+        assert_eq!(got, end(0, RunEndReason::Built), "{readable}");
+        let (event, text) = the_area_built(&w);
+        assert_eq!(event, pin_event(!readable), "{readable}");
+        let want = if readable {
+            format!("https://github.com/{PIN_REPO}/compare/{PIN_OLD}...{PIN_NEW}")
+        } else {
+            "the submodule pins it moved could not be read".to_string()
+        };
+        assert!(text.contains(&want), "{text}");
+    }
+}
+
+/// A merge whose answer was lost, read back as the gate's (owed, then marked): its pins are read from
+/// the merge, as for any merge found afterwards.
+#[test]
+fn area_built_names_the_pins_of_an_owed_merge() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    pin_moved(&mut gh, &w.cfg);
+    gate_bare(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![Err(down_err(GhErrorKind::Unreachable)), merged_ok()],
+        "src/b.rs",
+        "success",
+    );
+    let pr = format!("{R}/pulls/17");
+    for _ in 0..2 {
+        gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, None)));
+    }
+    gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, Some(true))));
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let (event, _) = the_area_built(&w);
+    assert_eq!(event, pin_event(false));
 }

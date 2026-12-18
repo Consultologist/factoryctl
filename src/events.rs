@@ -110,6 +110,7 @@ reason_enum!(OwnerReason {
     SessionFailing => "session_failing",
     SessionLogin => "session_login",
     MergeRefused => "merge_refused",
+    SubmodulePin => "submodule_pin",
 });
 
 impl OwnerReason {
@@ -249,6 +250,13 @@ impl OwnerReason {
                  GitHub's message): look at the pull request and the branch's rules, put it \
                  right, then run the build again."
             }
+            OwnerReason::SubmodulePin => {
+                "The pull request moves a submodule's pin to a commit the gate cannot accept (the \
+                 detail names the path, the content repository and both commits): push the commit \
+                 to the content repository's integration branch, or have the pull request pin one \
+                 that is there, then run the build again. If the move is meant, merge the pull \
+                 request yourself; the next run marks the area built."
+            }
             OwnerReason::Unknown(_) => "",
         }
     }
@@ -299,6 +307,17 @@ pub struct BaseChange {
     pub path: String,
     /// Whether the integration branch changed it too, in another way.
     pub both_sides: bool,
+}
+
+/// A submodule pin a merged pull request moved (0.3.0, #66): the submodule's path in the build's
+/// repository, its content repository (`owner/name`), the commit it was pinned to before (`None`
+/// for a new submodule) and the one it is pinned to now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    pub path: String,
+    pub repository: String,
+    pub from: Option<String>,
+    pub to: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,6 +371,14 @@ pub enum Event {
         merge_sha: String,
         /// The head that was checked and merged.
         head_sha: String,
+        /// The submodule pins the merge moved (0.3.0, #66); empty when none moved, and in lines
+        /// from before 0.3.0.
+        #[serde(default)]
+        pins: Vec<Pin>,
+        /// A merge found afterwards whose pins could not be read: `pins` is then empty without
+        /// meaning that none moved. Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pins_unknown: bool,
     },
     StoppedForOwner {
         area: String,
@@ -612,6 +639,22 @@ pub(crate) fn base_change_names(files: &[BaseChange]) -> String {
     named(&names, ", ")
 }
 
+/// One pin's line under `area_built`'s: its path escaped, its repository, both commits and GitHub's
+/// compare link (a new submodule's commit link).
+fn pin_line(p: &Pin) -> String {
+    use crate::service::shown;
+    let (path, repo, to) = (shown(&p.path), shown(&p.repository), shown(&p.to));
+    match &p.from {
+        Some(from) => {
+            let from = shown(from);
+            format!(
+                "  {path} ({repo}): {from} to {to}, https://github.com/{repo}/compare/{from}...{to}"
+            )
+        }
+        None => format!("  {path} ({repo}): new at {to}, https://github.com/{repo}/commit/{to}"),
+    }
+}
+
 fn pr_text(pr: Option<u64>) -> String {
     pr.map(|n| format!(" (PR #{n})")).unwrap_or_default()
 }
@@ -724,7 +767,25 @@ pub fn render_text(e: &Envelope) -> String {
             pr,
             merge_sha,
             head_sha,
-        } => format!("area {area}: built, PR #{pr} merged as {merge_sha} (head {head_sha})"),
+            pins,
+            pins_unknown,
+        } => {
+            let built =
+                format!("area {area}: built, PR #{pr} merged as {merge_sha} (head {head_sha})");
+            if *pins_unknown {
+                format!("{built}; the submodule pins it moved could not be read")
+            } else if pins.is_empty() {
+                built
+            } else {
+                let lines: Vec<String> = pins.iter().map(pin_line).collect();
+                format!(
+                    "{built}, {} submodule pin{} moved:\n{}",
+                    pins.len(),
+                    plural(pins.len()),
+                    lines.join("\n")
+                )
+            }
+        }
         Event::StoppedForOwner {
             area,
             pr,

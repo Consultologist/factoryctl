@@ -449,8 +449,11 @@ fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
     }
 }
 
-/// Writes `area_built` for a merge, then the rulings left unread: the area is done.
+/// Writes `area_built` for a merge settled after a wait, then the rulings left unread: the area is
+/// done. Its submodule pins are read from the merge (0.3.0, #66), and said to be unknown when they
+/// cannot be.
 fn built(d: &Driver, area: &str, pr: u64, merge_sha: String, head_sha: String) -> Step {
+    let (pins, pins_unknown) = crate::gate::pins::merged_pins(d.gh, d.cfg, &merge_sha, &head_sha);
     emit(
         d,
         Event::AreaBuilt {
@@ -458,6 +461,8 @@ fn built(d: &Driver, area: &str, pr: u64, merge_sha: String, head_sha: String) -
             pr,
             merge_sha,
             head_sha,
+            pins,
+            pins_unknown,
         },
     )?;
     // The record as the look left it: what was read before the merge.
@@ -529,11 +534,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 pr,
                 merge_sha,
                 head_sha,
-            }
-            | Next::Repaired {
-                pr,
-                merge_sha,
-                head_sha,
+                pins,
             } => {
                 emit(
                     d,
@@ -542,6 +543,29 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                         pr,
                         merge_sha,
                         head_sha,
+                        pins,
+                        pins_unknown: false,
+                    },
+                )?;
+                rulings_after_merge(d, area, &record)?;
+                return Ok(());
+            }
+            Next::Repaired {
+                pr,
+                merge_sha,
+                head_sha,
+                pins,
+                pins_unknown,
+            } => {
+                emit(
+                    d,
+                    Event::AreaBuilt {
+                        area: area.to_string(),
+                        pr,
+                        merge_sha,
+                        head_sha,
+                        pins,
+                        pins_unknown,
                     },
                 )?;
                 rulings_after_merge(d, area, &record)?;

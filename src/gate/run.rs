@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
+use super::pins::{Pin, PinProblem, moved_pins};
 use super::{GateFacts, GateStep, PlanRead, Rulings, decide, plan_read, rulings_of};
 use crate::config::BuildConfig;
 use crate::events::{OwnerReason, WaitReason};
@@ -105,11 +106,12 @@ impl Clock for SystemClock {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateOutcome {
     /// PR `pr` was merged at head `head_sha` (the head that was checked), as merge commit
-    /// `merge_sha` (GitHub's answer).
+    /// `merge_sha` (GitHub's answer), moving the submodule pins `pins` (0.3.0, #66).
     Merged {
         pr: u64,
         merge_sha: String,
         head_sha: String,
+        pins: Vec<Pin>,
     },
     /// Not merged now: another session.
     NotYet(WaitReason, String),
@@ -149,7 +151,7 @@ pub struct ReadFail {
 
 impl ReadFail {
     /// `what` failed with `e`.
-    fn of(what: String, e: &crate::github::GhError) -> ReadFail {
+    pub(crate) fn of(what: String, e: &crate::github::GhError) -> ReadFail {
         ReadFail {
             text: format!("{what}: {e}"),
             waits: e.kind.waits(),
@@ -157,7 +159,7 @@ impl ReadFail {
     }
 
     /// A failure that never waits (an answer that is not the one asked for).
-    fn other(text: String) -> ReadFail {
+    pub(crate) fn other(text: String) -> ReadFail {
         ReadFail { text, waits: false }
     }
 }
@@ -191,13 +193,24 @@ pub fn run_gate(
                 ),
             ),
             Ok(Pass::Read(facts)) => match decide(&facts, &cfg.gate, &cfg.labels, protected) {
-                GateStep::Merge { pr, sha } => {
-                    match merge(gh, cfg, area, paths, &facts, pr, &sha) {
+                // The last checks, each made only when every check before it would merge, so no
+                // pass that waits reads the trees (0.3.0, plan 3): the links a PR adds (Task 1c)
+                // and its own commits (Task 1b) are to go here, before the pins.
+                GateStep::Merge { pr, sha } => match moved_pins(gh, cfg, &sha) {
+                    Err(PinProblem::Stop(text)) => {
+                        return GateOutcome::NeedsOwner(
+                            OwnerReason::SubmodulePin,
+                            format!("PR #{pr}: {text}"),
+                        );
+                    }
+                    // Read again at the next poll; an outage is waited out.
+                    Err(PinProblem::Read(read)) => Waiting::Read(read),
+                    Ok(pins) => match merge(gh, cfg, area, paths, &facts, (pr, &sha), pins) {
                         Ok(outcome) => return outcome,
                         // The re-read before the merge failed: nothing was merged, read again.
                         Err(read) => Waiting::Read(read),
-                    }
-                }
+                    },
+                },
                 GateStep::NotYet(r, s) => return GateOutcome::NotYet(r, s),
                 // A change GitHub may only be late to show: everything is gathered afresh at the
                 // next poll, twice, before it stops.
@@ -349,19 +362,19 @@ pub fn read_rulings(
     Ok(rulings_of(record, &issues, &now, &cfg.gate.owner))
 }
 
-/// Merges PR `n` at `sha`, once. The PR is read again first: if its head or branches moved since
-/// the facts were read, or it became a draft or was labelled needs-decision, nothing is merged.
-/// The plan read is looked at again too, in the state files as they are then.
-/// If GitHub's read fails, nothing is merged either and the error is returned, for the caller to read
-/// again at the next poll.
+/// Merges PR `n` at `sha`, once, with `[gate] merge_method`; `pins` are the submodule pins it moves. The PR is
+/// read again first: if its head or branches moved since the facts were read, or it became a draft
+/// or was labelled needs-decision, nothing is merged. The plan read is looked at again too, in the
+/// state files as they are then. If GitHub's read fails, nothing is merged either and the error is
+/// returned, for the caller to read again at the next poll.
 fn merge(
     gh: &dyn Gh,
     cfg: &BuildConfig,
     area: &str,
     paths: &StatePaths,
     facts: &GateFacts,
-    n: u64,
-    sha: &str,
+    (n, sha): (u64, &str),
+    pins: Vec<Pin>,
 ) -> Result<GateOutcome, ReadFail> {
     // Unreachable: `decide` returns `Merge` only with a PR read. Never merged; the owner looks.
     let Some(approved) = &facts.pr else {
@@ -372,19 +385,27 @@ fn merge(
     };
     let now = read_detail(gh, cfg, n)?;
     let plan = plan_read(cfg, paths, area);
-    Ok(merge_checked(gh, cfg, approved, &now, plan, n, sha))
+    Ok(merge_checked(
+        gh,
+        cfg,
+        (approved, &now),
+        plan,
+        (n, sha),
+        cfg.gate.merge_method.as_str(),
+        pins,
+    ))
 }
 
-/// The merge after the re-read `now` of PR `n`, approved as `approved` at `sha`, and of whether the
-/// area's plan was read.
+/// The merge with `method`, after the re-read `now` of PR `n`, approved as `approved` at `sha`,
+/// and of whether the area's plan was read; `pins` go to the outcome of a merge.
 fn merge_checked(
     gh: &dyn Gh,
     cfg: &BuildConfig,
-    approved: &PrDetail,
-    now: &PrDetail,
+    (approved, now): (&PrDetail, &PrDetail),
     plan: PlanRead,
-    n: u64,
-    sha: &str,
+    (n, sha): (u64, &str),
+    method: &str,
+    pins: Vec<Pin>,
 ) -> GateOutcome {
     if !unchanged(approved, now, sha) {
         return GateOutcome::NotYet(
@@ -408,10 +429,7 @@ fn merge_checked(
         PlanRead::Unknown(text) => return GateOutcome::NeedsOwner(OwnerReason::Config, text),
     }
     let path = format!("repos/{}/pulls/{n}/merge", cfg.repository);
-    let fields = [
-        ("merge_method", cfg.gate.merge_method.as_str()),
-        ("sha", sha),
-    ];
+    let fields = [("merge_method", method), ("sha", sha)];
     match gh.call(Method::Put, &path, &fields) {
         Ok(answer) if answer.get("merged").and_then(|m| m.as_bool()) == Some(true) => {
             match answer
@@ -423,6 +441,7 @@ fn merge_checked(
                     pr: n,
                     merge_sha: merge_sha.to_string(),
                     head_sha: sha.to_string(),
+                    pins,
                 },
                 // Merged, but not said as what: never filled with a guess. The next run finds
                 // the PR merged and marks it from its `merge_commit_sha`.
@@ -486,11 +505,7 @@ pub fn merge_failed(n: u64, sha: &str, e: &crate::github::GhError) -> GateOutcom
 
 /// GitHub's message as it may be shown: every control character escaped, at most 300 bytes.
 fn shown_message(message: &str) -> String {
-    let mut out = String::new();
-    if !crate::service::escape_into(&mut out, message.as_bytes(), 300) {
-        out.push('…');
-    }
-    out
+    crate::service::shown(message)
 }
 
 /// Same head SHA (and that is `sha`), same base, same head branch.

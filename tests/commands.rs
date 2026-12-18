@@ -632,6 +632,8 @@ fn built(area: &str, pr: u64) -> Event {
         pr,
         merge_sha: "abc1234".into(),
         head_sha: "def5678".into(),
+        pins: vec![],
+        pins_unknown: false,
     }
 }
 
@@ -2303,6 +2305,7 @@ fn foreground_wiring() {
         &format!("{R}/pulls/17/merge"),
         Ok(json!({"sha": HEAD, "merged": true})),
     );
+    common::pins::no_pins(&mut gh, cfg, HEAD);
     gh.on(
         Method::Post,
         &format!("{R}/issues/47/labels"),

@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::config::{Author, BuildConfig};
 use crate::events::{OwnerReason, WaitReason};
 use crate::gate::built::{Built, is_built};
+use crate::gate::pins::{Pin, merged_pins};
 use crate::gate::run::{Clock, GateOutcome, run_gate};
 use crate::github::area::{
     AreaIssue, area_branch, area_head, area_issues, area_pr, creator, merged_area_pr,
@@ -77,20 +78,24 @@ fn merge_commit(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<(String, Strin
 pub enum Next {
     /// The area was already built: PR `pr` is merged. Move on.
     Built { pr: u64 },
-    /// The gate merged PR `pr` (head `head_sha`, as merge commit `merge_sha`) and the area's
-    /// issue is marked built. Move on.
+    /// The gate merged PR `pr` (head `head_sha`, as merge commit `merge_sha`), moving the
+    /// submodule pins `pins`, and the area's issue is marked built. Move on.
     Merged {
         pr: u64,
         merge_sha: String,
         head_sha: String,
+        pins: Vec<Pin>,
     },
     /// PR `pr` was found merged (head `head_sha`, as merge commit `merge_sha`) without the built
     /// label, and is now marked built: a merge whose answer was lost, in this run or an earlier
-    /// one. Move on.
+    /// one. Move on. `pins` are the submodule pins the merge moved, read then; `pins_unknown`
+    /// when they could not be read.
     Repaired {
         pr: u64,
         merge_sha: String,
         head_sha: String,
+        pins: Vec<Pin>,
+        pins_unknown: bool,
     },
     /// Stop: the owner is needed; the PR concerned, when one is known.
     NeedsOwner(OwnerReason, Option<u64>, String),
@@ -238,11 +243,13 @@ pub fn area_pass(
             pr,
             merge_sha,
             head_sha,
+            pins,
         } => match mark_built(gh, clock, cfg, n, pr, &merge_sha, &head_sha) {
             Ok(()) => Next::Merged {
                 pr,
                 merge_sha,
                 head_sha,
+                pins,
             },
             // The merge stands; only the marking is left: waited out, or the owner's.
             Err(e) => marking_failed(&e, n, pr, merge_sha, head_sha),
@@ -430,11 +437,17 @@ fn repair(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, issue: u64, pr: u64
         Err(e) => return read_failed(&e, Some(pr), format!("reading PR #{pr}: {e}")),
     };
     match mark_built(gh, clock, cfg, issue, pr, &merge_sha, &head_sha) {
-        Ok(()) => Next::Repaired {
-            pr,
-            merge_sha,
-            head_sha,
-        },
+        Ok(()) => {
+            // Recorded, never checked: the merge stands whatever it pinned.
+            let (pins, pins_unknown) = merged_pins(gh, cfg, &merge_sha, &head_sha);
+            Next::Repaired {
+                pr,
+                merge_sha,
+                head_sha,
+                pins,
+                pins_unknown,
+            }
+        }
         Err(e) => marking_failed(&e, issue, pr, merge_sha, head_sha),
     }
 }

@@ -142,8 +142,10 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 pr: 12,
                 merge_sha: "abc123".into(),
                 head_sha: "def456".into(),
+                pins: vec![],
+                pins_unknown: false,
             },
-            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456"}"#,
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456","pins":[]}"#,
             "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456)",
         ),
         (
@@ -473,6 +475,7 @@ fn reason_words() {
         (OwnerReason::IssueMissing, "issue_missing"),
         (OwnerReason::ClaudeAccount, "claude_account"),
         (OwnerReason::SessionFailing, "session_failing"),
+        (OwnerReason::SubmodulePin, "submodule_pin"),
     ];
     for (r, w) in owner {
         assert_eq!(
@@ -835,5 +838,127 @@ fn handed_from_the_body() {
         (Some(plan), vec![ruling], Handed::PlanAndRulings),
     ] {
         assert_eq!(Body { plan, rulings }.handed(), want);
+    }
+}
+
+// ---- submodule pins in `area_built` (0.3.0, plan 3, Task 1: #66) ----
+
+const OLD_PIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NEW_PIN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn built_with(pins: Vec<Pin>, pins_unknown: bool) -> Envelope {
+    env(Event::AreaBuilt {
+        area: "07".into(),
+        pr: 12,
+        merge_sha: "abc123".into(),
+        head_sha: "def456".into(),
+        pins,
+        pins_unknown,
+    })
+}
+
+fn pin(path: &str, from: Option<&str>) -> Pin {
+    Pin {
+        path: path.into(),
+        repository: "Consultologist/consultologist-package-format".into(),
+        from: from.map(str::to_string),
+        to: NEW_PIN.into(),
+    }
+}
+
+/// `pins` in the JSON: path, repository, from (`null` for a new submodule) and to, each pin.
+#[test]
+fn area_built_pins_json() {
+    let e = built_with(
+        vec![pin("external/pf", Some(OLD_PIN)), pin("external/new", None)],
+        false,
+    );
+    let json = serde_json::to_string(&e).unwrap();
+    assert_eq!(
+        json,
+        format!(
+            r#"{{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456","pins":[{{"path":"external/pf","repository":"Consultologist/consultologist-package-format","from":"{OLD_PIN}","to":"{NEW_PIN}"}},{{"path":"external/new","repository":"Consultologist/consultologist-package-format","from":null,"to":"{NEW_PIN}"}}]}}"#
+        )
+    );
+    let back: Envelope = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, e);
+}
+
+/// A line from before 0.3.0, without `pins`, still reads: no pin, none unknown.
+#[test]
+fn area_built_without_pins_still_reads() {
+    let line = r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456"}"#;
+    let back: Envelope = serde_json::from_str(line).unwrap();
+    assert_eq!(back, built_with(vec![], false));
+}
+
+/// The text: one line per pin under the event's, with GitHub's compare link (a new submodule's
+/// commit link), the path escaped.
+#[test]
+fn area_built_pins_text() {
+    let e = built_with(
+        vec![
+            pin("external/pf", Some(OLD_PIN)),
+            pin("external/new", None),
+            pin("external/a\u{1b}b", Some(OLD_PIN)),
+        ],
+        false,
+    );
+    let text = render_text(&e);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456), 3 submodule pins moved:",
+            &format!(
+                "  external/pf (Consultologist/consultologist-package-format): {OLD_PIN} to {NEW_PIN}, https://github.com/Consultologist/consultologist-package-format/compare/{OLD_PIN}...{NEW_PIN}"
+            ),
+            &format!(
+                "  external/new (Consultologist/consultologist-package-format): new at {NEW_PIN}, https://github.com/Consultologist/consultologist-package-format/commit/{NEW_PIN}"
+            ),
+            &format!(
+                "  external/a\\x1bb (Consultologist/consultologist-package-format): {OLD_PIN} to {NEW_PIN}, https://github.com/Consultologist/consultologist-package-format/compare/{OLD_PIN}...{NEW_PIN}"
+            ),
+        ]
+    );
+}
+
+/// A merge found afterwards whose pins could not be read says so, never "none moved".
+#[test]
+fn area_built_pins_unknown() {
+    let e = built_with(vec![], true);
+    let json = serde_json::to_string(&e).unwrap();
+    assert!(
+        json.ends_with(r#""pins":[],"pins_unknown":true}"#),
+        "{json}"
+    );
+    assert_eq!(serde_json::from_str::<Envelope>(&json).unwrap(), e);
+    assert_eq!(
+        render_text(&e),
+        "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456); the \
+         submodule pins it moved could not be read"
+    );
+}
+
+/// `submodule_pin`: the word, and what the owner does.
+#[test]
+fn submodule_pin_reason() {
+    let line = r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"stopped_for_owner","area":"07","pr":12,"reason":"submodule_pin","detail":"why"}"#;
+    let read: Envelope = serde_json::from_str(line).unwrap();
+    assert!(matches!(
+        &read.event,
+        Event::StoppedForOwner {
+            reason: OwnerReason::SubmodulePin,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_string(&read).unwrap(), line);
+    let a = OwnerReason::SubmodulePin.advice();
+    for want in [
+        "content repository",
+        "merge the pull request yourself",
+        "run the build again",
+    ] {
+        assert!(a.contains(want), "no {want:?} in {a}");
     }
 }

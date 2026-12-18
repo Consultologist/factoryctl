@@ -164,7 +164,15 @@ impl Script {
         }
     }
 
+    /// The script, with no submodule at the head nor at its merge base.
     fn fake(self, cfg: &BuildConfig) -> FakeGh {
+        let mut gh = self.bare(cfg);
+        common::pins::no_pins(&mut gh, cfg, HEAD);
+        gh
+    }
+
+    /// The script, without the pins' answers.
+    fn bare(self, cfg: &BuildConfig) -> FakeGh {
         let mut gh = FakeGh::new();
         gh.on(Method::Get, &issues_path(cfg), self.issues);
         gh.on(Method::Get, &pulls_path(cfg, "closed"), self.closed);
@@ -309,6 +317,7 @@ fn gate_merges_then_marks_built() {
             pr: 12,
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
+            pins: vec![],
         }
     );
     let kv = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
@@ -536,7 +545,7 @@ fn a_merged_area_is_marked_built_whoever_filed_its_issue() {
         let [(got, wrote), (as_session, its_writes)] =
             merged_for_both(|s, cfg| s.issues = Ok(issue_by(cfg, &[], user.clone())));
         assert!(
-            matches!(&got, Next::Repaired { pr: 22, merge_sha, head_sha }
+            matches!(&got, Next::Repaired { pr: 22, merge_sha, head_sha, .. }
                 if merge_sha == MERGE_COMMIT && head_sha == REPAIRED_HEAD),
             "{named}: {got:?}"
         );
@@ -814,11 +823,22 @@ fn github_error_needs_owner() {
 /// No open PR, PR #22 from the area branch merged (its merge commit `MERGE_COMMIT`), the issue
 /// not labelled built; `edit` changes the script first.
 fn merged_pr(cfg: &BuildConfig, edit: impl FnOnce(&mut Script)) -> FakeGh {
+    let mut gh = merged_pr_with(cfg, edit);
+    common::pins::merged_no_pins(&mut gh, cfg, MERGE_COMMIT, REPAIRED_HEAD);
+    gh
+}
+
+/// [`merged_pr`] unchanged, without the answers for the merge's pins.
+fn merged_pr_bare(cfg: &BuildConfig) -> FakeGh {
+    merged_pr_with(cfg, |_| {})
+}
+
+fn merged_pr_with(cfg: &BuildConfig, edit: impl FnOnce(&mut Script)) -> FakeGh {
     let mut script = Script::good(cfg);
     script.open = Ok(json!([]));
     script.closed = Ok(json!([{"number": 22, "merged_at": "2026-11-20T10:00:00Z"}]));
     edit(&mut script);
-    let mut gh = script.fake(cfg);
+    let mut gh = script.bare(cfg);
     gh.on(
         Method::Get,
         MERGED_DETAIL,
@@ -852,6 +872,8 @@ fn merged_without_label_is_repaired(approved_plans: bool) {
             pr: 22,
             merge_sha: MERGE_COMMIT.to_string(),
             head_sha: REPAIRED_HEAD.to_string(),
+            pins: vec![],
+            pins_unknown: false,
         }
     );
     let kv = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
@@ -950,6 +972,7 @@ fn area_lookup_retried_then_ok() {
             pr: 12,
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
+            pins: vec![],
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -987,4 +1010,121 @@ fn area_lookup_three_failures_needs_owner() {
         .filter(|(_, p, _)| *p == issues_path(&cfg))
         .count();
     assert_eq!(tries, 3);
+}
+
+// ---- submodule pins (0.3.0, plan 3, Task 1: #65, #66) ----
+
+use common::pins::{compare, file, merged, status, sub, trees};
+use factoryctl::gate::pins::Pin;
+
+const PF: &str = "Consultologist/consultologist-package-format";
+const AT: &str = "external/package-format";
+const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const MODULES: &[u8] = b"[submodule \"external/package-format\"]\n\tpath = external/package-format\n\turl = ../consultologist-package-format\n";
+
+fn moved_pin() -> Pin {
+    Pin {
+        path: AT.into(),
+        repository: PF.into(),
+        from: Some(OLD.into()),
+        to: NEW.into(),
+    }
+}
+
+/// The gate's merge carries the pins it moved to `area_built`.
+#[test]
+fn a_merge_carries_its_pins() {
+    let (_t, cfg, protected) = m39();
+    let mut gh = Script::good(&cfg).bare(&cfg);
+    trees(
+        &mut gh,
+        &cfg,
+        HEAD,
+        vec![sub(AT, OLD)],
+        vec![sub(AT, NEW), file(".gitmodules", MODULES)],
+        &[MODULES],
+    );
+    compare(
+        &mut gh,
+        PF,
+        NEW,
+        &cfg.integration_branch,
+        status("identical", 0),
+    );
+    compare(&mut gh, PF, OLD, NEW, status("ahead", 0));
+    assert_eq!(
+        pass(&gh, &cfg, &protected),
+        Next::Merged {
+            pr: 12,
+            merge_sha: "merge-commit".to_string(),
+            head_sha: HEAD.to_string(),
+            pins: vec![moved_pin()],
+        }
+    );
+}
+
+/// A merge found afterwards and marked then: its pins are read from the merge commit's first
+/// parent and the merged head, and recorded as they are, never checked (the merge stands).
+#[test]
+fn a_repaired_merge_reads_its_pins() {
+    let (_t, cfg, protected) = m39();
+    let mut gh = merged_pr_bare(&cfg);
+    merged(
+        &mut gh,
+        &cfg,
+        MERGE_COMMIT,
+        REPAIRED_HEAD,
+        vec![sub(AT, OLD)],
+        vec![sub(AT, NEW), file(".gitmodules", MODULES)],
+        &[MODULES],
+    );
+    assert_eq!(
+        pass(&gh, &cfg, &protected),
+        Next::Repaired {
+            pr: 22,
+            merge_sha: MERGE_COMMIT.to_string(),
+            head_sha: REPAIRED_HEAD.to_string(),
+            pins: vec![moved_pin()],
+            pins_unknown: false,
+        }
+    );
+    // Recorded, not judged: no content repository is read.
+    assert!(
+        !gh.calls()
+            .iter()
+            .any(|(_, p, _)| p.starts_with(&format!("repos/{PF}"))),
+        "{:?}",
+        gh.calls()
+    );
+}
+
+/// A merge found afterwards whose pins cannot be read (here, the merge commit) is still built, and
+/// says its pins are unknown: an empty list alone would read as "none moved".
+#[test]
+fn a_repaired_merge_with_pins_unread() {
+    let (_t, cfg, protected) = m39();
+    for answer in [
+        http(500, "Server Error"),
+        Ok(json!({"sha": MERGE_COMMIT, "parents": []})),
+    ] {
+        let mut gh = merged_pr_bare(&cfg);
+        gh.on(
+            Method::Get,
+            &format!("{R}/git/commits/{MERGE_COMMIT}"),
+            answer.clone(),
+        );
+        assert_eq!(
+            pass(&gh, &cfg, &protected),
+            Next::Repaired {
+                pr: 22,
+                merge_sha: MERGE_COMMIT.to_string(),
+                head_sha: REPAIRED_HEAD.to_string(),
+                pins: vec![],
+                pins_unknown: true,
+            },
+            "{answer:?}"
+        );
+        assert_eq!(writes(&gh).len(), 2);
+    }
 }

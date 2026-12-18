@@ -60,6 +60,8 @@ fn notifies_table() {
                 pr: 1,
                 merge_sha: "s".into(),
                 head_sha: "h".into(),
+                pins: vec![],
+                pins_unknown: false,
             },
             true,
         ),

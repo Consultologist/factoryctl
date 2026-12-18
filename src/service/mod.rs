@@ -127,6 +127,16 @@ pub fn escape_controls(s: &str) -> String {
     out
 }
 
+/// Text from outside (GitHub's message, a path, an address) as it may be shown: escaped as
+/// [`escape_into`] escapes it, at most 300 bytes, `…` when cut.
+pub fn shown(text: &str) -> String {
+    let mut out = String::new();
+    if !escape_into(&mut out, text.as_bytes(), 300) {
+        out.push('…');
+    }
+    out
+}
+
 /// Appends `bytes` to `out`, escaping as `\xNN` every byte below 0x20, 0x7f, the backslash and
 /// every byte that is not part of valid UTF-8, and as `\u{XXXX}` every other control, format,
 /// line or paragraph separator character (they reach the owner's terminal and notifications), so

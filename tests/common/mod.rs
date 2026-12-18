@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod pins;
+
 use factoryctl::config::{BuildConfig, HomeLookup, load_build};
 use factoryctl::session::{
     Body, Interrupt, Ruling, SessionRun, SessionStarter, StartError, UpdateRun, Updated,
