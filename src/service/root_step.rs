@@ -1071,11 +1071,12 @@ pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
         // `true`, or (never: it is read before anything else is decided) not read: refused.
         (d, _) => {
             let what = match &d {
-                RootDecision::Accept { .. } => {
-                    "; the new baseline was recorded all the same (the accept request is spent: \
-                     a new accept config says no change)"
-                }
-                _ => "",
+                RootDecision::Accept { nonce, .. } => format!(
+                    "; the new baseline was recorded all the same, {}{nonce} (a new accept \
+                     config says no change)",
+                    crate::session::ACCEPT_USED
+                ),
+                _ => String::new(),
             };
             RootDecision::Refuse(worded_refusal(
                 "journal",

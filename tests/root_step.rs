@@ -4705,6 +4705,15 @@ fn accept_not_journaled_with_true() {
         "{first:?}"
     );
     assert!(first.contains("baseline was recorded"), "{first:?}");
+    // The driver tells this apart from a request not used (ruling R28): the nonce is named.
+    let reason = first
+        .strip_prefix("factoryctl: refused ")
+        .unwrap()
+        .trim_end();
+    assert_eq!(
+        factoryctl::session::accept_used_unjournaled(reason),
+        Some(NONCE)
+    );
     let b = read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw())
         .unwrap()
         .unwrap();
@@ -4957,4 +4966,26 @@ fn seen_on_peeks_without_reading() {
     let got = seen_on(service.as_fd(), std::time::Duration::from_millis(200));
     assert!(matches!(got, Seen::Unknown(_)), "{got:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+/// An accept whose entry is not written with `false` (R29, Minor 5): the accepted line stands
+/// after the note, the baseline recorded, and the session starts.
+#[test]
+fn accept_not_journaled_with_false() {
+    let w = World::new();
+    stop_on_write_failure(&w, false);
+    w.request(NONCE);
+    w.journal.fault.set(Some(Fault::NeverFound));
+    let got = w.run();
+    let (note, first) = two_lines(&got);
+    assert!(note.starts_with("factoryctl: unjournaled "), "{note:?}");
+    assert_eq!(
+        first,
+        format!("factoryctl: accepted {NONCE} first baseline\n")
+    );
+    assert_eq!(got.1, ExitCode::SUCCESS);
+    let b = read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw())
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.nonce, NONCE);
 }

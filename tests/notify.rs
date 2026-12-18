@@ -114,6 +114,12 @@ fn notifies_table() {
             Event::ConfigAcceptWithdrawn {},
             true,
         ),
+        // 0.3.0 (#94, R28).
+        (
+            "config_accepted_unjournaled",
+            Event::ConfigAcceptedUnjournaled {},
+            true,
+        ),
         // 0.3.0 (#94): the driver notifies the first of each session only.
         (
             "journal_missed",

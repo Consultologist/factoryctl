@@ -290,6 +290,22 @@ pub const REFUSAL_WORDS: [&str; 5] = [
     "journal",
 ];
 
+/// How a `journal` refusal names the accept request the root step used before its entry could not
+/// be written (0.3.0, #94, ruling R28): `<ACCEPT_USED><nonce>`.
+pub const ACCEPT_USED: &str = "using accept request ";
+
+/// The nonce of the accept request a root step's `journal` refusal says it used, its baseline
+/// recorded ([`ACCEPT_USED`]). `None` for any other refusal: only the first line's refusal, the
+/// root step's own, is ever given here.
+pub fn accept_used_unjournaled(reason: &str) -> Option<&str> {
+    if refusal_word(reason) != Some("journal") {
+        return None;
+    }
+    let (_, rest) = reason.split_once(ACCEPT_USED)?;
+    let nonce = rest.get(..32)?;
+    is_nonce(nonce).then_some(nonce)
+}
+
 /// A refusal's text with its word in front: `<word>: <text>`.
 pub fn worded_refusal(word: &str, text: &str) -> String {
     format!("{word}: {text}")

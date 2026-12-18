@@ -12033,4 +12033,112 @@ fn session_refused_as_journal_stops() {
     assert!(detail.contains("journal full"), "{detail}");
     assert!(!OwnerReason::Journal.advice().is_empty());
     assert_eq!(count_of(&w, "journal_missed"), 0);
+    // R29 (3): the session never started, so it is given back: the run stops before it counts.
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(used(&w, "07"), 0);
+    assert!(!w.paths.after_session().exists());
+}
+
+/// R28: the root step used the accept request and recorded its baseline, then could not write
+/// its entry with `true`, so it refused. The driver says so (`config_accepted_unjournaled`), never
+/// that the request was not used; the request is spent, and the run stops as `journal`.
+#[test]
+fn accept_used_but_not_journaled() {
+    let (w, gh) = one_session();
+    write_accept_request(&w.paths);
+    let starter = FakeStarter::new();
+    starter.push_update_run(Err(StartError::Refused(format!(
+        "journal: the root step's decision could not be written to factoryctl's journal, and \
+         stop_on_write_failure = true in /etc/factoryctl/factoryctl.toml, so nothing starts; the \
+         new baseline was recorded all the same, using accept request {NONCE} (a new accept \
+         config says no change): journal full"
+    ))));
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::Journal);
+    assert_eq!(count_of(&w, "config_accepted_unjournaled"), 1);
+    assert_eq!(count_of(&w, "config_accept_withdrawn"), 0);
+    assert!(!w.paths.accept_config().exists());
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        sent.iter()
+            .any(|(_, m)| m.contains("the accept request is used")),
+        "{sent:?}"
+    );
+    assert_no_session(&w, &starter, "accept used");
+    // Another request's nonce is not this one: withdrawn, as before.
+    let (w, gh) = one_session();
+    write_accept_request(&w.paths);
+    let starter = FakeStarter::new();
+    starter.push_update_run(Err(StartError::Refused(format!(
+        "journal: not written; using accept request {} (x): journal full",
+        "f".repeat(32)
+    ))));
+    let parts = Parts::good();
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(count_of(&w, "config_accepted_unjournaled"), 0);
+    assert_eq!(count_of(&w, "config_accept_withdrawn"), 1);
+}
+
+/// R29 (1): a `journal_missed` is written even when spending the accept request then stops the
+/// run (here an accept for a request the driver did not give).
+#[test]
+fn journal_missed_before_a_failed_spend() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::Exited(0),
+            accepted: accepted(NONCE, "~/.gitconfig (changed)"),
+            unjournaled: Some("journal full".into()),
+        },
+        &[],
+    );
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::Config);
+    assert_eq!(count_of(&w, "journal_missed"), 1);
+
+    // The update's, the same.
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update_run(Ok(UpdateRun {
+        accepted: accepted(NONCE, "~/.gitconfig (changed)"),
+        answer: Ok(Updated::Current),
+        unjournaled: Some("journal full".into()),
+    }));
+    let parts = Parts::good();
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(owner_event(&w).0, OwnerReason::Config);
+    assert_eq!(count_of(&w, "journal_missed"), 1);
+}
+
+/// R29 (2): a retry loop that starts no session (GitHub down at the tamper check) notifies the
+/// journal's miss once, not at each update; the session that then starts is the same one.
+#[test]
+fn journal_missed_once_across_retries() {
+    let (mut w, gh) = one_session();
+    w.cfg.sessions.limit_wait_hours = 100;
+    let starter = FakeStarter::new();
+    for _ in 0..4 {
+        starter.push_update_run(Ok(UpdateRun {
+            accepted: None,
+            answer: Ok(Updated::Current),
+            unjournaled: Some("no journal socket".into()),
+        }));
+    }
+    starter.push_session(
+        unjournaled(SessionReply::Exited(0), "no journal socket"),
+        &[],
+    );
+    let down = || Err(TamperFailure::Unreachable("down".into()));
+    let parts = parts_with(vec![down(), down(), down(), Ok(current(&[]))]);
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{:?}", names(&w));
+    assert_eq!(starter.update_count(), 4);
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(count_of(&w, "journal_missed"), 5);
+    assert_eq!(journal_notices(&parts), 1);
 }

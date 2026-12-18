@@ -390,6 +390,12 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             "2026-11-23 10:15:00Z  the accept request was not used and was withdrawn: give `accept config` again",
         ),
         (
+            "config_accepted_unjournaled",
+            Event::ConfigAcceptedUnjournaled {},
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accepted_unjournaled"}"#,
+            "2026-11-23 10:15:00Z  build user's configuration accepted as the new baseline (the accept request is used), but the root step's decision was not written to factoryctl's journal, so it refused",
+        ),
+        (
             "checkout_updated",
             Event::CheckoutUpdated {
                 from: "1111111111111111111111111111111111111111".into(),

@@ -205,7 +205,7 @@ pub(super) fn after_failure(
 
 /// Gives `area`'s last session back in `c`, and in the record of the plan it was given, which is saved
 /// here, before `c` is.
-fn give_back(d: &Driver, c: &mut Counts, area: &str) -> Result<(), StateError> {
+pub(super) fn give_back(d: &Driver, c: &mut Counts, area: &str) -> Result<(), StateError> {
     c.refund_session(area);
     super::plan::give_back(d, area, c.used(area))
 }
@@ -573,7 +573,11 @@ fn diagnose(d: &Driver, area: &str, log: &std::path::Path) -> Step<(String, Opti
     let answer = d
         .starter
         .doctor_watched(&d.cfg.name, &watch, &|| super::now_text(d));
-    let spent = spend_request(d, log, answer.accepted.clone())?;
+    let refused = match &answer.result {
+        Err(DoctorFailure::Refused(why)) => Some(why.as_str()),
+        _ => None,
+    };
+    let spent = spend_request(d, log, answer.accepted.clone(), refused)?;
     super::journal_missed(d, area, "doctor", answer.unjournaled.as_ref(), log)?;
     let b = &d.cfg.name;
     let mut interrupted = None;

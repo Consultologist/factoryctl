@@ -496,6 +496,10 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         received: Option<String>,
     },
+    /// The root step used the accept request and recorded the new baseline, but its decision
+    /// could not be written to factoryctl's journal, and `stop_on_write_failure = true` made it
+    /// refuse (0.3.0, #94, ruling R28): the request is spent, not withdrawn.
+    ConfigAcceptedUnjournaled {},
     /// An accept request was there after a session call, but the root step did not use it:
     /// the driver removed it, and `accept config` must be given again.
     ConfigAcceptWithdrawn {},
@@ -978,6 +982,10 @@ pub fn render_text(e: &Envelope) -> String {
             crate::state::prune::size_text(*bytes),
             detail_text(detail)
         ),
+        Event::ConfigAcceptedUnjournaled {} => "build user's configuration accepted as the new \
+            baseline (the accept request is used), but the root step's decision was not written to \
+            factoryctl's journal, so it refused"
+            .to_string(),
         Event::JournalMissed {
             area,
             request,
