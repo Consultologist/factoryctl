@@ -585,6 +585,92 @@ fn environment_tag_ruleset_bypassed_by_anyone_else_fails_naming_the_actor() {
     }
 }
 
+/// R31: two tag rulesets on all tags, one that a team may bypass and one whose bypass list is not
+/// in the answer: the fault seen wins, in either order (a `✗`, not a `!`).
+#[test]
+fn environment_tag_ruleset_seen_bypass_wins_over_unseen() {
+    for order in [[9u64, 10], [10, 9]] {
+        let mut gh = FakeGh::new();
+        deploys(
+            &mut gh,
+            R,
+            "production",
+            json!([{"name": "v*", "type": "tag"}]),
+            json!([]),
+        );
+        gh.on(
+            Method::Get,
+            &format!("{R}/rulesets?includes_parents=true&{PAGE}"),
+            Ok(json!(
+                order
+                    .iter()
+                    .map(|id| json!({"id": id, "target": "tag", "enforcement": "active"}))
+                    .collect::<Vec<_>>()
+            )),
+        );
+        for id in [9u64, 10] {
+            let mut detail = json!({"id": id, "target": "tag", "enforcement": "active",
+                "conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}},
+                "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}]});
+            if id == 9 {
+                detail["bypass_actors"] = json!([actor("Team", json!(12))]);
+            }
+            gh.on(Method::Get, &format!("{R}/rulesets/{id}"), Ok(detail));
+        }
+        defaults(&mut gh);
+        let (out, failed) = report(&gh);
+        assert!(failed, "{order:?}: {out}");
+        assert_line(
+            &out,
+            "✗",
+            "environments",
+            &["tag v*", "ruleset 9", "may be bypassed by", "Team 12"],
+        );
+        assert!(
+            line(&out, "!", "environments").is_none(),
+            "{order:?}: {out}"
+        );
+    }
+}
+
+/// R31: the same for the area branches: one blocking ruleset a team may bypass and one whose
+/// bypass list is not in the answer is a `✗`, in either order.
+#[test]
+fn area_branches_seen_bypass_wins_over_unseen() {
+    for order in [[21u64, 22], [22, 21]] {
+        let mut gh = FakeGh::new();
+        branch_rules(
+            &mut gh,
+            "m39-area-03",
+            json!(
+                order
+                    .iter()
+                    .map(|id| json!({"type": "non_fast_forward", "ruleset_id": id}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        ruleset_with(
+            &mut gh,
+            21,
+            "active",
+            Some(json!([actor("Team", json!(12))])),
+        );
+        ruleset_with(&mut gh, 22, "active", None);
+        let (out, failed) = area_report(&gh, Ok(vec!["03"]));
+        assert!(failed, "{order:?}: {out}");
+        assert_line(
+            &out,
+            "✗",
+            "area branches",
+            &["ruleset 21", "may be bypassed by", "Team 12"],
+        );
+        assert!(
+            line(&out, "!", "area branches").is_none(),
+            "{order:?}: {out}"
+        );
+    }
+}
+
 /// R30: `bypass_actors` left out (the token is not an admin's): a warning that doctor cannot see
 /// the bypasses, and the owner checks them by hand.
 #[test]

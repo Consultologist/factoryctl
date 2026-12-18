@@ -151,12 +151,16 @@ branch. **Area branches** have, since 0.3.0, **a ruleset that blocks force pushe
 (**Decided (the owner, 2026-12-17)**, #96): one ruleset on the build's own repository, for `[areas]
 branch` with `{area}` as `*` (for example `refs/heads/<build>-area-*`), enforcement active, which no
 one but the repository admin role or `[gate] owner` may bypass, with only `non_fast_forward`. So a
-force push that got past the guard is refused by GitHub, and cannot rewrite or drop an area's work
-before the gate sees it. It has no `deletion` rule, or GitHub could not delete a merged area's branch
-("Automatically delete head branches", [07](07-build-server.md#github-access)), and no required pull
-request or checks (nor `update` or `creation`), or sessions could not push. So a session could still
-delete an area branch: that loses no merged work (the integration branch is protected), and the guard
-refuses branch deletion; it is accepted. Content repositories need nothing new: sessions push their
+force push that got past the guard is refused by GitHub. **Deleting the branch and pushing it again
+is not:** the ruleset has no `deletion` rule, or GitHub could not delete a merged area's branch
+("Automatically delete head branches", [07](07-build-server.md#github-access)), and no `creation`
+rule, nor a required pull request or checks (nor `update`), or sessions could not push, their first
+push included. So a command that got past the guard could still delete an area branch and push a
+rewritten one under the same name: the area's unmerged work on it can be lost that way (an open
+pull request from it is closed), though no merged work (the integration branch is protected). It is
+an accepted limit ([section 4](#4-the-guard-factoryctl-guard-a-claude-code-hook)'s accepted limits): the gate still
+judges whatever pull request is opened, every commit of it included (#100), and the guard refuses
+branch deletion (`git push --delete`, a `:<branch>` refspec) as far as it reads the command. Content repositories need nothing new: sessions push their
 integration branches there, which have a ruleset already. `setup` prints the ruleset; `doctor`'s
 `area branches` row checks it for the branch of each area still to build, with the bypass rule above
 (ruling R30); **`run` does not refuse to start without it**: the base and integration branches keep
@@ -867,8 +871,14 @@ under every build user's home.
 - a repository the session creates elsewhere (bare or not), with its own configuration, and pushes
   from. No text rule can follow that. The rulesets (layer 2) hold on the base and integration
   branches and on tags, and since 0.3.0 (#96) GitHub refuses a force push to an area branch, which
-  `doctor`'s `area branches` row checks (`run` does not). A deletion of an area branch that got
-  past the guard would still stand; it loses no merged work;
+  `doctor`'s `area branches` row checks (`run` does not). **Deleting an area branch and pushing it
+  again is not refused by GitHub** (the area branches' ruleset has no `deletion` or `creation`
+  rule, so that GitHub can delete a merged area's branch and sessions can push a new one; [section
+  2](#2-branch-and-tag-rulesets-github)): a command that got past the guard could so rewrite an
+  area's unmerged work, or drop it. What still bounds it: the guard refuses branch deletion
+  (`git push --delete`, a `:<branch>` refspec) as far as it reads the command, no merged work is
+  lost (the integration branch is protected), and the gate judges whatever pull request is opened,
+  reading every commit of it (#100);
 
 **Accepted over-refusals.** The guard refuses some harmless commands, because reading the text
 cannot tell them apart:

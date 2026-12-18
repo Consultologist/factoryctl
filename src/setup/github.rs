@@ -51,7 +51,7 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
         lines.insert(
             lines.len() - 2,
             text(&format!(
-                "- a branch ruleset on {} ([areas] branch with {{area}} as *), enforcement active, which no one but the repository admin role or the owner may bypass, blocking force pushes and nothing else: no deletion rule, so GitHub can delete a merged area's branch, and no required pull request or checks, so sessions can push;",
+                "- a branch ruleset on {} ([areas] branch with {{area}} as *), enforcement active, which no one but the repository admin role or the owner may bypass (doctor sees the bypass list only with an admin's token, so check it here), blocking force pushes and nothing else: no deletion rule, so GitHub can delete a merged area's branch, and no required pull request or checks, so sessions can push;",
                 area_branches_pattern(&v.area_branch)
             )),
         );
@@ -267,7 +267,7 @@ mod tests {
                 has(
                     &all[0],
                     &format!(
-                        "- a branch ruleset on {pattern} ([areas] branch with {{area}} as *), enforcement active, which no one but the repository admin role or the owner may bypass, blocking force pushes and nothing else:"
+                        "- a branch ruleset on {pattern} ([areas] branch with {{area}} as *), enforcement active, which no one but the repository admin role or the owner may bypass (doctor sees the bypass list only with an admin's token, so check it here), blocking force pushes and nothing else:"
                     )
                 ),
                 "{branch}"

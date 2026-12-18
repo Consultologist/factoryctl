@@ -369,9 +369,10 @@ fn owner_alone(env: &Value, owner: &str) -> Result<(), String> {
 enum TagRuleset {
     /// An active tag ruleset on all tags that no one but the admin role or the owner may bypass.
     Kept,
-    /// Such a ruleset, whose bypasses this token cannot see.
+    /// Such a ruleset, whose bypasses this token cannot see, and none that someone else may bypass.
     Unseen(u64),
-    /// Such rulesets, each of which someone else may bypass: the first, and who.
+    /// Such rulesets, none that no one else may bypass, and one that someone else may: the first such,
+    /// and who.
     Bypassed(u64, Vec<String>),
     /// None.
     Missing,
@@ -399,9 +400,14 @@ fn tag_ruleset_on(gh: &dyn Gh, repo: &str, owner: &OwnerId) -> Result<TagRuleset
         // Rulesets add up: one that no one else may bypass is enough.
         match bypass_of(&detail, &dpath, owner)? {
             Bypass::Nobody => return Ok(TagRuleset::Kept),
-            Bypass::Unseen => best = TagRuleset::Unseen(id),
-            Bypass::Others(who) => {
+            // A fault seen wins over one not seen (R31); the first of each kind is kept.
+            Bypass::Unseen => {
                 if matches!(best, TagRuleset::Missing) {
+                    best = TagRuleset::Unseen(id);
+                }
+            }
+            Bypass::Others(who) => {
+                if !matches!(best, TagRuleset::Bypassed(..)) {
                     best = TagRuleset::Bypassed(id, who);
                 }
             }
@@ -988,9 +994,14 @@ fn branch_findings(
                     best = None;
                     break;
                 }
-                Bypass::Unseen => best = Some((false, Finding::Unseen(id))),
-                Bypass::Others(who) => {
+                // A fault seen wins over one not seen (R31); the first of each kind is kept.
+                Bypass::Unseen => {
                     if best.is_none() {
+                        best = Some((false, Finding::Unseen(id)));
+                    }
+                }
+                Bypass::Others(who) => {
+                    if !matches!(best, Some((true, _))) {
                         best = Some((true, Finding::Bypassed(id, who)));
                     }
                 }
