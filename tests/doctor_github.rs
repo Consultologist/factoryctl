@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use factoryctl::commands::{ColorChoice, Style};
 use factoryctl::config::BuildConfig;
-use factoryctl::doctor::github::driver_rows;
+use factoryctl::doctor::areas::still_to_build;
+use factoryctl::doctor::github::{area_branches, driver_rows};
 use factoryctl::doctor::report::Report;
 use factoryctl::doctor::sys::BoundedGh;
 use factoryctl::github::cli::parse_failure;
@@ -1465,6 +1466,376 @@ fn unverified_gh_is_not_run() {
     let out = String::from_utf8(buf).unwrap();
     assert!(failed);
     assert_eq!(out, format!("✗ github: {why}\n"));
+}
+
+// ---- area branches: GitHub blocks force pushes (0.3.0, #96) ----
+
+/// The rules GitHub applies to `branch` (`rules/branches/<branch>`), as scripted.
+fn branch_rules(gh: &mut FakeGh, branch: &str, rules: Value) {
+    gh.on(
+        Method::Get,
+        &format!("{R}/rules/branches/{branch}?{PAGE}"),
+        Ok(rules),
+    );
+}
+
+/// Ruleset `id`'s own answer, with its `enforcement` and no one who may bypass it.
+fn ruleset(gh: &mut FakeGh, id: u64, enforcement: &str) {
+    ruleset_with(gh, id, enforcement, Some(json!([])));
+}
+
+/// As [`ruleset`], `bypass_actors` as given (`None`: left out).
+fn ruleset_with(gh: &mut FakeGh, id: u64, enforcement: &str, bypass: Option<Value>) {
+    let mut detail = json!({"id": id, "target": "branch", "enforcement": enforcement});
+    if let Some(b) = bypass {
+        detail["bypass_actors"] = b;
+    }
+    gh.on(Method::Get, &format!("{R}/rulesets/{id}"), Ok(detail));
+}
+
+/// The row alone, for the areas `still` to build (or the reason they could not be read).
+fn area_report(gh: &FakeGh, still: Result<Vec<&str>, &str>) -> (String, bool) {
+    let cfg = cfg();
+    let still = still
+        .map(|a| a.iter().map(|s| s.to_string()).collect())
+        .map_err(str::to_string);
+    let mut buf = Vec::new();
+    let failed = {
+        let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
+        area_branches(gh, &cfg, &still, &mut r);
+        r.failed()
+    };
+    (String::from_utf8(buf).unwrap(), failed)
+}
+
+const AREA_PATTERN: &str = "refs/heads/m39-area-*";
+
+/// An active ruleset with `non_fast_forward` alone: a pass naming the pattern; each ruleset read
+/// once however many branches share it; only `GET`s.
+#[test]
+fn area_branches_pass_with_an_active_non_fast_forward() {
+    let mut gh = FakeGh::new();
+    for b in ["m39-area-03", "m39-area-04"] {
+        branch_rules(
+            &mut gh,
+            b,
+            json!([{"type": "non_fast_forward", "ruleset_id": 21}]),
+        );
+    }
+    ruleset(&mut gh, 21, "active");
+    let (out, failed) = area_report(&gh, Ok(vec!["03", "04"]));
+    assert!(!failed, "{out}");
+    assert_line(&out, "✓", "area branches", &["2 area branch", AREA_PATTERN]);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let reads = gh
+        .calls()
+        .iter()
+        .filter(|(_, p, _)| p == &format!("{R}/rulesets/21"))
+        .count();
+    assert_eq!(reads, 1);
+    for (m, p, f) in gh.calls() {
+        assert_eq!(m, Method::Get, "{p}");
+        assert!(f.is_empty(), "{p}");
+    }
+}
+
+/// No `non_fast_forward` at all (no rule, or only other rules): a failure naming the branches and
+/// the pattern to add.
+#[test]
+fn area_branches_fail_without_non_fast_forward() {
+    for rules in [
+        json!([]),
+        json!([{"type": "required_signatures", "ruleset_id": 4}]),
+    ] {
+        let mut gh = FakeGh::new();
+        branch_rules(&mut gh, "m39-area-05", rules.clone());
+        ruleset(&mut gh, 4, "active");
+        let (out, failed) = area_report(&gh, Ok(vec!["05"]));
+        assert!(failed, "{rules}: {out}");
+        assert_line(
+            &out,
+            "✗",
+            "area branches",
+            &[
+                "m39-area-05",
+                "no active ruleset blocks force pushes",
+                AREA_PATTERN,
+                "enforcement active",
+                "force pushes and nothing else",
+            ],
+        );
+    }
+}
+
+/// A `non_fast_forward` whose ruleset is not active (GitHub's list should leave it out, but its
+/// ruleset is read to tell, as the `rulesets` row does): a failure naming the ruleset and its
+/// enforcement.
+#[test]
+fn area_branches_fail_when_the_ruleset_is_not_active() {
+    for enforcement in ["evaluate", "disabled"] {
+        let mut gh = FakeGh::new();
+        branch_rules(
+            &mut gh,
+            "m39-area-05",
+            json!([{"type": "non_fast_forward", "ruleset_id": 8}]),
+        );
+        ruleset(&mut gh, 8, enforcement);
+        let (out, failed) = area_report(&gh, Ok(vec!["05"]));
+        assert!(failed, "{out}");
+        assert_line(
+            &out,
+            "✗",
+            "area branches",
+            &[
+                "m39-area-05",
+                "ruleset 8",
+                &format!("enforcement {enforcement}"),
+            ],
+        );
+    }
+}
+
+/// A rule that stops the sessions' own pushes fails, naming it; one of an inactive ruleset does
+/// not count.
+#[test]
+fn area_branches_fail_with_a_rule_that_stops_the_sessions_pushes() {
+    for kind in [
+        "pull_request",
+        "required_status_checks",
+        "update",
+        "creation",
+    ] {
+        for (enforcement, fails) in [("active", true), ("evaluate", false)] {
+            let mut gh = FakeGh::new();
+            branch_rules(
+                &mut gh,
+                "m39-area-06",
+                json!([
+                    {"type": "non_fast_forward", "ruleset_id": 21},
+                    {"type": kind, "ruleset_id": 22}
+                ]),
+            );
+            ruleset(&mut gh, 21, "active");
+            ruleset(&mut gh, 22, enforcement);
+            let (out, failed) = area_report(&gh, Ok(vec!["06"]));
+            assert_eq!(failed, fails, "{kind} {enforcement}: {out}");
+            if fails {
+                assert_line(
+                    &out,
+                    "✗",
+                    "area branches",
+                    &[
+                        "m39-area-06",
+                        &format!("ruleset 22's {kind} rule"),
+                        "would stop the sessions' own pushes",
+                    ],
+                );
+            } else {
+                assert!(line(&out, "✓", "area branches").is_some(), "{out}");
+            }
+        }
+    }
+}
+
+/// `deletion` on an area branch: a warning, since GitHub then keeps each merged area's branch; one
+/// line for every branch it applies to.
+#[test]
+fn area_branches_warn_with_deletion() {
+    let mut gh = FakeGh::new();
+    for b in ["m39-area-07", "m39-area-08"] {
+        branch_rules(
+            &mut gh,
+            b,
+            json!([
+                {"type": "non_fast_forward", "ruleset_id": 21},
+                {"type": "deletion", "ruleset_id": 21}
+            ]),
+        );
+    }
+    ruleset(&mut gh, 21, "active");
+    let (out, failed) = area_report(&gh, Ok(vec!["07", "08"]));
+    assert!(!failed, "{out}");
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert_line(
+        &out,
+        "!",
+        "area branches",
+        &[
+            "m39-area-07, m39-area-08",
+            "ruleset 21's deletion rule",
+            "keeps each merged area's branch",
+        ],
+    );
+}
+
+/// R30: the ruleset that blocks force pushes counts when no one but the repository admin role or
+/// the owner's own user may bypass it; anyone else fails naming the actor; a list not in the answer
+/// is a warning that the owner checks by hand; a malformed one fails.
+#[test]
+fn area_branches_ruleset_bypass() {
+    let run = |bypass: Option<Value>| {
+        let mut gh = FakeGh::new();
+        branch_rules(
+            &mut gh,
+            "m39-area-03",
+            json!([{"type": "non_fast_forward", "ruleset_id": 21}]),
+        );
+        ruleset_with(&mut gh, 21, "active", bypass);
+        owner_user(&mut gh);
+        area_report(&gh, Ok(vec!["03"]))
+    };
+    for ok in [
+        json!([actor("RepositoryRole", json!(5))]),
+        json!([actor("User", json!(42))]),
+    ] {
+        let (out, failed) = run(Some(ok.clone()));
+        assert!(!failed, "{ok}: {out}");
+        assert!(line(&out, "✓", "area branches").is_some(), "{ok}: {out}");
+    }
+    for (bypass, named) in [
+        (json!([actor("Team", json!(12))]), "Team 12"),
+        (json!([actor("DeployKey", Value::Null)]), "DeployKey"),
+        (json!([actor("User", json!(99))]), "User 99"),
+    ] {
+        let (out, failed) = run(Some(bypass.clone()));
+        assert!(failed, "{bypass}: {out}");
+        assert_line(
+            &out,
+            "✗",
+            "area branches",
+            &["m39-area-03", "ruleset 21", "may be bypassed by", named],
+        );
+    }
+    let (out, failed) = run(None);
+    assert!(!failed, "{out}");
+    assert_line(
+        &out,
+        "!",
+        "area branches",
+        &["ruleset 21", "cannot see who may bypass", "check by hand"],
+    );
+    let (out, failed) = run(Some(json!({"actor_type": "Team"})));
+    assert!(failed, "{out}");
+    assert_line(
+        &out,
+        "✗",
+        "area branches",
+        &["rulesets/21", "bypass_actors"],
+    );
+}
+
+/// A read that fails is said, never a pass: the rules, a ruleset, a rule without its ruleset's id
+/// or a type, and which areas are still to build.
+#[test]
+fn area_branches_that_cannot_be_read_fail() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/rules/branches/m39-area-09?{PAGE}"),
+        Err(status(502)),
+    );
+    let (out, failed) = area_report(&gh, Ok(vec!["09"]));
+    assert!(failed, "{out}");
+    assert_line(
+        &out,
+        "✗",
+        "area branches",
+        &["rules/branches/m39-area-09", "HTTP 502"],
+    );
+
+    let mut gh = FakeGh::new();
+    branch_rules(
+        &mut gh,
+        "m39-area-09",
+        json!([{"type": "non_fast_forward", "ruleset_id": 30}]),
+    );
+    gh.on(Method::Get, &format!("{R}/rulesets/30"), Err(status(500)));
+    let (out, failed) = area_report(&gh, Ok(vec!["09"]));
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "area branches", &["rulesets/30", "HTTP 500"]);
+
+    for rules in [
+        json!([{"type": "non_fast_forward"}]),
+        json!([{"ruleset_id": 21}]),
+    ] {
+        let mut gh = FakeGh::new();
+        branch_rules(&mut gh, "m39-area-09", rules.clone());
+        ruleset(&mut gh, 21, "active");
+        let (out, failed) = area_report(&gh, Ok(vec!["09"]));
+        assert!(failed, "{rules}: {out}");
+        assert_line(&out, "✗", "area branches", &["rules/branches/m39-area-09"]);
+    }
+
+    let gh = FakeGh::new();
+    let (out, failed) = area_report(&gh, Err("the area issues could not be read"));
+    assert!(failed, "{out}");
+    assert_line(
+        &out,
+        "✗",
+        "area branches",
+        &["the area issues could not be read"],
+    );
+    assert!(gh.calls().is_empty());
+}
+
+/// Every area built: nothing to check, nothing read.
+#[test]
+fn area_branches_with_every_area_built_check_nothing() {
+    let gh = FakeGh::new();
+    let (out, failed) = area_report(&gh, Ok(vec![]));
+    assert!(!failed, "{out}");
+    assert_line(&out, "✓", "area branches", &["every area is built"]);
+    assert!(gh.calls().is_empty());
+}
+
+/// The areas still to build, as the driver reads them: an area with the built label and its merged
+/// pull request is built; one without an issue, or unbuilt, is still to build; a read that fails is
+/// said.
+#[test]
+fn areas_still_to_build_are_read_from_the_area_issues() {
+    let cfg = cfg();
+    let issues = format!("{R}/issues?labels=m39-area&state=all&{PAGE}");
+    let prs = |area: &str| {
+        format!(
+            "{R}/pulls?state=closed&base=m39-build&head=Consultologist%3Am39-area-{area}&{PAGE}"
+        )
+    };
+    let issue = |area: &str, n: u64, built: bool| {
+        let mut labels = vec![json!({"name": "m39-area"})];
+        if built {
+            labels.push(json!({"name": "m39-built"}));
+        }
+        json!({"number": n, "title": format!("M39 build, area {area}: x"), "labels": labels,
+               "state": "open", "user": {"login": "owner", "type": "User"}})
+    };
+    let mut gh = FakeGh::new();
+    let all: Vec<Value> = cfg
+        .areas
+        .ids
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.as_str() != "13")
+        .map(|(i, a)| issue(a, i as u64 + 1, a.as_str() != "12"))
+        .collect();
+    gh.on(Method::Get, &issues, Ok(json!(all)));
+    for a in &cfg.areas.ids {
+        gh.on(
+            Method::Get,
+            &prs(a),
+            Ok(json!([{"number": 100, "merged_at": "2026-11-22T10:00:00Z"}])),
+        );
+    }
+    assert_eq!(
+        still_to_build(&gh, &cfg),
+        Ok(vec!["12".to_string(), "13".to_string()])
+    );
+
+    let mut gh = FakeGh::new();
+    gh.on(Method::Get, &issues, Err(status(503)));
+    let Err(why) = still_to_build(&gh, &cfg) else {
+        panic!("a failed read gave a list");
+    };
+    assert!(why.contains("HTTP 503"), "{why}");
 }
 
 // ---- squash merges (0.3.0, #100) ----

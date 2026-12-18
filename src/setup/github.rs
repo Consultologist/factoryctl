@@ -48,6 +48,13 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
         )),
     ]);
     if i == 0 {
+        lines.insert(
+            lines.len() - 2,
+            text(&format!(
+                "- a branch ruleset on {} ([areas] branch with {{area}} as *), enforcement active, which no one but the repository admin role or the owner may bypass, blocking force pushes and nothing else: no deletion rule, so GitHub can delete a merged area's branch, and no required pull request or checks, so sessions can push;",
+                area_branches_pattern(&v.area_branch)
+            )),
+        );
         lines.push(text(&format!(
             "\"Automatically delete head branches\" may be on: GitHub deletes each area branch after the gate merges it, and nothing needs it afterwards; the deletion rule of the ruleset on {i} keeps {i} when it is merged into {}.",
             v.base,
@@ -88,12 +95,19 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
     ];
     if i == 0 {
         rows.push("squash merges");
+        rows.push("area branches");
     }
     Step {
         title: format!("GitHub: {repo}"),
         lines,
         check: Check::Rows(rows),
     }
+}
+
+/// The ruleset pattern of the area branches (#96): `refs/heads/` and `[areas] branch` with each
+/// `{area}` as `*`.
+pub fn area_branches_pattern(branch: &str) -> String {
+    format!("refs/heads/{}", branch.replace("{area}", "*"))
 }
 
 fn notifications(v: &Values) -> Step {
@@ -235,6 +249,38 @@ mod tests {
         for s in &steps(&v)[1..4] {
             assert!(!has(s, "Automatically delete head branches"), "{}", s.title);
         }
+    }
+
+    /// #96: the build's own repository gets the area branches' ruleset, its pattern `[areas]
+    /// branch` with `{area}` as `*`, wherever the id is; the content repositories do not.
+    #[test]
+    fn github_step_names_the_area_branches_ruleset() {
+        for (branch, pattern) in [
+            ("{area}-work", "refs/heads/*-work"),
+            ("m39-area-{area}", "refs/heads/m39-area-*"),
+            ("a-{area}-b", "refs/heads/a-*-b"),
+        ] {
+            let mut v = fixture_values();
+            v.area_branch = branch.to_string();
+            let all = steps(&v);
+            assert!(
+                has(
+                    &all[0],
+                    &format!(
+                        "- a branch ruleset on {pattern} ([areas] branch with {{area}} as *), enforcement active, which no one but the repository admin role or the owner may bypass, blocking force pushes and nothing else:"
+                    )
+                ),
+                "{branch}"
+            );
+            assert!(matches!(&all[0].check, Check::Rows(r) if r.contains(&"area branches")));
+            for s in &all[1..4] {
+                assert!(!has(s, "refs/heads/"), "{}", s.title);
+                assert!(!matches!(&s.check, Check::Rows(r) if r.contains(&"area branches")));
+            }
+        }
+        assert_eq!(area_branches_pattern("x-{area}-{area}"), "refs/heads/x-*-*");
+        let p = steps(&Values::placeholders());
+        assert!(has(&p[0], "refs/heads/<area-branch>"), "{:?}", p[0].lines);
     }
 
     /// R30: who may bypass the tag ruleset is the owner's to check, since doctor may not see it.

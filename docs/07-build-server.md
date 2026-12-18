@@ -647,7 +647,7 @@ To show running areas as herdr agents, a herdr adapter reads `factoryctl events`
 | **Organisation approval** | an organisation can require its owners to approve a fine-grained token, by default (*confirmed*); until then the token reads public resources only | approve both tokens before the first run |
 | **`gh` uses SSH for git** | `git_protocol: ssh` in the template's gh configuration | git operations go through the deploy keys, never the token |
 | **Secrets in environments only** | in every repository the build pushes to, secrets live in environments whose selected deployment rules are each one of: the base branch (`main`); a tag pattern, when that repository has the active tag ruleset on all tags; the integration branch, when the environment's only required reviewer is `[gate] owner` (**Decided (owner, 2026-12-17, 0.3.0)**, issue #68). No repository-level secrets. `doctor`'s `environments` row checks it, naming the environment, the rule found and the rule wanted | a workflow file pushed to an area branch runs without reaching them ([06](06-safety.md#8-secrets-stay-out-of-the-sessions-reach)) |
-| **Rulesets** | `main` and the integration branch: pull request, required checks, block force pushes, **block deletion**; a **tag ruleset** blocking tag creation, update and deletion except for the owner | the deploy keys can push anything a ruleset does not stop |
+| **Rulesets** | `main` and the integration branch: pull request, required checks, block force pushes, **block deletion**; a **tag ruleset** blocking tag creation, update and deletion except for the owner; since 0.3.0 (#96), on the build's own repository, a ruleset on the area branches (`[areas] branch` with `{area}` as `*`, e.g. `refs/heads/<build>-area-*`), enforcement active, no bypass but the repository admin role or the owner, that **blocks force pushes and nothing else** | the deploy keys can push anything a ruleset does not stop; on area branches, a force push could rewrite an area's work before the gate sees it, while a deletion rule would keep GitHub from deleting a merged area's branch and a required pull request or checks would stop the sessions' own pushes |
 | **Interaction limits** | the repository's interactions limited to collaborators while a build runs, for six months (the longest; limits expire, *confirmed*), renewed before they end (`doctor` warns a month ahead) | sessions read issue comments ([06](06-safety.md#9-comments-from-strangers)) |
 
 The M39 clone script (`clone-consultologist-repos.sh`) did the keys, aliases, rewriting and cloning
@@ -689,6 +689,19 @@ matters: without it GitHub would delete the integration branch on that merge, an
 request into it would be closed or moved to another base (which one is *to verify*), and `run` would
 recreate the branch from the base branch (check 7) but not the pull request. No `deletion` rule may
 cover the area branches, or GitHub could not delete a merged area's branch.
+
+**The area branches' ruleset** (**Decided (the owner, 2026-12-17)**, issue #96). `setup` prints it in
+the build's own repository step, its pattern worked out from `[areas] branch`; `doctor`'s `area
+branches` row reads, for the branch of each area still to build, `GET repos/<repo>/rules/branches/<branch>`
+and each rule's ruleset (`GET repos/<repo>/rulesets/<id>`), as the `rulesets` row does: a `✗` without an
+active `non_fast_forward` (naming the pattern to add), with an active `pull_request`,
+`required_status_checks`, `update` or `creation` rule, or with someone else allowed to bypass it; a `!`
+with `deletion` (GitHub then keeps each merged area's branch), or when the token's answer has no
+`bypass_actors`. `run` does not refuse to start without it. *To verify* on the server (ruling F27):
+the answer of `rules/branches/<branch>` for a branch that does not exist yet (not run here); whether only active rulesets'
+rules are listed (an `evaluate` ruleset's were not, 2026-11-23, [GitHub notes](../reference/github-notes.md));
+and, with a deploy key, that a force push to an area branch is refused, a normal push works, and
+GitHub still deletes the branch after the merge.
 
 ### The two tokens' permissions
 

@@ -251,3 +251,15 @@ a row above already holds it:
 | a deployment waits for **one** of the listed required reviewers, any of them | Actions, "Deployments and environments", required reviewers | *to verify*; it is why the owner must be the only one |
 | the tag ruleset check reads `rulesets?includes_parents=true` and each ruleset, as `run`'s `tag ruleset` check does | REST, "Rules", "Rulesets" | as above (2026-11-21) |
 | a ruleset's own answer has `bypass_actors`, each an `actor_type` (`Integration`, `OrganizationAdmin`, `RepositoryRole`, `Team`, `DeployKey`, and a user's type) and an `actor_id` (`null` for some types); the repository admin role is `RepositoryRole` with `actor_id` 5; a user's actor is `User` with the user's id, as `GET users/<login>` gives it | REST, "Rulesets" (`bypass_actors`), "Users" | *to verify*, all of it; seen only that the owner's (an admin's) answer includes `bypass_actors` (2026-11-23, above). `doctor` warns when the field is missing (ruling R30) |
+
+## The area branches' rules, 2026-12-18 (0.3.0, #96)
+
+Not run, and GitHub's documentation was not read for this change (no network). `doctor`'s `area
+branches` row relies on these; each is *to verify on GitHub* (the owner's server test, ruling F27):
+
+| Fact relied on | State |
+|---|---|
+| `GET repos/<repo>/rules/branches/<branch>` answers, for a branch not pushed yet, the rules that would apply to that name | *to verify* |
+| only active rulesets' rules are listed | confirmed in the docs and for `evaluate` (2026-11-21, 2026-11-23, above); `doctor` reads each ruleset's `enforcement` anyway |
+| a branch ruleset with `non_fast_forward` alone refuses a deploy key's force push, allows its normal push, and lets "Automatically delete head branches" delete the branch after its merge | *to verify* (a ruleset with `non_fast_forward` among others refused a force push, 2026-11-21, above) |
+

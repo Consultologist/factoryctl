@@ -1,7 +1,10 @@
 //! The driver half's GitHub rows beyond `run`'s checks: approving reviews, repository and
 //! environment secrets, interaction limits, workflow permissions, `checks: write`, the
-//! integration branch, the labels and squash merges. Every call is a `GET`; a call that fails is a `✗` naming
+//! integration branch, the labels and squash merges; after the rows of [`areas`](super::areas),
+//! the area branches' ruleset (0.3.0, #96). Every call is a `GET`; a call that fails is a `✗` naming
 //! the call and its status, never a pass.
+
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
@@ -9,8 +12,10 @@ use time::{Duration, OffsetDateTime};
 use crate::config::BuildConfig;
 use crate::doctor::report::Report;
 use crate::doctor::sys::DoctorGh;
+use crate::github::area::area_branch;
 use crate::github::{Gh, GhError, Method, base64_decode, enc, get_all, parse_time};
 use crate::repo_checks::covers_all_tags;
+use crate::setup::github::area_branches_pattern;
 
 /// An interaction limit ending sooner than this is a warning.
 const LIMIT_WARN_DAYS: i64 = 30;
@@ -23,7 +28,11 @@ pub fn section(gh: &DoctorGh, cfg: &BuildConfig, now: OffsetDateTime, r: &mut Re
         DoctorGh::NotRun(why) => r.fail("github", why),
         DoctorGh::Bounded(_) => {
             driver_rows(gh, cfg, now, r);
-            super::areas::rows(gh, cfg, r);
+            let still = match super::areas::rows(gh, cfg, r) {
+                Some(read) => read,
+                None => super::areas::still_to_build(gh, cfg),
+            };
+            area_branches(gh, cfg, &still, r);
         }
     }
 }
@@ -802,6 +811,201 @@ fn squash_merges(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
         Err(e) => found.fails.push(e),
     }
     found.write(name, "", r);
+}
+
+/// Rules on an area branch that would stop the sessions' own pushes (#96).
+const STOPS_PUSHES: [&str; 4] = [
+    "pull_request",
+    "required_status_checks",
+    "update",
+    "creation",
+];
+
+/// `area branches` (0.3.0, #96): for the branch of each area `still` to build, the rules GitHub
+/// applies to it (`rules/branches/<branch>`), each counted only when its ruleset, read on its own,
+/// is active. A `✗` without an active `non_fast_forward` that no one but the admin role or the owner
+/// may bypass, or with a rule that stops the sessions' own pushes; a `!` with `deletion` (GitHub
+/// then keeps each merged area's branch), or when this token cannot see who may bypass. The same
+/// finding on several branches is one line naming them all. `run` does not check it.
+pub fn area_branches(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    still: &Result<Vec<String>, String>,
+    r: &mut Report,
+) {
+    let name = "area branches";
+    let areas = match still {
+        Ok(a) => a,
+        Err(why) => return r.fail(name, why),
+    };
+    if areas.is_empty() {
+        return r.pass(name, "every area is built: nothing to check");
+    }
+    let repo = format!("repos/{}", cfg.repository);
+    let owner = &cfg.gate.owner;
+    let pattern = area_branches_pattern(&cfg.areas.branch);
+    let add = format!(
+        "Add a branch ruleset on {} for {pattern}, enforcement active, which no one but the \
+         repository admin role or {owner} may bypass, that blocks force pushes and nothing else \
+         (Settings, Rules, Rulesets)",
+        cfg.repository
+    );
+    let owner_id = OwnerId::new(gh, owner);
+    let mut rulesets: BTreeMap<u64, Result<Value, String>> = BTreeMap::new();
+    let mut found = Found::default();
+    // (a failure, the finding, the branches it was found on), in the order first found.
+    let mut by_finding: Vec<(bool, String, Vec<String>)> = Vec::new();
+    for area in areas {
+        let branch = area_branch(cfg, area);
+        let path = format!("{repo}/rules/branches/{}", enc(&branch));
+        let findings = match branch_findings(gh, &repo, &path, &mut rulesets, &owner_id) {
+            Ok(f) => f,
+            Err(e) => {
+                found.fails.push(e);
+                continue;
+            }
+        };
+        for (fail, finding) in findings {
+            let finding = match finding {
+                Finding::NoBlock => {
+                    format!(
+                        "no active ruleset blocks force pushes (no non_fast_forward rule). {add}."
+                    )
+                }
+                Finding::NotActive(id, enforcement) => format!(
+                    "the non_fast_forward rule of ruleset {id} is not enforced (enforcement \
+                     {enforcement}), so GitHub does not block force pushes there. Set ruleset \
+                     {id}'s enforcement to active."
+                ),
+                Finding::Bypassed(id, who) => format!(
+                    "ruleset {id}, which blocks force pushes there, may be bypassed by {}: only \
+                     the repository admin role and {owner} may bypass it. Remove the others from \
+                     its bypass list.",
+                    who.join(", ")
+                ),
+                Finding::Unseen(id) => format!(
+                    "ruleset {id} blocks force pushes there, but doctor cannot see who may bypass \
+                     it: this token's answer has no bypass_actors (only an admin sees them). As \
+                     {owner}, check by hand that it names no one but the repository admin role \
+                     and {owner} (Settings, Rules, Rulesets)."
+                ),
+                Finding::Stops(id, kind) => format!(
+                    "ruleset {id}'s {kind} rule would stop the sessions' own pushes: the ruleset \
+                     on {pattern} blocks force pushes and nothing else. Remove the rule, or keep \
+                     its ruleset off the area branches."
+                ),
+                Finding::Deletion(id) => format!(
+                    "ruleset {id}'s deletion rule applies: GitHub then keeps each merged area's \
+                     branch, since it cannot delete it after the merge. Remove the deletion rule \
+                     from the ruleset on {pattern}."
+                ),
+            };
+            match by_finding
+                .iter_mut()
+                .find(|(f, text, _)| *f == fail && *text == finding)
+            {
+                Some((_, _, branches)) => branches.push(branch.clone()),
+                None => by_finding.push((fail, finding, vec![branch.clone()])),
+            }
+        }
+    }
+    for (fail, finding, branches) in by_finding {
+        let line = format!("{}: {finding}", branches.join(", "));
+        if fail {
+            found.fails.push(line);
+        } else {
+            found.warns.push(line);
+        }
+    }
+    let n = areas.len();
+    found.write(
+        name,
+        &format!("force pushes blocked on the {n} area branch(es) still to build ({pattern})"),
+        r,
+    );
+}
+
+/// What the rules on one area branch show.
+enum Finding {
+    NoBlock,
+    NotActive(u64, String),
+    Bypassed(u64, Vec<String>),
+    Unseen(u64),
+    Stops(u64, String),
+    Deletion(u64),
+}
+
+/// The findings on one area branch, each with whether it is a failure; `Err` when a read fails or
+/// an answer cannot be read. `rulesets` keeps each ruleset read once.
+fn branch_findings(
+    gh: &dyn Gh,
+    repo: &str,
+    path: &str,
+    rulesets: &mut BTreeMap<u64, Result<Value, String>>,
+    owner: &OwnerId,
+) -> Result<Vec<(bool, Finding)>, String> {
+    let rules = list(gh, path, None)?;
+    // (the rule's type, its ruleset's id, that ruleset's enforcement)
+    let mut seen: Vec<(String, u64, String)> = Vec::new();
+    for rule in &rules {
+        let Some(id) = rule.get("ruleset_id").and_then(Value::as_u64) else {
+            return Err(misread(path, "each rule's ruleset_id"));
+        };
+        let Some(kind) = rule.get("type").and_then(Value::as_str) else {
+            return Err(misread(path, "each rule's type"));
+        };
+        let rpath = format!("{repo}/rulesets/{id}");
+        let detail = rulesets
+            .entry(id)
+            .or_insert_with(|| get(gh, &rpath))
+            .clone()?;
+        let Some(enforcement) = detail.get("enforcement").and_then(Value::as_str) else {
+            return Err(misread(&rpath, "enforcement"));
+        };
+        seen.push((kind.to_string(), id, enforcement.to_string()));
+    }
+    let active = |(_, _, e): &&(String, u64, String)| e == "active";
+    let mut findings = Vec::new();
+    let blocking: Vec<u64> = seen
+        .iter()
+        .filter(active)
+        .filter(|(k, _, _)| k == "non_fast_forward")
+        .map(|(_, id, _)| *id)
+        .collect();
+    if blocking.is_empty() {
+        match seen.iter().find(|(k, _, _)| k == "non_fast_forward") {
+            Some((_, id, e)) => findings.push((true, Finding::NotActive(*id, e.clone()))),
+            None => findings.push((true, Finding::NoBlock)),
+        }
+    } else {
+        // Rulesets add up: one that no one else may bypass is enough.
+        let mut best: Option<(bool, Finding)> = None;
+        for id in blocking {
+            let rpath = format!("{repo}/rulesets/{id}");
+            let detail = rulesets.get(&id).cloned().unwrap_or(Ok(Value::Null))?;
+            match bypass_of(&detail, &rpath, owner)? {
+                Bypass::Nobody => {
+                    best = None;
+                    break;
+                }
+                Bypass::Unseen => best = Some((false, Finding::Unseen(id))),
+                Bypass::Others(who) => {
+                    if best.is_none() {
+                        best = Some((true, Finding::Bypassed(id, who)));
+                    }
+                }
+            }
+        }
+        findings.extend(best);
+    }
+    for (kind, id, _) in seen.iter().filter(active) {
+        if STOPS_PUSHES.contains(&kind.as_str()) {
+            findings.push((true, Finding::Stops(*id, kind.clone())));
+        } else if kind == "deletion" {
+            findings.push((false, Finding::Deletion(*id)));
+        }
+    }
+    Ok(findings)
 }
 
 #[cfg(test)]

@@ -137,7 +137,7 @@ is read on its own to tell. **Accepted limit:** a ruleset's `bypass_actors` are 
 admin, so `run` cannot see a bypass; that the branch rulesets have none, and the tag
 ruleset only the owner, is a step `setup` prints. Since 0.3.0 (ruling R30), `doctor` reads
 `bypass_actors` where a ruleset's answer has them, for the tag ruleset an environment's tag rule
-relies on (#68): empty, or only the repository admin role
+relies on (#68) and for the area branches' ruleset (#96): empty, or only the repository admin role
 or `[gate] owner`'s own user, passes; anyone else is a `✗` naming the actor; a list it cannot read is
 a `✗`; and with no `bypass_actors` in the answer (a token that is not an admin's) a `!` says the owner
 checks them by hand. (**Decided (A6):** `deletion` and the tag ruleset
@@ -147,8 +147,20 @@ are new; M39 required only `pull_request`, `required_status_checks` and `non_fas
 (`deletion`, `non_fast_forward`, `pull_request`) and a tag ruleset (`creation`, `update`, `deletion`,
 all tags), a write deploy key was refused a tag, deleting the branch, a direct push and a force
 push, each with `GH013: Repository rule violations`. Without a ruleset, the same key deleted a
-branch: **area branches are unprotected**, so a session could delete one. That loses no merged work
-(the integration branch is protected), and the guard refuses branch deletion; it is accepted.
+branch. **Area branches** have, since 0.3.0, **a ruleset that blocks force pushes and nothing else**
+(**Decided (the owner, 2026-12-17)**, #96): one ruleset on the build's own repository, for `[areas]
+branch` with `{area}` as `*` (for example `refs/heads/<build>-area-*`), enforcement active, which no
+one but the repository admin role or `[gate] owner` may bypass, with only `non_fast_forward`. So a
+force push that got past the guard is refused by GitHub, and cannot rewrite or drop an area's work
+before the gate sees it. It has no `deletion` rule, or GitHub could not delete a merged area's branch
+("Automatically delete head branches", [07](07-build-server.md#github-access)), and no required pull
+request or checks (nor `update` or `creation`), or sessions could not push. So a session could still
+delete an area branch: that loses no merged work (the integration branch is protected), and the guard
+refuses branch deletion; it is accepted. Content repositories need nothing new: sessions push their
+integration branches there, which have a ruleset already. `setup` prints the ruleset; `doctor`'s
+`area branches` row checks it for the branch of each area still to build, with the bypass rule above
+(ruling R30); **`run` does not refuse to start without it**: the base and integration branches keep
+their own checks, and an area's work is still held by the gate.
 
 ### 3. The gate (factoryctl)
 
@@ -674,8 +686,8 @@ refused 29 more than the old one and allowed none that the old one refused.
 **The rule for what is fixed (Decided, the owner, 2026-12-17).** A way past the guard is closed when
 a session could write it in ordinary work, or when the fix is a line or a list in code already
 there. A form that needs a deliberate construction is named in "Accepted limits" below instead.
-Behind it stand the session's token, which cannot merge, the rulesets (layer 2) and, planned for
-0.3.0's plan 3 (#96, not built yet), GitHub's block on force pushes to area branches.
+Behind it stand the session's token, which cannot merge, the rulesets (layer 2) and, since 0.3.0
+(#96), GitHub's block on force pushes to area branches.
 
 **The allow list for `gh` (0.3.0, #97; Decided, the owner, 2026-12-18).** A session may run only
 these `gh` commands; every other one is refused, and the refusal names the list:
@@ -854,9 +866,9 @@ under every build user's home.
   base or integration branch by any route is refused by its ruleset (layer 2);
 - a repository the session creates elsewhere (bare or not), with its own configuration, and pushes
   from. No text rule can follow that. The rulesets (layer 2) hold on the base and integration
-  branches and on tags; **area branches have no ruleset behind them**: a force push there that
-  got past the guard would stand. GitHub's block on force pushes to area branches is planned for
-  0.3.0 (plan 3, #96; not built yet).
+  branches and on tags, and since 0.3.0 (#96) GitHub refuses a force push to an area branch, which
+  `doctor`'s `area branches` row checks (`run` does not). A deletion of an area branch that got
+  past the guard would still stand; it loses no merged work;
 
 **Accepted over-refusals.** The guard refuses some harmless commands, because reading the text
 cannot tell them apart:
