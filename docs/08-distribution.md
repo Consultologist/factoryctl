@@ -514,6 +514,7 @@ themselves are plan 3's):
   ([04](04-commands.md#factoryctl-doctor-build)).
 
 Plan 3 adds the rest of the section: the upgrade steps, and what the package test proves
-(`upgrade_from_0_2_2`). Until then the two skills settings are read and checked but do nothing
-([05](05-configuration.md#settings-that-are-read-but-do-nothing-yet)): no release is made from
-`main` in this state.
+(`upgrade_from_0_2_2`). The two skills settings act from plan 3 on: the guard refuses the skills
+`[guard] skills_refused` names, and the prompt's last paragraph comes from `[sessions]
+stop_on_skill_choice` ([05](05-configuration.md)). No release is made from `main` until plan 3 is
+merged.

@@ -512,13 +512,24 @@ other tool**. The GitHub MCP server's write tools (`merge_pull_request`, `push_f
 `create_or_update_file`, `create_branch`, …) are refused that way. `PreToolUse` hooks also run for
 tool calls inside subagents (*confirmed*).
 
-**Skills (0.3.0, #77).** A `Skill` call is refused when its `skill` is named in `[guard]
-skills_refused` (of any loaded build), or is the `<skill>` alone of a listed `<plugin>:<skill>` or
-`<folder>/<folder>:<skill>`, in case Claude Code accepts the short form: with
-`superpowers:brainstorming` listed, `superpowers:brainstorming` and `brainstorming` are refused,
-`superpowers:writing-plans` and `apps/superpowers:brainstorming` are not. Names are matched
-exactly, letter case too. A missing, empty or non-string `skill` is refused, also with an empty
-list; with an empty list every other skill is allowed. The refusal names the skill and the setting.
+**Skills (0.3.0, #77).** A `Skill` call whose `skill` is missing, empty, not a string or not a
+plain skill's name is refused, whatever the lists hold: a plain name is `<skill>` or
+`<plugin>:<skill>`, each part ASCII letters, digits and `._-`, the part before the `:` possibly
+`<folder>/<folder>`, no part `.` or `..`. Spaces, a leading `/`, a second `:` and any other
+character are refused outright rather than tidied, since Claude Code may tidy such a name into a
+listed one. A plain name is then compared with each entry of `[guard] skills_refused` (of any
+loaded build), letter case folded, and refused when it equals the entry, when its part after `:`
+equals a bare entry (a bare entry refuses that skill of every plugin and folder), or when it equals
+the entry's part after `:` (in case Claude Code accepts the short form): with
+`superpowers:brainstorming` listed, `superpowers:brainstorming`, `Brainstorming` and
+`brainstorming` are refused, `superpowers:writing-plans` and `apps/superpowers:brainstorming` are
+not; with `brainstorming` listed, `x:brainstorming` is refused too. With an empty list every plain
+name is allowed. The refusal names the skill (escaped) and the setting. **Its limits:** the guard
+sees only a `Skill` call, so a refused skill's instructions can still reach a session by a `Read`
+of its `SKILL.md` (allowed) that the session then follows, by a subagent (`Task`, `Agent`) whose
+definition preloads skills (2.1.352's text holds "Preloading skill '"; on 2.1.330 *to verify*), or
+by the same skill installed under another plugin or folder name; the prompt's sentence below and
+the runbook cover what the guard cannot.
 What a session does when a skill asks for a choice is the prompt's, from `[sessions]
 stop_on_skill_choice` ([03](03-build-model.md#one-area-start-to-finish)). The input key `skill` is
 checked on Claude Code 2.1.352; on 2.1.330 *to verify* (#74).

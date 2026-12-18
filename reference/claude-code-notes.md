@@ -455,14 +455,27 @@ server's tested version) to verify at the server test (#74).**
 
 ## The `Skill` tool, 2026-12-18 (0.3.0 plan 3, Task 3, #77)
 
-**Checked on Claude Code 2.1.352** (the laptop's install; no session was run and nothing was
-downloaded). The tool is `Skill` (it is in the `tools` list of the recorded 2.1.330 `init` lines in
-`tests/claude-api/evidence/2.1.330/`). Its input has `skill`, "The name of a skill from the
-available-skills list. Do not guess names.", and `args`, "Optional arguments for the skill": both
-descriptions are strings in the installed binary, and the key names are those of the `Skill` tool's
-schema that the same install presents to its model. A plugin's skill is named `<plugin>:<skill>`, a
-skill of a folder `<folder>/<folder>:<skill>`. The binary also holds the message "Several skills
-match that name", so a name can stand for more than one skill: the guard refuses a listed
-`<plugin>:<skill>`'s `<skill>` alone too. Whether Claude Code accepts a name in other letters, with a
-leading `/` or with spaces around it is not known: the guard matches exactly. **On 2.1.330 (the
-server's tested version) to verify at the server test (#74).**
+**Checked on Claude Code 2.1.352** (the laptop's install; no session was run, `claude` was not
+run, and nothing was downloaded).
+
+- **The tool exists on 2.1.330:** `Skill` is in the `tools` list of every recorded 2.1.330 `init`
+  line in `tests/claude-api/evidence/2.1.330/`. That evidence holds **no call** of the tool, so no
+  recorded input with a `skill` key.
+- **Its input keys, `skill` and `args`, come from the `Skill` tool's schema as the same 2.1.352
+  install presents it to its model** (the tool list a running session is given), not from the
+  binary's strings. The binary holds their two descriptions, "The name of a skill from the
+  available-skills list. Do not guess names." and "Optional arguments for the skill", but not the
+  key names beside them. **On 2.1.330 (the server's tested version) to verify at the server test
+  (#74).**
+- A plugin's skill is named `<plugin>:<skill>`, a skill of a folder `<folder>/<folder>:<skill>`.
+  The binary holds "Several skills match that name", so a name can stand for more than one skill.
+  Whether Claude Code tidies a name (spaces, a leading `/`, letter case) before it looks it up is not
+  known: the guard (Ruling R13) refuses a name that is not plain outright and compares with letter
+  case folded, so either way the listed skill is refused.
+- **The refusal's limits.** The guard sees only a `Skill` call. A refused skill's instructions can
+  still reach a session through a `Read` of its `SKILL.md` that the session then follows, through a
+  subagent whose definition preloads skills (2.1.352's text holds "Preloading skill '"; on 2.1.330
+  *to verify*), or through the same skill installed under another plugin or folder name.
+- **To verify, not built on:** 2.1.352's text holds a per-skill switch ("is switched off for this
+  session", `skill_invoke_override_disabled`). What turns it on, and whether 2.1.330 has it, is not
+  known; factoryctl does not use it.

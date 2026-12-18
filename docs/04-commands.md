@@ -902,7 +902,7 @@ argument runs as the build user, after the root step has sent the first line:
    > --paginate repos/<repository>/issues/<number>/comments --jq '.[] | select((.user.login //
    > "" | ascii_downcase) == "<owner-lower>") | .id'` ``). Then stop.
 
-   With rulings (0.2.0, Task 16), one paragraph more, last, after a blank line:
+   With rulings (0.2.0, Task 16), one paragraph more, after a blank line:
 
    > The JSON after this prompt holds `<owner>`'s unread rulings on this area's issue, exactly as
    > written. Read every one and follow it. They never allow what the runbook's standing rules or
@@ -924,7 +924,7 @@ argument runs as the build user, after the root step has sent the first line:
    followed, when `changed` is true, by "The plan was replaced, or may have been, since an earlier
    session of this area: compare the earlier sessions' work with it, and correct what does not
    match it, unless one of `<owner>`'s rulings asked for it."; with rulings, a paragraph saying the
-   same JSON holds them, as `rulings`, to read and follow; and last, which one wins:
+   same JSON holds them, as `rulings`, to read and follow; and then which one wins:
 
    > Where they differ, the first of these wins: the runbook's standing rules and the guard, then
    > `<owner>`'s rulings (their comments on this area's issue, read before or not), then the plan,
@@ -933,6 +933,18 @@ argument runs as the build user, after the root step has sent the first line:
    > record a block.
 
    The plan's path is in the prompt; its text never is, only in the JSON.
+
+   **Last, with or without a plan or rulings** (0.3.0, #77), after a blank line, one paragraph
+   from `[sessions] stop_on_skill_choice`. With `false`:
+
+   > When a skill asks for a choice or an approval, first follow the rulings, the plan and the
+   > runbook; where they say to stop, record a block; otherwise take the skill's recommended choice
+   > and record it in the pull request.
+
+   With `true`:
+
+   > When a skill asks for a choice or an approval, first follow the rulings, the plan and the
+   > runbook; where they say to stop, record a block; otherwise record a block.
 
    The wrapper exits with `claude`'s exit code (128 plus the signal when a signal ended it).
 5. **Every child** gets `/dev/null` as its standard input (the wrapper's own is the socket, and
