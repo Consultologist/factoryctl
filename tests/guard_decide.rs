@@ -845,3 +845,80 @@ fn another_builds_rules_apply() {
         );
     }
 }
+
+#[test]
+fn lsp_tool_allows_read_operations_by_name_only() {
+    let t = Tree::new();
+    let wt = t.wt();
+    let mut rows: Vec<(String, Value, Expect)> = Vec::new();
+    for op in [
+        "goToDefinition",
+        "findReferences",
+        "hover",
+        "documentSymbol",
+        "workspaceSymbol",
+        "goToImplementation",
+        "prepareCallHierarchy",
+        "incomingCalls",
+        "outgoingCalls",
+    ] {
+        rows.push((
+            format!("LSP {op}"),
+            event(
+                "LSP",
+                json!({"operation": op, "filePath": "src/a.rs", "line": 1, "character": 1}),
+                &wt,
+            ),
+            Expect::Allow,
+        ));
+    }
+    let refused: Vec<(&str, Value, &'static str)> = vec![
+        (
+            "rename",
+            json!({"operation": "rename"}),
+            "not a read operation",
+        ),
+        (
+            "unknown",
+            json!({"operation": "format"}),
+            "not a read operation",
+        ),
+        (
+            "other case",
+            json!({"operation": "GoToDefinition"}),
+            "not a read operation",
+        ),
+        (
+            "lower case",
+            json!({"operation": "hover "}),
+            "not a read operation",
+        ),
+        ("empty", json!({"operation": ""}), "is empty"),
+        ("number", json!({"operation": 3}), "not a string"),
+        ("null", json!({"operation": null}), "not a string"),
+        ("array", json!({"operation": ["hover"]}), "not a string"),
+        ("missing", json!({"filePath": "x"}), "no operation"),
+        ("empty input", json!({}), "no operation"),
+    ];
+    for (name, input, why) in refused {
+        rows.push((
+            format!("LSP {name}"),
+            event("LSP", input, &wt),
+            Expect::Refuse(why),
+        ));
+    }
+    // Names that only look like the tool.
+    for tool in ["lsp", "LSP ", "LSPTool", "mcp__github__LSP"] {
+        rows.push((
+            format!("tool {tool:?}"),
+            event(tool, json!({"operation": "hover"}), &wt),
+            Expect::Refuse("not a tool the guard knows"),
+        ));
+    }
+    let builds = [t.build.clone()];
+    let failures: Vec<String> = rows
+        .iter()
+        .filter_map(|(n, ev, want)| run(n, ev, &builds, &t.homes, want))
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}

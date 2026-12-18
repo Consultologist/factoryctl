@@ -502,8 +502,11 @@ session is #69. **What is left, accepted:**
 tool Claude Code adds later, or an MCP server's tool, is checked rather than missed (`*` matches
 every tool, MCP tools included: *confirmed*). The guard
 allows a fixed list of tools known to change nothing (`Read`, `Grep`, `Glob`, `WebSearch`,
-`WebFetch`, `TodoWrite`, `Task`, `Skill`, and an MCP server's read tools: names starting `get_`,
-`list_` or `search_`; the exact list is **Proposed**), checks the tools below, and **refuses every
+`WebFetch`, `TodoWrite`, `Task`, `Skill`, `LSP` for its nine reading operations only, matched by
+name (`goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`,
+`goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`; a missing,
+empty, unknown or non-string `operation`, and `rename`, are refused), and an MCP server's read
+tools: names starting `get_`, `list_` or `search_`; the exact list is **Proposed**), checks the tools below, and **refuses every
 other tool**. The GitHub MCP server's write tools (`merge_pull_request`, `push_files`,
 `create_or_update_file`, `create_branch`, …) are refused that way. `PreToolUse` hooks also run for
 tool calls inside subagents (*confirmed*).

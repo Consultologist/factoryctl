@@ -23,6 +23,21 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "Skill",
 ];
 
+/// The `LSP` tool's operations that only read (code navigation). Checked on Claude Code 2.1.352;
+/// there is no `rename` among them, and any other operation is refused.
+/// Changing this list is a reviewed change.
+pub const LSP_READ_OPERATIONS: &[&str] = &[
+    "goToDefinition",
+    "findReferences",
+    "hover",
+    "documentSymbol",
+    "workspaceSymbol",
+    "goToImplementation",
+    "prepareCallHierarchy",
+    "incomingCalls",
+    "outgoingCalls",
+];
+
 /// The MCP servers whose read tools are allowed (M39: the GitHub MCP server,
 /// for reading). Extending this list is a reviewed change.
 pub const MCP_READ_SERVERS: &[&str] = &["github"];
@@ -205,6 +220,18 @@ fn check_bash(
     ShellRules::for_builds(&all, homes)?.check(command)
 }
 
+/// An `LSP` call is allowed only for an `operation` named in `LSP_READ_OPERATIONS`, matched exactly.
+fn check_lsp(event: &HookEvent) -> Result<(), String> {
+    let op = string_input(event, "operation")?;
+    if LSP_READ_OPERATIONS.contains(&op) {
+        Ok(())
+    } else {
+        Err(format!(
+            "LSP: {op:?} is not a read operation the guard allows"
+        ))
+    }
+}
+
 /// The guard's decision on one event. With no builds at all, everything is refused.
 pub fn decide(event: &HookEvent, builds: &[BuildConfig], homes: &dyn HomeLookup) -> Decision {
     let tool = event.tool_name.as_str();
@@ -217,6 +244,8 @@ pub fn decide(event: &HookEvent, builds: &[BuildConfig], homes: &dyn HomeLookup)
         Ok(())
     } else if let Some(key) = edit_path_key(tool) {
         check_edit(event, key, builds, homes)
+    } else if tool == "LSP" {
+        check_lsp(event)
     } else if tool == "Bash" {
         check_bash(event, builds, homes)
     } else {

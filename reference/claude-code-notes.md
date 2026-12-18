@@ -441,3 +441,14 @@ through Claude Code". `setup`'s step 7 quotes these.
 So naming a held package upgrades it after one question, and drops the hold, even with
 `=<version>`: step 7 says never to name it without `=<version>`, and to hold it again after a
 change. Only `dpkg`, `dpkg-deb`, `apt-get`, `apt` and `apt-mark` were used, nothing downloaded.
+
+## The `LSP` tool, 2026-12-18 (0.3.0 plan 3, Task 2, #76)
+
+**Checked on Claude Code 2.1.352** (the laptop's install; no session was run and nothing was
+downloaded), by reading strings in the installed binary: the tool is `LSP`; its input has an
+`operation` ("The LSP operation to perform"), a file path, a 1-based `line` and `character`, and a
+`query` for `workspaceSymbol` only. The operations named in the binary are nine, all reading:
+`goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`,
+`goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`; no `rename` or other
+editing operation appears among them. The guard allows exactly these, by name. **On 2.1.330 (the
+server's tested version) to verify at the server test (#74).**
