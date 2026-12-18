@@ -15,7 +15,7 @@ use factoryctl::driver::{ConfigMeta, Preflight, ProcessProbe, Refusal, Tamper, p
 use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, Method};
 use factoryctl::state::{RunLock, StatePaths, StopMode, write_stop};
-use factoryctl::tamper::TamperFailure;
+use factoryctl::tamper::{Checked, TamperFailure, Worktree};
 use serde_json::{Value, json};
 
 const R: &str = "repos/Consultologist/Consultologist-Blazor";
@@ -116,11 +116,15 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
-struct FakeTamper(Result<Vec<String>, TamperFailure>);
+struct FakeTamper(Result<Checked, TamperFailure>);
 
 impl Tamper for FakeTamper {
-    fn check(&self) -> Result<Vec<String>, TamperFailure> {
+    fn check(&self) -> Result<Checked, TamperFailure> {
         self.0.clone()
+    }
+
+    fn check_worktree(&self, _: &str, _: Option<&str>) -> Result<Worktree, TamperFailure> {
+        Ok(Worktree::Current)
     }
 }
 
@@ -350,7 +354,7 @@ impl World {
                 version: std::cell::RefCell::new(Ok(Some(newest().version.to_string()))),
                 manager: std::cell::RefCell::new(common::no_user_manager()),
             },
-            tamper: FakeTamper(Ok(vec![])),
+            tamper: FakeTamper(Ok(Checked::Current { links: vec![] })),
             files: common::FakeFiles::default(),
             settings_root: settings_in(&tool_root),
             accepted: tmp.path().join("claude-version"),
@@ -1042,6 +1046,34 @@ fn tamper_refused() {
     named(&errs, &["tamper", ".claude/settings.json is missing"]);
 }
 
+/// What to do fits a changed file and a checkout too far behind to tell (0.3.0, #72).
+#[test]
+fn tamper_advice_fits_behind_too() {
+    let mut w = World::new();
+    w.tamper = FakeTamper(Err(TamperFailure::Problems(vec![
+        "the checkout is too far behind main to tell".to_string(),
+    ])));
+    let (errs, _) = w.refused();
+    named(
+        &errs,
+        &["too far behind", "fast-forward", "if it is behind"],
+    );
+}
+
+/// A checkout that is only behind is no reason not to start: what comes before the first session
+/// brings it up to date.
+#[test]
+fn tamper_behind_passes() {
+    let mut w = World::new();
+    w.tamper = FakeTamper(Ok(Checked::Behind {
+        head: "c000000000000000000000000000000000000001".to_string(),
+        links: vec![],
+    }));
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let lock = w.run(&gh, &no_env, &FakeMeta::good());
+    assert!(lock.is_ok(), "{:#?}", lock.unwrap_err().problems);
+}
+
 #[test]
 fn tamper_empty_failure_refused() {
     let mut w = World::new();
@@ -1266,6 +1298,31 @@ fn tamper_read_error_is_a_github_error() {
         refusal.problems
     );
     assert!(refusal.transient);
+}
+
+/// GitHub failed after the checkout was found to differ: still one that may clear by itself, but
+/// never called "not a change in the checkout".
+#[test]
+fn tamper_undecided_is_not_called_unchanged() {
+    for waits in [true, false] {
+        let mut w = World::new();
+        w.tamper = FakeTamper(Err(TamperFailure::Undecided {
+            why: "the checkout differs: HTTP 502. What differs: CLAUDE.md".to_string(),
+            waits,
+        }));
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        let refusal = w.run(&gh, &no_env, &FakeMeta::good()).unwrap_err();
+        named(
+            &refusal.problems,
+            &["tamper check", "HTTP 502", "CLAUDE.md"],
+        );
+        assert!(
+            !refusal.problems.iter().any(|p| p.contains("not a change")),
+            "{:#?}",
+            refusal.problems
+        );
+        assert!(refusal.transient);
+    }
 }
 
 // ---- a pending accept request (ruling R1) ----
@@ -1622,4 +1679,146 @@ fn a_changed_config_ends_the_checks_right_after_the_lock() {
     assert!(refusal.lock.is_some());
     assert!(w.starter.calls().is_empty(), "{:?}", w.starter.calls());
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+}
+
+// ---- 0.3.0, #62: the approved plans at the commits they were approved at ----
+
+const PLAN_TEXT: &str = "SECRET-PLAN-TEXT";
+const AT: &str = "00112233445566778899aabbccddeeff00112233";
+
+/// Areas 07 and 08 with plans approved at `AT` (08's without a commit, so never read), 07's with
+/// the hash of `approved`.
+fn plans_at(w: &mut World, approved: &str) {
+    use factoryctl::config::{ApprovedPlan, Plans};
+    let plan = |area: &str, text: &str, commit: Option<&str>| {
+        let plan = ApprovedPlan {
+            path: format!("docs/plans/area-{area}.md"),
+            sha256: factoryctl::fingerprint::sha256_hex(text.as_bytes()),
+            commit: commit.map(str::to_string),
+        };
+        (area.to_string(), plan)
+    };
+    w.cfg.areas.plans = Plans::ByOwner {
+        stop_on_change: false,
+        approved: [plan("07", approved, Some(AT)), plan("08", "x", None)].into(),
+    };
+}
+
+/// GitHub as `good_gh`, with 07's plan at `AT` as `mode`, holding `PLAN_TEXT` (base64 of it).
+fn gh_with_plan(w: &World, mode: &str) -> FakeGh {
+    let sha = factoryctl::tamper::git_blob_sha(PLAN_TEXT.as_bytes());
+    let mut gh = good_gh(&w.cfg, &GhOpts::default());
+    gh.on(
+        Method::Get,
+        &format!("{R}/git/commits/{AT}"),
+        Ok(json!({ "tree": { "sha": "t1" } })),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/git/trees/t1?recursive=1"),
+        Ok(json!({ "truncated": false, "tree": [
+            { "path": "docs/plans/area-07.md", "mode": mode, "type": "blob", "sha": sha }] })),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/git/blobs/{sha}"),
+        Ok(json!({ "encoding": "base64", "content": "U0VDUkVULVBMQU4tVEVYVA==" })),
+    );
+    gh
+}
+
+#[test]
+fn approved_plan_at_its_commit_passes() {
+    let mut w = World::new();
+    plans_at(&mut w, PLAN_TEXT);
+    let gh = gh_with_plan(&w, "100644");
+    w.run(&gh, &no_env, &FakeMeta::good()).expect("passes");
+    let read = |p: &str| {
+        gh.calls()
+            .iter()
+            .filter(|(_, path, _)| path.contains(p))
+            .count()
+    };
+    assert_eq!((read("git/commits/"), read("git/blobs/")), (1, 1));
+}
+
+/// Another text there, a link, or no such file: refused for good, with both hashes named where there
+/// are two, and never the text.
+#[test]
+fn approved_plan_that_is_not_at_its_commit_refused() {
+    let hash = |t: &str| factoryctl::fingerprint::sha256_hex(t.as_bytes());
+    let mut w = World::new();
+    plans_at(&mut w, "another");
+    let refusal = w
+        .run(&gh_with_plan(&w, "100644"), &no_env, &FakeMeta::good())
+        .unwrap_err();
+    let add = "sudo factoryctl add plan m39 07 docs/plans/area-07.md";
+    let words = ["area 07", AT, &hash(PLAN_TEXT), &hash("another"), add];
+    named(&refusal.problems, &words);
+    assert_eq!(refusal.problems.len(), 1, "{:?}", refusal.problems);
+    assert!(!refusal.problems[0].contains("SECRET"));
+    assert!(!refusal.transient);
+
+    let mut w = World::new();
+    plans_at(&mut w, PLAN_TEXT);
+    let (errs, _) = w.refused_with(gh_with_plan(&w, "120000"), &FakeMeta::good());
+    named(&errs, &["area 07", "symbolic link", AT]);
+
+    let mut w = World::new();
+    plans_at(&mut w, PLAN_TEXT);
+    let mut gh = good_gh(&w.cfg, &GhOpts::default());
+    gh.on(
+        Method::Get,
+        &format!("{R}/git/commits/{AT}"),
+        Ok(json!({ "tree": { "sha": "t1" } })),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/git/trees/t1?recursive=1"),
+        Ok(json!({ "truncated": false, "tree": [] })),
+    );
+    let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+    named(&errs, &["area 07", "is not found", AT]);
+}
+
+/// A read that fails keeps its kind: an outage may clear by itself, a tree cut short or a refusal
+/// does not. Never taken as the approved plan.
+#[test]
+fn approved_plan_not_read_refused() {
+    use factoryctl::github::GhErrorKind;
+    let error = |kind| {
+        Err(GhError {
+            status: None,
+            message: "the plan's read failed".into(),
+            kind,
+        })
+    };
+    let cut = json!({ "truncated": true, "tree": [] });
+    for (name, commit, tree, transient) in [
+        ("unreachable", error(GhErrorKind::Unreachable), None, true),
+        ("busy", error(GhErrorKind::Busy), None, true),
+        ("rejected", error(GhErrorKind::Rejected), None, false),
+        ("no such commit", error(GhErrorKind::Other), None, false),
+        (
+            "truncated",
+            Ok(json!({ "tree": { "sha": "t1" } })),
+            Some(cut),
+            false,
+        ),
+    ] {
+        let mut w = World::new();
+        plans_at(&mut w, PLAN_TEXT);
+        let mut gh = good_gh(&w.cfg, &GhOpts::default());
+        gh.on(Method::Get, &format!("{R}/git/commits/{AT}"), commit);
+        if let Some(tree) = tree {
+            gh.on(
+                Method::Get,
+                &format!("{R}/git/trees/t1?recursive=1"),
+                Ok(tree),
+            );
+        }
+        let refusal = w.run(&gh, &no_env, &FakeMeta::good()).unwrap_err();
+        named(&refusal.problems, &["area 07", "could not be checked"]);
+        assert_eq!(refusal.transient, transient, "{name}");
+    }
 }

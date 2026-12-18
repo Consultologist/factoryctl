@@ -478,7 +478,9 @@ fn who_may_run(name: &str) -> Option<&'static str> {
         | "watch raw" | "stop session" | "stop area" | "stop clear" | "stop status"
         | "stop abort" | "stage config" | "grant sessions" | "grant wait" => DRIVER,
         "accept config" => "(run as the driver user, at a terminal when a staged copy exists)",
-        "accept comments" => "(run as the driver user, at a terminal, with no driver running)",
+        "accept comments" | "accept plan" => {
+            "(run as the driver user, at a terminal, with no driver running)"
+        }
         "init units" | "init credentials" | "init settings" | "add area" | "add plan"
         | "add protected" => "(run as root)",
         "init config ask" | "init config file" | "init accounts" => "run as root",
@@ -523,4 +525,19 @@ fn help_names_who_may_run_each_command() {
         }
     }
     assert!(checked >= 28, "only {checked} commands were checked");
+}
+
+/// `accept plan`'s help says who may run it and what it needs; without its area it is a usage error.
+#[test]
+fn accept_plan_help_and_usage() {
+    let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    let (ok, help) = help_of(&words(&["accept", "plan"]));
+    assert!(ok && help.contains("<BUILD> <AREA>"), "{help}");
+    let first = help.lines().next().unwrap();
+    assert!(
+        first.ends_with(who_may_run("accept plan").unwrap()),
+        "{first}"
+    );
+    let out = bin().args(["accept", "plan", "m39"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
 }

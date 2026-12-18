@@ -76,7 +76,13 @@ pub fn peer_allowed(peer_uid: u32, driver_uid: u32) -> Result<(), String> {
 /// ([`escape_into`]) and, when the line would be too long, cut between two characters or
 /// escapes and ended with `…`, so the result is one valid UTF-8 line whatever `body` holds.
 pub fn control_line(head: &str, body: &[u8]) -> String {
-    let mut line = format!("factoryctl: {head}");
+    line_with(&format!("factoryctl: {head}"), body)
+}
+
+/// `<head><body>\n`, `body` escaped and cut as [`control_line`] says: for an output line held to
+/// the same limit.
+pub(crate) fn line_with(head: &str, body: &[u8]) -> String {
+    let mut line = head.to_string();
     let room = MAX_CONTROL_LINE.saturating_sub(line.len() + 1);
     let mut escaped = String::new();
     if !escape_into(&mut escaped, body, room) {

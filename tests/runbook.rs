@@ -136,3 +136,96 @@ fn runbook_unknown_build_exits_1() {
 fn runbook_extra_arg_exits_2() {
     assert_eq!(run(&["a", "b"]).status.code(), Some(2));
 }
+
+/// The M39 fixture with `issues_by` and `plans_by` as given ("session" or "owner").
+fn with(issues_by: &str, plans_by: &str) -> String {
+    let cfg = M39
+        .replace(
+            "issues_by = \"session\"",
+            &format!("issues_by = \"{issues_by}\""),
+        )
+        .replace(
+            "plans_by = \"session\"\n",
+            &if plans_by == "owner" {
+                "plans_by = \"owner\"\nstop_on_plan_change = false\n\n[areas.plans]\n".to_string()
+            } else {
+                "plans_by = \"session\"\n".to_string()
+            },
+        );
+    let cfg = parse_build("m39", &cfg, Path::new("m39.toml")).unwrap();
+    render(&cfg)
+}
+
+/// With both settings at "session" the skeleton is 0.2.2's, byte for byte.
+#[test]
+fn sessions_that_plan_and_file_get_the_same_skeleton() {
+    assert_eq!(
+        with("session", "session"),
+        include_str!("fixtures/runbook-m39.md")
+    );
+}
+
+/// With `plans_by = "owner"` the planning step carries out the plan given, and the receipt is posted
+/// at the end of every session (R24): a runbook ranks above the prompt.
+#[test]
+fn approved_plans_are_carried_out_and_every_session_posts_its_receipt() {
+    let t = with("session", "owner");
+    for want in [
+        "4. **Carry out the plan you were given.** Your prompt hands you the plan owner approved for \
+         this area, in full, and names its file in the checkout. Never change that file, and write \
+         no plan of your own. If the prompt says the plan was replaced since an earlier session, \
+         compare the branch's work with it and correct it. Build it task by task, and push after \
+         each task, so a lost session loses at most one task.\n5. **Verify**",
+        "- **A ruling by owner differs from the approved plan:** follow the ruling, and name the \
+         difference under *Decisions made during build* in the pull request. A ruling that \
+         conflicts with the standing rules, the guard or another ruling is a **block**.\n",
+        "- Never edit or delete a comment of owner's: the driver stops the build when anyone else \
+         changes one. At the end of every session, as its last step, post the receipt line your \
+         prompt gives (`factoryctl receipt: ...`) on the area issue, whether or not owner has \
+         commented.\n",
+    ] {
+        assert!(t.contains(want), "{want}\n{t}");
+    }
+    for gone in [
+        "**Plan** the area",
+        "**Build** the plan",
+        "never post one otherwise",
+    ] {
+        assert!(!t.contains(gone), "{gone}\n{t}");
+    }
+    // The issues are still the session's to file.
+    assert!(t.contains("2. **File the issues**"), "{t}");
+}
+
+/// With `issues_by = "owner"` the step that files the issues goes, and the steps after it move up.
+#[test]
+fn issues_filed_by_the_owner_are_not_filed_again() {
+    let t = with("owner", "session");
+    assert!(!t.contains("File the issues"), "{t}");
+    assert!(!t.contains("Create the labels"), "{t}");
+    for want in [
+        "1. **Orient.**",
+        "\n2. **Make the worktree**",
+        "\n3. **Plan** the area",
+        "\n4. **Build** the plan.",
+        "\n5. **Verify**",
+        "\n6. **Open the pull request**",
+        "never post one otherwise",
+    ] {
+        assert!(t.contains(want), "{want}\n{t}");
+    }
+    assert!(!t.contains("\n7. "), "{t}");
+
+    let t = with("owner", "owner");
+    for want in [
+        "\n2. **Make the worktree**",
+        "\n3. **Carry out the plan you were given.**",
+        "\n4. **Verify**",
+        "\n5. **Open the pull request**",
+    ] {
+        assert!(t.contains(want), "{want}\n{t}");
+    }
+    assert!(!t.contains("\n6. "), "{t}");
+    // Without approved plans there is nothing to differ from.
+    assert!(!with("owner", "session").contains("differs from the approved plan"));
+}

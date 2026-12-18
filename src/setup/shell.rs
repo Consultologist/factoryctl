@@ -13,6 +13,20 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
+/// The line that runs `name` (`add plan`, say) on `build` with `values`, to copy into a shell: each
+/// quoted where it must be, and after `--` when one could be read as a flag.
+pub fn add_line(name: &str, build: &str, values: &[&str]) -> String {
+    let mut line = format!("sudo factoryctl {name} {build}");
+    if values.iter().any(|v| v.starts_with('-')) {
+        line.push_str(" --");
+    }
+    for v in values {
+        line.push(' ');
+        line.push_str(&shell_quote(v));
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::shell_quote;

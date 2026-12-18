@@ -92,6 +92,9 @@ pub fn notifies(e: &Event) -> bool {
             | Event::ConfigAcceptRequested { .. }
             | Event::ConfigAccepted { .. }
             | Event::ConfigAcceptWithdrawn { .. }
+            | Event::PlanChanged { .. }
+            | Event::PlanAccepted { .. }
+            | Event::BaseChanged { .. }
             | Event::CommentsUpdated { .. }
             | Event::CommentsAccepted { .. }
             | Event::RulingsAfterMerge { .. }

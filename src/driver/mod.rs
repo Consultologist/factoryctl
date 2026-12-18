@@ -4,17 +4,23 @@
 //! It never moves on, merges or keeps going on doubt: an unreadable state file, a probe that
 //! cannot tell, a failed tamper check or an event it cannot write stops the run for the owner.
 
-mod area;
+pub(crate) mod area;
+mod area_start;
+pub(crate) mod base_change;
 mod failed;
 mod login;
+pub(crate) mod plan;
 mod preflight;
 mod probe;
 pub mod signals;
 mod watch;
+mod words;
 
 pub use area::{Next, area_pass};
+pub use base_change::{BaseChange, base_changes};
 pub use failed::{QUICK, failed_checks, fallback_minutes, reset_wait};
 pub use login::{LoginVerdict, ORGANISATION_POLICY, expected_rows, judge_login};
+pub use plan::check_plan_commits;
 pub use preflight::{
     ConfigMeta, FileFacts, FileKind, Lstat, Named, Preflight, READ_ONLY_CHECKS, Refusal,
     SystemLstat, SystemMeta, preflight, read_only_checks,
@@ -23,12 +29,12 @@ pub use probe::{ProcProbe, ProcessProbe, RealTamper, Tamper, claude_version_in, 
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use time::OffsetDateTime;
 
-use crate::config::BuildConfig;
+use crate::config::{BuildConfig, Plans};
 use crate::events::{
     Envelope, Event, EventLog, FORMAT, OwnerReason, RunEndReason, SessionEndReason, WaitReason,
     WaitWhy, render_text, rfc3339,
@@ -36,21 +42,24 @@ use crate::events::{
 use crate::fingerprint::{collect_tree, content_hash, normalised};
 use crate::gate::run::Clock;
 use crate::github::Gh;
+use crate::github::area::area_branch;
 use crate::notify::{Notifier, notifies};
 use crate::protected::Protected;
 use crate::session::{
-    Interrupt, MAX_RULINGS_BODY, Ruling, SessionEnd, SessionReply, SessionRun, SessionStarter,
-    SessionStop, StartError, reason_of, session_end, session_request, socket_path,
+    Accepted, Body, Interrupt, Ruling, SessionEnd, SessionReply, SessionRun, SessionStarter,
+    SessionStop, StartError, UpdateRun, Updated, reason_of, session_end, session_request,
+    socket_path,
 };
 use crate::state::after::{self, AfterSession, Snapshot};
 use crate::state::{
     AcceptRequest, Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop,
     read_accept_request, read_stop,
 };
-use crate::tamper::TamperFailure;
+use crate::tamper::{Checked, TamperFailure, Worktree};
 use area::tried;
 use failed::{Rows, github_wait};
 use login::Login;
+use plan::Approved;
 use watch::{Looked, Marked, after_step, look_all, rulings_after_merge, snapshot_of};
 
 /// `session_ended`'s `exit_code` when the session gave none (refused, closed, not started).
@@ -62,8 +71,8 @@ const MERGE_RETRY: Duration = Duration::from_secs(60);
 /// The wait between two tries of something that may clear by itself (a GitHub read).
 const RETRY: Duration = Duration::from_secs(60);
 
-/// How many times the tamper check is tried when GitHub's tree cannot be read.
-const TAMPER_TRIES: u32 = 3;
+/// How many times the update and the tamper check are tried when GitHub fails one of them.
+const GITHUB_TRIES: u32 = 3;
 
 /// What the driver runs with. Every dependency is a reference, so tests pass fakes.
 pub struct Driver<'a> {
@@ -501,7 +510,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 }
             }
         }
-        let next = area_pass(d.gh, d.clock, d.cfg, d.protected, area, &record);
+        let next = area_pass(d.gh, d.clock, d.cfg, d.protected, area, &record, d.paths);
         // A wait cut short by an interrupt ends with what it had ("not yet", or a GitHub error
         // that might have cleared): the run ends on the interrupt instead. A merge whose marking
         // failed (`MergedNotMarked`) is never hidden so: it stays the owner's.
@@ -732,51 +741,51 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // Two in a row: the run stops here, where the next session would start, so a label or a
     // built area is still seen first.
     if rows.missing >= 2 {
-        return owner(
-            d,
-            area,
-            OwnerReason::NoReceipt,
-            format!(
-                "two finished sessions in a row left no valid receipt (`factoryctl receipt: area \
-                 {area} head ... rulings ...`, posted by {} on the area's issue) for the owner's \
-                 unread rulings, so the rulings stay unread",
-                d.cfg.gate.session_account
+        let account = &d.cfg.gate.session_account;
+        let left =
+            "two finished sessions in a row left no valid receipt (`factoryctl receipt: area";
+        let detail = match &d.cfg.areas.plans {
+            Plans::BySession => format!(
+                "{left} {area} head ... rulings ...`, posted by {account} on the area's issue) for \
+                 the owner's unread rulings, so the rulings stay unread"
             ),
-        );
+            Plans::ByOwner { .. } => format!(
+                "{left} {area} head ... rulings ... plan ...`, posted by {account} on the area's \
+                 issue) for the approved plan and the owner's unread rulings, if any, so they stay \
+                 unread"
+            ),
+        };
+        return owner(d, area, OwnerReason::NoReceipt, detail);
     }
     // 1. the limit, counted across runs, with grants (re-read: a grant may have come in).
     // Checked first, so a used-up area ends the run before the other checks; checked again
     // below, under the counts lock, where the session is recorded.
     let max = d.cfg.sessions.max_sessions;
-    match Counts::load(d.paths) {
-        Ok(c) if c.allowed(area, max) => {}
+    let (first, start) = match Counts::load(d.paths) {
+        Ok(c) if c.allowed(area, max) => (c.used(area) == 0, c.start(area)),
         Ok(_) => return Err(Halt::End(RunEndReason::SessionsUsedUp)),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
-    }
-    // No user manager of the build user (0.2.0, Task 17): a login or lingering since the last
-    // session stops the driver for the owner, before the version and the processes.
-    let user = &d.cfg.build_user;
-    let manager = crate::user_manager::problems(user, &d.probe.user_manager(user));
-    if !manager.is_empty() {
-        return owner(d, area, OwnerReason::UserManager, manager.join("; "));
-    }
-    // The installed Claude Code, before every session (not only in `run`'s preflight): one
-    // updated during the build stops the driver for the owner.
-    if let Err(why) = claude_version_ok(d) {
-        return owner(d, area, OwnerReason::ClaudeVersion, why);
-    }
-    // 2 and 3: no process of the build user, the tamper check. GitHub's tree not read on an
-    // outage: waited out, then the loop starts again at its top.
-    let folder_links = match before_session(d) {
-        Ok(links) => links,
-        Err(Before::Outage(detail)) => {
-            if let Some(i) = d.clock.interrupted() {
-                return interrupt(d, i);
-            }
-            return github_wait(d, area, &mut rows.last_why, status, detail);
-        }
-        Err(Before::Owner(reason, why)) => return owner_or_interrupt(d, area, reason, why),
     };
+    // How far behind the worktree may be (final review, I1): never unbounded where a record must
+    // be, so a record that is gone or unreadable stops before the worktree is looked at.
+    let since = match area_start::bound(d, area, start) {
+        Ok(since) => since,
+        Err(why) => return owner(d, area, OwnerReason::Config, why),
+    };
+    // 2 and 3: the build user's side, the update, the tamper check. GitHub not reached: waited
+    // out, then the loop starts again at its top.
+    let spent_in = d.paths.session_log(area, d.clock.now());
+    let Ready {
+        folder_links,
+        not_updated,
+        worktree,
+    } = match before_session(d, area, &spent_in, since.as_deref())? {
+        Ok(ready) => ready,
+        Err(why) => return not_started(d, area, why, status, rows),
+    };
+    // The approved plan, read while no process of the build user can have changed the file the
+    // tamper check just compared (0.3.0, #62, #63).
+    let plan = plan::approved(d, area);
     // Not counted, nor started, when the run is to end.
     if let Some(i) = d.clock.interrupted() {
         return interrupt(d, i);
@@ -784,6 +793,47 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // The config folder again (E5): a config added while the run was under way.
     if let Err((reason, why)) = only_this_build(d) {
         return owner(d, area, reason, why);
+    }
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err((reason, why)) => return owner(d, area, reason, why),
+    };
+    // Protected files changed on the base branch (0.3.0, #84): before the area's first session
+    // only, so an area is never stopped for them in the middle.
+    if first {
+        let changes = match base_change::before_first_session(d) {
+            Ok(changes) => changes,
+            Err(why) => return not_started(d, area, why, status, rows),
+        };
+        if let Some(i) = d.clock.interrupted() {
+            return interrupt(d, i);
+        }
+        if !changes.is_empty() && d.cfg.stop_on_base_change {
+            let detail = base_change::stop_detail(d.cfg, &changes);
+            return owner(d, area, OwnerReason::BaseChanged, detail);
+        }
+        if !changes.is_empty() && changes != rows.base_told {
+            emit(
+                d,
+                Event::BaseChanged {
+                    area: area.to_string(),
+                    files: changes.clone(),
+                },
+            )?;
+            rows.base_told = changes;
+        }
+    }
+    // The commit the area starts from, recorded before its first session is counted (final
+    // review, I1), or before the next one of an area that had sessions before records were kept.
+    let recorded_now = match since {
+        Some(_) => None,
+        None => match area_start::record(d, area) {
+            Ok(at) => (!first).then_some(at),
+            Err(why) => return not_started(d, area, why, status, rows),
+        },
+    };
+    if let Some(i) = d.clock.interrupted() {
+        return interrupt(d, i);
     }
     // The look just before the session is counted: every unbuilt area, and the snapshot the step
     // after the session marks from.
@@ -793,10 +843,10 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         Looked::Stop(a, reason, detail) => return owner_or_interrupt(d, &a, reason, detail),
         Looked::Interrupted(i) => return interrupt(d, i),
     };
-    // Every check that can stop comes before the save below: the rulings too long to send
-    // (0.2.0, Task 16), then Task 11 its cap check.
-    if let Err(why) = rulings_fit(&snapshot) {
-        return owner(d, area, OwnerReason::RulingsTooLong, why);
+    // Every check that can stop comes before the save below: the plan and the rulings too long
+    // to send (0.2.0, Task 16), then Task 11 its cap check.
+    if let Err(why) = request_fits(d, area, plan.as_ref(), &snapshot) {
+        return owner(d, area, OwnerReason::RequestTooLong, why);
     }
     // The area's waiting on limits, outages and sign-in retries (Task 11): with nothing left, no
     // session starts, since one that is not counted is charged a slice of it.
@@ -814,6 +864,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         session: next_session,
         snapshot,
         exit: None,
+        plan: plan.as_ref().map(Approved::given),
     };
     if let Err(e) = after::save(d.paths, &after) {
         return owner(
@@ -823,6 +874,24 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
             format!("the snapshot before the session cannot be saved: {e}"),
         );
     }
+    // The plan given, before the session is counted: a driver that dies in between never forgets
+    // which plan a counted session had.
+    let was = match &plan {
+        None => None,
+        Some(p) => match plan::give(d, area, p, next_session)? {
+            Ok(was) => Some(was),
+            Err(why) => {
+                unsaved(d.paths);
+                return owner(d, area, OwnerReason::Config, why);
+            }
+        },
+    };
+    let uncounted = || {
+        unsaved(d.paths);
+        if let Some(was) = was {
+            plan::put_back(d.paths, area, was);
+        }
+    };
     // 4. counted before it starts: a driver that dies mid-session has counted it. The limit
     // and the record are one update under the counts lock, so a grant written meanwhile is
     // kept.
@@ -836,11 +905,11 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     let n = match take {
         Ok(n) => n,
         Err(Take::UsedUp) => {
-            unsaved(d.paths);
+            uncounted();
             return Err(Halt::End(RunEndReason::SessionsUsedUp));
         }
         Err(Take::State(e)) => {
-            unsaved(d.paths);
+            uncounted();
             return owner(d, area, OwnerReason::Config, e.to_string());
         }
     };
@@ -861,16 +930,40 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // leaves `driver.json` showing no session.
     status.session = Some(n);
     status.session_started = Some(rfc3339(started));
+    if let Some(why) = not_updated {
+        note(&log, &why);
+    }
+    note_worktree(d, area, n, &log, rows, worktree);
+    if let Some(at) = recorded_now {
+        note(&log, &area_start::recorded_line(d, area, &at));
+    }
     let mut run = Run {
         area,
         n,
         log: &log,
         after: &mut after,
+        plan,
         rows,
     };
     let out = announced(d, &mut run, folder_links, status);
     session_over(d, status);
     out
+}
+
+/// No session starts, for `why`: an outage is waited out (`Ok`: the loop starts again at its top), and
+/// anything else ends the run.
+fn not_started(
+    d: &Driver,
+    area: &str,
+    why: Before,
+    status: &mut DriverStatus,
+    rows: &mut Rows,
+) -> Step {
+    match why {
+        Before::Outage(detail) => github_wait(d, area, &mut rows.last_why, status, detail),
+        Before::Stop(reason) => obey(d, reason),
+        Before::Owner(reason, why) => owner_or_interrupt(d, area, reason, why),
+    }
 }
 
 /// The owner's unread rulings of `snapshot`, by rising id, each with its recorded text, as
@@ -890,21 +983,39 @@ pub fn rulings_of(snapshot: &Snapshot) -> Vec<Ruling> {
     rulings
 }
 
-/// The body of `snapshot`'s unread rulings fits a session request (at most
-/// [`MAX_RULINGS_BODY`] bytes): nothing is ever cut. Otherwise why, naming the ids and the size,
-/// never the text.
-fn rulings_fit(snapshot: &Snapshot) -> Result<(), String> {
-    let rulings = rulings_of(snapshot);
-    let body = crate::session::rulings_body(&rulings)?;
-    if body.len() <= MAX_RULINGS_BODY {
-        return Ok(());
+/// What the session is handed with its request: the area's approved plan, if its build has them,
+/// and `snapshot`'s unread rulings.
+fn body_of(plan: Option<&Approved>, snapshot: &Snapshot) -> Body {
+    Body {
+        plan: plan.map(|p| p.sent.clone()),
+        rulings: rulings_of(snapshot),
     }
-    let ids: Vec<String> = rulings.iter().map(|r| r.id.to_string()).collect();
+}
+
+/// The request of `area`'s session can be sent ([`session_request`]): nothing is ever cut.
+/// Otherwise why, naming the plan's path, the rulings' ids and the sizes, never a text.
+fn request_fits(
+    d: &Driver,
+    area: &str,
+    plan: Option<&Approved>,
+    snapshot: &Snapshot,
+) -> Result<(), String> {
+    let body = body_of(plan, snapshot);
+    let Err(too_long) = session_request(&d.cfg.name, area, &body) else {
+        return Ok(());
+    };
+    let ids: Vec<String> = body.rulings.iter().map(|r| r.id.to_string()).collect();
+    let rulings = format!(
+        "the unread rulings on the area's issue (comments {})",
+        ids.join(", ")
+    );
+    let what = match &body.plan {
+        None => rulings,
+        Some(plan) if ids.is_empty() => format!("the area's plan {}", plan.path),
+        Some(plan) => format!("the area's plan {} and {rulings}", plan.path),
+    };
     Err(format!(
-        "the unread rulings on the area's issue (comments {}) make {} bytes of JSON, over the \
-         {MAX_RULINGS_BODY} a session request takes; nothing is cut, so no session starts",
-        ids.join(", "),
-        body.len()
+        "{what} cannot be sent: {too_long}; nothing is cut, so no session starts"
     ))
 }
 
@@ -916,13 +1027,14 @@ fn unsaved(paths: &StatePaths) {
     }
 }
 
-/// One counted session: its area and number, its log, its saved state for the step after it,
-/// and the run's rows of sessions that ended the same way.
+/// One counted session: its area and number, its log, its saved state for the step after it, the
+/// approved plan it is handed, and the run's rows of sessions that ended the same way.
 struct Run<'r> {
     area: &'r str,
     n: u32,
     log: &'r Path,
     after: &'r mut AfterSession,
+    plan: Option<Approved>,
     rows: &'r mut Rows,
 }
 
@@ -938,13 +1050,13 @@ fn announced(
         unsaved(d.paths);
         return owner(d, area, OwnerReason::Config, e.to_string());
     }
-    // 6. session_started, with the request's size and the send buffer when rulings go with it
+    // 6. session_started, with the request's size and the send buffer when it has a body
     // (R3-10): a buffer smaller than the request is seen here.
-    let rulings = rulings_of(&run.after.snapshot);
-    let (request_bytes, send_buffer) = if rulings.is_empty() {
+    let body = body_of(run.plan.as_ref(), &run.after.snapshot);
+    let (request_bytes, send_buffer) = if body.is_empty() {
         (None, None)
     } else {
-        let size = session_request(&d.cfg.name, area, &rulings)
+        let size = session_request(&d.cfg.name, area, &body)
             .map(|r| r.len() as u64)
             .ok();
         (size, d.starter.send_buffer().map(|b| b as u64))
@@ -956,6 +1068,7 @@ fn announced(
             session: n,
             log: log.display().to_string(),
             folder_links,
+            handed: body.handed(),
             request_bytes,
             send_buffer,
         },
@@ -1013,27 +1126,52 @@ enum Retry {
     Outage(String),
 }
 
-/// Before the retry: an interrupt, then the stop file, exactly as at the top of the loop (an
-/// `area` stop is not obeyed mid-area; `abort` is as `session`), then the process check and the
-/// tamper check again, then a look, whose snapshot replaces the saved one.
-fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
-    let area = run.area.to_string();
+/// What asks the run to stop now, away from the top of the loop: an interrupt, then the stop
+/// file (an `area` stop is not obeyed mid-area; `abort` is as `session`). `Err`: the stop file
+/// cannot be read.
+fn stop_asked(d: &Driver) -> Result<Option<RunEndReason>, String> {
     if let Some(i) = d.clock.interrupted() {
-        return Ok(Retry::Stop(interrupt_reason(i)));
+        return Ok(Some(interrupt_reason(i)));
     }
     match read_stop(d.paths) {
-        Ok(None) | Ok(Some(StopMode::Area)) => {}
-        Ok(Some(StopMode::Session)) => return Ok(Retry::Stop(RunEndReason::StopSession)),
-        Ok(Some(StopMode::Abort)) => return Ok(Retry::Stop(RunEndReason::StopAbort)),
-        Err(e) => return Ok(Retry::Owner((area, OwnerReason::Config, e.to_string()))),
+        Ok(None) | Ok(Some(StopMode::Area)) => Ok(None),
+        Ok(Some(StopMode::Session)) => Ok(Some(RunEndReason::StopSession)),
+        Ok(Some(StopMode::Abort)) => Ok(Some(RunEndReason::StopAbort)),
+        Err(e) => Err(e.to_string()),
     }
-    if let Err(why) = claude_version_ok(d) {
-        return Ok(Retry::Owner((area, OwnerReason::ClaudeVersion, why)));
+}
+
+/// Before the retry: an interrupt, then the stop file ([`stop_asked`]), then the whole order
+/// before a session again ([`before_session`]), the approved plan read again, then a look, whose
+/// snapshot replaces the saved one.
+fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
+    let area = run.area.to_string();
+    match stop_asked(d) {
+        Ok(None) => {}
+        Ok(Some(reason)) => return Ok(Retry::Stop(reason)),
+        Err(e) => return Ok(Retry::Owner((area, OwnerReason::Config, e))),
     }
-    match before_session(d) {
-        Ok(_) => {}
+    // The record made before the session was counted bounds the worktree from here on.
+    let since = match Counts::load(d.paths)
+        .map_err(|e| e.to_string())
+        .and_then(|c| area_start::bound(d, &area, c.start(&area)))
+    {
+        Ok(since) => since,
+        Err(why) => return Ok(Retry::Owner((area, OwnerReason::Config, why))),
+    };
+    match before_session(d, &area, run.log, since.as_deref())? {
+        Ok(ready) => {
+            if let Some(why) = ready.not_updated {
+                note(run.log, &why);
+            }
+            note_worktree(d, &area, run.n, run.log, run.rows, ready.worktree);
+        }
         Err(Before::Owner(reason, why)) => return Ok(Retry::Owner((area, reason, why))),
+        Err(Before::Stop(reason)) => return Ok(Retry::Stop(reason)),
         Err(Before::Outage(detail)) => return Ok(Retry::Outage(detail)),
+    }
+    if let Err((reason, why)) = plan_again(d, run)? {
+        return Ok(Retry::Owner((area, reason, why)));
     }
     match look_all(d, &area)? {
         Looked::Clean { record, looks } => {
@@ -1047,8 +1185,8 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
                     format!("the snapshot before the session cannot be saved: {e}"),
                 )));
             }
-            if let Err(why) = rulings_fit(&run.after.snapshot) {
-                return Ok(Retry::Owner((area, OwnerReason::RulingsTooLong, why)));
+            if let Err(why) = request_fits(d, &area, run.plan.as_ref(), &run.after.snapshot) {
+                return Ok(Retry::Owner((area, OwnerReason::RequestTooLong, why)));
             }
             Ok(Retry::Go)
         }
@@ -1056,6 +1194,23 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
         Looked::Stop(a, reason, detail) => Ok(Retry::Owner((a, reason, detail))),
         Looked::Interrupted(i) => Ok(Retry::Stop(interrupt_reason(i))),
     }
+}
+
+/// The approved plan for the retry, read, checked and recorded as before the first try, for the same
+/// session.
+fn plan_again(d: &Driver, run: &mut Run) -> Step<Result<(), (OwnerReason, String)>> {
+    let plan = match plan::approved(d, run.area) {
+        Ok(plan) => plan,
+        Err(stop) => return Ok(Err(stop)),
+    };
+    if let Some(p) = &plan
+        && let Err(why) = plan::give(d, run.area, p, run.n)?
+    {
+        return Ok(Err((OwnerReason::Config, why)));
+    }
+    run.after.plan = plan.as_ref().map(Approved::given);
+    run.plan = plan;
+    Ok(Ok(()))
 }
 
 /// Session `n` of `area`, counted and announced: the call (and its one retry), the accept
@@ -1073,17 +1228,18 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
         };
     // The session watches the same as every wait: a signal, or the stop file saying `abort`.
     let watch = || d.clock.interrupted();
-    // The owner's unread rulings go with the request, from the snapshot just saved.
-    let rulings = rulings_of(&run.after.snapshot);
+    // The approved plan and the owner's unread rulings go with the request, the rulings from the
+    // snapshot just saved.
+    let body = body_of(run.plan.as_ref(), &run.after.snapshot);
     // How long the session took, on the monotonic clock: from just before the call until it
     // returns (Task 11).
     let mut t0 = d.clock.monotonic();
     let mut result = d
         .starter
-        .session(&d.cfg.name, area, &rulings, log, &watch, &|| now_text(d));
+        .session(&d.cfg.name, area, &body, log, &watch, &|| now_text(d));
     let mut took = d.clock.monotonic().saturating_sub(t0);
     // Any accept request is spent by the call that just returned, before any retry.
-    let mut withdrawn = match spend_request(d, log, &result)? {
+    let mut withdrawn = match spend_request(d, log, accepted_in(&result))? {
         Ok(w) => w,
         Err(e) => {
             session_over(d, status);
@@ -1108,7 +1264,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
     let mut stop: Option<(String, OwnerReason, String)> = None;
     match &result {
         Ok(_) => {}
-        Err(StartError::AfterConnect(e)) => {
+        Err(StartError::AfterConnect(e) | StartError::Refused(e)) => {
             stop = Some((area.to_string(), OwnerReason::Config, after(e)));
         }
         Err(StartError::NotConnected(e)) => {
@@ -1151,14 +1307,14 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                     return obey(d, reason);
                 }
                 Retry::Go => {
-                    // The rulings of the look just made (B7).
-                    let rulings = rulings_of(&run.after.snapshot);
+                    // The plan just read again, and the rulings of the look just made (B7).
+                    let body = body_of(run.plan.as_ref(), &run.after.snapshot);
                     t0 = d.clock.monotonic();
                     result = d
                         .starter
-                        .session(&d.cfg.name, area, &rulings, log, &watch, &|| now_text(d));
+                        .session(&d.cfg.name, area, &body, log, &watch, &|| now_text(d));
                     took = d.clock.monotonic().saturating_sub(t0);
-                    match spend_request(d, log, &result)? {
+                    match spend_request(d, log, accepted_in(&result))? {
                         Ok(w) if w.is_empty() => {}
                         Ok(w) => withdrawn = w,
                         Err(e) => {
@@ -1171,7 +1327,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                     }
                     match &result {
                         Ok(_) => {}
-                        Err(StartError::AfterConnect(e)) => {
+                        Err(StartError::AfterConnect(e) | StartError::Refused(e)) => {
                             stop = Some((area.to_string(), OwnerReason::Config, after(e)));
                         }
                         Err(StartError::NotConnected(e)) => {
@@ -1329,13 +1485,19 @@ fn result_end(result: &Result<SessionRun, StartError>, log: &Path) -> (i32, Sess
     }
 }
 
+/// What the root step accepted on a session call's connection.
+fn accepted_in(result: &Result<SessionRun, StartError>) -> Option<Accepted> {
+    result.as_ref().ok().and_then(|r| r.accepted.clone())
+}
+
 /// The driver's clock, as the session client stamps the root step's `accepted` line with it
 /// (RFC 3339, the format of the events' own times; 0.2.2, #58).
 pub(crate) fn now_text(d: &Driver) -> String {
     rfc3339(d.clock.now())
 }
 
-/// Spends the accept request after a session call: any request there is now is removed,
+/// Spends the accept request after a call of the session service (an update, a session, a
+/// `doctor`), given what the root step `accepted` on it: any request there is now is removed,
 /// whether it was there before the call or written during it, so one request accepts one
 /// change. Its nonce is read before it is removed. The root step accepted, echoing the nonce
 /// of the request removed: `config_accepted`, and an empty note. It accepted, but the request
@@ -1347,9 +1509,8 @@ pub(crate) fn now_text(d: &Driver) -> String {
 fn spend_request(
     d: &Driver,
     log: &Path,
-    result: &Result<SessionRun, StartError>,
+    accepted: Option<Accepted>,
 ) -> Step<Result<String, String>> {
-    let accepted = result.as_ref().ok().and_then(|r| r.accepted.clone());
     let request = read_accept_request(&d.paths.accept_config());
     let existed = match remove_accept_request(d.paths) {
         Ok(existed) => existed,
@@ -1457,7 +1618,7 @@ fn remove_accept_request(paths: &StatePaths) -> Result<bool, String> {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(format!(
-            "removing the accept request {} after the session failed: {e}; remove it, or the \
+            "the accept request {} could not be removed: {e}; remove it, or the \
              next change is accepted too",
             file.display()
         )),
@@ -1539,65 +1700,328 @@ fn claude_version_ok(d: &Driver) -> Result<(), String> {
     crate::claude_version::allowed(&installed)
 }
 
-/// Checks 2 and 3 before a session: no process of the build user (a probe that cannot tell
-/// fails closed), and the tamper check (GitHub's tree not read is tried three times, a minute
-/// apart, then `github_error`). The folder links accepted, or why the owner is needed.
-fn before_session(d: &Driver) -> Result<Vec<String>, Before> {
-    // 2. no process of the build user; a probe that cannot tell fails closed.
+/// The order before every session (0.3.0, #72): no user manager of the build user, the installed
+/// Claude Code, no process of the build user, the update of the checkout (its accept request
+/// spent, a note of that going to `log`), again no process, the tamper check of the checkout, then
+/// of `area`'s worktree (#92). A session starts only when both pass; what the update answered is the
+/// build user's side's own word, so it decides only whether to try again and what is logged.
+///
+/// Every other try starts at the process check, since a git of an update the driver gave up on
+/// may still run:
+/// - GitHub fails (the check cannot read it, or the update did not work and the checkout is
+///   behind): three tries, a minute apart, then the capped wait, or `github_error` when the read
+///   that failed is no outage;
+/// - the checkout is behind after an update that worked: once more at once (the base branch moved
+///   in between), then `tamper`;
+/// - the session socket cannot be reached: once more a minute later, then `config`.
+///
+/// An interrupt and the stop file are obeyed after each update, after each minute's wait and before
+/// the capped one. Nothing here is counted as a session.
+fn before_session(
+    d: &Driver,
+    area: &str,
+    log: &Path,
+    since: Option<&str>,
+) -> Step<Result<Ready, Before>> {
+    // No user manager of the build user (0.2.0, Task 17): a login or lingering since the last
+    // session stops the driver for the owner, before the version and the processes.
     let user = &d.cfg.build_user;
-    match d.probe.build_user_processes(user) {
-        Ok(pids) if pids.is_empty() => {}
-        Ok(pids) => {
-            let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
-            return Err(Before::Owner(
-                OwnerReason::StrayProcess,
-                format!("processes of {user} are running: {}", pids.join(", ")),
-            ));
-        }
-        Err(e) => {
-            return Err(Before::Owner(
-                OwnerReason::StrayProcess,
-                format!("cannot tell whether processes of {user} are running: {e}"),
-            ));
-        }
+    let manager = crate::user_manager::problems(user, &d.probe.user_manager(user));
+    if !manager.is_empty() {
+        return Ok(Err(Before::Owner(
+            OwnerReason::UserManager,
+            manager.join("; "),
+        )));
     }
-    // 3. the tamper check.
-    // GitHub's tree not read is no tamper: tried three times, a minute apart, then
-    // `github_error` (at once when a wait is interrupted), or, on an outage, the capped wait.
-    let mut tries = 1;
+    // The installed Claude Code, before every session (not only in `run`'s preflight): one
+    // updated during the build stops the driver for the owner.
+    if let Err(why) = claude_version_ok(d) {
+        return Ok(Err(Before::Owner(OwnerReason::ClaudeVersion, why)));
+    }
+    let mut tries = 0;
+    let mut unreached = false;
+    let mut behind_once = false;
     loop {
-        let (e, waits) = match d.tamper.check() {
-            Ok(links) => return Ok(links),
-            Err(TamperFailure::Problems(problems)) => {
-                return Err(Before::Owner(OwnerReason::Tamper, problems.join("; ")));
-            }
-            Err(TamperFailure::Read(e)) => (e, false),
-            Err(TamperFailure::Unreachable(e)) => (e, true),
-        };
-        let failed = || {
-            let why = format!("the tamper check could not read GitHub's tree, {tries} tries: {e}");
-            if waits {
-                Before::Outage(why)
-            } else {
-                Before::Owner(OwnerReason::GithubError, why)
-            }
-        };
-        if tries >= TAMPER_TRIES {
-            return Err(failed());
+        if let Err(stop) = no_processes(d) {
+            return Ok(Err(stop));
         }
-        d.clock.sleep(RETRY);
-        if d.clock.interrupted().is_some() {
-            return Err(failed());
+        let watch = || d.clock.interrupted();
+        let sent = d.starter.update(&d.cfg.name, &watch, &|| now_text(d));
+        // Any accept request is spent by the call that just returned, as after a session.
+        let accepted = sent.as_ref().ok().and_then(|r| r.accepted.clone());
+        let spent = spend_request(d, log, accepted)?;
+        // Logged whatever stops the run next.
+        if let Ok(UpdateRun {
+            answer: Ok(Updated::Moved { from, to }),
+            ..
+        }) = &sent
+        {
+            emit(
+                d,
+                Event::CheckoutUpdated {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+            )?;
         }
+        if let Err(e) = spent {
+            return Ok(Err(Before::Owner(OwnerReason::Config, e)));
+        }
+        let answer = match sent {
+            Ok(UpdateRun { answer, .. }) => answer,
+            Err(StartError::AfterConnect(e)) => Err(e),
+            Err(StartError::Refused(why)) => {
+                return Ok(Err(Before::Owner(
+                    refusal_reason(&why),
+                    format!("the root step refused the update before the session: {why}"),
+                )));
+            }
+            Err(StartError::NotConnected(e)) => {
+                if unreached {
+                    return Ok(Err(Before::Owner(
+                        OwnerReason::Config,
+                        format!(
+                            "the session socket {} could not be reached for the update before \
+                             the session, twice a minute apart: {e}",
+                            socket_path(&d.cfg.name).display()
+                        ),
+                    )));
+                }
+                unreached = true;
+                if let Some(stop) = stop_before(d, Some(RETRY)) {
+                    return Ok(Err(stop));
+                }
+                continue;
+            }
+        };
+        unreached = false;
+        if let Some(stop) = stop_before(d, None) {
+            return Ok(Err(stop));
+        }
+        // Whatever the answer says (a session's leftover process could have written it): an
+        // update that ended leaves no process, and one still running could change the checkout
+        // during the check.
+        if let Err(stop) = no_processes(d) {
+            return Ok(Err(stop));
+        }
+        let failed = not_updated(&answer);
+        let checked = match d.tamper.check() {
+            Ok(Checked::Current { links }) => d
+                .tamper
+                .check_worktree(area, since)
+                .map(|worktree| Passed::Both { links, worktree })
+                .map_err(|e| (worktree_path(d, area), e)),
+            Ok(Checked::Behind { head, .. }) => Ok(Passed::Behind { head }),
+            Err(e) => Err((d.cfg.checkout.clone(), e)),
+        };
+        if let (Some(f), false) = (&failed, matches!(checked, Ok(Passed::Both { .. }))) {
+            eprintln!("factoryctl: {}", f.in_full());
+        }
+        let not_updated = failed.as_ref().map(NotUpdated::shown);
+        let (why, waits) = match checked {
+            Ok(Passed::Both { links, worktree }) => {
+                return Ok(Ok(Ready {
+                    folder_links: links,
+                    worktree,
+                    not_updated: failed.map(|f| {
+                        format!(
+                            "factoryctl-driver: {}; the tamper check passed, so the session \
+                             starts on the checkout as it is",
+                            f.in_full()
+                        )
+                    }),
+                }));
+            }
+            Ok(Passed::Behind { head }) => {
+                let behind = format!(
+                    "the checkout is behind {} (at {})",
+                    d.cfg.base_branch,
+                    head.get(..12).unwrap_or(&head)
+                );
+                match (&answer, not_updated) {
+                    (Ok(Updated::NotMoved(_)), Some(why)) => {
+                        return Ok(Err(Before::Owner(
+                            OwnerReason::Tamper,
+                            format!("{behind}, and {why}"),
+                        )));
+                    }
+                    // Waited out as an outage is: the service may be slow, not gone. Said so,
+                    // so the wait is not read as GitHub's (final review, M3).
+                    (Err(_), Some(why)) => (
+                        format!(
+                            "{behind}, and {why}; waited out as an outage, though it was the \
+                             update before the session gave no answer, not GitHub"
+                        ),
+                        true,
+                    ),
+                    (_, Some(why)) => (format!("{behind}, and {why}"), true),
+                    (_, None) if behind_once => {
+                        return Ok(Err(Before::Owner(
+                            OwnerReason::Tamper,
+                            format!("{behind} after two updates that said they worked"),
+                        )));
+                    }
+                    (_, None) => {
+                        behind_once = true;
+                        continue;
+                    }
+                }
+            }
+            Err((folder, TamperFailure::Problems(problems))) => {
+                let mut detail = format!("{}: {}", folder.display(), problems.join("; "));
+                // About the checkout only.
+                if let Some(why) = not_updated.filter(|_| folder == d.cfg.checkout) {
+                    detail = format!("{detail}; {why}");
+                }
+                return Ok(Err(Before::Owner(OwnerReason::Tamper, detail)));
+            }
+            Err((folder, TamperFailure::Read(e))) => (not_read(&folder, &e), false),
+            Err((folder, TamperFailure::Unreachable(e))) => (not_read(&folder, &e), true),
+            Err((folder, TamperFailure::Undecided { why, waits })) => {
+                (not_read(&folder, &why), waits)
+            }
+        };
         tries += 1;
+        if tries >= GITHUB_TRIES {
+            let why = format!("{why} ({tries} tries)");
+            if !waits {
+                return Ok(Err(Before::Owner(OwnerReason::GithubError, why)));
+            }
+            // A stop that came during the check: before the wait is charged and told.
+            return Ok(Err(stop_before(d, None).unwrap_or(Before::Outage(why))));
+        }
+        if let Some(stop) = stop_before(d, Some(RETRY)) {
+            return Ok(Err(stop));
+        }
     }
 }
 
-/// Why checks 2 and 3 before a session did not pass.
+/// No process of the build user; a probe that cannot tell fails closed.
+fn no_processes(d: &Driver) -> Result<(), Before> {
+    let user = &d.cfg.build_user;
+    let why = match d.probe.build_user_processes(user) {
+        Ok(pids) if pids.is_empty() => return Ok(()),
+        Ok(pids) => {
+            let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+            format!("processes of {user} are running: {}", pids.join(", "))
+        }
+        Err(e) => format!("cannot tell whether processes of {user} are running: {e}"),
+    };
+    Err(Before::Owner(OwnerReason::StrayProcess, why))
+}
+
+/// Why the update did not bring the checkout up to date: what it did not do, and the service's
+/// own words for why, a hint ([`words`]).
+struct NotUpdated {
+    what: &'static str,
+    words: String,
+}
+
+impl NotUpdated {
+    /// For an event, a notice or a stop's detail.
+    fn shown(&self) -> String {
+        format!("{}; {}", self.what, words::said(&self.words))
+    }
+
+    /// For a session's log and the driver's own output.
+    fn in_full(&self) -> String {
+        format!("{}; {}", self.what, words::said_in_full(&self.words))
+    }
+}
+
+/// `None` after an update that worked.
+fn not_updated(answer: &Result<Updated, String>) -> Option<NotUpdated> {
+    let (what, words) = match answer {
+        Ok(Updated::Moved { .. } | Updated::Current) => return None,
+        Ok(Updated::FetchFailed(why)) => ("the update's fetch failed", why),
+        Ok(Updated::NotMoved(why)) => ("the update did not move it", why),
+        Err(why) => ("the update gave no answer", why),
+    };
+    Some(NotUpdated {
+        what,
+        words: words.clone(),
+    })
+}
+
+/// `folder` is the checkout or worktree whose check it was.
+fn not_read(folder: &Path, why: &str) -> String {
+    format!(
+        "the tamper check of {} could not read GitHub: {why}",
+        folder.display()
+    )
+}
+
+/// After `wait`, if one is given: what stops the run before a session ([`stop_asked`]).
+fn stop_before(d: &Driver, wait: Option<Duration>) -> Option<Before> {
+    if let Some(wait) = wait {
+        d.clock.sleep(wait);
+    }
+    match stop_asked(d) {
+        Ok(None) => None,
+        Ok(Some(reason)) => Some(Before::Stop(reason)),
+        Err(e) => Some(Before::Owner(OwnerReason::Config, e)),
+    }
+}
+
+/// What the tamper checks before a session found, when no session changed anything.
+enum Passed {
+    /// The checkout is current, with the folder links accepted, and the worktree passed.
+    Both {
+        links: Vec<String>,
+        worktree: Worktree,
+    },
+    /// The checkout is only behind, at `head`; the worktree was not looked at.
+    Behind { head: String },
+}
+
+/// `<worktrees>/<area branch>`.
+fn worktree_path(d: &Driver, area: &str) -> PathBuf {
+    d.cfg.worktrees.join(area_branch(d.cfg, area))
+}
+
+/// Notes in the log of session `n` of `area` a worktree that is behind, or not there although the
+/// area has had a session before this one: each once for the area and run, and never an event.
+fn note_worktree(d: &Driver, area: &str, n: u32, log: &Path, rows: &mut Rows, worktree: Worktree) {
+    let path = worktree_path(d, area);
+    let line = match worktree {
+        Worktree::Current => return,
+        Worktree::Absent if n <= 1 => return,
+        Worktree::Absent => format!(
+            "there is no worktree at {}, although the area has had a session: nothing there was \
+             checked",
+            path.display()
+        ),
+        Worktree::Behind => format!(
+            "the worktree {} is behind {branch}: its protected files are those of the commit \
+             where the area's branch left {branch}, so a session there reads those, not the \
+             newest",
+            path.display(),
+            branch = d.cfg.integration_branch
+        ),
+    };
+    if !rows.worktree_noted.contains(&worktree) {
+        note(log, &format!("factoryctl-driver: {line}"));
+        rows.worktree_noted.push(worktree);
+    }
+}
+
+/// A session may start: the tamper checks passed.
+struct Ready {
+    /// The folder links the check of the checkout accepted.
+    folder_links: Vec<String>,
+    /// What the area's worktree is.
+    worktree: Worktree,
+    /// The line for the session's log when the update did not work.
+    not_updated: Option<String>,
+}
+
+/// Why no session starts.
 enum Before {
     /// The owner is needed.
     Owner(OwnerReason, String),
-    /// GitHub's tree could not be read on an outage: waited out within the cap.
+    /// An interrupt, or the stop file.
+    Stop(RunEndReason),
+    /// GitHub could not be reached: waited out within the cap.
     Outage(String),
 }
 

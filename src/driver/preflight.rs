@@ -20,8 +20,9 @@ use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
 use crate::session::{DOCTOR_ACCEPTED, SessionStarter, socket_path};
 use crate::state::{Counts, RunLock, StateError, StatePaths, lock, read_accept_request, read_stop};
-use crate::tamper::TamperFailure;
+use crate::tamper::{Checked, TamperFailure};
 
+use super::plan::check_plan_commits;
 use super::{ProcessProbe, Tamper};
 
 /// The variable that would move sessions' billing to the API (docs/04 check 3).
@@ -195,18 +196,23 @@ impl Refusal {
 /// One problem a check found, named for doctor's line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Named {
-    /// The check's name, one of `READ_ONLY_CHECKS` (or `session socket`, run's alone).
+    /// The check's name, one of `READ_ONLY_CHECKS` (or `session socket` or `approved plans`,
+    /// run's alone).
     pub check: &'static str,
     /// What is wrong and what to do, as `run` prints it.
     pub problem: String,
     /// The problem may clear by itself (a GitHub read error, the socket not answering).
     pub transient: bool,
+    /// Not a problem: `run` starts all the same, and `doctor` shows it as `!`.
+    pub warning: bool,
 }
 
 /// The problems found after the lock, each named by the check that found it.
 #[derive(Default)]
 struct Found {
     problems: Vec<Named>,
+    /// What `doctor` warns of and `run` passes, apart from the problems so none can refuse a run.
+    warnings: Vec<Named>,
     /// The check now running, which names what it pushes.
     current: &'static str,
 }
@@ -218,6 +224,16 @@ impl Found {
             check: self.current,
             problem,
             transient: false,
+            warning: false,
+        });
+    }
+    /// Something `doctor` shows as `!`, and that does not keep `run` from starting.
+    fn warn(&mut self, warning: String) {
+        self.warnings.push(Named {
+            check: self.current,
+            problem: warning,
+            transient: false,
+            warning: true,
         });
     }
     /// A problem that may clear by itself (a GitHub read error, the socket not answering).
@@ -226,6 +242,7 @@ impl Found {
             check: self.current,
             problem,
             transient: true,
+            warning: false,
         });
     }
     fn extend(&mut self, problems: Vec<String>, transient: bool) {
@@ -252,8 +269,8 @@ impl Found {
 /// One of the checks made after the lock: it pushes its problems to the `Found` it is given.
 type CheckFn = fn(&Preflight, &dyn Fn(&str) -> Option<String>, &mut Found);
 
-/// A check after the lock, named; `read_only` when `doctor` makes it too (it takes no lock,
-/// reaches no session socket and writes nothing).
+/// A check after the lock, named; `read_only` when `doctor` makes it too as one of its `run` rows
+/// (it takes no lock, reaches no session socket and writes nothing).
 struct Check {
     name: &'static str,
     run: CheckFn,
@@ -338,6 +355,12 @@ const CHECKS: &[Check] = &[
         run: tamper,
         read_only: true,
     },
+    // Not among `doctor`'s `run` rows: a row of its own shows the plans.
+    Check {
+        name: "approved plans",
+        run: approved_plans,
+        read_only: false,
+    },
     Check {
         name: "token owner",
         run: driver_token,
@@ -395,7 +418,8 @@ fn make(
 /// build user's processes (8), the branch and tag rulesets and the hash algorithm (9, 10),
 /// the tamper check, the driver token's login (question 25), the session counts.
 ///
-/// Unlike `preflight`, a problem in check 1 does not end the checks: doctor reports them all.
+/// Unlike `preflight`, a problem in check 1 does not end the checks: doctor reports them all. The
+/// warnings, which `preflight` passes over, come last.
 pub fn read_only_checks(
     p: &Preflight,
     env: &dyn Fn(&str) -> Option<String>,
@@ -407,9 +431,12 @@ pub fn read_only_checks(
             check: CONFIG,
             problem,
             transient: false,
+            warning: false,
         })
         .collect();
-    named.extend(make(CHECKS.iter().filter(|c| c.read_only), p, env).problems);
+    let found = make(CHECKS.iter().filter(|c| c.read_only), p, env);
+    named.extend(found.problems);
+    named.extend(found.warnings);
     named
 }
 
@@ -973,30 +1000,50 @@ fn hash_algorithm(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems
     }
 }
 
-/// The tamper check: the checkout's protected files match the base branch on GitHub.
+/// The tamper check: the checkout's protected files match the base branch on GitHub. One that is
+/// only behind passes, with a warning for `doctor`.
 fn tamper(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let cfg = p.cfg;
     match p.tamper.check() {
-        Ok(_) => {}
+        Ok(Checked::Current { .. }) => {}
+        Ok(Checked::Behind { .. }) => problems.warn(format!(
+            "behind {}: the next session's update brings it up to date",
+            cfg.base_branch
+        )),
         Err(TamperFailure::Read(e) | TamperFailure::Unreachable(e)) => problems.push_transient(format!(
             "The tamper check could not read {} from GitHub: {e}. This is a GitHub error, not a \
              change in the checkout: check GitHub's status and the driver token, then run again.",
             cfg.base_branch
+        )),
+        // Not "a GitHub error, not a change": the checkout does differ.
+        Err(TamperFailure::Undecided { why, .. }) => problems.push_transient(format!(
+            "The tamper check of {} could not be finished: {why}. Check GitHub's status and the \
+             driver token, then run again.",
+            cfg.checkout.display()
         )),
         Err(TamperFailure::Problems(found)) => {
             let named: Vec<String> = found
                 .into_iter()
                 .map(|e| {
                     format!(
-                        "The tamper check of {} failed: {e}. Restore the checkout's protected \
-                         files from {} on GitHub and find out what changed them.",
+                        "The tamper check of {} failed: {e}. Restore from {base} on GitHub the \
+                         protected files that changed and find out what changed them, or \
+                         fast-forward the checkout to {base} if it is behind.",
                         cfg.checkout.display(),
-                        cfg.base_branch
+                        base = cfg.base_branch
                     )
                 })
                 .collect();
             named_or_unnamed("tamper check", named, false, problems);
         }
+    }
+}
+
+/// Each approved plan that names a commit is there as the config approves it (0.3.0, #62). Read here
+/// and not before each session, which checks the checkout's file.
+fn approved_plans(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    for (problem, waits) in check_plan_commits(p.gh, p.cfg) {
+        problems.extend(vec![problem], waits);
     }
 }
 
@@ -1023,14 +1070,15 @@ mod tests {
         assert_eq!(names, READ_ONLY_CHECKS);
     }
 
-    /// The only check doctor leaves out is the session socket's.
+    /// The checks `doctor`'s `run` rows leave out: the session socket's, and the approved plans',
+    /// which have a row of their own.
     #[test]
-    fn only_the_socket_is_run_s_alone() {
+    fn what_is_run_s_alone() {
         let alone: Vec<&str> = CHECKS
             .iter()
             .filter(|c| !c.read_only)
             .map(|c| c.name)
             .collect();
-        assert_eq!(alone, ["session socket"]);
+        assert_eq!(alone, ["session socket", "approved plans"]);
     }
 }

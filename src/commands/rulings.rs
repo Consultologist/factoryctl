@@ -60,8 +60,8 @@ pub fn run(
             several => {
                 writeln!(
                     out,
-                    "Area {a}: issues {} all match; the run stops for the owner: close or retitle \
-                     all but one",
+                    "Area {a}: issues {} all match; the run stops for the owner: retitle all but \
+                     one, or take the area label off",
                     numbers(several)
                 )
                 .map_err(io)?;

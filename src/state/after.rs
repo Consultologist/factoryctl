@@ -35,6 +35,15 @@ impl Snapshot {
     }
 }
 
+/// The approved plan a session was given (0.3.0, #63): its SHA-256, and whether the session was told
+/// that it replaced another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GivenPlan {
+    pub sha256: String,
+    pub changed: bool,
+}
+
 /// One session's saved state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +53,9 @@ pub struct AfterSession {
     pub snapshot: Snapshot,
     /// The session's exit code, once its exit line came; `None` before, or when none came.
     pub exit: Option<i32>,
+    /// The approved plan it was given; left out without one, as in every file from before 0.3.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<GivenPlan>,
 }
 
 /// The saved state, if any. A file that cannot be read or does not parse is an error, never

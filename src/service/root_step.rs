@@ -772,7 +772,7 @@ fn standard_shape(f: &Fingerprint, n: &str, shape: &Shape) -> bool {
 }
 
 /// The first `MAX_NAMED` items joined by `sep`, then `and N more`.
-fn named(items: &[String], sep: &str) -> String {
+pub(crate) fn named(items: &[String], sep: &str) -> String {
     let mut text = items
         .iter()
         .take(MAX_NAMED)

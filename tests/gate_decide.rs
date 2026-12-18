@@ -4,7 +4,7 @@ mod common;
 
 use factoryctl::config::BuildConfig;
 use factoryctl::events::{OwnerReason as O, WaitReason as W};
-use factoryctl::gate::{GateFacts, GateStep, Rulings, decide};
+use factoryctl::gate::{GateFacts, GateStep, PlanRead, Rulings, decide};
 use factoryctl::github::area::{CheckRun, PrDetail, PrFile};
 use factoryctl::protected::Protected;
 
@@ -57,6 +57,7 @@ fn good() -> GateFacts {
         runs: vec![done(1, "test", "success"), done(2, "lint", "success")],
         runs_total: 2,
         rulings: Rulings::Read,
+        plan: PlanRead::Yes,
         expected_base: "m39-integration".to_string(),
         expected_head: "m39/area-03".to_string(),
     }
@@ -342,6 +343,27 @@ fn rows() -> Vec<Row> {
             Want::NotYet(W::RulingUnread),
             "comments 11, 12 on the area's issue are not read by a finished session",
             |f| f.rulings = Rulings::Unread(vec![11, 12]),
+        ),
+        row(
+            "unread_plan_not_yet",
+            Want::NotYet(W::PlanUnread),
+            "the plan is not read",
+            |f| f.plan = PlanRead::No("the plan is not read".into()),
+        ),
+        row(
+            "unread_plan_after_red_checks",
+            Want::NotYet(W::ChecksFailed),
+            "test=failure",
+            |f| {
+                f.plan = PlanRead::No("the plan is not read".into());
+                f.runs = vec![done(1, "test", "failure"), done(2, "lint", "success")];
+            },
+        ),
+        row(
+            "unknown_plan_stops",
+            Want::Owner(O::Config),
+            "plans.json",
+            |f| f.plan = PlanRead::Unknown("plans.json: cut".into()),
         ),
         row(
             "comments_changed_stops",

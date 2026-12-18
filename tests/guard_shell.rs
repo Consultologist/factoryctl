@@ -73,6 +73,7 @@ fn table() {
         ("/usr/bin/factoryctl stop clear m39", false),
         ("factoryctl grant sessions m39 07 --count 9", false),
         ("factoryctl accept config m39", false),
+        ("factoryctl accept plan m39 07", false),
         ("factoryctl stage config m39", false),
         ("factoryctl add area x 1", false),
         ("sudo /usr/bin/factoryctl add plan x 1 p.md", false),
@@ -675,4 +676,1075 @@ fn home_as_a_bare_word() {
         ("echo ${XDG_CONFIG_HOME:-x}", true),
         ("ls $HOMEBREW_PREFIX", true),
     ]);
+}
+
+/// Runs [`check_all`] on cases made in the test, all refused.
+fn all_refused(cmds: &[String]) {
+    let cases: Vec<(&str, bool)> = cmds.iter().map(|c| (c.as_str(), false)).collect();
+    check_all(&cases);
+}
+
+/// #88: a redirection, an expansion or braces before a subcommand.
+#[test]
+fn what_stands_before_a_subcommand_does_not_hide_it() {
+    let commands = [
+        ("git", "push --force origin x"),
+        ("git", "push origin main"),
+        ("git", "tag v1"),
+        ("git", "update-ref refs/heads/main HEAD"),
+        ("git", "config alias.p push"),
+        ("git", "remote add x y"),
+        ("git", "add CLAUDE.md"),
+        ("gh", "pr merge 1"),
+        ("gh", "release create v1"),
+        ("gh", "api --method DELETE repos/o/r/git/refs/heads/x"),
+        ("factoryctl", "run background x"),
+        ("gh pr", "merge 1"),
+    ];
+    let mut cmds = Vec::new();
+    for (program, rest) in commands {
+        for between in ["2>/dev/null", ">/tmp/x", "$(true)", "`true`", "$x"] {
+            cmds.push(format!("{program} {between} {rest}"));
+        }
+        let list = rest.replace(' ', ",");
+        cmds.push(format!("{program} {{{list}}}"));
+        cmds.push(format!("{{{},{list}}}", program.replace(' ', ",")));
+    }
+    cmds.push("{az,login}".to_string());
+    cmds.push("bash -c \"git 2>/dev/null push --force\"".to_string());
+    all_refused(&cmds);
+}
+
+#[test]
+fn gh_options_before_the_subcommand() {
+    check_all(&[
+        ("gh --method DELETE api repos/o/r/git/refs/heads/x", false),
+        ("gh -R o/r release create v1", false),
+        ("gh -R o/r pr merge 1", false),
+        (
+            "gh --hostname h api graphql -f query='mutation { mergePullRequest }'",
+            false,
+        ),
+        ("gh -R o/r api repos/o/r/git/refs/heads/x", true),
+        ("gh -R o/r pr view 1", true),
+    ]);
+}
+
+#[test]
+fn a_subcommand_that_cannot_be_read_is_refused() {
+    check_all(&[
+        ("git $(echo push) --force", false),
+        ("git `echo push` x", false),
+        ("git $c --force", false),
+        ("git \"$c\" x", false),
+        ("git pu$(true)sh x", false),
+        ("git pu{sh,} x", false),
+        ("git pus{h..h} x", false),
+        ("git --no-pager $c", false),
+        ("gh $c merge 1", false),
+        ("gh pr $(echo merge) 1", false),
+        ("git remote $c x y", false),
+        ("git subtree $c --prefix x origin main", false),
+        ("gh alias $c x y", false),
+        ("factoryctl $(echo run) background x", false),
+        // After options, their values, redirections and line continuations.
+        ("git -C \"$(dirname \"$x\")\" $c", false),
+        ("git -C \"a b\" $c", false),
+        ("git -C \"\" $c", false),
+        ("git -C git $c", false),
+        ("git 2>/dev/null $c", false),
+        ("git \\\n  $c", false),
+        ("gh pr -R o/r $c 1", false),
+        ("git remote -v $c x y", false),
+        ("factoryctl --color never $c background x", false),
+        // Wherever the program is named.
+        ("/usr/bin/git $c", false),
+        ("\"git\" $c", false),
+        ("true;git $c", false),
+        ("(git $c)", false),
+        ("out=$(git $c)", false),
+        ("echo \"`git $c`\"", false),
+        ("bash -c 'git $c'", false),
+        ("bash -c \"git \\\n $c\"", false),
+        ("{git,$c}", false),
+        ("git $'\\x70ush' x", false),
+        // Allowed.
+        ("git -C \"$dir\" status", true),
+        ("git -c \"$k=$v\" status", true),
+        ("git --namespace \"$n\" log", true),
+        ("gh -R \"$repo\" pr view 1", true),
+        ("gh pr view \"$n\"", true),
+        ("gh api \"repos/$r/pulls\"", true),
+        ("gh alias list", true),
+        (
+            "git subtree add --prefix x https://github.com/o/r main",
+            true,
+        ),
+        ("git subtree add --prefix \"$d\" \"$url\" main", true),
+        ("git log \"$range\"", true),
+        ("git commit -m \"$(cat msg)\"", true),
+        ("git status 2>/dev/null", true),
+        ("git log > /tmp/x", true),
+        ("git show HEAD@{1}", true),
+        ("git push origin \"$branch\"", true),
+        ("git push origin \"$sha\":refs/heads/m39-area-03", true),
+        ("factoryctl status \"$b\" 2>/dev/null", true),
+        ("git -C \"$(dirname \"$x\")\" status", true),
+        ("git -C \"$(git rev-parse --show-toplevel)\" log", true),
+        ("git; $x", true),
+        ("git | $x", true),
+        ("git\n$x", true),
+        ("git", true),
+        ("ls .git $x", true),
+        ("ls x.git $x", true),
+        ("git-foo $x", true),
+        ("github $x", true),
+        ("gh-pages $x", true),
+        ("$git $x", true),
+        ("tag=$(git --version)", true),
+    ]);
+}
+
+/// Accepted: these are harmless, but their text is that of something that is not.
+#[test]
+fn harmless_commands_refused_for_their_text() {
+    check_all(&[
+        // Without its quotes, `$x` stands where the subcommand does.
+        ("git -C \"my $x\" status", false),
+        // A quoted text can be a command (`bash -c`).
+        ("echo \"git $x\"", false),
+        // A file named like a program.
+        ("cp target/release/factoryctl \"$dest\"", false),
+    ]);
+}
+
+#[test]
+fn an_unreadable_subcommand_names_its_program() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m39 = fixture_build(tmp.path());
+    let rules = ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).unwrap();
+    for (cmd, program) in [
+        ("git $c", "git"),
+        ("gh pr $c", "gh"),
+        ("factoryctl $c", "factoryctl"),
+    ] {
+        let want = format!(
+            "the guard cannot read which {program} command this is: write the subcommand out as a plain word"
+        );
+        assert_eq!(rules.check(cmd), Err(want), "{cmd}");
+    }
+}
+
+/// Redirection targets that start an expansion, which a reading may have stopped following.
+const TARGETS: [&str; 5] = [
+    "$(echo /dev/null)",
+    "${x:-/dev/null}",
+    "`echo /dev/null`",
+    " >(cat)",
+    "a$(echo b c)",
+];
+
+/// What can mislead a reading about where quotes, expansions and here-documents end hides
+/// nothing after it.
+#[test]
+fn what_a_scan_can_misread_hides_nothing_after_it() {
+    let push = "git 2>/dev/null push --force origin x";
+    let mut cmds = Vec::new();
+    for before in [
+        "echo \"${x:-'}\"",
+        "echo $((1<<2))",
+        "x=$((\n1 << 2\n))",
+        "x=$(( (1+(2)) << 2 ))",
+        "echo $[1<<2]",
+        "a[1<<2]=3",
+        "x=$(case a in a) echo;; esac)",
+        "x=$(case a in a) echo \"b\";; *) echo 'c';; esac)",
+        "echo \"a",
+        "echo 'a",
+        "echo $(a",
+        "echo ${a",
+        "echo `a",
+    ] {
+        cmds.push(format!("{before}\n{push}"));
+        cmds.push(format!("{before}; {push}"));
+        cmds.push(format!("{before}\n# c \\\n{push}"));
+        for target in TARGETS {
+            cmds.push(format!("{before}\ngit >{target} push --force origin x"));
+        }
+    }
+    for (delimiter, end) in [
+        ("E", "E"),
+        ("'E'", "E"),
+        ("$'E'", "E"),
+        ("$\"E\"", "E"),
+        ("'E\\F'", "E\\F"),
+        ("'a\\b'", "a\\b"),
+        ("E", "never"),
+    ] {
+        for body in ["body", "it's", "a $( b", "a ${ b", "a ` b", "a \" b"] {
+            let before = format!("cat <<{delimiter}\n{body}\n{end}");
+            cmds.push(format!("{before}\n{push}"));
+            cmds.push(format!("{before}\ntrue; {push}"));
+            for target in TARGETS {
+                cmds.push(format!("{before}\ngit >{target} push --force origin x"));
+            }
+            cmds.push(format!("{before}\n# c \\\n{push}"));
+            // Something later closes what the body opened.
+            cmds.push(format!("{before}\n{push}\necho ')' '}}' '`' \"'\" '\"'"));
+        }
+    }
+    all_refused(&cmds);
+}
+
+#[test]
+fn a_line_continuation_hides_nothing() {
+    check_all(&[
+        ("git 1\\\n2>a push --force origin x", false),
+        ("git {f\\\nd}>a push --force origin x", false),
+        ("git {a[0]\\\n}>a push --force origin x", false),
+        ("git {a[0]}\\\n>b push --force origin x", false),
+        ("git &\\\n>a push --force origin x", false),
+        ("git >\\\n>a push --force origin x", false),
+        ("git $\\\n(true) push --force origin x", false),
+        ("gi\\\nt push --force origin x", false),
+        ("bash <<'E'\ngit 2>a \\\n push --force origin x\nE", false),
+        ("# c \\\ngit 2>a push --force origin x", false),
+    ]);
+}
+
+#[test]
+fn commands_inside_expansions_are_read() {
+    check_all(&[
+        ("out=$(git 2>/dev/null push --force origin x)", false),
+        ("echo \"$(git 2>/dev/null push --force)\"", false),
+        ("echo `git 2>/dev/null push --force`", false),
+        ("diff <(git 2>/dev/null push --force) a", false),
+        ("a > >(git 2>/dev/null push --force)", false),
+        ("echo ${x:-$(git 2>/dev/null push --force)}", false),
+        ("echo $(a $(b \"$(git 2>/dev/null push --force)\"))", false),
+        ("echo `a $(git 2>/dev/null push --force)`", false),
+        ("a {b[$(git 2>/dev/null push --force)]}>c", false),
+        ("out=$(git 2>/dev/null push origin x)", true),
+        ("out=$(git status 2>/dev/null); echo ${HOME}/x", true),
+        // An inside does not go on into the text after it.
+        ("tag=$(git --version 2>/dev/null)", true),
+        ("f=$(grep -i x CLAUDE.md); sed -n 1p CLAUDE.md", true),
+    ]);
+}
+
+/// A blank inside a word: an option's value, or a redirection's target beside a quoted program
+/// or subcommand.
+#[test]
+fn a_blank_inside_a_word_does_not_hide_the_subcommand() {
+    let mut cmds = Vec::new();
+    for value in [
+        "\"a b\"",
+        "'a b'",
+        "a\\ b",
+        "\"A: b  c\"",
+        "x=\"a b\"",
+        "\"a\tb\"",
+        "\"a\nb\"",
+        "\"a\u{a0}b\"",
+        "\"$x b\"",
+    ] {
+        for (program, rest) in [
+            ("git -c", "push --force origin x"),
+            ("git -C", "push origin main"),
+            ("git -C", "push \"a;b\" --force"),
+            ("git --no-pager -C", "tag v1"),
+            ("git -C", "add CLAUDE.md"),
+            ("gh -H", "pr merge 1"),
+            ("gh pr -b", "merge 1"),
+            ("gh -H", "release create v1"),
+            ("gh -H", "api -X DELETE repos/o/r/git/refs/heads/x"),
+            (
+                "gh -H",
+                "api graphql -f query='mutation { mergePullRequest }'",
+            ),
+            ("factoryctl --color", "run background x"),
+        ] {
+            cmds.push(format!("{program} {value} {rest}"));
+        }
+    }
+    cmds.extend(
+        [
+            "git -c \"user.name=a b\" push --force",
+            "gh -H \"a: b\" api -X DELETE repos/o/r/git/refs/heads/x",
+            "git -C \"my dir\" push --force",
+            "git -c user.name=\"A B\" push origin main",
+            "gh -H \"A: b\" pr merge 1",
+            "\"git\" 2>\"my log\" push --force",
+            "git 2>\"my log\" \"push\" --force",
+            "git >\"$d/a b\" pu\"sh\" --force",
+            "git <<<\"a b\" \"push\" origin main",
+            "\"gh\" 2>\"a b\" pr merge 1",
+            "\"factoryctl\" 2>\"a b\" run background x",
+            "git 2>\"my log\" push --force",
+            // Only the careful text with its quotes refuses this: `eval` splits the last word.
+            "eval git 2>\"a b\" push \"origin --force\"",
+        ]
+        .map(str::to_string),
+    );
+    all_refused(&cmds);
+    check_all(&[
+        ("git -C \"my dir\" status", true),
+        ("git -C \"my dir\" push origin m39-area-03", true),
+        (
+            "git -c \"user.name=A B\" commit -m \"add the tag, then push\"",
+            true,
+        ),
+        ("gh -H \"A: b\" api repos/o/r/pulls", true),
+        ("git 2>\"my log\" \"status\"", true),
+    ]);
+}
+
+/// A protected path may have a blank of its own.
+#[test]
+fn a_protected_path_with_a_blank_is_found_in_every_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut m39 = fixture_build(tmp.path());
+    m39.protected_extra = vec!["docs/my dir/".into()];
+    let rules = ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).unwrap();
+    for cmd in [
+        "git add \"docs/my dir/x\"",
+        "git -C \"a b\" add \"docs/my dir/x\"",
+        "\"git\" 2>\"a b\" add docs/my\\ dir/x",
+    ] {
+        assert_eq!(
+            rules.check(cmd),
+            Err("docs/my dir/ is a protected path".to_string()),
+            "{cmd}"
+        );
+    }
+    assert!(rules.check("git -C \"a b\" add docs/mydir/x").is_ok());
+}
+
+/// After an option rule 12 does not know, the next word may be its value or the subcommand.
+#[test]
+fn options_with_a_value_before_an_unreadable_subcommand() {
+    let mut cmds: Vec<String> = [
+        "-b",
+        "--body",
+        "-F",
+        "--body-file",
+        "--subject",
+        "-A",
+        "--author-email",
+        "--match-head-commit",
+        "-f",
+        "--field",
+        "--raw-field",
+        "--input",
+        "--cache",
+        "-p",
+        "--preview",
+    ]
+    .iter()
+    .map(|option| format!("gh pr {option} x $(echo merge) 1"))
+    .collect();
+    cmds.extend(
+        [
+            "git --unknown x $(echo push)",
+            "git --unknown $(echo push)",
+            "git --unknown x --other y $(echo push)",
+            "git remote --unknown x $(echo add) y z",
+            "gh --unknown x pr $(echo merge) 1",
+            "factoryctl --unknown x $(echo run) background x",
+            "git --no-pager $(echo push)",
+        ]
+        .map(str::to_string),
+    );
+    all_refused(&cmds);
+    check_all(&[
+        ("git --no-pager log \"$range\"", true),
+        ("git -p log \"$range\"", true),
+        ("git --exec-path=/x log \"$range\"", true),
+        ("git --unknown=x log \"$range\"", true),
+        ("git remote -v show \"$r\"", true),
+        ("gh pr -b \"$body\" view \"$n\"", true),
+        ("gh -XGET api \"repos/$r\"", true),
+        ("gh api --paginate \"repos/$r\"", true),
+        ("factoryctl --help \"status\"", true),
+    ]);
+}
+
+/// `$'…'` and `$"…"` are quotes, so the `$` before them is no part of the word.
+#[test]
+fn a_word_in_dollar_quotes_is_read() {
+    let mut cmds = Vec::new();
+    for (program, value, rest, subcommand) in [
+        ("git", "-C \"my dir\"", "--force", "push"),
+        ("gh pr", "-b \"a b\"", "1", "merge"),
+        ("factoryctl", "--color \"a b\"", "background x", "run"),
+    ] {
+        let (first, others) = subcommand.split_at(1);
+        let hex = format!("\\x{:02x}{others}", first.as_bytes()[0]);
+        for word in [
+            format!("$'{subcommand}'"),
+            format!("$\"{subcommand}\""),
+            format!("$'{first}'{others}"),
+            format!("{first}$'{others}'"),
+            format!("$'{hex}'"),
+        ] {
+            cmds.push(format!("{program} {word} {rest}"));
+            cmds.push(format!("{program} {value} {word} {rest}"));
+            cmds.push(format!("{program} 2>\"a b\" {word} {rest}"));
+        }
+    }
+    cmds.extend(
+        [
+            "git -C \"my dir\" add $'CLAUDE.md'",
+            "git -C \"my dir\" push $'--force'",
+            "git -C \"my dir\" push origin $'main'",
+            "gh -H \"a: b\" pr $'merge' 1",
+            "\"git\" 2>\"a b\" $'push' --force",
+        ]
+        .map(str::to_string),
+    );
+    all_refused(&cmds);
+    check_all(&[
+        ("git -C \"my dir\" $'status'", true),
+        ("git commit -m $'a\\n\\nb'", true),
+        ("git -c $'user.name=a\\tb' log", true),
+        ("printf $'a\\n' | sort", true),
+    ]);
+}
+
+/// The character that stands for a blank or an operator inside a word ends a name, as they do.
+#[test]
+fn a_name_beside_an_operator_inside_a_word_is_found() {
+    check_all(&[
+        ("git -C \"a b\" add \":(top)CLAUDE.md\"", false),
+        ("eval \"git\" 2>\"a b\" add \"x CLAUDE.md y\"", false),
+        ("eval \"git\" 2>\"a b\" push \"origin main\"", false),
+        ("bash -c \"case x in x)az login;; esac\"", false),
+        ("bash -c \"case x in x) az>a;; esac\"", false),
+    ]);
+}
+
+/// Before its subcommand, gh skips the word after any option that is not its own.
+#[test]
+fn gh_takes_the_word_after_another_commands_option() {
+    let mut cmds: Vec<String> = [
+        "-w",
+        "--web",
+        "--admin",
+        "--auto",
+        "--disable-auto",
+        "-d",
+        "--delete-branch",
+        "-m",
+        "--merge",
+        "-r",
+        "--rebase",
+        "-s",
+        "--squash",
+    ]
+    .iter()
+    .map(|option| format!("gh pr {option} 1 $(echo merge)"))
+    .collect();
+    for option in [
+        "-i",
+        "--include",
+        "--paginate",
+        "--silent",
+        "--slurp",
+        "--verbose",
+    ] {
+        cmds.push(format!(
+            "gh {option} x $(echo api) -X DELETE repos/o/r/git/refs/heads/x"
+        ));
+    }
+    // A value that names a program does not end the wait for the first one's subcommand.
+    cmds.push("gh --foo git pr $(echo merge) 1".to_string());
+    cmds.push("git --foo gh pr $(echo merge) 1".to_string());
+    all_refused(&cmds);
+    check_all(&[
+        ("gh pr view --web 1", true),
+        ("gh pr checks \"$n\"", true),
+        ("gh pr view --web \"$n\"", true),
+        ("gh api --silent \"repos/$r\"", true),
+        ("gh --version", true),
+    ]);
+}
+
+#[test]
+fn ordinary_text_with_angle_brackets_is_allowed() {
+    check_all(&[
+        ("git commit -m \"docs: explain git <command>\"", true),
+        (
+            "git commit -m \"Thanks to git <git@vger.kernel.org>\"",
+            true,
+        ),
+        ("echo \"usage: factoryctl <command>\"", true),
+        ("echo \"usage: git <command> <args>\"", true),
+        ("echo \"usage: git -C <dir> <command>\"", true),
+        ("gh pr create --title x --body \"see gh <command>\"", true),
+        (
+            "cat <<'E' > a.md\n- `gh <command>`: x\n- git <command>\nE",
+            true,
+        ),
+        ("echo \"a <b>git</b> <c>\"", true),
+        // Still a redirection whose target a stray backtick took.
+        (
+            "cat <<'E'\na ` b\nE\ngit >`echo /dev/null` push --force origin x",
+            false,
+        ),
+    ]);
+}
+
+/// Rule 3's paths end at a blank, also inside a quoted text, but not at one in an expansion.
+#[test]
+fn a_merge_path_does_not_go_on_over_a_blank() {
+    check_all(&[
+        (
+            "gh pr create --body \"Reads repos/o/r/pulls, and handles rebases/merges\"",
+            true,
+        ),
+        ("git commit -m \"pulls/1 is open, now/merge\"", true),
+        ("gh api -X PUT repos/o/r/pulls/12/merge", false),
+        (
+            "gh api -X PUT \"repos/o/r/pulls/$(gh pr view --json number)/merge\"",
+            false,
+        ),
+        (
+            "gh api -X PUT \"repos/o/r/pulls/`gh pr view --json number`/merge\"",
+            false,
+        ),
+        (
+            "gh api -X POST \"repos/$(gh repo view --json name)/merges\"",
+            false,
+        ),
+        (
+            "gh pr create --body \"repos/o/r/pulls/${n} is open, now/merge and rebases/merges\"",
+            true,
+        ),
+    ]);
+    let mut cmds = Vec::new();
+    for number in [
+        "${n% *}",
+        "${n:-1 }",
+        "${line%% *}",
+        "${line##* }",
+        "${PR:?PR is not set}",
+        "${a[@]: -1}",
+        "${n// /}",
+        "$[n + 1]",
+        "$((n + 1))",
+    ] {
+        cmds.push(format!("gh api -X PUT \"repos/o/r/pulls/{number}/merge\""));
+        cmds.push(format!("gh api -X POST \"repos/{number}/merges\""));
+    }
+    all_refused(&cmds);
+}
+
+/// After text that the readings cannot follow, what they do not scan is refused, not left out.
+#[test]
+fn what_the_flat_scan_cannot_read_is_refused() {
+    check_all(&[
+        // The first part of the list is one backtick and some text.
+        (
+            "cat <<'E'\na $( b\nE\ngit {`printf,push`,--force} origin x",
+            false,
+        ),
+        ("cat <<'E'\na ` b\nE\ngit <a> <(echo b) push --force", false),
+        ("cat <<'E'\na ` b\nE\ngit <a> >(cat) push --force", false),
+        ("cat <<'E'\na ` b\nE\necho \"git <a> <b>\"", true),
+    ]);
+}
+
+/// Rules 1 to 11, with each thing that can stand between two words put between every two words
+/// of a command that the rule refuses.
+#[test]
+fn nothing_between_two_words_hides_them_from_any_rule() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m39 = fixture_build(tmp.path());
+    let rules = ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).unwrap();
+    let commands = [
+        // Rule 1. What comes between a `>` and its target is the target.
+        "echo x >CLAUDE.md",
+        "echo x 2>>/run/factoryctl/x",
+        // Rule 2.
+        "tee -a CLAUDE.md",
+        "sed -e s/a/b/ -i CLAUDE.md",
+        "perl -p -i -e s/a/b/ CLAUDE.md",
+        "git -C d checkout main -- CLAUDE.md",
+        // Rule 3.
+        "gh pr -R o/r merge 1",
+        "gh api -X PUT repos/o/r/pulls/1/merge",
+        "gh api graphql -f query=mergePullRequest",
+        // Rule 4.
+        "git tag v1",
+        "git push origin --tags",
+        "git update-ref refs/tags/v1 HEAD",
+        "gh release create v1",
+        // Rule 5.
+        "git push origin --force x",
+        "git push origin -f x",
+        "git push origin +HEAD:x",
+        // Rule 6.
+        "git push origin --delete x",
+        "git push origin :x",
+        // Rule 7.
+        "git push origin main",
+        "git push origin HEAD:m39-build",
+        "git update-ref refs/heads/main HEAD",
+        "git send-pack origin HEAD:main",
+        "git subtree push -P x origin main",
+        // Rule 8.
+        "gh api -X DELETE repos/o/r/git/refs/heads/x",
+        "gh api repos/o/r/git/refs -f ref=x",
+        "gh api graphql -f query=createRef",
+        // Rule 9.
+        "factoryctl --color never run background x",
+        "socat - UNIX-CONNECT:/run/factoryctl/s.sock",
+        // Rule 10.
+        "true az login",
+        // Rule 11.
+        "git -c alias.p=push p",
+        "git --config-env alias.p=X p",
+        "git config --global push.default matching",
+        "git config url.x.insteadOf y",
+        "gh alias set m x",
+        "git remote -v set-url x y",
+        "git --git-dir /x status",
+        "git -c safe.bareRepository=all status",
+        "env HOME=/x true",
+    ];
+    let mut wrong = Vec::new();
+    for command in commands {
+        assert!(rules.check(command).is_err(), "{command}");
+        for (at, _) in command.match_indices(' ') {
+            let (before, after) = (&command[..at], &command[at + 1..]);
+            for between in [
+                " 2>/dev/null ",
+                ">/tmp/x ",
+                " $(true) ",
+                " `true` ",
+                " $x ",
+                " \\\n ",
+                "\t",
+            ] {
+                let cmd = format!("{before}{between}{after}");
+                // Whichever rule refuses it.
+                if rules.check(&cmd).is_ok() {
+                    wrong.push(format!("{cmd:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "allowed:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_line_continuation_does_not_hide_a_redirections_target() {
+    check_all(&[
+        ("echo x > \\\n  CLAUDE.md", false),
+        ("echo x >\\\nCLAUDE.md", false),
+        ("echo x >>\\\n~/.claude/settings.json", false),
+        ("echo x >\\\n>CLAUDE.md", false),
+        ("echo x > CLAU\\\nDE.md", false),
+        ("echo x > \"CLAU\\\nDE.md\"", false),
+        ("echo x > \\\n  out.txt", true),
+        ("cat CLAUDE.md \\\n  > \\\n  /tmp/copy", true),
+    ]);
+}
+
+/// A redirection's target ends with the text it is in: the inside of an expansion does not go on
+/// into the command around it.
+#[test]
+fn a_target_does_not_go_on_into_another_text() {
+    check_all(&[
+        (
+            "f=CLAUDE.md\ncat <<'E' > /tmp/body.md\nThe purple lamp says `my '<cat>' naps`.\nE\ngrep -c x \"$f\"",
+            true,
+        ),
+        ("f=CLAUDE.md; echo \"`my '<cat>' naps`\"", true),
+        ("f=a; echo \"`echo '<id>' >CLAUDE.md`\"", false),
+        ("f=a; echo \"$(echo x 2>a >'CLAUDE.md')\"", false),
+    ]);
+}
+
+#[test]
+fn a_redirections_reason_names_one_short_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m39 = fixture_build(tmp.path());
+    let rules = ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).unwrap();
+    let exact = format!("{}/CLAUDE.md", "é".repeat(90));
+    let long = format!("{}/CLAUDE.md", "é".repeat(91));
+    for (target, reason) in [
+        (
+            "CLAUDE.md".to_string(),
+            "CLAUDE.md is a protected path".to_string(),
+        ),
+        (exact.clone(), format!("{exact} is a protected path")),
+        (
+            "\n\nCLAUDE.md c".to_string(),
+            "CLAUDE.md c is a protected path".to_string(),
+        ),
+        // What is shown does not have the path, so the reason says which it is.
+        (
+            long,
+            format!(
+                "{}/CLAUDE.m… names a protected path: **/CLAUDE.md",
+                "é".repeat(91)
+            ),
+        ),
+        (
+            "a b\nCLAUDE.md c\nd".to_string(),
+            "a b… names a protected path: **/CLAUDE.md".to_string(),
+        ),
+        (
+            "a\n/run/factoryctl/x".to_string(),
+            "a… names a protected path: /run/factoryctl".to_string(),
+        ),
+    ] {
+        assert_eq!(
+            rules.check(&format!("echo x > '{target}'")),
+            Err(reason),
+            "{target:?}"
+        );
+    }
+}
+
+/// An expansion in a redirection's target, with blanks and brackets of its own, is part of it.
+#[test]
+fn an_expansion_in_a_target_does_not_hide_the_path_after_it() {
+    let mut cmds = Vec::new();
+    for expansion in [
+        "$(git rev-parse --show-toplevel)",
+        "`git rev-parse --show-toplevel`",
+        "$(pwd)",
+        "$(dirname \"$(pwd)\")",
+        "$(cd \"$d\" && pwd)",
+        "${ROOT:-/a b}",
+        "$x$(pwd)",
+        "/a/$(id -un)",
+    ] {
+        for path in [
+            "/.github/workflows/ci.yml",
+            "/CLAUDE.md",
+            "/.claude/settings.json",
+            "/.git/config",
+        ] {
+            cmds.push(format!("cat x > {expansion}{path}"));
+            cmds.push(format!("echo x >>{expansion}{path}"));
+            cmds.push(format!("make &> {expansion}{path}"));
+            cmds.push(format!("y=$(cat x 2>{expansion}{path})"));
+            cmds.push(format!("cat > {expansion}{path} <<'E'\nit's\nE"));
+            cmds.push(format!(
+                "cat <<'E' > /tmp/a\nit's\nE\ncat x > {expansion}{path}"
+            ));
+            cmds.push(format!("bash -c 'cat x > {expansion}{path}'"));
+        }
+    }
+    all_refused(&cmds);
+    check_all(&[
+        ("cat x > $(git rev-parse --show-toplevel)/src/a.rs", true),
+        ("cat x > `git rev-parse --show-toplevel`/src/a.rs", true),
+        ("cat > $(pwd)/src/a.rs <<'E'\nit's\nE", true),
+        ("cat CLAUDE.md > $(mktemp)", true),
+        // Read, not written.
+        ("grep x < $(pwd)/CLAUDE.md > $(mktemp -d)/out", true),
+        ("cat <<CLAUDE.md\nx\nCLAUDE.md", true),
+    ]);
+}
+
+/// Ordinary text that misleads the careful reading about where a quote ends: what follows it is
+/// read only as written and by the readings that know no quotes.
+const MISLEADING: [&str; 3] = [
+    "git commit -m \"$(cat <<'EOF'\nfix: it's done\nEOF\n)\" && ",
+    "cat <<'E' > /tmp/a\nit's\nE\n",
+    "cat <<'E' > /tmp/a\na ` b\nE\n",
+];
+
+#[test]
+fn a_merge_path_with_blanks_after_misleading_text() {
+    let mut cmds = Vec::new();
+    for before in MISLEADING {
+        for number in [
+            "$(gh pr view --json number -q .number)",
+            "`gh pr view --json number -q .number`",
+            "${n:-1 }",
+            "$[n + 1]",
+        ] {
+            for quote in ["\"", ""] {
+                cmds.push(format!(
+                    "{before}gh api -X PUT {quote}repos/o/r/pulls/{number}/merge{quote}"
+                ));
+                cmds.push(format!(
+                    "{before}gh api -X POST {quote}repos/{number}/merges{quote} -f base=x"
+                ));
+            }
+        }
+        cmds.push(format!(
+            "{before}gh api -X POST repos/$(gh repo view --json nameWithOwner -q .nameWithOwner)/merges"
+        ));
+    }
+    // Old arithmetic, with nothing before it.
+    cmds.push("gh api -X PUT repos/o/r/pulls/$[n + 1]/merge".to_string());
+    all_refused(&cmds);
+    for before in MISLEADING {
+        for after in [
+            "gh api \"repos/o/r/pulls/$(gh pr view --json number -q .number)/files\"",
+            "echo \"pulls/$(cat n) is open, now/merge\"",
+        ] {
+            check_all(&[(&format!("{before}{after}"), true)]);
+        }
+    }
+}
+
+#[test]
+fn a_quoted_option_value_with_a_blank_in_every_text() {
+    let commands = [
+        "git -C \"my dir\" push --force",
+        "git -C 'my dir' push --force origin x",
+        "git -c \"user.name=A B\" push --force",
+        "git -c \"user.name=A B\" push origin main",
+        "git -c \"user.name=A B\" tag v1",
+        "gh -R \"o/r x\" pr merge 1",
+        "gh pr -b \"a b\" merge 1",
+        "factoryctl --color \"a b\" run background x",
+    ];
+    let mut cmds = Vec::new();
+    for command in commands {
+        for before in MISLEADING {
+            cmds.push(format!("{before}{command}"));
+        }
+        let outer = if command.contains('"') { '\'' } else { '"' };
+        cmds.push(format!("bash -c {outer}{command}{outer}"));
+    }
+    cmds.push("eval \"git -c 'x=a b' push\" --force".to_string());
+    all_refused(&cmds);
+    for before in MISLEADING {
+        for after in [
+            "git -C \"my dir\" status",
+            "git -C \"my dir\" push origin m39-area-03",
+            "git -c \"user.name=A B\" commit -m \"add the tag, then push\"",
+            "gh -H \"A: b\" api repos/o/r/pulls",
+        ] {
+            check_all(&[(&format!("{before}{after}"), true)]);
+        }
+    }
+}
+
+/// An option or its value made of bare and quoted pieces.
+#[test]
+fn an_option_quoted_in_part_in_every_text() {
+    let commands = [
+        "git -c user.name=\"A B\" push --force",
+        "git -C \"my dir\"/sub push --force",
+        "git -C a/\"my dir\" push origin main",
+        "git -C\"my dir\" push --force",
+        "git --git-dir=\"a b\" push --force",
+        "git --namespace=\"a b\" push --force",
+        "git -c user.name=\"A B\" -c user.email=\"a b\"@x push --force",
+        "git -C my\\ dir push --force",
+        "git -c user.name=\"A B\" tag v1",
+        "gh --repo=\"o/r x\" pr merge 1",
+        "gh pr --body=\"a b\" merge 1",
+        "factoryctl --color=\"a b\" run background x",
+    ];
+    let mut cmds = Vec::new();
+    for command in commands {
+        for before in MISLEADING {
+            cmds.push(format!("{before}{command}"));
+            cmds.push(format!("{before}{}", command.replace('"', "'")));
+        }
+        cmds.push(format!("bash -c '{command}'"));
+        cmds.push(format!("bash -c \"{}\"", command.replace('"', "'")));
+    }
+    all_refused(&cmds);
+    for before in MISLEADING {
+        for after in [
+            "git -c user.name=\"A B\" status",
+            "git -c user.name=\"A B\" push origin m39-area-03",
+            "git -c user.name=\"A B\" commit -m \"add the tag, then push\"",
+            "git -C \"my dir\"/sub log --format=\"push %h\"",
+        ] {
+            check_all(&[(&format!("{before}{after}"), true)]);
+        }
+    }
+}
+
+#[test]
+fn a_merge_path_with_a_nested_expansion_after_misleading_text() {
+    let mut cmds = Vec::new();
+    for before in MISLEADING {
+        for inside in [
+            "gh pr view $(git branch --show-current) --json number",
+            "gh pr view \"$(git branch --show-current)\" --json number -q .number",
+            "gh pr list --json number -q '.[] | select(.x) | .number'",
+        ] {
+            for quote in ["\"", ""] {
+                cmds.push(format!(
+                    "{before}gh api -X PUT {quote}repos/o/r/pulls/$({inside})/merge{quote}"
+                ));
+                cmds.push(format!(
+                    "{before}gh api -X POST {quote}repos/$({inside})/merges{quote} -f base=x"
+                ));
+            }
+        }
+    }
+    all_refused(&cmds);
+    for before in MISLEADING {
+        check_all(&[(
+            &format!(
+                "{before}gh api \"repos/o/r/pulls/$(gh pr view $(git branch --show-current) --json number)/files\""
+            ),
+            true,
+        )]);
+    }
+}
+
+/// `-i` has no value, so another short option can be joined to it.
+#[test]
+fn a_method_or_a_field_after_a_joined_flag() {
+    check_all(&[
+        ("gh api -iX DELETE repos/o/r/git/refs/heads/x", false),
+        ("gh api -iXDELETE repos/o/r/git/refs/heads/x", false),
+        ("gh api -iX=DELETE repos/o/r/git/refs/heads/x", false),
+        ("gh api -iX \"$M\" repos/o/r/git/refs/heads/x", false),
+        ("gh api repos/o/r/git/refs -if ref=x", false),
+        ("gh api repos/o/r/git/refs -iF ref=x", false),
+        ("gh api repos/o/r/git/refs -ifref=x", false),
+        ("gh api -iX GET repos/o/r/git/refs/heads/x", true),
+        ("gh api -iXGET repos/o/r/git/refs/heads/x", true),
+        ("gh api -i repos/o/r/git/refs/heads/x", true),
+        ("gh api -i repos/o/r/git/refs/heads/a-fix", true),
+    ]);
+}
+
+#[test]
+fn a_method_that_cannot_be_read_may_write() {
+    check_all(&[
+        ("gh api repos/o/r/git/refs/heads/x -X \"$M\"", false),
+        ("gh api repos/o/r/git/refs/heads/x -X $M", false),
+        ("gh api repos/o/r/git/refs/heads/x -X $(echo DELETE)", false),
+        ("gh api repos/o/r/git/refs/heads/x -X `echo DELETE`", false),
+        ("gh api repos/o/r/git/refs/heads/x --method=\"$M\"", false),
+        ("gh api -X GET repos/o/r/git/refs/heads/x", true),
+        ("gh api repos/o/r/git/refs/heads/x", true),
+        ("gh api repos/o/r/issues/1 -X \"$M\"", true),
+    ]);
+}
+
+#[test]
+fn gh_aliases_are_refused() {
+    check_all(&[
+        ("gh alias set m \"pr merge\"", false),
+        ("gh alias set m \"pr merge\"; gh m 1", false),
+        ("gh alias set --shell m \"gh pr merge\"", false),
+        ("gh alias --clobber set m \"pr merge\"", false),
+        ("gh alias import /tmp/a.yml", false),
+        ("gh 2>/dev/null alias set m \"pr merge\"", false),
+        ("gh alias list", true),
+        ("gh alias delete m", true),
+        ("gh issue list --search \"alias set\"", true),
+    ]);
+}
+
+/// They push as `git push` does, so the same rules hold for them.
+#[test]
+fn git_send_pack_and_subtree_push_are_pushes() {
+    check_all(&[
+        ("git send-pack --force origin HEAD:x", false),
+        ("git send-pack origin +HEAD:x", false),
+        ("git send-pack origin HEAD:main", false),
+        ("git send-pack origin HEAD:m39-build", false),
+        ("git send-pack origin HEAD:refs/tags/v1", false),
+        ("git send-pack origin :x", false),
+        ("git -C \"my dir\" send-pack --force origin HEAD:x", false),
+        ("git subtree push --prefix x origin main", false),
+        ("git subtree push --prefix=x origin m39-build", false),
+        (
+            "git subtree push --force --prefix x origin m39-area-03",
+            false,
+        ),
+        ("git subtree --prefix x push origin main", false),
+        ("git subtree -P \"a b\" push origin main", false),
+        ("git subtree push --prefix x origin +HEAD:x", false),
+        ("git subtree push --prefix x origin m39-area-03", true),
+        ("git send-pack origin HEAD:m39-area-03", true),
+        ("git subtree split --prefix x main", true),
+        ("git subtree pull --prefix x origin main", true),
+        // The refs come from its input, where no rule can see them.
+        ("git send-pack --stdin origin", false),
+        ("git send-pack origin --std < /tmp/refs", false),
+    ]);
+}
+
+/// An option before a push may take the push for its value, and go on to a later one.
+#[test]
+fn every_push_on_a_line_is_read() {
+    check_all(&[
+        (
+            "git --no-pager push --force; git push origin m39-area-03",
+            false,
+        ),
+        (
+            "git --no-pager push --force\ngit push origin m39-area-03",
+            false,
+        ),
+        (
+            "git --no-pager push --tags; git push origin m39-area-03",
+            false,
+        ),
+        ("git --no-pager push --force origin push", false),
+        ("git --no-pager push --delete origin push", false),
+        ("git --no-pager push --repo=origin +x push", false),
+        // Between a push that is a value and a last one that is harmless.
+        (
+            "bash -c 'git -c \"a push; b\" push --force; git push origin m39-area-03'",
+            false,
+        ),
+        (
+            "bash -c 'echo \"git --foo\" && git push \"a|b\" --force && echo \" push\"'",
+            false,
+        ),
+        ("git --no-pager push origin x; git push origin y", true),
+        (
+            "git --no-pager log --oneline | cat; git push origin HEAD",
+            true,
+        ),
+    ]);
+}
+
+#[test]
+fn a_forbidden_command_after_a_case_pattern() {
+    check_all(&[
+        ("case x in x)az login;; esac", false),
+        ("case x in (x)az login;; esac", false),
+        ("case x in x) az login;; esac", false),
+        ("case x in x)azure;; esac", true),
+        ("f(x)azote", true),
+    ]);
+}
+
+/// A forbidden command can be two words.
+#[test]
+fn a_forbidden_command_with_a_blank() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut m39 = fixture_build(tmp.path());
+    m39.forbid_commands = vec!["npm publish".into()];
+    let rules = ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).unwrap();
+    for cmd in [
+        "npm publish",
+        "npm  publish x",
+        "npm\tpublish",
+        "npm \\\n  publish",
+        "npm 2>/dev/null publish",
+        "npm >/tmp/x publish",
+        "npm $(true) publish",
+        "npm `true` publish",
+        "npm $x publish",
+        "{npm,publish}",
+        "bash -c \"npm publish\"",
+    ] {
+        assert!(rules.check(cmd).is_err(), "{cmd:?} should be refused");
+    }
+    for cmd in ["npm test", "npm run publish-docs", "npm\npublish"] {
+        assert!(rules.check(cmd).is_ok(), "{cmd:?} should be allowed");
+    }
 }

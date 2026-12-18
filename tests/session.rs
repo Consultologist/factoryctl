@@ -3,6 +3,7 @@ mod common;
 use common::no_watch;
 
 use factoryctl::events::SessionEndReason;
+use factoryctl::fingerprint::sha256_hex;
 use factoryctl::session::*;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -34,7 +35,7 @@ fn session_with(reply: &[u8]) -> (SessionRun, Vec<u8>) {
     let (path, handle) = serve(t.path(), reply);
     let log = t.path().join("area-a1.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &fixed_now)
         .unwrap();
     handle.join().unwrap();
     let logged = fs::read(&log).unwrap_or_default();
@@ -67,7 +68,7 @@ fn request_line_exact() {
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("log.jsonl");
     SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &fixed_now)
         .unwrap();
     assert_eq!(handle.join().unwrap(), "session m39 a1\n");
 
@@ -93,7 +94,7 @@ fn request_words_checked_before_connecting() {
     ] {
         // Refused before anything is sent: no session ran.
         match starter
-            .session(build, area, &[], &log, &no_watch, &fixed_now)
+            .session(build, area, &Body::default(), &log, &no_watch, &fixed_now)
             .unwrap_err()
         {
             StartError::NotConnected(err) => {
@@ -388,7 +389,7 @@ fn session_reset_after(reply: &'static [u8]) -> (SessionRun, String) {
     });
     let log = t.path().join("log.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &fixed_now)
         .unwrap();
     handle.join().unwrap();
     (run, fs::read_to_string(&log).unwrap_or_default())
@@ -428,7 +429,7 @@ fn socket_missing() {
     let starter = SocketStarter { path: path.clone() };
     let log = t.path().join("log.jsonl");
     match starter
-        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &fixed_now)
         .unwrap_err()
     {
         StartError::NotConnected(err) => {
@@ -1139,12 +1140,12 @@ fn fake_starter_scripts_and_records() {
     fake.push_doctor(Ok((vec!["ok".into()], 0)));
     let log = t.path().join("log.jsonl");
     let run = fake
-        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &fixed_now)
         .unwrap();
     assert_eq!(run.reply, SessionReply::Exited(0));
     assert_eq!(fs::read_to_string(&log).unwrap(), "{\"type\":\"result\"}\n");
     assert!(
-        fake.session("m39", "a2", &[], &log, &no_watch, &fixed_now)
+        fake.session("m39", "a2", &Body::default(), &log, &no_watch, &fixed_now)
             .is_err()
     );
     assert_eq!(fake.doctor("m39").unwrap(), (vec!["ok".to_string()], 0));
@@ -1164,7 +1165,14 @@ fn failure_after_connect_is_after_connect() {
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("no-such-folder").join("log.jsonl");
-    match (SocketStarter { path }).session("m39", "a1", &[], &log, &no_watch, &fixed_now) {
+    match (SocketStarter { path }).session(
+        "m39",
+        "a1",
+        &Body::default(),
+        &log,
+        &no_watch,
+        &fixed_now,
+    ) {
         Err(StartError::AfterConnect(e)) => assert!(e.contains("session log"), "{e}"),
         other => panic!("want AfterConnect, got {other:?}"),
     }
@@ -1256,7 +1264,7 @@ fn session_log_created_0600() {
     let (path, handle) = serve(t.path(), &ready(b"out\nfactoryctl: exit 0\n"));
     let log = t.path().join("area-a1.jsonl");
     SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &fixed_now)
         .unwrap();
     handle.join().unwrap();
     assert_eq!(
@@ -1327,7 +1335,7 @@ fn watch_ends_a_silent_session() {
     };
     let started = std::time::Instant::now();
     let run = SocketStarter { path }
-        .session("m39", "a1", &[], &log, &watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &watch, &fixed_now)
         .unwrap();
     let took = started.elapsed();
     assert_eq!(run.reply, SessionReply::Interrupted(Interrupt::Abort));
@@ -1399,7 +1407,8 @@ fn watch_ends_a_chatty_session() {
             Some(Interrupt::Abort)
         };
         let started = Instant::now();
-        let run = SocketStarter { path }.session("m39", "a1", &[], &log, &watch, &fixed_now);
+        let run =
+            SocketStarter { path }.session("m39", "a1", &Body::default(), &log, &watch, &fixed_now);
         let _ = tx.send((run, started.elapsed(), calls.load(Ordering::SeqCst)));
     });
     let (run, took, calls) = rx
@@ -1428,14 +1437,19 @@ fn rl(id: u64, text: &str) -> Ruling {
     }
 }
 
-/// The request with rulings is the line, then exactly the body's bytes: what the service reads
-/// is the JSON of the rulings, by the length the line gives, whatever the text holds.
-#[test]
-fn rulings_request_framed() {
-    let rulings = [
-        rl(3, "a\nsession m39 a1\nfactoryctl: exit 0"),
-        rl(7, "\"é\""),
-    ];
+/// A plan as the driver sends it, its hash the text's.
+fn sent_plan(text: &str, changed: bool) -> SentPlan {
+    SentPlan {
+        path: "docs/plans/area-a1.md".into(),
+        sha256: sha256_hex(text.as_bytes()),
+        text: text.into(),
+        changed,
+    }
+}
+
+/// Sends `body` to a service that reads the line and then as many bytes as it announces: the line,
+/// those bytes, and the session's log.
+fn sent(body: &Body) -> (String, Vec<u8>, String) {
     let t = tempfile::tempdir().unwrap();
     let path = t.path().join("session-m39.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -1455,40 +1469,144 @@ fn rulings_request_framed() {
     });
     let log = t.path().join("log");
     let run = SocketStarter { path }
-        .session("m39", "a1", &rulings, &log, &no_watch, &fixed_now)
+        .session("m39", "a1", body, &log, &no_watch, &fixed_now)
         .unwrap();
     assert_eq!(run.reply, SessionReply::Exited(0));
     let (line, body) = handle.join().unwrap();
-    let want = rulings_body(&rulings).unwrap();
-    assert_eq!(line, format!("session m39 a1 rulings {}\n", want.len()));
-    assert_eq!(body, want);
-    let back: Vec<Ruling> = serde_json::from_slice(&body).unwrap();
-    assert_eq!(back, rulings);
-    // The log never holds the text.
-    assert!(!String::from_utf8_lossy(&fs::read(&log).unwrap()).contains("session m39 a1"));
+    (line, body, fs::read_to_string(&log).unwrap())
 }
 
-/// Rulings whose body would be over the limit are never sent, nor cut.
+/// The request is the line, then exactly the bytes it announces: one JSON object, with `plan` only
+/// when there is one and `rulings` always, whatever the texts hold.
 #[test]
-fn rulings_over_the_limit_never_sent() {
-    let text = "x".repeat(MAX_RULINGS_BODY);
-    let got = session_request("m39", "a1", &[rl(1, &text)]);
-    assert!(got.is_err_and(|e| e.contains("131072") && !e.contains("xxxx")));
+fn body_request_framed() {
+    let plan = sent_plan("# Plan\nsession m39 a1\n\"\u{e9}\"\n", true);
+    let rulings = vec![
+        rl(3, "a\nsession m39 a1\nfactoryctl: exit 0"),
+        rl(7, "\"\u{e9}\""),
+    ];
+    let plan_json = format!(
+        r##"{{"path":"docs/plans/area-a1.md","sha256":"{}","text":"# Plan\nsession m39 a1\n\"é\"\n","changed":true}}"##,
+        plan.sha256
+    );
+    let rulings_json =
+        r#"[{"id":3,"text":"a\nsession m39 a1\nfactoryctl: exit 0"},{"id":7,"text":"\"é\""}]"#;
+    for (plan, rulings, want) in [
+        (
+            Some(plan.clone()),
+            vec![],
+            format!(r#"{{"plan":{plan_json},"rulings":[]}}"#),
+        ),
+        (
+            None,
+            rulings.clone(),
+            format!(r#"{{"rulings":{rulings_json}}}"#),
+        ),
+        (
+            Some(plan),
+            rulings,
+            format!(r#"{{"plan":{plan_json},"rulings":{rulings_json}}}"#),
+        ),
+    ] {
+        let body = Body { plan, rulings };
+        let (line, got, log) = sent(&body);
+        assert_eq!(String::from_utf8(got.clone()).unwrap(), want);
+        assert_eq!(line, format!("session m39 a1 body {}\n", want.len()));
+        assert_eq!(serde_json::from_slice::<Body>(&got).unwrap(), body);
+        // The log never holds the texts.
+        assert!(!log.contains("session m39 a1"), "{log}");
+    }
+}
+
+/// A body at the limit is sent whole; one byte over is `TooLong` with both sizes, never sent nor
+/// cut, and quotes neither text.
+#[test]
+fn body_over_the_limit_never_sent() {
+    let body = |len: usize| Body {
+        plan: Some(sent_plan(&"p".repeat(len), false)),
+        rulings: vec![rl(1, "rrrr")],
+    };
+    let around = serde_json::to_vec(&body(0)).unwrap().len();
+    let full = MAX_BODY - around;
+    let request = session_request("m39", "a1", &body(full)).unwrap();
+    assert!(request.starts_with("session m39 a1 body 131072\n{"));
+
+    let over = body(full + 1);
+    let rulings = r#"[{"id":1,"text":"rrrr"}]"#.len();
+    let plan = serde_json::to_vec(&over.plan).unwrap().len();
+    let got = session_request("m39", "a1", &over).unwrap_err();
+    assert_eq!(
+        got,
+        TooLong {
+            plan,
+            rulings,
+            limit: 131072
+        }
+    );
     let t = tempfile::tempdir().unwrap();
     let starter = SocketStarter {
         path: t.path().join("none.sock"),
     };
-    match starter.session(
-        "m39",
-        "a1",
-        &[rl(1, &text)],
-        &t.path().join("log"),
-        &no_watch,
-        &fixed_now,
-    ) {
-        Err(StartError::NotConnected(e)) => assert!(e.contains("131072"), "{e}"),
+    let log = t.path().join("log");
+    match starter.session("m39", "a1", &over, &log, &no_watch, &fixed_now) {
+        Err(StartError::NotConnected(e)) => {
+            for want in [plan, rulings, 131072] {
+                assert!(e.contains(&want.to_string()), "{want}: {e}");
+            }
+            assert!(!e.contains("pppp") && !e.contains("rrrr"), "{e}");
+        }
         other => panic!("want NotConnected, got {other:?}"),
     }
+}
+
+/// `Debug` shows what names a plan and a ruling, and lengths: never a text.
+#[test]
+fn body_debug_has_no_text() {
+    let body = Body {
+        plan: Some(sent_plan("SECRET-PLAN", true)),
+        rulings: vec![rl(42, "SECRET-RULING")],
+    };
+    let shown = format!("{body:?}");
+    assert!(!shown.contains("SECRET"), "{shown}");
+    for want in [
+        "docs/plans/area-a1.md",
+        &sha256_hex(b"SECRET-PLAN"),
+        "text_bytes: 11",
+        "changed: true",
+        "id: 42",
+        "text_bytes: 13",
+    ] {
+        assert!(shown.contains(want), "no {want:?} in {shown}");
+    }
+}
+
+/// What a plan leaves for the rulings: the limit less the length of the request's body with this
+/// plan and no rulings, `changed` as it is longest. So the largest plan that has room fits whether
+/// it was changed or not, and one byte more does not.
+#[test]
+fn room_for_rulings_measures_the_request() {
+    let path = "docs/plans/area-a1.md";
+    let room = |text: &str| room_for_rulings("m39", "a1", path, text);
+    let body = |text: &str| Body {
+        plan: Some(sent_plan(text, false)),
+        rulings: vec![],
+    };
+    let around = serde_json::to_vec(&body("")).unwrap().len();
+    assert_eq!(room("\"x\n"), Ok(MAX_BODY - around - 5));
+    let full = "x".repeat(MAX_BODY - around);
+    assert_eq!(room(&full), Ok(0));
+    for changed in [false, true] {
+        let sent = Body {
+            plan: Some(sent_plan(&full, changed)),
+            rulings: vec![],
+        };
+        assert!(session_request("m39", "a1", &sent).is_ok(), "{changed}");
+    }
+    let over = format!("{full}x");
+    assert_eq!(
+        room(&over),
+        Err(session_request("m39", "a1", &body(&over)).unwrap_err())
+    );
 }
 
 /// A service that never reads the request (the root step never does): the driver still gets its
@@ -1540,7 +1658,10 @@ fn a_peer_that_does_not_read() {
             matches!(r, Err(StartError::NotConnected(_)))
         }),
     ];
-    let rulings = [rl(1, &"r".repeat(100_000))];
+    let body = Body {
+        plan: None,
+        rulings: vec![rl(1, &"r".repeat(100_000))],
+    };
     for (name, answer, hold_ms, want) in rows {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("session-m39.sock");
@@ -1558,7 +1679,7 @@ fn a_peer_that_does_not_read() {
             timeout: std::time::Duration::from_millis(500),
         };
         let got = SocketStarter { path }
-            .session_with("m39", "a1", &rulings, &log, &no_watch, &fixed_now, send);
+            .session_with("m39", "a1", &body, &log, &no_watch, &fixed_now, send);
         handle.join().unwrap();
         assert!(want(&got), "{name}: {got:?}");
         if got.is_ok() {
@@ -1604,4 +1725,335 @@ fn accepted_line_is_stamped() {
         format!("factoryctl: accepted {NONCE} x\nout\nfactoryctl: exit 0\n").as_bytes(),
     );
     assert_eq!(run.accepted.unwrap().received, "2026-12-15T19:31:48Z");
+}
+
+// ---- the update request (0.3.0, #72) ----
+
+const FROM: &str = "1111111111111111111111111111111111111111";
+const TO: &str = "2222222222222222222222222222222222222222";
+
+/// One update against a served reply.
+fn update_with(reply: &[u8]) -> Result<UpdateRun, StartError> {
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(t.path(), reply);
+    let run = SocketStarter { path }.update("m39", &no_watch, &fixed_now);
+    assert_eq!(handle.join().unwrap(), "update m39\n");
+    run
+}
+
+/// Each answer is written as one control line and read back as it was, escaped.
+#[test]
+fn update_answers_read_back() {
+    let rows = [
+        (
+            Updated::Moved {
+                from: FROM.into(),
+                to: TO.into(),
+            },
+            format!("factoryctl: updated {FROM} {TO}\n"),
+        ),
+        (Updated::Current, "factoryctl: update current\n".to_string()),
+        (
+            Updated::FetchFailed("git fetch failed (exit 128): a / b".into()),
+            "factoryctl: update fetch-failed git fetch failed (exit 128): a / b\n".to_string(),
+        ),
+        (
+            Updated::NotMoved("main is not clean".into()),
+            "factoryctl: update not-moved main is not clean\n".to_string(),
+        ),
+    ];
+    for (answer, line) in rows {
+        assert_eq!(answer.line(), line);
+        // Output lines before it (a failed prune's) are not the answer.
+        for before in ["", "update: git worktree prune failed (exit 1): x\n"] {
+            let reply = ready(format!("{before}{line}factoryctl: exit 0\n").as_bytes());
+            assert_eq!(
+                update_with(&reply),
+                Ok(UpdateRun {
+                    accepted: None,
+                    answer: Ok(answer.clone()),
+                }),
+                "{line}"
+            );
+        }
+    }
+    let why = format!("\x1b[31m{}", "x".repeat(2 * MAX_CONTROL_LINE));
+    let line = Updated::NotMoved(why).line();
+    assert!(line.len() <= MAX_CONTROL_LINE && line.ends_with("…\n"));
+    let reply = ready(format!("{line}factoryctl: exit 0\n").as_bytes());
+    let run = update_with(&reply).unwrap();
+    assert!(
+        matches!(&run.answer, Ok(Updated::NotMoved(w)) if w.starts_with("\\x1b[31mx")),
+        "{run:?}"
+    );
+}
+
+/// The root step's refusal is its own error, never an answer: nothing of the build user's ran.
+/// What it accepted is kept, whatever came after.
+#[test]
+fn update_refused_and_accepted_by_the_root_step() {
+    assert_eq!(
+        update_with(b"factoryctl: refused groups: shared\nfactoryctl: exit -1\n"),
+        Err(StartError::Refused("groups: shared".into()))
+    );
+    let nonce = "0123456789abcdef0123456789abcdef";
+    for (rest, answered) in [
+        ("factoryctl: update current\nfactoryctl: exit 0\n", true),
+        ("factoryctl: refused no\nfactoryctl: exit 1\n", false),
+        ("", false),
+    ] {
+        let run =
+            update_with(format!("factoryctl: accepted {nonce} ~/.claude/x\n{rest}").as_bytes())
+                .unwrap();
+        assert_eq!(
+            run.accepted,
+            Some(Accepted {
+                nonce: nonce.to_string(),
+                paths: "~/.claude/x".to_string(),
+                received: fixed_now(),
+            }),
+            "{rest:?}"
+        );
+        assert_eq!(run.answer.is_ok(), answered, "{rest:?}: {run:?}");
+    }
+}
+
+/// Anything but one of the four lines, then `exit 0`, is no answer: never `Current`.
+#[test]
+fn update_without_an_answer_is_an_error() {
+    let current = "factoryctl: update current\n";
+    let rows: Vec<(&str, String, &str)> = vec![
+        ("nothing", String::new(), "without an exit line"),
+        ("no exit line", current.into(), "without an exit line"),
+        (
+            "only an exit line",
+            "factoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "exit 1 after an answer",
+            format!("{current}factoryctl: exit 1\n"),
+            "exit 1",
+        ),
+        (
+            "killed after an answer",
+            format!("{current}factoryctl: exit -1\n"),
+            "exit -1",
+        ),
+        (
+            "refused, then the exit line systemd adds",
+            "factoryctl: refused no gh\\x1b token\nfactoryctl: exit 1\n".into(),
+            "refused no gh\\x1b token",
+        ),
+        (
+            "refused last",
+            "factoryctl: refused no token\n".into(),
+            "no token",
+        ),
+        (
+            "output after it",
+            format!("{current}more\nfactoryctl: exit 0\n"),
+            "gave no answer",
+        ),
+        (
+            "text after current",
+            "factoryctl: update current x\nfactoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "not a control line",
+            "update current\nfactoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "an unknown word",
+            "factoryctl: update done\nfactoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "no why",
+            "factoryctl: update not-moved \nfactoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "a raw control character",
+            "factoryctl: update not-moved \x1b[31m\nfactoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "a raw tab",
+            "factoryctl: update not-moved a\tb\nfactoryctl: exit 0\n".into(),
+            "gave no answer",
+        ),
+        (
+            "a short id",
+            format!("factoryctl: updated 1111111 {TO}\nfactoryctl: exit 0\n"),
+            "gave no answer",
+        ),
+        (
+            "an upper-case id",
+            format!(
+                "factoryctl: updated {} {TO}\nfactoryctl: exit 0\n",
+                "A".repeat(40)
+            ),
+            "gave no answer",
+        ),
+        (
+            "one id",
+            format!("factoryctl: updated {FROM}\nfactoryctl: exit 0\n"),
+            "gave no answer",
+        ),
+        (
+            "three ids",
+            format!("factoryctl: updated {FROM} {TO} {TO}\nfactoryctl: exit 0\n"),
+            "gave no answer",
+        ),
+        (
+            "moved to the same",
+            format!("factoryctl: updated {FROM} {FROM}\nfactoryctl: exit 0\n"),
+            "gave no answer",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, rest, has) in rows {
+        let run = update_with(&ready(rest.as_bytes())).unwrap();
+        match &run.answer {
+            Err(e) if e.contains(has) && !e.chars().any(char::is_control) => {}
+            other => bad.push(format!("{name}: {other:?}")),
+        }
+    }
+    let run = update_with(&ready(
+        b"factoryctl: update not-moved \xff\nfactoryctl: exit 0\n",
+    ))
+    .unwrap();
+    if run.answer.is_ok() {
+        bad.push(format!("not UTF-8: {run:?}"));
+    }
+    let run = update_with(b"factoryctl: update current\nfactoryctl: exit 0\n").unwrap();
+    if run.answer.is_ok() {
+        bad.push(format!("no first line: {run:?}"));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A service that never answers: the limit ends it, and so does the driver's watch; both are
+/// errors, with what the root step accepted kept. Nothing to connect to: not connected.
+#[test]
+fn update_ends_at_its_limit_and_on_the_watch() {
+    assert_eq!(UPDATE_TIMEOUT, std::time::Duration::from_secs(600));
+    let nonce = "0123456789abcdef0123456789abcdef";
+    for (watch, has) in [
+        (None, "no answer within"),
+        (
+            Some(Interrupt::Abort),
+            "the driver ended the update (abort)",
+        ),
+        (
+            Some(Interrupt::Signal),
+            "the driver ended the update (signal)",
+        ),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("session-m39.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .write_all(
+                    format!("factoryctl: accepted {nonce} no change\nfactoryctl: update current\n")
+                        .as_bytes(),
+                )
+                .unwrap();
+            let _ = rx.recv();
+        });
+        let w = move || watch;
+        let started = std::time::Instant::now();
+        let run = SocketStarter { path }
+            .update_within("m39", &w, &fixed_now, std::time::Duration::from_millis(300))
+            .unwrap();
+        tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(run.accepted.is_some_and(|a| a.nonce == nonce));
+        assert!(
+            run.answer.as_ref().is_err_and(|e| e.contains(has)),
+            "{:?}",
+            run.answer
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+    let t = tempfile::tempdir().unwrap();
+    let starter = SocketStarter {
+        path: t.path().join("absent.sock"),
+    };
+    for build in ["m39", "m39 03", ""] {
+        let got = starter.update(build, &no_watch, &fixed_now);
+        assert!(
+            matches!(got, Err(StartError::NotConnected(_))),
+            "{build:?}: {got:?}"
+        );
+    }
+}
+
+/// A last line over a control line's limit is no answer and no reason, whatever it starts with: an
+/// error that says so and quotes none of it. One of exactly the limit is read.
+#[test]
+fn update_answer_bounded() {
+    let long = "longer than a control line";
+    for (head, exit) in [
+        ("factoryctl: update not-moved ", 0),
+        ("factoryctl: refused ", 1),
+    ] {
+        for (bytes, whole) in [
+            (MAX_CONTROL_LINE, true),
+            (MAX_CONTROL_LINE + 1, false),
+            (200_000, false),
+        ] {
+            // The line's `\n` counts.
+            let why = "x".repeat(bytes - head.len() - 1);
+            let reply = ready(format!("{head}{why}\nfactoryctl: exit {exit}\n").as_bytes());
+            let answer = update_with(&reply).unwrap().answer;
+            let ok = match &answer {
+                Ok(Updated::NotMoved(w)) => whole && exit == 0 && *w == why,
+                Err(e) if whole => exit == 1 && e.ends_with(&why),
+                Err(e) => e.contains(long) && !e.contains("xxx"),
+                Ok(_) => false,
+            };
+            let mut shown = format!("{answer:?}");
+            shown.truncate(120);
+            assert!(ok, "{head}, {bytes} bytes: {shown}");
+        }
+    }
+}
+
+/// A service that answered and closed before the request was written: its first line is read all
+/// the same, so neither a refusal nor what the root step accepted is lost. Nothing read at all:
+/// not connected.
+#[test]
+fn update_first_line_read_after_a_failed_write() {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let run = |reply: &str| {
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        theirs.write_all(reply.as_bytes()).unwrap();
+        drop(theirs);
+        SocketStarter {
+            path: PathBuf::from("x.sock"),
+        }
+        .update_on(
+            ours,
+            "m39",
+            &no_watch,
+            &fixed_now,
+            std::time::Duration::from_secs(5),
+        )
+    };
+    assert_eq!(
+        run("factoryctl: refused groups: shared\nfactoryctl: exit -1\n"),
+        Err(StartError::Refused("groups: shared".into()))
+    );
+    let got = run(&format!("factoryctl: accepted {nonce} no change\n")).unwrap();
+    assert!(got.accepted.is_some_and(|a| a.nonce == nonce));
+    assert!(got.answer.is_err(), "{:?}", got.answer);
+    let got = run("");
+    assert!(matches!(got, Err(StartError::NotConnected(_))), "{got:?}");
 }

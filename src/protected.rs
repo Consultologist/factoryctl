@@ -1,8 +1,9 @@
 //! The one list of protected repository paths a build has, and its matcher.
 //!
-//! The guard, the gate and the tamper check all match against this list.
+//! The guard, the gate and the tamper check all match against this list, so a plan the owner
+//! approved is protected by being named in the config (0.3.0, #62).
 
-use crate::config::BuildConfig;
+use crate::config::{BuildConfig, Plans};
 
 /// The protected set every build has, before its runbook and `protected.extra`.
 pub const FIXED: &[&str] = &[
@@ -113,7 +114,8 @@ impl Pattern {
     }
 }
 
-/// A build's protected list: the fixed set, its runbook and `protected.extra`.
+/// A build's protected list: the fixed set, its runbook, its areas' approved plans and
+/// `protected.extra`.
 #[derive(Debug, Clone)]
 pub struct Protected {
     pub patterns: Vec<Pattern>,
@@ -122,8 +124,8 @@ pub struct Protected {
 }
 
 impl Protected {
-    /// Errors, naming the pattern, if the runbook or an `extra` entry does not
-    /// parse: a pattern is never dropped.
+    /// Errors, naming the pattern, if the runbook, a plan's path or an `extra` entry does
+    /// not parse: a pattern is never dropped.
     pub fn for_build(cfg: &BuildConfig) -> Result<Protected, String> {
         let mut patterns = Vec::new();
         for t in FIXED {
@@ -133,6 +135,14 @@ impl Protected {
             Pattern::parse(&cfg.runbook)
                 .map_err(|e| format!("build.runbook \"{}\": {e}", cfg.runbook))?,
         );
+        if let Plans::ByOwner { approved, .. } = &cfg.areas.plans {
+            for (area, plan) in approved {
+                patterns.push(
+                    Pattern::parse(&plan.path)
+                        .map_err(|e| format!("areas.plans.\"{area}\" \"{}\": {e}", plan.path))?,
+                );
+            }
+        }
         for t in &cfg.protected_extra {
             patterns.push(Pattern::parse(t).map_err(|e| format!("protected.extra \"{t}\": {e}"))?);
         }

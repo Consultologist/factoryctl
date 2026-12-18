@@ -10,6 +10,7 @@ use factoryctl::commands::add_helper::{Answer, Ask, Held, Names, hold};
 use factoryctl::config::{Plans, parse_build};
 use factoryctl::fingerprint::sha256_hex;
 use factoryctl::init::install::{Confirm, Installed, Target};
+use factoryctl::session::{Body, SentPlan};
 use std::cell::RefCell;
 use std::fs;
 use std::io::{BufRead, Cursor, Read};
@@ -631,6 +632,66 @@ fn the_same_plan_again_leaves_the_file() {
     }
 }
 
+/// `add plan` measures the request the driver sends (#91), with no rulings:
+/// at the limit it is taken, one byte over is refused with both sizes. With less than 32768 bytes
+/// left, it says how much the rulings have.
+#[test]
+fn plan_measured_as_the_request() {
+    let body = |len: usize| Body {
+        plan: Some(SentPlan {
+            path: PLAN.into(),
+            sha256: "0".repeat(64),
+            text: "x".repeat(len),
+            // The longer of the two: the area's first session is sent it.
+            changed: false,
+        }),
+        rulings: vec![],
+    };
+    let full = 131072 - serde_json::to_vec(&body(0)).unwrap().len();
+    let says = |len: usize| Answer::Plan {
+        commit: COMMIT.into(),
+        text: "x".repeat(len),
+    };
+    let w = World::new(&owners(""));
+    let before = w.text();
+    let over = body(full + 1);
+    w.refuses(
+        &plan("02", PLAN),
+        &says(full + 1),
+        &format!(
+            "{} bytes of JSON",
+            serde_json::to_vec(&over.plan).unwrap().len()
+        ),
+    );
+    w.refuses(&plan("02", PLAN), &says(full + 1), "rulings 2,");
+    w.refuses(&plan("02", PLAN), &says(full + 1), "131072");
+    for (len, left) in [
+        (full, Some(0)),
+        (full - 32767, Some(32767)),
+        (full - 32768, None),
+    ] {
+        w.write(&before);
+        let (r, out) = w.run(&plan("02", PLAN), &says(len), "y\n");
+        assert_eq!(r, Ok(Installed::Written), "{out}");
+        match left {
+            Some(left) => has(
+                &out,
+                &[&format!("leaves {left} of the 131072 bytes"), "rulings"],
+            ),
+            None => assert!(!out.contains("131072"), "{out}"),
+        }
+        assert!(!out.contains("xxxx"), "the plan's text was printed");
+    }
+    // Said again for the plan the area already has.
+    let says = says(full - 1);
+    w.write(&before);
+    for want in [Installed::Written, Installed::Unchanged] {
+        let (r, out) = w.run(&plan("02", PLAN), &says, "y\n");
+        assert_eq!(r, Ok(want));
+        has(&out, &["leaves 1 of the 131072 bytes"]);
+    }
+}
+
 #[test]
 fn plan_refused() {
     let w = World::new(FIXTURE);
@@ -738,6 +799,22 @@ fn protected_that_matches_no_file_says_exactly_that() {
     assert!(!out.contains("differs between"), "{out}");
 }
 
+/// An approved plan is protected by its entry: the refusal says so, not `[protected] extra`.
+#[test]
+fn protected_refuses_an_approved_plan() {
+    let w = World::new(&owners(&entry(
+        "01",
+        "docs/plans/area-01.md",
+        &"b".repeat(64),
+        COMMIT,
+    )));
+    w.refuses(
+        &protected("docs/plans/area-01.md"),
+        &differ(&[]),
+        "(area 01's approved plan)",
+    );
+}
+
 /// A folder written without its `/` would protect nothing in it: refused, with the command to run,
 /// also when the integration branch could not be read.
 #[test]
@@ -800,4 +877,74 @@ fn protected_refuses_what_is_protected_already() {
     ] {
         w.refuses(&protected(pattern), &differ(&[]), by);
     }
+}
+
+/// A folder named without its `/` is asked about with its `/` (#90): "spec" written by hand protects
+/// a file of that name, not the folder, so the folder is refused as any is; one already covered with
+/// its `/` stays "already protected".
+#[test]
+fn protected_folder_already_named_without_its_slash_is_not_protected() {
+    let w = World::new(&FIXTURE.replace("extra = []", "extra = [\"spec\"]"));
+    w.refuses(
+        &protected("spec"),
+        &names(Names::Folder),
+        "\"spec\" is a folder: write \"spec/\". Run: sudo factoryctl add protected m39 spec/. \
+         Nothing was changed.",
+    );
+    let w = World::new(&FIXTURE.replace("extra = []", "extra = [\"spec\", \"spec/\"]"));
+    w.refuses(
+        &protected("spec"),
+        &names(Names::Folder),
+        "\"spec\" is already protected by \"spec/\" ([protected] extra)",
+    );
+    // A file of that name is protected by the entry as before.
+    let w = World::new(&FIXTURE.replace("extra = []", "extra = [\"spec\"]"));
+    w.refuses(
+        &protected("spec"),
+        &names(Names::Files),
+        "\"spec\" is already protected by \"spec\" ([protected] extra)",
+    );
+    // Not known to be a folder or not: said with the refusal.
+    let w = World::new(&FIXTURE.replace("extra = []", "extra = [\"spec\"]"));
+    let unread = Answer::Protected {
+        differ: vec![],
+        not_compared: Some("cannot read branch main".into()),
+        names: Names::Unread,
+    };
+    w.refuses(
+        &protected("spec"),
+        &unread,
+        "\"spec\" is already protected by \"spec\" ([protected] extra) if it is a file; whether \
+         it is a folder could not be checked, and a folder is protected only when it is written \
+         with a / at its end",
+    );
+}
+
+/// A pattern that matches nothing protects a folder that comes later only with its `/` (#90).
+#[test]
+fn protected_that_matches_nothing_says_a_folder_needs_its_slash() {
+    let w = World::new(FIXTURE);
+    let out = w.writes(
+        &protected("spce"),
+        &names(Names::Nothing),
+        &FIXTURE.replace("extra = []", "extra = [\"spce\"]"),
+    );
+    has(
+        &out,
+        &[
+            "\"spce\" matches no file on main or on m39-build (or m39-build does not exist yet): \
+           check its spelling. It protects a file of that name if one comes later; a folder must \
+           be written with a / at its end (spce/).",
+        ],
+    );
+    let w = World::new(FIXTURE);
+    let out = w.writes(
+        &protected("spce/"),
+        &names(Names::Nothing),
+        &FIXTURE.replace("extra = []", "extra = [\"spce/\"]"),
+    );
+    has(
+        &out,
+        &["check its spelling. It protects the folder if it comes later.\n"],
+    );
 }

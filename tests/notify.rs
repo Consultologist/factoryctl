@@ -26,6 +26,7 @@ fn notifies_table() {
                 session: 1,
                 log: "l".into(),
                 folder_links: vec![],
+                handed: Default::default(),
                 request_bytes: None,
                 send_buffer: None,
             },
@@ -105,6 +106,34 @@ fn notifies_table() {
         (
             "config_accept_withdrawn",
             Event::ConfigAcceptWithdrawn {},
+            true,
+        ),
+        // 0.3.0 (#72): logged only.
+        (
+            "checkout_updated",
+            Event::CheckoutUpdated {
+                from: "1111111111111111111111111111111111111111".into(),
+                to: "2222222222222222222222222222222222222222".into(),
+            },
+            false,
+        ),
+        // 0.3.0 (#63): as the owner's own edits of their comments are.
+        (
+            "plan_changed",
+            Event::PlanChanged {
+                area: "07".into(),
+                from: None,
+                to: "b".repeat(64),
+            },
+            true,
+        ),
+        // 0.3.0 (#84).
+        (
+            "base_changed",
+            Event::BaseChanged {
+                area: "07".into(),
+                files: vec![],
+            },
             true,
         ),
         // 0.2.0, Task 11: a wait's start is notified (the driver decides each time whether it

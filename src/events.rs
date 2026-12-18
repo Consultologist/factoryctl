@@ -2,6 +2,8 @@
 //! `log`, `events`, `status` and adapters read this file, so the shape is a public interface
 //! (docs/04, "The events and their fields").
 
+use crate::service::escape_controls;
+use crate::service::root_step::named;
 use crate::state::StatePaths;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
@@ -73,6 +75,7 @@ reason_enum!(WaitReason {
     Draft => "draft",
     Checks => "checks",
     RulingUnread => "ruling_unread",
+    PlanUnread => "plan_unread",
     Changed => "changed",
     ChecksFailed => "checks_failed",
     MergeFailed => "merge_failed",
@@ -96,7 +99,13 @@ reason_enum!(OwnerReason {
     CommentsChanged => "comments_changed",
     NoReceipt => "no_receipt",
     IssueAmbiguous => "issue_ambiguous",
+    IssueMissing => "issue_missing",
     RulingsTooLong => "rulings_too_long",
+    RequestTooLong => "request_too_long",
+    PlanMissing => "plan_missing",
+    PlanMismatch => "plan_mismatch",
+    PlanChanged => "plan_changed",
+    BaseChanged => "base_changed",
     ClaudeAccount => "claude_account",
     SessionFailing => "session_failing",
     SessionLogin => "session_login",
@@ -131,8 +140,9 @@ impl OwnerReason {
                  `factoryctl accept config <build>` if the change is wanted."
             }
             OwnerReason::Tamper => {
-                "Restore the checkout's protected files from GitHub and find out what changed \
-                 them, then run the build again."
+                "Look at the checkout or worktree the detail names: restore from GitHub the protected \
+                 files that changed and find out what changed them; bring one that is behind up \
+                 to date, and put right what kept it from moving. Then run the build again."
             }
             OwnerReason::StrayProcess => {
                 "End the build user's processes, or find what started them, then run the build \
@@ -166,18 +176,54 @@ impl OwnerReason {
                  then run the build again."
             }
             OwnerReason::NoReceipt => {
-                "Two finished sessions in a row left no valid receipt for your unread rulings: read \
-                 their logs (`factoryctl watch`, the session logs) to see why (often a runbook or \
-                 prompt step not followed), then run the build again."
+                "Two finished sessions in a row left no valid receipt for your unread rulings or the \
+                 area's approved plan: read their logs (`factoryctl watch`, the session logs) to \
+                 see why (often a runbook or prompt step not followed), then run the build again."
             }
             OwnerReason::IssueAmbiguous => {
-                "More than one issue is the area's: close or retitle all but one, then run the \
-                 build again."
+                "More than one issue is the area's: retitle all but one, or take the area label off \
+                 (a closed issue still counts), then run the build again."
             }
+            OwnerReason::IssueMissing => {
+                "The area waits for an issue that you create (areas.issues_by is \"owner\"): create \
+                 it with the title and label the detail gives, after retitling the other issue or \
+                 taking its label off, if the detail names one. Then run the build again."
+            }
+            // No longer written (0.3.0: `request_too_long`), only read in older logs.
             OwnerReason::RulingsTooLong => {
                 "Your unread rulings on the area's issue are too long to hand to a session (the \
                  detail gives the size): edit them to make them shorter (deleting one stops the \
                  run too, until `factoryctl accept comments <build> <area>`), then run the build \
+                 again."
+            }
+            OwnerReason::RequestTooLong => {
+                "What the next session must be handed is too long for one request (the detail \
+                 gives the sizes), and nothing is cut: make your unread rulings on the area's \
+                 issue shorter by editing them (deleting one stops the run too, until `factoryctl \
+                 accept comments <build> <area>`), or the plan, if the detail names one (change \
+                 it on the base branch, then `sudo factoryctl add plan <build> <area> <path>`). \
+                 Then run the build again."
+            }
+            OwnerReason::PlanMissing => {
+                "With no build running, approve the area's plan once it is on the base branch \
+                 (`sudo factoryctl add plan <build> <area> <path>`), then run the build again."
+            }
+            OwnerReason::PlanMismatch => {
+                "The base branch does not hold the plan the config approves: one was changed \
+                 without the other. Put right on the base branch what the detail names; then, with no \
+                 build running, approve the plan there if its text is not the approved one (`sudo \
+                 factoryctl add plan <build> <area> <path>`), and run the build again."
+            }
+            OwnerReason::PlanChanged => {
+                "The area's plan was replaced after its sessions began, and stop_on_plan_change is \
+                 true: if the new plan is right, run `factoryctl accept plan <build> <area>` as the \
+                 driver user, then run the build again."
+            }
+            OwnerReason::BaseChanged => {
+                "Bring the base branch into the integration branch: open a pull request from the base \
+                 branch into the integration branch (or from a helper branch made from the base \
+                 branch), settle there any file that changed on both sides, and once its checks \
+                 pass merge it with a merge commit, not a squash or a rebase. Then run the build \
                  again."
             }
             OwnerReason::ClaudeAccount => {
@@ -220,6 +266,41 @@ reason_enum!(RunEndReason {
     Setup => "setup",
 });
 
+/// What a session was handed with its request: the area's approved plan, the owner's unread rulings,
+/// or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Handed {
+    #[default]
+    Rulings,
+    Plan,
+    PlanAndRulings,
+}
+
+impl Handed {
+    fn is_rulings(&self) -> bool {
+        *self == Handed::Rulings
+    }
+
+    /// In words, for the event's text.
+    fn text(self) -> &'static str {
+        match self {
+            Handed::Rulings => "the owner's unread rulings",
+            Handed::Plan => "the approved plan",
+            Handed::PlanAndRulings => "the approved plan and the owner's unread rulings",
+        }
+    }
+}
+
+/// A protected file that changed on the base branch since the integration branch left it, and that the
+/// two branches do not have alike now (0.3.0, #84).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseChange {
+    pub path: String,
+    /// Whether the integration branch changed it too, in another way.
+    pub both_sides: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -235,11 +316,15 @@ pub enum Event {
         /// The folder links the tamper check accepted, by repository path; omitted when none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         folder_links: Vec<String>,
-        /// With the owner's unread rulings (0.2.0, Task 16): the whole request's bytes, line and
-        /// body, of the first try; omitted when none was sent.
+        /// What the request's body held (0.3.0, #63); omitted for rulings alone, as on every line
+        /// from before plans, and without a body, when it says nothing.
+        #[serde(default, skip_serializing_if = "Handed::is_rulings")]
+        handed: Handed,
+        /// With a body (0.2.0, Task 16): the whole request's bytes, line and body, of the first try;
+        /// omitted when none was sent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_bytes: Option<u64>,
-        /// With rulings: the `SO_SNDBUF` the kernel gives a socket that asks for 196608
+        /// With a body: the `SO_SNDBUF` the kernel gives a socket that asks for 196608
         /// (R3-10); omitted when none was sent, or it cannot be told.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         send_buffer: Option<u64>,
@@ -326,6 +411,34 @@ pub enum Event {
     /// An accept request was there after a session call, but the root step did not use it:
     /// the driver removed it, and `accept config` must be given again.
     ConfigAcceptWithdrawn {},
+    /// The update before a session moved the checkout's `HEAD` between these commits (0.3.0, #72),
+    /// as the build user's side said: a hint, which the tamper check after it does not rely on.
+    CheckoutUpdated { from: String, to: String },
+    /// The owner replaced the area's approved plan after its sessions began, and a session is now
+    /// given the new one (0.3.0, #63): the plans' SHA-256, `from` left out when which plan the earlier
+    /// sessions had is not known. At least once for each replacement: again when the driver died, or
+    /// its state could not be saved, before that session was counted.
+    PlanChanged {
+        area: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        to: String,
+    },
+    /// `accept plan` accepted the plan `to` in place of `from` (0.3.0, #63), both SHA-256; `from` left
+    /// out when which plan the earlier sessions had is not known.
+    PlanAccepted {
+        area: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        to: String,
+    },
+    /// Before the area's first session: these protected files changed on the base branch, and the
+    /// integration branch does not have the changes (0.3.0, #84). Written with
+    /// `stop_on_base_change = false`; with `true` the run stops instead, for the reason of this name.
+    BaseChanged {
+        area: String,
+        files: Vec<BaseChange>,
+    },
     /// The owner edited these comments on the area's issue: each is now an unread ruling.
     CommentsUpdated { area: String, ids: Vec<u64> },
     /// `accept comments` accepted these changes (comment ids, deletion event ids, issue numbers
@@ -482,6 +595,23 @@ fn id_list(ids: &[u64]) -> String {
         .join(", ")
 }
 
+/// The files as a stop, an event's text and `status` name them: at most 20, saying which changed on
+/// both sides, with no control character.
+pub(crate) fn base_change_names(files: &[BaseChange]) -> String {
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| {
+            let both = if f.both_sides {
+                " (changed on both sides)"
+            } else {
+                ""
+            };
+            format!("{}{both}", escape_controls(&f.path))
+        })
+        .collect();
+    named(&names, ", ")
+}
+
 fn pr_text(pr: Option<u64>) -> String {
     pr.map(|n| format!(" (PR #{n})")).unwrap_or_default()
 }
@@ -546,6 +676,7 @@ pub fn render_text(e: &Envelope) -> String {
             session,
             log,
             folder_links,
+            handed,
             request_bytes,
             send_buffer,
         } => {
@@ -554,15 +685,14 @@ pub fn render_text(e: &Envelope) -> String {
             } else {
                 format!(", folder links accepted: {}", folder_links.join(", "))
             };
+            let what = handed.text();
             let sent = match (request_bytes, send_buffer) {
                 (Some(r), Some(b)) => {
-                    format!(
-                        ", with the owner's unread rulings (a {r}-byte request, send buffer {b})"
-                    )
+                    format!(", with {what} (a {r}-byte request, send buffer {b})")
                 }
-                (Some(r), None) => format!(
-                    ", with the owner's unread rulings (a {r}-byte request, send buffer unknown)"
-                ),
+                (Some(r), None) => {
+                    format!(", with {what} (a {r}-byte request, send buffer unknown)")
+                }
                 _ => String::new(),
             };
             format!("area {area}: session {session} started ({log}){links}{sent}")
@@ -686,6 +816,33 @@ pub fn render_text(e: &Envelope) -> String {
             "the accept request was not used and was withdrawn: give `accept config` again"
                 .to_string()
         }
+        Event::CheckoutUpdated { from, to } => {
+            format!("checkout updated from {from} to {to}")
+        }
+        Event::PlanChanged {
+            area,
+            from: Some(from),
+            to,
+        } => format!(
+            "area {area}: its approved plan was replaced, and the next session is told: SHA-256 \
+             {from} before, {to} now"
+        ),
+        Event::PlanChanged { area, to, .. } => format!(
+            "area {area}: its approved plan may have been replaced (which one its earlier sessions \
+             had is not known), and the next session is told: SHA-256 {to} now"
+        ),
+        Event::PlanAccepted { area, from, to } => format!(
+            "area {area}: its replaced plan was accepted: SHA-256 {}, {to} now",
+            match from {
+                Some(from) => format!("{from} before"),
+                None => "not known before".to_string(),
+            }
+        ),
+        Event::BaseChanged { area, files } => format!(
+            "area {area}: protected files changed on the base branch, and the integration branch \
+             does not have the changes: {}",
+            base_change_names(files)
+        ),
         Event::CommentsUpdated { area, ids } => format!(
             "area {area}: you edited comment{} {}: unread until a session reads {}",
             plural(ids.len()),

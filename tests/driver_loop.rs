@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use common::FakeStarter;
 use factoryctl::claude_version::newest;
-use factoryctl::config::BuildConfig;
+use factoryctl::config::{Author, BuildConfig};
 use factoryctl::driver::{
     Driver, ProcProbe, ProcessProbe, RunEnd, Tamper, proc_processes, run_driver,
 };
@@ -25,11 +25,11 @@ use factoryctl::github::{Gh, GhError, Method, parse_time};
 use factoryctl::notify::Notifier;
 use factoryctl::protected::Protected;
 use factoryctl::session::{
-    Accepted, DoctorRun, Interrupt, MAX_RULINGS_BODY, Ruling, SessionReply, SessionRun,
-    SessionStarter, StartError,
+    Accepted, Body, DoctorRun, Interrupt, MAX_BODY, Ruling, SessionReply, SessionRun,
+    SessionStarter, StartError, UpdateRun, Updated,
 };
 use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
-use factoryctl::tamper::TamperFailure;
+use factoryctl::tamper::{Checked, TamperFailure, Worktree};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
@@ -152,11 +152,43 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
-struct FakeTamper(Scripted<Result<Vec<String>, TamperFailure>>);
+/// The checkout is the base branch's newest, with the folder links accepted.
+fn current(links: &[&str]) -> Checked {
+    Checked::Current {
+        links: links.iter().map(|l| l.to_string()).collect(),
+    }
+}
+
+/// The checkout's answers, then the worktree's (always current when empty).
+struct FakeTamper(
+    Scripted<Result<Checked, TamperFailure>>,
+    Scripted<Result<Worktree, TamperFailure>>,
+    /// The area of each worktree asked about.
+    Mutex<Vec<String>>,
+    /// The commit each worktree check was bounded by.
+    Mutex<Vec<Option<String>>>,
+);
+
+impl FakeTamper {
+    /// These answers for the checkout, and a worktree that is always current.
+    fn new(checkout: Vec<Result<Checked, TamperFailure>>) -> FakeTamper {
+        FakeTamper(
+            Scripted::new(checkout),
+            Scripted::new(vec![]),
+            Mutex::default(),
+            Mutex::default(),
+        )
+    }
+}
 
 impl Tamper for FakeTamper {
-    fn check(&self) -> Result<Vec<String>, TamperFailure> {
-        self.0.next().unwrap_or(Ok(vec![]))
+    fn check(&self) -> Result<Checked, TamperFailure> {
+        self.0.next().unwrap_or(Ok(current(&[])))
+    }
+    fn check_worktree(&self, area: &str, since: Option<&str>) -> Result<Worktree, TamperFailure> {
+        self.2.lock().unwrap().push(area.to_string());
+        self.3.lock().unwrap().push(since.map(str::to_string));
+        self.1.next().unwrap_or(Ok(Worktree::Current))
     }
 }
 
@@ -213,11 +245,19 @@ impl<'a> Watching<'a> {
 }
 
 impl SessionStarter for Watching<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
@@ -240,7 +280,7 @@ impl SessionStarter for Watching<'_> {
                 f(self.paths);
             }
         }
-        self.inner.session(build, area, rulings, log, watch, now)
+        self.inner.session(build, area, body, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -335,6 +375,11 @@ impl Gh for Staged<'_> {
                 }
             }
         }
+        // Unless scripted, the base and the integration branch are at one commit (Task 10).
+        let branches = ["main", "m39-build"].map(|b| format!("{R}/branches/{b}"));
+        if branches.iter().any(|b| b == path) && !self.fake.has(method, path) {
+            return Ok(json!({"commit": {"sha": HEAD}}));
+        }
         self.gh.call(method, path, fields)
     }
     fn comments_page(
@@ -359,16 +404,24 @@ struct CountSessions<'a> {
 }
 
 impl SessionStarter for CountSessions<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        let r = self.inner.session(build, area, rulings, log, watch, now);
+        let r = self.inner.session(build, area, body, log, watch, now);
         self.sessions.set(self.sessions.get() + 1);
         r
     }
@@ -516,7 +569,7 @@ impl Parts {
                 Scripted::new(vec![]),
                 Scripted::new(vec![]),
             ),
-            tamper: FakeTamper(Scripted::new(vec![])),
+            tamper: FakeTamper::new(vec![]),
             notifier: RecordingNotifier::default(),
         }
     }
@@ -527,6 +580,18 @@ fn run(
     gh: FakeGh,
     starter: &dyn SessionStarter,
     parts: &Parts,
+    from: Option<&str>,
+) -> RunEnd {
+    run_with_tamper(w, gh, starter, parts, &parts.tamper, from)
+}
+
+/// [`run`] with this tamper check, not the parts' own.
+fn run_with_tamper(
+    w: &World,
+    gh: FakeGh,
+    starter: &dyn SessionStarter,
+    parts: &Parts,
+    tamper: &dyn Tamper,
     from: Option<&str>,
 ) -> RunEnd {
     let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
@@ -546,7 +611,7 @@ fn run(
         starter: &starter,
         notifier: &parts.notifier,
         probe: &parts.probe,
-        tamper: &parts.tamper,
+        tamper,
         cfg: &w.cfg,
         protected: &w.protected,
         paths: &w.paths,
@@ -1041,17 +1106,25 @@ struct CopyingConfig<'a> {
 }
 
 impl SessionStarter for CopyingConfig<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
         std::fs::copy(self.dir.join("m39.toml"), self.dir.join("par.toml")).unwrap();
-        self.inner.session(build, area, rulings, log, watch, now)
+        self.inner.session(build, area, body, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -1194,10 +1267,10 @@ fn tamper_failure_exits_3() {
     issues(&mut gh, &w.cfg, vec![vec![]]);
     let starter = FakeStarter::new();
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![Err(TamperFailure::Problems(vec![
+        tamper: FakeTamper::new(vec![Err(TamperFailure::Problems(vec![
             "CLAUDE.md differs from main on GitHub".into(),
             ".github/x is not in main on GitHub".into(),
-        ]))])),
+        ]))]),
         ..Parts::good()
     };
     let got = run(&w, gh, &starter, &parts, None);
@@ -1219,7 +1292,7 @@ fn folder_links_logged() {
     let starter = FakeStarter::new();
     starter.push_session(exited(0), &[]);
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![Ok(vec![".venv/lib64".into()])])),
+        tamper: FakeTamper::new(vec![Ok(current(&[".venv/lib64"]))]),
         ..Parts::good()
     };
     run(&w, gh, &starter, &parts, None);
@@ -1656,8 +1729,8 @@ fn nonce_matches_config_accepted() {
     w.cfg.sessions.max_sessions = 1;
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
-    write_accept_request(&w.paths);
     let starter = FakeStarter::new();
+    request_at_session(&w, &starter, format!("nonce {NONCE}\n"));
     starter.push_session(
         SessionRun {
             reply: SessionReply::Exited(0),
@@ -1736,7 +1809,6 @@ fn driver_removes_staged_copy_after_install() {
             Some(false) => format!("nonce {NONCE}\nstaged {OTHER_HASH}\n"),
             None => format!("nonce {NONCE}\n"),
         };
-        std::fs::write(w.paths.accept_config(), request).unwrap();
         if stuck {
             std::fs::set_permissions(
                 staged.join(".claude"),
@@ -1745,6 +1817,7 @@ fn driver_removes_staged_copy_after_install() {
             .unwrap();
         }
         let starter = FakeStarter::new();
+        request_at_session(&w, &starter, request);
         starter.push_session(
             SessionRun {
                 reply: SessionReply::Exited(0),
@@ -1821,8 +1894,8 @@ fn nonce_mismatch_needs_owner() {
         let w = world(&["07"]);
         let mut gh = FakeGh::new();
         issues(&mut gh, &w.cfg, vec![vec![]]);
-        std::fs::write(w.paths.accept_config(), request).unwrap();
         let starter = FakeStarter::new();
+        request_at_session(&w, &starter, request);
         starter.push_session(
             SessionRun {
                 reply: SessionReply::Exited(0),
@@ -1891,9 +1964,10 @@ fn accepted_request_not_removed_needs_owner() {
     let w = world(&["07"]);
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
-    // A folder in its place: removing it as a file fails.
-    std::fs::create_dir_all(w.paths.accept_config().join("x")).unwrap();
     let starter = FakeStarter::new();
+    // A folder in its place: removing it as a file fails.
+    let folder = w.paths.accept_config().join("x");
+    starter.at_session(move || std::fs::create_dir_all(folder).unwrap());
     starter.push_session(
         SessionRun {
             reply: SessionReply::Exited(0),
@@ -1967,8 +2041,8 @@ fn unused_accept_request_withdrawn() {
         w.cfg.sessions.max_sessions = 1;
         let mut gh = FakeGh::new();
         issues(&mut gh, &w.cfg, vec![vec![]]);
-        write_accept_request(&w.paths);
         let starter = FakeStarter::new();
+        request_at_session(&w, &starter, format!("nonce {NONCE}\n"));
         match first {
             Some(r) => starter.push_session(r, &[]),
             None => {
@@ -2016,12 +2090,12 @@ fn tamper_read_error_retried() {
     let starter = FakeStarter::new();
     starter.push_session(exited(0), &[]);
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![
+        tamper: FakeTamper::new(vec![
             Err(TamperFailure::Read(
                 "cannot read branch main: HTTP 502".into(),
             )),
-            Ok(vec![]),
-        ])),
+            Ok(current(&[])),
+        ]),
         ..Parts::good()
     };
     run(&w, gh, &starter, &parts, None);
@@ -2039,9 +2113,9 @@ fn tamper_read_error_lasting_is_a_github_error() {
     issues(&mut gh, &w.cfg, vec![vec![]]);
     let starter = FakeStarter::new();
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![Err(TamperFailure::Read(
+        tamper: FakeTamper::new(vec![Err(TamperFailure::Read(
             "cannot read branch main: HTTP 502".into(),
-        ))])),
+        ))]),
         ..Parts::good()
     };
     let got = run(&w, gh, &starter, &parts, None);
@@ -2053,6 +2127,49 @@ fn tamper_read_error_lasting_is_a_github_error() {
     assert_eq!(w.clock.sleeps(), [MINUTE, MINUTE]);
     assert!(starter.calls().is_empty());
     assert_eq!(used(&w, "07"), 0);
+}
+
+/// GitHub failed after the checkout was found to differ: an outage is waited out, anything else
+/// is `github_error` after three tries, and neither is `tamper`.
+#[test]
+fn tamper_undecided_keeps_its_kind() {
+    let undecided = |waits| {
+        Err(TamperFailure::Undecided {
+            why: "the checkout differs: HTTP 502".into(),
+            waits,
+        })
+    };
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    let parts = Parts {
+        tamper: FakeTamper::new(vec![undecided(false)]),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::GithubError);
+    assert!(detail.contains("the checkout differs"), "{detail}");
+    assert_eq!(parts.tamper.0.calls(), 3);
+    assert!(starter.calls().is_empty());
+
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let mut answers: Vec<_> = (0..3).map(|_| undecided(true)).collect();
+    answers.push(Ok(current(&[])));
+    let parts = Parts {
+        tamper: FakeTamper::new(answers),
+        ..Parts::good()
+    };
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(parts.tamper.0.calls(), 4);
 }
 
 /// A session that never connected is tried once more a minute later, after the process probe
@@ -2076,8 +2193,9 @@ fn unreachable_socket_retried_once() {
     assert_eq!(starter.calls().len(), 2);
     assert_eq!(w.clock.sleeps(), [MINUTE]);
     assert_eq!(used(&w, "07"), 1);
-    // Before each try, and the login check after the session (0.2.0, Task 15).
-    assert_eq!(parts.probe.0.calls(), 3);
+    // Before and after the update of each try, and the login check after the session (0.2.0,
+    // Task 15).
+    assert_eq!(parts.probe.0.calls(), 5);
     assert_eq!(parts.tamper.0.calls(), 2);
     let ended: Vec<String> = names(&w)
         .into_iter()
@@ -2125,7 +2243,7 @@ fn unreachable_socket_rechecks_before_the_retry() {
     starter.push_session_err("cannot write the session log");
     let parts = Parts {
         probe: FakeProbe(
-            Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+            Scripted::new(vec![Ok(vec![]), Ok(vec![]), Ok(vec![4242])]),
             Scripted::new(vec![]),
             Scripted::new(vec![]),
         ),
@@ -2196,6 +2314,12 @@ const RECEIVED: &str = "2026-12-15T19:31:48Z";
 /// An accept request, as `accept config` writes it, holding [`NONCE`].
 fn write_accept_request(p: &StatePaths) {
     std::fs::write(p.accept_config(), format!("nonce {NONCE}\n")).unwrap();
+}
+
+/// `request` is given after the update before the session, so it goes with the session itself.
+fn request_at_session(w: &World, starter: &FakeStarter, request: impl Into<Vec<u8>>) {
+    let (file, request) = (w.paths.accept_config(), request.into());
+    starter.at_session(move || std::fs::write(file, request).unwrap());
 }
 
 /// The root step's `accepted` line, echoing `nonce`, for these paths.
@@ -2352,7 +2476,6 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
     w.cfg.sessions.max_sessions = 1;
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
-    write_accept_request(&w.paths);
     nix::unistd::mkfifo(
         &w.paths.driver_log(),
         nix::sys::stat::Mode::from_bits_truncate(0o600),
@@ -2407,11 +2530,19 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
         status_during: RefCell<Option<Option<u32>>>,
     }
     impl SessionStarter for AfterReaderGone<'_> {
+        fn update(
+            &self,
+            build: &str,
+            watch: &dyn Fn() -> Option<Interrupt>,
+            now: &dyn Fn() -> String,
+        ) -> Result<UpdateRun, StartError> {
+            self.inner.update(build, watch, now)
+        }
         fn session(
             &self,
             build: &str,
             area: &str,
-            rulings: &[Ruling],
+            body: &Body,
             log: &Path,
             watch: &dyn Fn() -> Option<Interrupt>,
             now: &dyn Fn() -> String,
@@ -2421,7 +2552,7 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
                 .expect("the pipe's reader did not go away in time");
             *self.status_during.borrow_mut() =
                 Some(DriverStatus::read(self.paths).unwrap().unwrap().session);
-            self.inner.session(build, area, rulings, log, watch, now)
+            self.inner.session(build, area, body, log, watch, now)
         }
         fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
             self.inner.doctor(build)
@@ -2441,6 +2572,7 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
         gone: rx,
         status_during: RefCell::new(None),
     };
+    request_at_session(&w, &starter.inner, format!("nonce {NONCE}\n"));
     starter.inner.push_session(
         SessionRun {
             reply: SessionReply::Exited(0),
@@ -2748,7 +2880,7 @@ fn abort_cuts_every_wait_short() {
         }),
         ("tamper read", |gh, cfg, _, parts| {
             issues(gh, cfg, vec![vec![]]);
-            parts.tamper = FakeTamper(Scripted::new(vec![Err(TamperFailure::Read("502".into()))]));
+            parts.tamper = FakeTamper::new(vec![Err(TamperFailure::Read("502".into()))]);
         }),
         ("socket unreachable", |gh, cfg, starter, _| {
             issues(gh, cfg, vec![vec![]]);
@@ -2878,16 +3010,24 @@ struct Marking<'a> {
 }
 
 impl SessionStarter for Marking<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        let r = self.inner.session(build, area, rulings, log, watch, now);
+        let r = self.inner.session(build, area, body, log, watch, now);
         self.gh.in_session.set(true);
         r
     }
@@ -3230,6 +3370,7 @@ fn only_a_finished_session_reads_a_ruling() {
                 all_ids: vec![RULING],
             },
             exit: None,
+            plan: None,
         },
     )
     .unwrap();
@@ -3285,6 +3426,7 @@ fn saved_exit_0_marks_at_the_next_start() {
                 all_ids: vec![RULING],
             },
             exit: Some(0),
+            plan: None,
         },
     )
     .unwrap();
@@ -3309,11 +3451,22 @@ fn saved_before_use() {
         seen: RefCell<Option<(AfterSession, Record)>>,
     }
     impl SessionStarter for Peek<'_> {
+        fn update(
+            &self,
+            _: &str,
+            _: &dyn Fn() -> Option<Interrupt>,
+            _now: &dyn Fn() -> String,
+        ) -> Result<UpdateRun, StartError> {
+            Ok(UpdateRun {
+                accepted: None,
+                answer: Ok(Updated::Current),
+            })
+        }
         fn session(
             &self,
             _: &str,
             _: &str,
-            _: &[Ruling],
+            _: &Body,
             _: &Path,
             _: &dyn Fn() -> Option<Interrupt>,
             _now: &dyn Fn() -> String,
@@ -3850,27 +4003,41 @@ fn an_issue_swapped_within_one_session_is_not_seen() {
 }
 
 /// One issue per area (decision 17): a second matching issue, higher or lower, open or closed,
-/// stops the run at the first look (`issue_ambiguous`), naming the numbers.
+/// stops the run at the first look (`issue_ambiguous`), naming the numbers and who created each,
+/// whoever files the issues (0.3.0, #64).
 #[test]
 fn one_issue_per_area() {
-    for (name, list) in [
-        ("higher", vec![issue_v(47, true), issue_v(52, true)]),
-        ("lower", vec![issue_v(30, true), issue_v(47, true)]),
-        ("closed", vec![issue_v(47, true), issue_v(52, false)]),
+    for (name, first, second) in [
+        ("higher", issue_v(47, true), issue_v(52, true)),
+        ("lower", issue_v(30, true), issue_v(47, true)),
+        ("closed", issue_v(47, true), issue_v(52, false)),
     ] {
-        let w = world(&["07"]);
-        let mut gh = FakeGh::new();
-        issues(&mut gh, &w.cfg, vec![list]);
-        let starter = FakeStarter::new();
-        let got = run_keep(&w, &gh, &starter, &Parts::good());
-        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
-        let (reason, detail) = owner_event(&w);
-        assert_eq!(reason, OwnerReason::IssueAmbiguous, "{name}");
-        assert!(
-            detail.contains("close or retitle all but one"),
-            "{name}: {detail}"
-        );
-        assert!(starter.calls().is_empty(), "{name}");
+        for issues_by in [Author::Session, Author::Owner] {
+            let mut w = world(&["07"]);
+            w.cfg.areas.issues_by = issues_by;
+            let mut gh = FakeGh::new();
+            let named = format!(
+                "#{} (created by owner), #{} (created by session-bot)",
+                first["number"], second["number"]
+            );
+            let list = vec![
+                by(first.clone(), "owner"),
+                by(second.clone(), "session-bot"),
+            ];
+            issues(&mut gh, &w.cfg, vec![list]);
+            let starter = FakeStarter::new();
+            let got = run_keep(&w, &gh, &starter, &Parts::good());
+            assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+            let (reason, detail) = owner_event(&w);
+            assert_eq!(reason, OwnerReason::IssueAmbiguous, "{name}");
+            assert!(
+                detail.contains("retitle all but one, or take the area label off")
+                    && !detail.contains("close")
+                    && detail.contains(&named),
+                "{name}: {detail}"
+            );
+            assert!(starter.calls().is_empty(), "{name}");
+        }
     }
 }
 
@@ -4283,21 +4450,19 @@ fn a_blank_ruling_must_be_in_the_receipt() {
 }
 
 /// Rulings whose JSON body would be over 131072 bytes: nothing is cut, the run stops for the
-/// owner (`rulings_too_long`) before a session is counted or its snapshot saved, naming the ids
+/// owner (`request_too_long`) before a session is counted or its snapshot saved, naming the ids
 /// and the size but never the text. One byte under the limit is sent whole.
 #[test]
 fn too_long_stops_before_counting() {
-    // `[{"id":101,"text":"…"}]` is 22 bytes around the text.
-    let fits = "x".repeat(MAX_RULINGS_BODY - 22);
+    // `{"rulings":[{"id":101,"text":"…"}]}` is 34 bytes around the text.
+    let fits = "x".repeat(MAX_BODY - 34);
     let (got, _) = first_rulings(vec![gq_comment(RULING, Some("owner"), &fits)], None);
-    assert_eq!(
-        factoryctl::session::rulings_body(&got).unwrap().len(),
-        MAX_RULINGS_BODY
-    );
+    let got = serde_json::to_vec(&json!({ "rulings": got })).unwrap();
+    assert_eq!(got.len(), MAX_BODY);
 
     let mut w = world(&["07"]);
     w.cfg.sessions.max_sessions = 1;
-    let long = format!("SECRET-RULING-{}", "y".repeat(MAX_RULINGS_BODY));
+    let long = format!("SECRET-RULING-{}", "y".repeat(MAX_BODY));
     let mut gh = FakeGh::new();
     comments_at(
         &mut gh,
@@ -4313,7 +4478,7 @@ fn too_long_stops_before_counting() {
     let got = run_keep(&w, &gh, &starter, &parts);
     assert_eq!(got, end(3, RunEndReason::Owner));
     let (reason, detail) = owner_event(&w);
-    assert_eq!(reason, OwnerReason::RulingsTooLong);
+    assert_eq!(reason, OwnerReason::RequestTooLong);
     assert!(
         detail.contains("101") && detail.contains("131072"),
         "{detail}"
@@ -4365,14 +4530,14 @@ fn retry_too_long_stops() {
     let mut w = world(&["07"]);
     w.cfg.sessions.max_sessions = 1;
     let mut gh = ruled(&w);
-    let long = gq_comment(150, Some("owner"), &"z".repeat(MAX_RULINGS_BODY));
+    let long = gq_comment(150, Some("owner"), &"z".repeat(MAX_BODY));
     comments_at(&mut gh, 1, vec![ruling(), long], vec![]);
     let starter = FakeStarter::new();
     starter.push_session_err("cannot connect to the session socket");
     starter.push_session(exited(0), &[]);
     let got = run_keep(&w, &gh, &starter, &Parts::good());
     assert_eq!(got, end(3, RunEndReason::Owner));
-    assert_eq!(owner_event(&w).0, OwnerReason::RulingsTooLong);
+    assert_eq!(owner_event(&w).0, OwnerReason::RequestTooLong);
     assert_eq!(starter.rulings().len(), 1, "no second call");
 }
 
@@ -4397,7 +4562,11 @@ fn session_started_sizes_and_no_text() {
     assert_eq!(started(&w), (None, None));
     let text = "MARKER-7731: do it \"this\" way.\nsession m39 07\nfactoryctl: exit 0";
     let (sent_now, w) = first_rulings(vec![gq_comment(RULING, Some("owner"), text)], None);
-    let request = factoryctl::session::session_request("m39", "07", &sent_now).unwrap();
+    let body = Body {
+        plan: None,
+        rulings: sent_now,
+    };
+    let request = factoryctl::session::session_request("m39", "07", &body).unwrap();
     assert_eq!(started(&w), (Some(request.len() as u64), Some(393216)));
     let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
     assert!(!log.contains("MARKER-7731"), "the text is in the event log");
@@ -4451,11 +4620,19 @@ impl<'a> Timed<'a> {
 }
 
 impl SessionStarter for Timed<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
@@ -4476,7 +4653,7 @@ impl SessionStarter for Timed<'_> {
             .unwrap_or((Duration::ZERO, 0));
         self.clock.advance(took);
         self.clock.jump(jump);
-        self.inner.session(build, area, rulings, log, watch, now)
+        self.inner.session(build, area, body, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -5131,16 +5308,24 @@ struct PendingAtDoctor<'a> {
 }
 
 impl SessionStarter for PendingAtDoctor<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        self.inner.session(build, area, rulings, log, watch, now)
+        self.inner.session(build, area, body, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -6054,16 +6239,16 @@ fn github_outage_in_the_tamper_check() {
     let starter = FakeStarter::new();
     starter.push_session(exited(0), &[]);
     // Three tries a pass (two minutes), then an hour: six passes fill six hours.
-    let mut answers: Vec<Result<Vec<String>, TamperFailure>> = (0..18)
+    let mut answers: Vec<Result<Checked, TamperFailure>> = (0..18)
         .map(|_| {
             Err(TamperFailure::Unreachable(
                 "cannot read branch main: down".into(),
             ))
         })
         .collect();
-    answers.push(Ok(vec![]));
+    answers.push(Ok(current(&[])));
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(answers)),
+        tamper: FakeTamper::new(answers),
         ..Parts::good()
     };
     let got = run(&w, gh, &starter, &parts, None);
@@ -6122,9 +6307,9 @@ fn rejected_and_unreadable_stop() {
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![Err(TamperFailure::Read(
+        tamper: FakeTamper::new(vec![Err(TamperFailure::Read(
             "GitHub's tree of main is truncated".into(),
-        ))])),
+        ))]),
         ..Parts::good()
     };
     let starter = FakeStarter::new();
@@ -6832,6 +7017,7 @@ fn owed_step(w: &World, exit: Option<i32>) {
                 all_ids: vec![RULING],
             },
             exit,
+            plan: None,
         },
     )
     .unwrap();
@@ -7181,17 +7367,25 @@ fn killed_in_the_step_checks_first() {
             order: &'a RefCell<Vec<&'static str>>,
         }
         impl SessionStarter for Order<'_> {
+            fn update(
+                &self,
+                build: &str,
+                watch: &dyn Fn() -> Option<Interrupt>,
+                now: &dyn Fn() -> String,
+            ) -> Result<UpdateRun, StartError> {
+                self.inner.update(build, watch, now)
+            }
             fn session(
                 &self,
                 build: &str,
                 area: &str,
-                rulings: &[Ruling],
+                body: &Body,
                 log: &Path,
                 watch: &dyn Fn() -> Option<Interrupt>,
                 now: &dyn Fn() -> String,
             ) -> Result<SessionRun, StartError> {
                 self.order.borrow_mut().push("session");
-                self.inner.session(build, area, rulings, log, watch, now)
+                self.inner.session(build, area, body, log, watch, now)
             }
             fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
                 self.inner.doctor(build)
@@ -7362,7 +7556,7 @@ fn settings_not_loaded_keeps_the_process_check() {
     starter.push(18, 1, &settings_not_loaded());
     let parts = Parts {
         probe: FakeProbe(
-            Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+            Scripted::new(vec![Ok(vec![]), Ok(vec![]), Ok(vec![4242])]),
             Scripted::new(vec![]),
             Scripted::new(vec![]),
         ),
@@ -7384,16 +7578,24 @@ struct StampsAccepted<'a> {
 }
 
 impl SessionStarter for StampsAccepted<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
+    }
     fn session(
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        let mut r = self.inner.session(build, area, rulings, log, watch, now)?;
+        let mut r = self.inner.session(build, area, body, log, watch, now)?;
         if let Some(a) = r.accepted.as_mut() {
             a.received = now();
         }
@@ -7412,8 +7614,8 @@ fn config_accepted_received_comes_from_the_drivers_clock() {
     w.cfg.sessions.max_sessions = 1;
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
-    write_accept_request(&w.paths);
     let starter = FakeStarter::new();
+    request_at_session(&w, &starter, format!("nonce {NONCE}\n"));
     starter.push_session(
         SessionRun {
             reply: SessionReply::Exited(0),
@@ -7429,4 +7631,3108 @@ fn config_accepted_received_comes_from_the_drivers_clock() {
             Event::ConfigAccepted { received: Some(r), .. } if *r == want)),
         "{want}"
     );
+}
+
+// ---- the order before each session (0.3.0, #72) ----
+
+const OLDER: &str = "c0ffee0000000000000000000000000000000001";
+
+/// The checkout is only behind the base branch, at [`OLDER`].
+fn behind() -> Result<Checked, TamperFailure> {
+    Ok(Checked::Behind {
+        head: OLDER.into(),
+        links: vec![],
+    })
+}
+
+fn moved() -> Updated {
+    Updated::Moved {
+        from: OLDER.into(),
+        to: HEAD.into(),
+    }
+}
+
+fn parts_with(tamper: Vec<Result<Checked, TamperFailure>>) -> Parts {
+    Parts {
+        tamper: FakeTamper::new(tamper),
+        ..Parts::good()
+    }
+}
+
+/// A build of one area and one session, no pull request: a run that starts its session ends on
+/// the limit.
+fn one_session() -> (World, FakeGh) {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    (w, gh)
+}
+
+/// No session was started or counted.
+fn assert_no_session(w: &World, starter: &FakeStarter, name: &str) {
+    assert!(starter.calls().is_empty(), "{name}");
+    assert_eq!(used(w, "07"), 0, "{name}");
+    assert!(
+        !names(w).contains(&"session_started".to_string()),
+        "{name}: {:?}",
+        names(w)
+    );
+}
+
+fn count_of(w: &World, event: &str) -> usize {
+    names(w).iter().filter(|n| *n == event).count()
+}
+
+/// The text of every session log of area 07.
+fn session_logs(w: &World) -> String {
+    let log = w.paths.session_log("07", w.clock.now());
+    let Ok(files) = std::fs::read_dir(log.parent().unwrap()) else {
+        return String::new();
+    };
+    files
+        .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+        .collect()
+}
+
+/// A starter that calls `on` with the call's number (from 1) as each update is sent.
+struct AtUpdate<'a> {
+    inner: &'a FakeStarter,
+    on: &'a dyn Fn(usize),
+}
+
+impl SessionStarter for AtUpdate<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        (self.on)(self.inner.update_count() + 1);
+        self.inner.update(build, watch, now)
+    }
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        body: &Body,
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<SessionRun, StartError> {
+        self.inner.session(build, area, body, log, watch, now)
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> DoctorRun {
+        self.inner.doctor_watched(build, watch, now)
+    }
+}
+
+/// The owner changed a protected file on the base branch: the update comes after the process
+/// check and before the tamper check, the move is logged and not notified, and the session
+/// starts.
+#[test]
+fn owner_change_on_the_base_branch_reaches_the_build() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update(Ok(moved()));
+    starter.push_session(exited(0), &[]);
+    let parts = parts_with(vec![Ok(current(&[]))]);
+    let seen = RefCell::new(Vec::new());
+    let on = |_| {
+        seen.borrow_mut().push((
+            parts.probe.2.calls(),
+            parts.probe.1.calls(),
+            parts.probe.0.calls(),
+            parts.tamper.0.calls(),
+            used(&w, "07"),
+        ));
+    };
+    let hooked = AtUpdate {
+        inner: &starter,
+        on: &on,
+    };
+    let got = run(&w, gh, &hooked, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(*seen.borrow(), [(1, 1, 1, 0, 0)]);
+    assert_eq!(parts.tamper.0.calls(), 1);
+    assert_eq!(starter.calls().len(), 1);
+    let want = Event::CheckoutUpdated {
+        from: OLDER.into(),
+        to: HEAD.into(),
+    };
+    assert_eq!(events(&w).iter().filter(|e| e.event == want).count(), 1);
+    assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        !sent.iter().any(|(_, m)| m.contains("checkout")),
+        "{sent:?}"
+    );
+}
+
+/// An update that moved the checkout is logged whatever the check then says; one that found
+/// nothing to move logs nothing.
+#[test]
+fn moves_are_logged_whatever_the_check_says() {
+    for (answer, want) in [(moved(), 1), (Updated::Current, 0)] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(Ok(answer));
+        let parts = parts_with(vec![Err(TamperFailure::Problems(vec![
+            "CLAUDE.md differs from main on GitHub".into(),
+        ]))]);
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner));
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::Tamper);
+        // The detail names the checkout, as the advice says.
+        let want_detail = format!(
+            "{}: CLAUDE.md differs from main on GitHub",
+            w.cfg.checkout.display()
+        );
+        assert_eq!(detail, want_detail);
+        assert_eq!(count_of(&w, "checkout_updated"), want);
+        assert_no_session(&w, &starter, "tamper");
+    }
+}
+
+/// An update that did not work, on a checkout the check passes: the session starts at once, and
+/// why is noted once, in its log only.
+#[test]
+fn failed_update_of_a_current_checkout_starts_the_session() {
+    let rows: Vec<(&str, common::UpdateAnswer)> = vec![
+        (
+            "the fetch failed",
+            Ok(UpdateRun {
+                accepted: None,
+                answer: Ok(Updated::FetchFailed("no route to host".into())),
+            }),
+        ),
+        (
+            "no answer",
+            Ok(UpdateRun {
+                accepted: None,
+                answer: Err("no route to host".into()),
+            }),
+        ),
+        (
+            "the reply was lost",
+            Err(StartError::AfterConnect("no route to host".into())),
+        ),
+        (
+            "not moved",
+            Ok(UpdateRun {
+                accepted: None,
+                answer: Ok(Updated::NotMoved("no route to host".into())),
+            }),
+        ),
+    ];
+    for (name, update) in rows {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update_run(update);
+        starter.push_session(exited(0), &[]);
+        let parts = Parts::good();
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{name}");
+        assert_eq!(starter.calls().len(), 1, "{name}");
+        assert_eq!(starter.update_count(), 1, "{name}");
+        assert!(w.clock.sleeps().is_empty(), "{name}");
+        let logs = session_logs(&w);
+        assert_eq!(
+            logs.matches("no route to host").count(),
+            1,
+            "{name}: {logs}"
+        );
+        assert_eq!(count_of(&w, "checkout_updated"), 0, "{name}");
+        let sent = parts.notifier.sent.lock().unwrap().clone();
+        assert!(
+            !sent.iter().any(|(_, m)| m.contains("no route")),
+            "{name}: {sent:?}"
+        );
+    }
+}
+
+/// The answer is the build user's side's own word, so after every update, whatever it says, the
+/// processes are looked at again before the tamper check: one found could change the checkout
+/// during it.
+#[test]
+fn process_after_the_update_stops() {
+    let rows: Vec<(&str, Result<Updated, String>)> = vec![
+        ("current", Ok(Updated::Current)),
+        ("moved", Ok(moved())),
+        ("fetch failed", Ok(Updated::FetchFailed("down".into()))),
+        ("not moved", Ok(Updated::NotMoved("dirty".into()))),
+        ("no answer", Err("no answer within 600 seconds".into())),
+    ];
+    for (name, answer) in rows {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(answer);
+        let parts = Parts {
+            probe: FakeProbe(
+                Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+            ),
+            ..Parts::good()
+        };
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::StrayProcess, "{name}");
+        assert!(detail.contains("4242"), "{name}: {detail}");
+        assert_eq!(parts.tamper.0.calls(), 0, "{name}");
+        assert_no_session(&w, &starter, name);
+    }
+}
+
+/// The update failed and the checkout is behind: three tries a minute apart, each after the
+/// process check, then GitHub's capped wait, and the same again. No session is counted before
+/// the one that starts.
+#[test]
+fn failed_update_of_a_checkout_behind_is_waited_out() {
+    for failure in [Ok(Updated::FetchFailed("down".into())), Err("down".into())] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        for _ in 0..3 {
+            starter.push_update(failure.clone());
+        }
+        starter.push_update(Ok(moved()));
+        starter.push_session(exited(0), &[]);
+        let parts = parts_with(vec![behind(), behind(), behind(), Ok(current(&[]))]);
+        let seen = RefCell::new(Vec::new());
+        let on = |n| {
+            seen.borrow_mut()
+                .push((n, w.clock.sleeps().len(), used(&w, "07")));
+        };
+        let hooked = AtUpdate {
+            inner: &starter,
+            on: &on,
+        };
+        let got = run(&w, gh, &hooked, &parts, None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+        assert_eq!(starter.update_count(), 4);
+        assert_eq!(seen.borrow()[..3], [(1, 0, 0), (2, 1, 0), (3, 2, 0)]);
+        assert_eq!(seen.borrow()[3].2, 0);
+        assert_eq!(w.clock.sleeps()[..2], [MINUTE, MINUTE]);
+        let ws = waits(&w);
+        assert_eq!(ws.len(), 1, "{ws:?}");
+        assert_eq!(ws[0].1, WaitWhy::Github);
+        assert!(events(&w).iter().any(|e| matches!(&e.event,
+            Event::SessionWaitStarted { detail, .. }
+                if detail.contains("behind main") && detail.contains("down"))));
+        assert_eq!(starter.calls().len(), 1);
+        assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+    }
+}
+
+/// The wait's words say what failed: an update that gave no answer is the session service's, not
+/// GitHub's (final review, M3); a failed fetch may be GitHub's.
+#[test]
+fn failed_update_wait_says_what_failed() {
+    let rows: Vec<(&str, Result<Updated, String>, bool)> = vec![
+        (
+            "no answer",
+            Err("no answer within 600 seconds".into()),
+            true,
+        ),
+        (
+            "fetch failed",
+            Ok(Updated::FetchFailed("down".into())),
+            false,
+        ),
+    ];
+    for (name, failure, update) in rows {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        for _ in 0..3 {
+            starter.push_update(failure.clone());
+        }
+        starter.push_update(Ok(moved()));
+        starter.push_session(exited(0), &[]);
+        let parts = parts_with(vec![behind(), behind(), behind(), Ok(current(&[]))]);
+        run(&w, gh, &starter, &parts, None);
+        let detail = events(&w)
+            .iter()
+            .find_map(|e| match &e.event {
+                Event::SessionWaitStarted { detail, .. } => Some(detail.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}: no wait"));
+        let said = "the update before the session gave no answer, not GitHub";
+        assert_eq!(detail.contains(said), update, "{name}: {detail}");
+        assert!(detail.contains("behind main"), "{name}: {detail}");
+    }
+}
+
+/// With the area's waiting used up, a checkout that stays behind ends the run as every other
+/// GitHub wait does, no session counted.
+#[test]
+fn failed_update_waits_are_charged() {
+    let (mut w, gh) = one_session();
+    w.cfg.sessions.limit_wait_hours = 2;
+    let starter = FakeStarter::new();
+    for _ in 0..20 {
+        starter.push_update(Ok(Updated::FetchFailed("down".into())));
+    }
+    let got = run(&w, gh, &starter, &parts_with(vec![behind()]), None);
+    assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
+    assert_eq!(waits(&w).len(), 2);
+    assert_eq!(starter.update_count(), 9);
+    assert_no_session(&w, &starter, "cap");
+}
+
+/// The base branch moved just after an update that worked: one more update and check at once.
+/// Still behind, the owner, said as what it is.
+#[test]
+fn behind_after_a_successful_update() {
+    for first in [moved(), Updated::Current] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(Ok(first.clone()));
+        starter.push_update(Ok(moved()));
+        starter.push_session(exited(0), &[]);
+        let parts = parts_with(vec![behind(), Ok(current(&[]))]);
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+        assert_eq!(starter.update_count(), 2);
+        assert_eq!(starter.calls().len(), 1);
+        assert!(w.clock.sleeps().is_empty());
+
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(Ok(first));
+        starter.push_update(Ok(Updated::Current));
+        let got = run(&w, gh, &starter, &parts_with(vec![behind()]), None);
+        assert_eq!(got, end(3, RunEndReason::Owner));
+        assert_eq!(starter.update_count(), 2);
+        assert!(w.clock.sleeps().is_empty());
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::Tamper);
+        assert!(
+            detail.contains("the checkout is behind main (at c0ffee000000)"),
+            "{detail}"
+        );
+        assert_no_session(&w, &starter, "still behind");
+    }
+}
+
+/// The fast-forward was refused: the stop says why the checkout did not move, whether it is
+/// behind or changed, and nothing is tried again.
+#[test]
+fn refused_fast_forward_says_why() {
+    let problems = Err(TamperFailure::Problems(vec![
+        "CLAUDE.md differs from main on GitHub".into(),
+    ]));
+    for (name, check, want) in [
+        ("behind", behind(), "behind main"),
+        ("changed", problems, "CLAUDE.md differs"),
+    ] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(Ok(Updated::NotMoved("it is on branch topic".into())));
+        let got = run(&w, gh, &starter, &parts_with(vec![check]), None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::Tamper, "{name}");
+        assert!(
+            detail.contains(want) && detail.contains("it is on branch topic"),
+            "{name}: {detail}"
+        );
+        assert_eq!(starter.update_count(), 1, "{name}");
+        assert_no_session(&w, &starter, name);
+    }
+}
+
+/// The root step refused the update: its own stop reason, before any check of the checkout, and
+/// a pending accept request is withdrawn as after a refused session.
+#[test]
+fn update_refused_by_the_root_step() {
+    for (why, want) in [
+        (
+            "the build user's configuration changed",
+            OwnerReason::ConfigChanged,
+        ),
+        ("several_builds: two configs", OwnerReason::SeveralBuilds),
+        ("user_manager: builder lingers", OwnerReason::UserManager),
+        ("groups: shared", OwnerReason::Config),
+    ] {
+        let (w, gh) = one_session();
+        write_accept_request(&w.paths);
+        let starter = FakeStarter::new();
+        starter.push_update_run(Err(StartError::Refused(why.into())));
+        let parts = Parts::good();
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{why}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, want, "{why}");
+        assert!(detail.contains(why), "{why}: {detail}");
+        assert_eq!(starter.update_count(), 1, "{why}");
+        assert_eq!(parts.tamper.0.calls(), 0, "{why}");
+        assert!(!w.paths.accept_config().exists(), "{why}");
+        assert_withdrawal_notified(&w, &parts, why);
+        assert_no_session(&w, &starter, why);
+    }
+}
+
+/// The socket could not be reached for the update: once more a minute later, then `config`.
+#[test]
+fn update_socket_unreachable() {
+    let unreachable = || Err(StartError::NotConnected("cannot connect: refused".into()));
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update_run(unreachable());
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.update_count(), 2);
+    assert_eq!(w.clock.sleeps(), [MINUTE]);
+    // Nothing was checked after the first.
+    assert_eq!(parts.tamper.0.calls(), 1);
+
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update_run(unreachable());
+    starter.push_update_run(unreachable());
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(
+        detail.contains("/run/factoryctl/session-m39.sock") && detail.contains("refused"),
+        "{detail}"
+    );
+    assert_eq!(starter.update_count(), 2);
+    assert_eq!(w.clock.sleeps(), [MINUTE]);
+    assert_eq!(parts.tamper.0.calls(), 0);
+    assert_no_session(&w, &starter, "twice");
+}
+
+/// A pending accept request goes with the update: spent and logged once, used or not, even when
+/// the update then gave no answer.
+#[test]
+fn update_spends_the_accept_request() {
+    for answer in [
+        Ok(Updated::Current),
+        Err("the connection ended".to_string()),
+    ] {
+        let (w, gh) = one_session();
+        write_accept_request(&w.paths);
+        let starter = FakeStarter::new();
+        starter.push_update_run(Ok(UpdateRun {
+            accepted: accepted(NONCE, ".claude/settings.json"),
+            answer,
+        }));
+        starter.push_session(exited(0), &[]);
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+        assert_eq!(starter.calls().len(), 1);
+        assert!(!w.paths.accept_config().exists());
+        assert_eq!(count_of(&w, "config_accepted"), 1);
+        assert_eq!(count_of(&w, "config_accept_withdrawn"), 0);
+        let names = names(&w);
+        let at = |n: &str| names.iter().position(|x| x == n).unwrap();
+        assert!(at("config_accepted") < at("session_started"), "{names:?}");
+    }
+
+    let (w, gh) = one_session();
+    write_accept_request(&w.paths);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    run(&w, gh, &starter, &parts, None);
+    assert!(!w.paths.accept_config().exists());
+    assert_withdrawal_notified(&w, &parts, "not used");
+    assert_eq!(count_of(&w, "config_accepted"), 0);
+    assert_eq!(starter.calls().len(), 1);
+}
+
+/// The root step accepted for a request the driver did not give: the owner, no session counted.
+#[test]
+fn update_accepting_another_request_stops() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update_run(Ok(UpdateRun {
+        accepted: accepted(NONCE, ".claude/settings.json"),
+        answer: Ok(Updated::Current),
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("did not give"), "{detail}");
+    assert_no_session(&w, &starter, "another request");
+}
+
+/// `stop abort`, a signal or `stop session` during the update ends the run: no check, no other
+/// update, no session.
+#[test]
+fn stop_during_the_update() {
+    let rows = [
+        (Some(Interrupt::Abort), end(0, RunEndReason::StopAbort)),
+        (Some(Interrupt::Signal), end(1, RunEndReason::Interrupted)),
+        (None, end(0, RunEndReason::StopSession)),
+    ];
+    for (interrupt, want) in rows {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(Err("the driver ended the update".into()));
+        let parts = parts_with(vec![behind()]);
+        let on = |_| match interrupt {
+            Some(i) => {
+                w.clock.interrupt.set(Some(i));
+                w.clock.interrupt_now.set(true);
+            }
+            None => write_stop(&w.paths, StopMode::Session).unwrap(),
+        };
+        let hooked = AtUpdate {
+            inner: &starter,
+            on: &on,
+        };
+        let got = run(&w, gh, &hooked, &parts, None);
+        assert_eq!(got, want, "{interrupt:?}");
+        assert_eq!(starter.update_count(), 1, "{interrupt:?}");
+        assert_eq!(parts.tamper.0.calls(), 0, "{interrupt:?}");
+        assert!(w.clock.sleeps().is_empty(), "{interrupt:?}");
+        assert_eq!(count_of(&w, "stopped_for_owner"), 0, "{interrupt:?}");
+        assert_no_session(&w, &starter, "stopped");
+    }
+}
+
+/// A stop during the minute between two tries is obeyed before the next.
+#[test]
+fn stop_between_two_updates() {
+    for (failure, check) in [
+        (
+            Ok(UpdateRun {
+                accepted: None,
+                answer: Ok(Updated::FetchFailed("down".into())),
+            }),
+            behind(),
+        ),
+        (Err(StartError::NotConnected("refused".into())), behind()),
+        (
+            Ok(UpdateRun {
+                accepted: None,
+                answer: Ok(Updated::Current),
+            }),
+            Err(TamperFailure::Unreachable("down".into())),
+        ),
+    ] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update_run(failure);
+        let paths = w.paths.clone();
+        *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+            write_stop(&paths, StopMode::Session).unwrap();
+        }));
+        let got = run(&w, gh, &starter, &parts_with(vec![check]), None);
+        assert_eq!(got, end(0, RunEndReason::StopSession));
+        assert_eq!(starter.update_count(), 1);
+        assert_eq!(w.clock.sleeps(), [MINUTE]);
+        assert_no_session(&w, &starter, "stopped");
+    }
+}
+
+/// Every other update starts again at the process check: a git of an update the driver gave up
+/// on may still run.
+#[test]
+fn every_update_comes_after_the_process_check() {
+    for (name, first) in [
+        ("a failed fetch", Ok(Updated::FetchFailed("down".into()))),
+        ("behind after a move", Ok(moved())),
+    ] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(first);
+        let parts = Parts {
+            probe: FakeProbe(
+                Scripted::new(vec![Ok(vec![]), Ok(vec![]), Ok(vec![4242])]),
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+            ),
+            ..parts_with(vec![behind()])
+        };
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        assert_eq!(owner_event(&w).0, OwnerReason::StrayProcess, "{name}");
+        assert_eq!(starter.update_count(), 1, "{name}");
+        assert_no_session(&w, &starter, name);
+    }
+}
+
+/// The retry of a session that did not reach the service makes the whole order again: the user
+/// manager, the update and the check.
+#[test]
+fn session_retry_updates_and_checks_again() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update(Ok(Updated::Current));
+    starter.push_update(Ok(moved()));
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(starter.calls().len(), 2);
+    assert_eq!(starter.update_count(), 2);
+    assert_eq!(parts.tamper.0.calls(), 2);
+    assert_eq!(parts.probe.2.calls(), 2);
+    assert_eq!(count_of(&w, "checkout_updated"), 1);
+    assert_eq!(used(&w, "07"), 1);
+
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update(Ok(Updated::Current));
+    starter.push_update_run(Err(StartError::Refused("several_builds: two".into())));
+    starter.push_session_err("cannot connect: refused");
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::SeveralBuilds);
+    assert_eq!(starter.calls().len(), 1);
+}
+
+/// A tamper check that never reaches GitHub, with `on` called at its `at`-th call (from 1).
+struct DownTamper<'a> {
+    passes: usize,
+    at: usize,
+    calls: Cell<usize>,
+    on: &'a dyn Fn(),
+}
+
+impl Tamper for DownTamper<'_> {
+    fn check(&self) -> Result<Checked, TamperFailure> {
+        self.calls.set(self.calls.get() + 1);
+        if self.calls.get() == self.at {
+            (self.on)();
+        }
+        if self.calls.get() <= self.passes {
+            return Ok(current(&[]));
+        }
+        Err(TamperFailure::Unreachable("down".into()))
+    }
+    fn check_worktree(&self, _: &str, _: Option<&str>) -> Result<Worktree, TamperFailure> {
+        Ok(Worktree::Current)
+    }
+}
+
+/// A stop during the last try of the check is obeyed before GitHub's wait: nothing is charged,
+/// no waiting is told, and a used-up cap does not hide it. The same in the retry of a session.
+#[test]
+fn stop_during_the_last_check_before_the_wait() {
+    let stops = [
+        (Some(Interrupt::Abort), end(0, RunEndReason::StopAbort)),
+        (Some(Interrupt::Signal), end(1, RunEndReason::Interrupted)),
+        (None, end(0, RunEndReason::StopSession)),
+    ];
+    for (stop, want) in stops {
+        for (used_up, retry) in [(false, false), (true, false), (false, true)] {
+            let name = format!("{stop:?}, used up {used_up}, retry {retry}");
+            let (mut w, gh) = one_session();
+            w.cfg.sessions.limit_wait_hours = 1;
+            // With a minute left a session may still start, but no wait fits.
+            let charged = if used_up { 59 } else { 0 };
+            Counts::update(&w.paths, |c| {
+                c.charge_wait("07", charged);
+                Ok::<_, factoryctl::state::StateError>(())
+            })
+            .unwrap();
+            let starter = FakeStarter::new();
+            if retry {
+                starter.push_session_err("cannot connect: refused");
+            }
+            let on = || match stop {
+                Some(i) => {
+                    if i == Interrupt::Abort {
+                        write_stop(&w.paths, StopMode::Abort).unwrap();
+                    }
+                    w.clock.interrupt.set(Some(i));
+                    w.clock.interrupt_now.set(true);
+                }
+                None => write_stop(&w.paths, StopMode::Session).unwrap(),
+            };
+            let passes = usize::from(retry);
+            let tamper = DownTamper {
+                passes,
+                at: passes + 3,
+                calls: Cell::new(0),
+                on: &on,
+            };
+            let parts = Parts::good();
+            let got = run_with_tamper(&w, gh, &starter, &parts, &tamper, None);
+            assert_eq!(got, want, "{name}");
+            assert_eq!(tamper.calls.get(), passes + 3, "{name}");
+            assert!(waits(&w).is_empty(), "{name}");
+            assert_eq!(read_stop(&w.paths).unwrap(), None, "{name}");
+            let left = Counts::load(&w.paths).unwrap().wait_left("07", 1);
+            assert_eq!(left, 60 - u64::from(charged), "{name}");
+            assert_eq!(used(&w, "07"), u32::from(retry), "{name}");
+        }
+    }
+}
+
+/// A move is logged even when what came of the accept request stops the run.
+#[test]
+fn move_logged_beside_a_foreign_accept() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update_run(Ok(UpdateRun {
+        accepted: accepted(NONCE, ".claude/settings.json"),
+        answer: Ok(moved()),
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::Config);
+    assert_eq!(count_of(&w, "checkout_updated"), 1);
+    assert_no_session(&w, &starter, "a foreign accept");
+}
+
+/// Ruling R10: an update that cannot connect withdraws a pending accept request at the first
+/// try, once.
+#[test]
+fn unreachable_update_withdraws_the_accept_request() {
+    let (w, gh) = one_session();
+    write_accept_request(&w.paths);
+    let starter = FakeStarter::new();
+    starter.push_update_run(Err(StartError::NotConnected("refused".into())));
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let pending = RefCell::new(Vec::new());
+    let on = |_| pending.borrow_mut().push(w.paths.accept_config().exists());
+    let hooked = AtUpdate {
+        inner: &starter,
+        on: &on,
+    };
+    run(&w, gh, &hooked, &parts, None);
+    assert_eq!(*pending.borrow(), [true, false]);
+    assert_withdrawal_notified(&w, &parts, "unreachable");
+    assert_eq!(session_logs(&w).matches("withdrawn").count(), 1);
+    assert_eq!(starter.calls().len(), 1);
+}
+
+/// Ruling R12: what the service said is marked as its own unverified word in every detail and
+/// notice, on one line, cut to 200 characters, with no login of an address in it; the fixed part
+/// stands outside it.
+#[test]
+fn the_service_s_words_are_marked_and_cut() {
+    const SECRET: &str = "XYZZYSECRET";
+    let words = format!(
+        "cannot read https://bot:{SECRET}@example.com/x?token={SECRET}\nfactoryctl: {}THE-END",
+        "a".repeat(400)
+    );
+    let rows: Vec<(&str, Result<Updated, String>, &str, &str)> = vec![
+        (
+            "fetch failed",
+            Ok(Updated::FetchFailed(words.clone())),
+            "session_wait_started",
+            "the update's fetch failed; the service said: ",
+        ),
+        (
+            "no answer",
+            Err(words.clone()),
+            "session_wait_started",
+            "the update gave no answer; the service said: ",
+        ),
+        (
+            "not moved",
+            Ok(Updated::NotMoved(words.clone())),
+            "stopped_for_owner",
+            "the update did not move it; the service said: ",
+        ),
+    ];
+    for (name, answer, event, fixed) in rows {
+        let (mut w, gh) = one_session();
+        w.cfg.sessions.limit_wait_hours = 1;
+        let starter = FakeStarter::new();
+        for _ in 0..6 {
+            starter.push_update(answer.clone());
+        }
+        let parts = parts_with(vec![behind()]);
+        run(&w, gh, &starter, &parts, None);
+        let detail = events(&w)
+            .iter()
+            .map(|e| serde_json::to_value(&e.event).unwrap())
+            .find(|v| v["event"] == event)
+            .map(|v| v["detail"].as_str().unwrap().to_string())
+            .unwrap();
+        let (_, rest) = detail.split_once(fixed).expect(&detail);
+        let (said, _) = rest.split_once(" (unverified)").expect(&detail);
+        assert!(said.starts_with("cannot read https://"), "{name}: {said}");
+        assert!(said.contains("@example.com/x"), "{name}: {said}");
+        assert_eq!(said.chars().count(), 200, "{name}: {said}");
+        let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
+        let sent = format!("{:?}", parts.notifier.sent.lock().unwrap());
+        for (what, text) in [("log", &log), ("notices", &sent)] {
+            assert!(!text.contains(SECRET), "{name}, {what}: {text}");
+            assert!(!text.contains("THE-END"), "{name}, {what}: {text}");
+        }
+        assert!(!detail.contains('\n'), "{name}: {detail}");
+    }
+    // The whole text is in the log of the session that starts anyway, on one line.
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update(Ok(Updated::FetchFailed(words)));
+    starter.push_session(exited(0), &[]);
+    run(&w, gh, &starter, &Parts::good(), None);
+    let logs = session_logs(&w);
+    let line = logs.lines().find(|l| l.contains("THE-END")).unwrap();
+    assert!(
+        line.starts_with("factoryctl-driver: ") && line.contains("(unverified)"),
+        "{line}"
+    );
+}
+
+// ---- the area's worktree (0.3.0, #92) ----
+
+fn parts_with_worktree(
+    checkout: Vec<Result<Checked, TamperFailure>>,
+    worktree: Vec<Result<Worktree, TamperFailure>>,
+) -> Parts {
+    Parts {
+        tamper: FakeTamper(
+            Scripted::new(checkout),
+            Scripted::new(worktree),
+            Mutex::default(),
+            Mutex::default(),
+        ),
+        ..Parts::good()
+    }
+}
+
+/// A changed worktree stops the run as `tamper`, naming the worktree, before anything is counted.
+#[test]
+fn changed_worktree_stops() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    let parts = parts_with_worktree(
+        vec![],
+        vec![Err(TamperFailure::Problems(vec![
+            "src/CLAUDE.md is not in m39-integration on GitHub".into(),
+            "CLAUDE.md differs from m39-integration on GitHub".into(),
+        ]))],
+    );
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let want = format!(
+        "{}/m39-area-07: src/CLAUDE.md is not in m39-integration on GitHub; CLAUDE.md differs \
+         from m39-integration on GitHub",
+        w.cfg.worktrees.display()
+    );
+    assert_eq!(owner_event(&w), (OwnerReason::Tamper, want));
+    assert_eq!(*parts.tamper.2.lock().unwrap(), ["07"]);
+    assert_no_session(&w, &starter, "worktree");
+}
+
+/// The worktree is looked at only once the checkout's check has passed.
+#[test]
+fn worktree_checked_after_the_checkout() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = parts_with_worktree(vec![behind(), Ok(current(&[]))], vec![]);
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(parts.tamper.0.calls(), 2);
+    assert_eq!(parts.tamper.1.calls(), 1);
+}
+
+/// A failed read of the worktree's side is tried three times, the whole order again, then waited
+/// out when it is an outage and `github_error` when it is not: never `tamper`.
+#[test]
+fn worktree_read_failures_are_tried_and_waited_out() {
+    let undecided = |waits| TamperFailure::Undecided {
+        why: "the worktree differs: HTTP 502".into(),
+        waits,
+    };
+    for (failure, outage) in [
+        (TamperFailure::Unreachable("HTTP 502".into()), true),
+        (undecided(true), true),
+        (TamperFailure::Read("HTTP 502".into()), false),
+        (undecided(false), false),
+    ] {
+        let name = format!("{failure:?}");
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &[]);
+        let mut answers = vec![Err(failure); 3];
+        answers.push(Ok(Worktree::Current));
+        let parts = parts_with_worktree(vec![], answers);
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(w.clock.sleeps()[..2], [MINUTE, MINUTE], "{name}");
+        if outage {
+            assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{name}");
+            assert_eq!(waits(&w).len(), 1, "{name}");
+            assert_eq!(starter.calls().len(), 1, "{name}");
+            assert_eq!(starter.update_count(), 4, "{name}");
+            assert_eq!(parts.tamper.0.calls(), 4, "{name}");
+        } else {
+            let (reason, detail) = owner_event(&w);
+            assert_eq!(reason, OwnerReason::GithubError, "{name}");
+            assert!(detail.contains("HTTP 502"), "{name}: {detail}");
+            let path = w.cfg.worktrees.join("m39-area-07");
+            assert!(detail.contains(path.to_str().unwrap()), "{name}: {detail}");
+            assert_eq!(parts.tamper.1.calls(), 3, "{name}");
+            assert_no_session(&w, &starter, &name);
+        }
+    }
+}
+
+/// The retry of a session that never connected checks the worktree again.
+#[test]
+fn worktree_checked_again_before_the_retry() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect: refused");
+    let parts = parts_with_worktree(
+        vec![],
+        vec![
+            Ok(Worktree::Current),
+            Err(TamperFailure::Problems(vec!["CLAUDE.md differs".into()])),
+        ],
+    );
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Tamper);
+    assert!(detail.contains("m39-area-07: CLAUDE.md"), "{detail}");
+    assert_eq!(starter.calls().len(), 1);
+}
+
+/// A worktree that is behind starts its session, with one line for the area and run in a
+/// session's log and no event or notice.
+#[test]
+fn worktree_behind_is_logged_once() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 2;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(0), &[]);
+    starter.push_session(exited(0), &[]);
+    let parts = parts_with_worktree(vec![], vec![Ok(Worktree::Behind)]);
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 3);
+    let logs = session_logs(&w);
+    let path = w.cfg.worktrees.join("m39-area-07");
+    let line = format!("the worktree {} is behind m39-build", path.display());
+    assert_eq!(logs.matches(&line).count(), 1, "{logs}");
+    assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        !sent.iter().any(|(_, m)| m.contains("worktree")),
+        "{sent:?}"
+    );
+}
+
+/// No worktree: nothing is said before the area's first session, its retry included, and one line
+/// once it has had one. The run goes on.
+#[test]
+fn absent_worktree_is_logged_after_the_first_session() {
+    for (sessions, want) in [(1, 0), (3, 1)] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = sessions;
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        starter.push_session_err("cannot connect: refused");
+        for _ in 0..sessions {
+            starter.push_session(exited(0), &[]);
+        }
+        let parts = parts_with_worktree(vec![], vec![Ok(Worktree::Absent)]);
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{sessions}");
+        assert_eq!(used(&w, "07"), sessions);
+        let logs = session_logs(&w);
+        assert_eq!(
+            logs.matches("there is no worktree at").count(),
+            want,
+            "{logs}"
+        );
+        assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+    }
+}
+
+// ---- the commit an area started from (final review, I1) ----
+
+fn counts_text(w: &World) -> String {
+    std::fs::read_to_string(w.paths.counts()).unwrap_or_default()
+}
+
+/// The worktree checks of the run, each with the commit it was bounded by.
+fn bounds(parts: &Parts) -> Vec<Option<String>> {
+    parts.tamper.3.lock().unwrap().clone()
+}
+
+/// Before the area's first session the integration branch's newest commit is recorded, and every
+/// later check of its worktree is bounded by it: the first session cannot choose to start the
+/// area's branch from an older commit (the check itself is in tests/tamper.rs). The retry of a
+/// session that never connected is not the first session, but nothing was counted: the record is
+/// kept, not made again.
+#[test]
+fn area_start_bounds_later_sessions() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 2;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(0), &[]);
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 3);
+    let head = Some(HEAD.to_string());
+    assert_eq!(bounds(&parts), [None, head.clone(), head]);
+    let text = counts_text(&w);
+    assert!(
+        text.contains(&format!("integration_at_start = \"{HEAD}\"")),
+        "{text}"
+    );
+    assert!(!session_logs(&w).contains("had sessions before"));
+}
+
+/// The record is saved before the session is counted: a session that is not started after it
+/// (here the area's waiting is used up) leaves the record and no count.
+#[test]
+fn area_start_saved_before_the_count() {
+    let (w, gh) = one_session();
+    std::fs::write(
+        w.paths.counts(),
+        "[areas.\"07\"]\nwaited_minutes = 100000\n",
+    )
+    .unwrap();
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    run(&w, gh, &starter, &parts, None);
+    assert!(starter.calls().is_empty());
+    assert_eq!(used(&w, "07"), 0);
+    let text = counts_text(&w);
+    assert!(
+        text.contains(&format!("integration_at_start = \"{HEAD}\"")),
+        "{text}"
+    );
+}
+
+/// An area with sessions counted before the record was kept: its next session goes on, unbounded
+/// as before, with the integration branch's newest commit recorded and one line in its log. The
+/// sessions after it are bounded.
+#[test]
+fn older_area_without_a_record_is_recorded_and_goes_on() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 3;
+    std::fs::write(w.paths.counts(), "[areas.\"07\"]\nused = 1\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 2);
+    assert_eq!(bounds(&parts), [None, Some(HEAD.to_string())]);
+    let logs = session_logs(&w);
+    assert_eq!(logs.matches("had sessions before").count(), 1, "{logs}");
+    assert!(logs.contains(HEAD), "{logs}");
+    assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+}
+
+/// A record that cannot be read, or that is missing where one must be, stops the run as `config`
+/// before the worktree is looked at: never "behind".
+#[test]
+fn area_start_unreadable_or_missing_stops() {
+    for (name, text, want) in [
+        (
+            "not a commit",
+            "[areas.\"07\"]\nused = 1\nintegration_at_start = \"m39-build\"\n",
+            "m39-build",
+        ),
+        (
+            "missing",
+            "starts_recorded = true\n\n[areas.\"07\"]\nused = 1\n",
+            "no record",
+        ),
+    ] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 3;
+        std::fs::write(w.paths.counts(), text).unwrap();
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let parts = Parts::good();
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::Config, "{name}");
+        assert!(detail.contains(want), "{name}: {detail}");
+        assert!(bounds(&parts).is_empty(), "{name}");
+        assert!(starter.calls().is_empty(), "{name}");
+        assert_eq!(used(&w, "07"), 1, "{name}");
+    }
+}
+
+/// When the integration branch's newest commit cannot be read for the record: tried, then the
+/// owner's when it is not an outage. No session is counted. (An older area, so the check of the
+/// base branch before a first session, which reads the same branch, does not run.)
+#[test]
+fn area_start_not_read_stops() {
+    let (mut w, mut gh) = one_session();
+    w.cfg.sessions.max_sessions = 2;
+    std::fs::write(w.paths.counts(), "[areas.\"07\"]\nused = 1\n").unwrap();
+    gh.on(
+        Method::Get,
+        &format!("{R}/branches/m39-build"),
+        Err(GhError {
+            status: Some(403),
+            message: "forbidden".into(),
+            kind: factoryctl::github::GhErrorKind::Rejected,
+        }),
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::GithubError);
+    assert!(detail.contains("forbidden"), "{detail}");
+    assert!(starter.calls().is_empty());
+    assert_eq!(used(&w, "07"), 1);
+    assert_eq!(w.clock.sleeps()[..2], [MINUTE, MINUTE]);
+    assert!(!counts_text(&w).contains("integration_at_start"));
+}
+
+// ---- 0.3.0, plan 2, Task 7: the approved plan before every session ----
+
+use factoryctl::config::{ApprovedPlan, Plans};
+use factoryctl::events::Handed;
+use factoryctl::fingerprint::sha256_hex;
+use factoryctl::state::after::GivenPlan;
+use factoryctl::state::{AreaPlans, PlansRecord};
+
+const PLAN_TEXT: &str = "# Area 07\nSECRET-PLAN-TEXT: do \"it\", \u{e9}.\n";
+
+fn plan_path(area: &str) -> String {
+    format!("docs/plans/area-{area}.md")
+}
+
+/// `area`'s plan in the checkout holds `bytes`.
+fn write_plan(w: &World, area: &str, bytes: &[u8]) {
+    let file = w.cfg.checkout.join(plan_path(area));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, bytes).unwrap();
+}
+
+/// The config approves `bytes` as `area`'s plan.
+fn approve(w: &mut World, area: &str, bytes: &[u8]) {
+    let Plans::ByOwner { approved, .. } = &mut w.cfg.areas.plans else {
+        panic!("plans_by is not \"owner\"");
+    };
+    approved.insert(
+        area.to_string(),
+        ApprovedPlan {
+            path: plan_path(area),
+            sha256: sha256_hex(bytes),
+            commit: None,
+        },
+    );
+}
+
+/// `plans_by = "owner"` with no entry yet, at most `sessions` sessions, and no issue on GitHub, so
+/// every pass asks for a session.
+fn owner_plans(areas: &[&str], stop_on_change: bool, sessions: u32) -> (World, FakeGh) {
+    let mut w = world(areas);
+    w.cfg.sessions.max_sessions = sessions;
+    w.cfg.areas.plans = Plans::ByOwner {
+        stop_on_change,
+        approved: Default::default(),
+    };
+    std::fs::create_dir_all(&w.cfg.checkout).unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    (w, gh)
+}
+
+/// [`owner_plans`] for area 07 alone, its plan `PLAN_TEXT` approved and in the checkout.
+fn planned(stop_on_change: bool, sessions: u32) -> (World, FakeGh) {
+    let (mut w, gh) = owner_plans(&["07"], stop_on_change, sessions);
+    write_plan(&w, "07", PLAN_TEXT.as_bytes());
+    approve(&mut w, "07", PLAN_TEXT.as_bytes());
+    (w, gh)
+}
+
+/// GitHub for one more run: no issue, as [`owner_plans`].
+fn no_issue(w: &World) -> FakeGh {
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    gh
+}
+
+/// The owner replaces area 07's plan by `text`, on the base branch and in the config, and the area
+/// may have `sessions` sessions.
+fn replace_plan(w: &mut World, text: &str, stop: bool, sessions: u32) {
+    write_plan(w, "07", text.as_bytes());
+    approve(w, "07", text.as_bytes());
+    if let Plans::ByOwner { stop_on_change, .. } = &mut w.cfg.areas.plans {
+        *stop_on_change = stop;
+    }
+    w.cfg.sessions.max_sessions = sessions;
+}
+
+/// What `plans.json` says of area 07 before the run, `given` to the last session counted.
+fn record_plans(w: &World, given: Option<&str>, accepted: Option<&str>) {
+    let mut record = PlansRecord::load(&w.paths).unwrap();
+    record.areas.insert(
+        "07".into(),
+        AreaPlans {
+            given: given.map(str::to_string),
+            read: None,
+            accepted: accepted.map(str::to_string),
+            replaced: false,
+            session: Counts::load(&w.paths).unwrap().used("07"),
+        },
+    );
+    record.save(&w.paths).unwrap();
+}
+
+fn count_sessions(w: &World, n: u32) {
+    let mut c = Counts::load(&w.paths).unwrap();
+    // As the driver counts them: with the commit the area started from recorded first.
+    c.record_start("07", HEAD);
+    (0..n).for_each(|_| c.record_session("07"));
+    c.save(&w.paths).unwrap();
+}
+
+/// A starter whose sessions each finish.
+fn finishing(sessions: usize) -> FakeStarter {
+    let starter = FakeStarter::new();
+    (0..sessions).for_each(|_| starter.push_session(exited(0), &[]));
+    starter
+}
+
+/// `changed` of the plan each session was given.
+fn told(starter: &FakeStarter) -> Vec<bool> {
+    let plans = starter.bodies().into_iter().map(|b| b.plan);
+    plans.map(|p| p.expect("a plan").changed).collect()
+}
+
+/// `from` and `to` of every `plan_changed`.
+fn plan_changes(w: &World) -> Vec<(Option<String>, String)> {
+    let of = |e: &Envelope| match &e.event {
+        Event::PlanChanged { area, from, to } => {
+            assert_eq!(area, "07");
+            Some((from.clone(), to.clone()))
+        }
+        _ => None,
+    };
+    events(w).iter().filter_map(of).collect()
+}
+
+/// The plan's text is in no event, notice or state file.
+fn assert_plan_text_nowhere(w: &World, parts: &Parts, name: &str) {
+    for file in std::fs::read_dir(&w.paths.dir).unwrap() {
+        let file = file.unwrap().path();
+        if file.is_file() {
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!text.contains("SECRET-PLAN"), "{name}: {}", file.display());
+        }
+    }
+    for (_, m) in parts.notifier.sent.lock().unwrap().iter() {
+        assert!(!m.contains("SECRET-PLAN"), "{name}: {m}");
+    }
+}
+
+/// The run of area 07 stops for `reason` with every one of `words` in the detail, and nothing was
+/// counted, started or saved.
+#[track_caller]
+fn stops_uncounted(w: &World, gh: FakeGh, reason: OwnerReason, words: &[&str], name: &str) {
+    let before = std::fs::read(w.paths.plans()).ok();
+    let used_before = used(w, "07");
+    let (starter, parts) = (finishing(1), Parts::good());
+    let got = run(w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+    let (why, detail) = owner_event(w);
+    assert_eq!(why, reason, "{name}: {detail}");
+    for word in words {
+        assert!(detail.contains(word), "{name}: no {word:?} in {detail}");
+    }
+    assert!(starter.calls().is_empty(), "{name}: a session started");
+    assert_eq!(used(w, "07"), used_before, "{name}: counted");
+    assert_eq!(count_of(w, "session_started"), 0, "{name}");
+    assert_eq!(count_of(w, "plan_changed"), 0, "{name}");
+    assert!(!w.paths.after_session().exists(), "{name}: saved");
+    assert_eq!(std::fs::read(w.paths.plans()).ok(), before, "{name}");
+    // The checks come after the update and both tamper checks.
+    assert_eq!(starter.update_count(), 1, "{name}");
+    assert_eq!(*parts.tamper.2.lock().unwrap(), ["07"], "{name}");
+    assert_plan_text_nowhere(w, &parts, name);
+}
+
+/// What is wrong with the area's entry or its file: no session starts, whatever
+/// `stop_on_plan_change` says.
+#[test]
+fn no_session_without_the_approved_plan() {
+    type Setup = fn(&mut World);
+    let approved = sha256_hex(PLAN_TEXT.as_bytes());
+    let other = sha256_hex(b"SECRET-PLAN, another");
+    let latin = sha256_hex(b"caf\xe9");
+    let add = "`sudo factoryctl add plan m39 07 docs/plans/area-07.md`";
+    let rows: Vec<(&str, Setup, OwnerReason, Vec<&str>)> = vec![
+        (
+            "no entry",
+            |w| {
+                let Plans::ByOwner { approved, .. } = &mut w.cfg.areas.plans else {
+                    panic!()
+                };
+                approved.clear();
+            },
+            OwnerReason::PlanMissing,
+            vec!["area 07"],
+        ),
+        (
+            "no file",
+            |w| std::fs::remove_file(w.cfg.checkout.join(plan_path("07"))).unwrap(),
+            OwnerReason::PlanMismatch,
+            vec!["is not there", &approved, "on main first"],
+        ),
+        (
+            "no folder",
+            |w| std::fs::remove_dir_all(w.cfg.checkout.join("docs")).unwrap(),
+            OwnerReason::PlanMismatch,
+            vec!["is not there", &approved, "on main first"],
+        ),
+        (
+            "a file where the folder was",
+            |w| {
+                std::fs::remove_dir_all(w.cfg.checkout.join("docs")).unwrap();
+                std::fs::write(w.cfg.checkout.join("docs"), "x").unwrap();
+            },
+            OwnerReason::PlanMismatch,
+            vec!["is not there", &approved, "on main first"],
+        ),
+        (
+            "a link to the right text",
+            |w| {
+                let file = w.cfg.checkout.join(plan_path("07"));
+                let beside = w.cfg.checkout.join("beside.md");
+                std::fs::rename(&file, &beside).unwrap();
+                std::os::unix::fs::symlink(&beside, &file).unwrap();
+            },
+            OwnerReason::PlanMismatch,
+            vec!["is a symbolic link", &approved, "on main first"],
+        ),
+        (
+            "a linked folder with the right text",
+            |w| {
+                let docs = w.cfg.checkout.join("docs");
+                std::fs::rename(&docs, w.cfg.checkout.join("real")).unwrap();
+                std::os::unix::fs::symlink("real", &docs).unwrap();
+            },
+            OwnerReason::PlanMismatch,
+            vec!["behind a symbolic link (docs)", &approved, "on main first"],
+        ),
+        (
+            "a folder",
+            |w| {
+                let file = w.cfg.checkout.join(plan_path("07"));
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+            },
+            OwnerReason::PlanMismatch,
+            vec!["is not a plain file", &approved, "on main first"],
+        ),
+        (
+            "a fifo",
+            |w| {
+                let file = w.cfg.checkout.join(plan_path("07"));
+                std::fs::remove_file(&file).unwrap();
+                nix::unistd::mkfifo(&file, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                    .unwrap();
+            },
+            OwnerReason::PlanMismatch,
+            vec!["is not a plain file", &approved, "on main first"],
+        ),
+        (
+            "another text",
+            |w| write_plan(w, "07", b"SECRET-PLAN, another"),
+            OwnerReason::PlanMismatch,
+            vec![&approved, &other, add],
+        ),
+        (
+            "not UTF-8",
+            |w| {
+                write_plan(w, "07", b"caf\xe9");
+                approve(w, "07", b"caf\xe9");
+            },
+            OwnerReason::PlanMismatch,
+            vec!["is not UTF-8", "on main first"],
+        ),
+        (
+            "another text, not UTF-8",
+            |w| write_plan(w, "07", b"caf\xe9"),
+            OwnerReason::PlanMismatch,
+            vec![&approved, &latin, "is not UTF-8", "on main first"],
+        ),
+        (
+            "longer than any request",
+            |w| {
+                let long = vec![b'x'; MAX_BODY + 1];
+                write_plan(w, "07", &long);
+                approve(w, "07", &long);
+            },
+            OwnerReason::RequestTooLong,
+            vec!["131073 bytes", "131072"],
+        ),
+    ];
+    for (name, setup, reason, words) in rows {
+        for stop_on_change in [false, true] {
+            let (mut w, gh) = planned(stop_on_change, 1);
+            setup(&mut w);
+            stops_uncounted(&w, gh, reason.clone(), &words, name);
+            // `add plan` would refuse any other file as it stands.
+            let advised = owner_event(&w).1.contains("add plan");
+            assert_eq!(advised, words.contains(&add), "{name}");
+        }
+    }
+}
+
+/// The order of the checks: each row has the fault of its own step and of every later one.
+#[test]
+fn plan_checks_are_made_in_order() {
+    let faulty = || {
+        let (w, gh) = planned(true, 5);
+        count_sessions(&w, 1);
+        record_plans(&w, Some("another"), None);
+        (w, gh)
+    };
+    let (mut w, gh) = faulty();
+    write_plan(&w, "07", b"another");
+    let Plans::ByOwner { approved, .. } = &mut w.cfg.areas.plans else {
+        panic!()
+    };
+    approved.clear();
+    stops_uncounted(&w, gh, OwnerReason::PlanMissing, &[], "entry first");
+
+    let (w, gh) = faulty();
+    write_plan(&w, "07", b"another");
+    stops_uncounted(&w, gh, OwnerReason::PlanMismatch, &[], "hash second");
+
+    let (mut w, _) = faulty();
+    let long = "x".repeat(MAX_BODY - 10);
+    write_plan(&w, "07", long.as_bytes());
+    approve(&mut w, "07", long.as_bytes());
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    stops_uncounted(&w, gh, OwnerReason::PlanChanged, &[], "replaced third");
+}
+
+/// A failed update or tamper check is told before the plan is looked at.
+#[test]
+fn plan_checked_after_the_tamper_check() {
+    let (w, gh) = planned(false, 1);
+    write_plan(&w, "07", b"another");
+    let parts = parts_with(vec![Err(TamperFailure::Problems(vec!["changed".into()]))]);
+    let starter = finishing(1);
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(owner_event(&w).0, OwnerReason::Tamper);
+    assert_no_session(&w, &starter, "tamper");
+}
+
+/// A plan and rulings that each fit alone and not together: both sizes named, no text.
+#[test]
+fn plan_and_rulings_too_long_together() {
+    let half = MAX_BODY / 2;
+    for (length, fits) in [(half, false), (half - 1000, true)] {
+        let (mut w, _) = owner_plans(&["07"], false, 1);
+        let plan = format!("SECRET-PLAN{}", "p".repeat(half));
+        write_plan(&w, "07", plan.as_bytes());
+        approve(&mut w, "07", plan.as_bytes());
+        let mut gh = FakeGh::new();
+        let text = format!("SECRET-PLAN-RULING{}", "r".repeat(length));
+        comments_at(
+            &mut gh,
+            0,
+            vec![gq_comment(RULING, Some("owner"), &text)],
+            vec![],
+        );
+        issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        if !fits {
+            let sent = json!({ "path": plan_path("07"), "sha256": sha256_hex(plan.as_bytes()),
+                "text": plan, "changed": false });
+            let sizes = [
+                serde_json::to_string(&sent).unwrap().len().to_string(),
+                serde_json::to_string(&json!([{ "id": RULING, "text": text }]))
+                    .unwrap()
+                    .len()
+                    .to_string(),
+            ];
+            let words = [sizes[0].as_str(), sizes[1].as_str(), "131072", "101"];
+            let starter = finishing(1);
+            let got = run(&w, gh, &starter, &Parts::good(), None);
+            assert_eq!(got, end(3, RunEndReason::Owner));
+            let (reason, detail) = owner_event(&w);
+            assert_eq!(reason, OwnerReason::RequestTooLong);
+            for word in words {
+                assert!(detail.contains(word), "no {word:?} in {detail}");
+            }
+            assert!(!detail.contains("SECRET"), "{detail}");
+            assert_no_session(&w, &starter, "too long");
+            assert!(!w.paths.after_session().exists());
+            assert!(!w.paths.plans().exists());
+        } else {
+            let starter = FakeStarter::new();
+            starter.push_session(exited(1), &[]);
+            run(&w, gh, &starter, &Parts::good(), None);
+            let body = starter.bodies().remove(0);
+            assert_eq!(body.handed(), Handed::PlanAndRulings);
+            assert_eq!(body.rulings[0].text, text);
+            assert_eq!(body.plan.unwrap().text, plan);
+        }
+    }
+}
+
+/// Only the area reached is checked: 08 has no plan yet, and 07's session starts all the same.
+#[test]
+fn only_the_area_reached_needs_its_plan() {
+    let (mut w, gh) = owner_plans(&["07", "08"], true, 1);
+    write_plan(&w, "07", PLAN_TEXT.as_bytes());
+    approve(&mut w, "07", PLAN_TEXT.as_bytes());
+    let starter = finishing(1);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+}
+
+/// Every session of the area is handed the plan in full, and its text goes nowhere else. While a
+/// session runs, the plan it was given is recorded.
+#[test]
+fn every_session_gets_the_plan() {
+    for stop_on_change in [false, true] {
+        let (w, gh) = planned(stop_on_change, 2);
+        // An area that is no longer the build's stays in the record.
+        let mut record = PlansRecord::default();
+        let gone = AreaPlans {
+            given: Some("gone".into()),
+            ..Default::default()
+        };
+        record.areas.insert("99".into(), gone.clone());
+        record.save(&w.paths).unwrap();
+        let mut starter = Watching::new(&w.paths);
+        starter.inner = finishing(2);
+        starter.on_call = vec![(1, |p| {
+            let sha256 = sha256_hex(PLAN_TEXT.as_bytes());
+            let record = PlansRecord::load(p).unwrap();
+            assert_eq!(record.area("07").given.as_ref(), Some(&sha256));
+            let after = factoryctl::state::after::load(p).unwrap().unwrap();
+            let changed = false;
+            assert_eq!(after.plan, Some(GivenPlan { sha256, changed }));
+        })];
+        let parts = Parts::good();
+        run(&w, gh, &starter, &parts, None);
+        let bodies = starter.inner.bodies();
+        assert_eq!(bodies.len(), 2);
+        for body in bodies {
+            let plan = body.plan.expect("a plan");
+            assert_eq!(plan.path, plan_path("07"));
+            assert_eq!(plan.sha256, sha256_hex(PLAN_TEXT.as_bytes()));
+            assert_eq!(plan.text, PLAN_TEXT);
+            assert!(!plan.changed);
+        }
+        let handed = events(&w).into_iter().find_map(|e| match e.event {
+            Event::SessionStarted {
+                handed,
+                request_bytes,
+                ..
+            } => Some((handed, request_bytes.is_some())),
+            _ => None,
+        });
+        assert_eq!(handed, Some((Handed::Plan, true)));
+        assert_eq!(plan_changes(&w), []);
+        assert_eq!(PlansRecord::load(&w.paths).unwrap().area("99"), gone);
+        assert_plan_text_nowhere(&w, &parts, "two sessions");
+    }
+}
+
+/// A plan replaced after its area started, with `stop_on_plan_change = false`: the next session
+/// gets the new one and is told; the event is written once.
+#[test]
+fn a_replaced_plan_is_given_and_told() {
+    let new = sha256_hex(PLAN_TEXT.as_bytes());
+    for (name, given, from) in [
+        ("another was given", Some("old"), Some("old".to_string())),
+        ("no record, with a session counted", None, None),
+    ] {
+        let (w, gh) = planned(false, 3);
+        count_sessions(&w, 1);
+        if given.is_some() {
+            record_plans(&w, given, None);
+        }
+        let (starter, parts) = (finishing(2), Parts::good());
+        run(&w, gh, &starter, &parts, None);
+        assert_eq!(told(&starter), [true, true], "{name}");
+        assert_eq!(plan_changes(&w), [(from, new.clone())], "{name}");
+        let notices = parts.notifier.sent.lock().unwrap();
+        let of_it = notices
+            .iter()
+            .filter(|(_, m)| m.contains("its approved plan"));
+        assert_eq!(of_it.count(), 1, "{name}");
+        let record = PlansRecord::load(&w.paths).unwrap().area("07");
+        assert_eq!(record.given, Some(new.clone()), "{name}");
+        // Before the session it is given to.
+        let all = names(&w);
+        let at = |n: &str| all.iter().position(|x| x == n).unwrap();
+        assert!(at("plan_changed") < at("session_started"), "{name}");
+    }
+}
+
+/// With `stop_on_plan_change = true` no session starts until the owner accepted this very plan;
+/// then it is given and told as without the stop, and not asked about again.
+#[test]
+fn a_replaced_plan_stops_until_accepted() {
+    let new = sha256_hex(PLAN_TEXT.as_bytes());
+    let accept = "factoryctl accept plan m39 07";
+    for (name, given, accepted, words) in [
+        ("another was given", Some("old-hash"), None, "old-hash"),
+        (
+            "another was accepted",
+            Some("old-hash"),
+            Some("old-hash"),
+            "old-hash",
+        ),
+        ("no record", None, None, "not known"),
+    ] {
+        let (mut w, gh) = planned(true, 5);
+        count_sessions(&w, 1);
+        if given.is_some() || accepted.is_some() {
+            record_plans(&w, given, accepted);
+        }
+        let words = [words, new.as_str(), accept];
+        stops_uncounted(&w, gh, OwnerReason::PlanChanged, &words, name);
+
+        // Accepted, as `accept plan` will record it.
+        record_plans(&w, given, Some(&new));
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        w.cfg.sessions.max_sessions = 3;
+        let starter = finishing(1);
+        starter.push_session(exited(1), &[]);
+        run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(told(&starter), [true, true], "{name}");
+        let from = given.map(str::to_string);
+        assert_eq!(plan_changes(&w), [(from, new.clone())], "{name}");
+        assert_eq!(count_of(&w, "stopped_for_owner"), 1, "{name}");
+    }
+}
+
+/// An area that had no session, whatever was granted to it, and one already built are not asked
+/// about, with `stop_on_plan_change = true`.
+#[test]
+fn no_stop_for_an_area_without_sessions_or_built() {
+    let (w, gh) = planned(true, 1);
+    let mut c = Counts::default();
+    c.grant("07", 1);
+    c.save(&w.paths).unwrap();
+    let starter = finishing(2);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [false, false]);
+    assert_eq!(plan_changes(&w), []);
+
+    let (w, _) = planned(true, 5);
+    count_sessions(&w, 1);
+    record_plans(&w, Some("old"), None);
+    write_plan(&w, "07", b"another");
+    let mut gh = FakeGh::new();
+    let built = issue(&w.cfg, "07", &[&w.cfg.labels.built]);
+    issues(&mut gh, &w.cfg, vec![vec![built]]);
+    built_on_github(&mut gh, &w.cfg, "07");
+    let got = run(&w, gh, &FakeStarter::new(), &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+}
+
+/// A `plans.json` that cannot be read stops the run, with either value of `stop_on_plan_change`.
+#[test]
+fn an_unreadable_plans_record_stops() {
+    for stop_on_change in [false, true] {
+        let (w, gh) = planned(stop_on_change, 1);
+        std::fs::write(w.paths.plans(), "{").unwrap();
+        stops_uncounted(&w, gh, OwnerReason::Config, &["plans.json"], "cut");
+    }
+}
+
+/// A state that cannot be saved after `plan_changed` was written: nothing is counted or started, and
+/// the next run writes the event again, and still tells its sessions.
+#[test]
+fn plan_changed_is_written_before_the_state() {
+    let blocked = format!("plans.json.tmp-{}", std::process::id());
+    for block in [blocked.as_str(), "sessions.toml.lock"] {
+        for given in [Some("old"), None] {
+            let name = format!("{block}, given {given:?}");
+            let (mut w, gh) = planned(false, 5);
+            count_sessions(&w, 1);
+            if given.is_some() {
+                record_plans(&w, given, None);
+            }
+            let block = w.paths.dir.join(block);
+            std::fs::create_dir(&block).unwrap();
+            let starter = finishing(1);
+            let got = run(&w, gh, &starter, &Parts::good(), None);
+            assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+            assert_eq!(owner_event(&w).0, OwnerReason::Config, "{name}");
+            assert!(starter.calls().is_empty(), "{name}");
+            assert_eq!(used(&w, "07"), 1, "{name}");
+            assert!(!w.paths.after_session().exists(), "{name}");
+            assert_eq!(plan_changes(&w).len(), 1, "{name}");
+            let record = PlansRecord::load(&w.paths).unwrap().area("07");
+            assert_eq!(record.given.as_deref(), given, "{name}");
+
+            std::fs::remove_dir(&block).unwrap();
+            w.cfg.sessions.max_sessions = 3;
+            let starter = finishing(1);
+            starter.push_session(exited(1), &[]);
+            run(&w, no_issue(&w), &starter, &Parts::good(), None);
+            assert_eq!(told(&starter), [true, true], "{name}");
+            assert_eq!(plan_changes(&w).len(), 2, "{name}");
+        }
+    }
+}
+
+/// A replaced plan that no session has read is still said to be one, in the same run and the next:
+/// the session it was first given to may have failed before it looked. The event stays one.
+#[test]
+fn changed_until_the_plan_is_read() {
+    let (mut w, gh) = planned(false, 1);
+    let failed = |n: usize| {
+        let starter = FakeStarter::new();
+        (0..n).for_each(|_| starter.push_session(exited(1), &[]));
+        starter
+    };
+    let starter = failed(1);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [false]);
+
+    replace_plan(&mut w, "the new plan", false, 3);
+    let starter = failed(2);
+    run(&w, no_issue(&w), &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [true, true]);
+    w.cfg.sessions.max_sessions = 4;
+    let starter = failed(1);
+    run(&w, no_issue(&w), &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [true]);
+    let (from, to) = (
+        sha256_hex(PLAN_TEXT.as_bytes()),
+        sha256_hex(b"the new plan"),
+    );
+    assert_eq!(plan_changes(&w), [(Some(from), to)]);
+}
+
+/// A driver that died after it saved the plan given and before it counted the area's first session:
+/// the area had no session, so another plan replaces nothing.
+#[test]
+fn a_plan_given_to_no_counted_session_is_not_replaced() {
+    let (w, gh) = planned(true, 1);
+    let given = AreaPlans {
+        given: Some("old".into()),
+        session: 1,
+        ..Default::default()
+    };
+    let mut record = PlansRecord::default();
+    record.areas.insert("07".into(), given);
+    record.save(&w.paths).unwrap();
+    let starter = finishing(1);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [false]);
+    assert_eq!(plan_changes(&w), []);
+}
+
+/// An acceptance holds for one replacement: a plan accepted and given, then replaced, stops the run
+/// when it comes back.
+#[test]
+fn an_acceptance_is_used_once() {
+    let b = sha256_hex(PLAN_TEXT.as_bytes());
+    let (mut w, gh) = planned(true, 2);
+    count_sessions(&w, 1);
+    record_plans(&w, Some("old"), Some(&b));
+    let starter = finishing(1);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [true]);
+
+    replace_plan(&mut w, "plan C", false, 3);
+    let starter = finishing(1);
+    run(&w, no_issue(&w), &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [true]);
+
+    replace_plan(&mut w, PLAN_TEXT, true, 9);
+    std::fs::remove_file(w.paths.driver_log()).unwrap();
+    let c = sha256_hex(b"plan C");
+    let gh = no_issue(&w);
+    stops_uncounted(&w, gh, OwnerReason::PlanChanged, &[&b, &c], "B again");
+}
+
+/// Sessions that ran in between with `plans_by = "session"` had plans of their own: back to
+/// `"owner"`, the same plan counts as replaced, from one not known.
+#[test]
+fn sessions_without_an_approved_plan_in_between() {
+    for stop_on_change in [false, true] {
+        let (mut w, gh) = planned(stop_on_change, 1);
+        run(&w, gh, &finishing(1), &Parts::good(), None);
+        let owners = std::mem::replace(&mut w.cfg.areas.plans, Plans::BySession);
+        w.cfg.sessions.max_sessions = 2;
+        let between = finishing(1);
+        run(&w, no_issue(&w), &between, &Parts::good(), None);
+        assert_eq!(between.bodies(), [Body::default()]);
+        assert_eq!(plan_changes(&w), []);
+
+        w.cfg.areas.plans = owners;
+        w.cfg.sessions.max_sessions = 4;
+        std::fs::remove_file(w.paths.driver_log()).unwrap();
+        let new = sha256_hex(PLAN_TEXT.as_bytes());
+        if stop_on_change {
+            let words = [new.as_str(), "not known"];
+            let gh = no_issue(&w);
+            stops_uncounted(&w, gh, OwnerReason::PlanChanged, &words, "back to owner");
+        } else {
+            let starter = finishing(2);
+            run(&w, no_issue(&w), &starter, &Parts::good(), None);
+            assert_eq!(told(&starter), [true, true]);
+            assert_eq!(plan_changes(&w), [(None, new)]);
+        }
+    }
+}
+
+/// Sessions given back, tried twice or failed, in one run and over two, are no sessions without a
+/// plan.
+#[test]
+fn ordinary_sessions_do_not_look_replaced() {
+    let (mut w, gh) = planned(true, 3);
+    let starter = FakeStarter::new();
+    let lines = limit(false, None);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    starter.push_session(exited(1), &lines);
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(1), &[]);
+    starter.push_session(exited(1), &lines);
+    starter.push_session(exited(1), &[]);
+    starter.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(used(&w, "07"), 3);
+    assert_eq!(told(&starter), [false; 6]);
+    w.cfg.sessions.max_sessions = 4;
+    let starter = finishing(1);
+    run(&w, no_issue(&w), &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [false]);
+    assert_eq!(plan_changes(&w), []);
+    assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+}
+
+/// The one retry after an unreachable socket reads the plan again and sends that, and the session
+/// is still told that the plan was replaced: the first try reached nobody.
+#[test]
+fn the_retry_reads_the_plan_again() {
+    let (w, gh) = planned(false, 2);
+    count_sessions(&w, 1);
+    record_plans(&w, Some("old"), None);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(0), &[]);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [true, true]);
+    assert_eq!(plan_changes(&w).len(), 1);
+
+    let (w, gh) = planned(false, 1);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(0), &[]);
+    let file = w.cfg.checkout.join(plan_path("07"));
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+        std::fs::write(file, "another").unwrap();
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::PlanMismatch);
+    assert_eq!(starter.calls().len(), 1, "no second call");
+}
+
+/// With `plans_by = "session"` no plan is read, sent or recorded, whatever `plans.json` holds.
+#[test]
+fn no_plan_with_plans_by_session() {
+    let (w, gh) = one_session();
+    let starter = finishing(1);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(starter.bodies(), [Body::default()]);
+    assert!(!w.paths.plans().exists());
+
+    let (w, gh) = one_session();
+    std::fs::write(w.paths.plans(), "{").unwrap();
+    let starter = finishing(1);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(starter.bodies(), [Body::default()]);
+}
+
+// ---- 0.3.0, plan 2, Task 8: the receipt for the approved plan, and the gate ----
+
+/// The SHA-256 of `PLAN_TEXT`.
+fn plan_sha() -> String {
+    sha256_hex(PLAN_TEXT.as_bytes())
+}
+
+/// The session account's receipt for the plan `sha256` and the rulings `ids`, at `head`.
+fn plan_receipt(id: u64, head: &str, ids: &str, sha256: &str) -> Value {
+    let line = format!("factoryctl receipt: area 07 head {head} rulings {ids} plan {sha256}");
+    gq_comment(id, Some("session-bot"), &format!("Done.\n{line}\n"))
+}
+
+/// Area 07 with its open issue and an open PR that passes every other rule, its comments by how many
+/// sessions have run: `comments` for 0, 1 and so on.
+fn green_pr(w: &World, comments: Vec<Vec<Value>>) -> FakeGh {
+    let mut gh = FakeGh::new();
+    for (stage, list) in comments.into_iter().enumerate() {
+        comments_at(&mut gh, stage, list, vec![]);
+    }
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    branch_head(&mut gh, Some(HEAD));
+    gh
+}
+
+fn plans_of(w: &World) -> AreaPlans {
+    PlansRecord::load(&w.paths).unwrap().area("07")
+}
+
+/// A green pull request waits (`plan_unread`) until a session that finished left a right receipt for
+/// the plan, with no ruling unread; then it merges, and the plan is read.
+#[test]
+fn a_plan_is_read_by_its_receipt() {
+    let (w, _) = planned(true, 5);
+    let right = plan_receipt(200, HEAD, "none", &plan_sha());
+    let gh = green_pr(&w, vec![vec![], vec![right]]);
+    let starter = finishing(1);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(wait_reasons(&w), ["plan_unread"]);
+    assert!(merged(&gh.calls()));
+    assert_eq!(plans_of(&w).read, Some(plan_sha()));
+    assert!(!w.paths.after_session().exists());
+}
+
+/// A finished session without a right receipt leaves the plan unread even with no ruling unread, and
+/// two in a row stop the run (`no_receipt`), naming the line such a build asks for.
+#[test]
+fn two_finished_sessions_without_a_plan_receipt_stop() {
+    let (sha, other) = (plan_sha(), "cd".repeat(32));
+    let elsewhere = "1111111111111111111111111111111111111111";
+    let rows = [
+        ("none", vec![]),
+        (
+            "another plan",
+            vec![plan_receipt(200, HEAD, "none", &other)],
+        ),
+        (
+            "another head",
+            vec![plan_receipt(200, elsewhere, "none", &sha)],
+        ),
+        ("today's line", vec![receipt(200, HEAD, "1")]),
+        (
+            "today's line after a right one",
+            vec![
+                plan_receipt(200, HEAD, "none", &sha),
+                receipt(201, HEAD, "1"),
+            ],
+        ),
+    ];
+    for (name, comments) in rows {
+        let (w, _) = planned(true, 5);
+        let gh = green_pr(&w, vec![vec![], comments]);
+        // The second session leaves nothing new: what is there before it does not count for it.
+        let starter = finishing(3);
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::NoReceipt, "{name}");
+        assert!(detail.contains("rulings ... plan ...`"), "{name}: {detail}");
+        assert_eq!(starter.calls().len(), 2, "{name}");
+        assert_eq!(w.clock.sleeps(), [MINUTE; 4], "{name}: read again twice");
+        assert_eq!(wait_reasons(&w), ["plan_unread"; 3], "{name}");
+        assert!(!merged(&gh.calls()), "{name}");
+        assert_eq!(plans_of(&w).read, None, "{name}");
+    }
+}
+
+/// Only a session that finished reads the plan: one that failed or was closed and left a right
+/// receipt does not.
+#[test]
+fn a_failed_session_reads_no_plan() {
+    for reply in [
+        SessionReply::Exited(1),
+        SessionReply::Closed,
+        SessionReply::LateRefused("no".into()),
+    ] {
+        let (w, _) = planned(true, 1);
+        let right = plan_receipt(200, HEAD, "none", &plan_sha());
+        let gh = green_pr(&w, vec![vec![], vec![right]]);
+        let starter = FakeStarter::new();
+        let name = format!("{reply:?}");
+        let run = SessionRun {
+            reply,
+            accepted: None,
+        };
+        starter.push_session(run, &[]);
+        run_keep(&w, &gh, &starter, &Parts::good());
+        assert!(!merged(&gh.calls()), "{name}");
+        assert_eq!(plans_of(&w).read, None, "{name}");
+    }
+}
+
+/// One receipt for both: it marks the rulings and the plan, or, wrong in either, neither.
+#[test]
+fn one_receipt_for_the_rulings_and_the_plan() {
+    let sha = plan_sha();
+    for (name, line, right) in [
+        ("both", plan_receipt(200, HEAD, "101", &sha), true),
+        ("no ruling", plan_receipt(200, HEAD, "none", &sha), false),
+        (
+            "another plan",
+            plan_receipt(200, HEAD, "101", &"cd".repeat(32)),
+            false,
+        ),
+        ("today's line", receipt(200, HEAD, "101"), false),
+    ] {
+        let (w, _) = planned(true, 1);
+        let gh = green_pr(&w, vec![vec![ruling()], vec![ruling(), line]]);
+        run_keep(&w, &gh, &finishing(1), &Parts::good());
+        assert_eq!(merged(&gh.calls()), right, "{name}");
+        assert_eq!(plans_of(&w).read, right.then(|| sha.clone()), "{name}");
+        if !right {
+            let record = Record::load(&w.paths).unwrap().area("07");
+            assert!(!record.comments[0].read, "{name}");
+        }
+    }
+}
+
+/// The area's first session files the issue and leaves its receipt there, also when GitHub lists the
+/// issue only on the second read.
+#[test]
+fn the_receipt_on_an_issue_the_session_filed() {
+    for slow in [false, true] {
+        let (w, _) = planned(true, 1);
+        let right = plan_receipt(200, HEAD, "none", &plan_sha());
+        let mut gh = FakeGh::new();
+        comments_at(&mut gh, 1, vec![right], vec![]);
+        if slow {
+            let after = format!("{}#1", issues_path(&w.cfg));
+            gh.on(Method::Get, &after, Ok(json!([])));
+        }
+        let filed = vec![issue(&w.cfg, "07", &[])];
+        issues(&mut gh, &w.cfg, vec![vec![], filed]);
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        branch_head(&mut gh, Some(HEAD));
+        let got = run_keep(&w, &gh, &finishing(1), &Parts::good());
+        assert_eq!(got, end(0, RunEndReason::Built), "slow {slow}");
+        assert_eq!(w.clock.sleeps().len(), usize::from(slow));
+        assert_eq!(plans_of(&w).read, Some(plan_sha()));
+    }
+}
+
+/// The plan read is the one the session was given, kept with its saved exit, not the one the config
+/// names by then: that one is still unread, and the gate waits.
+#[test]
+fn the_plan_read_is_the_one_given() {
+    let sha = plan_sha();
+    for (name, receipted, read) in [
+        ("a receipt for the plan given", &sha, Some(sha.clone())),
+        ("one for the plan now", &sha256_hex(b"plan B"), None),
+    ] {
+        let (mut w, _) = planned(false, 1);
+        count_sessions(&w, 1);
+        record_plans(&w, Some(&sha), None);
+        replace_plan(&mut w, "plan B", false, 1);
+        let given = AfterSession {
+            area: "07".into(),
+            session: 1,
+            snapshot: Snapshot {
+                issue: Some(47),
+                ..Default::default()
+            },
+            exit: Some(0),
+            plan: Some(GivenPlan {
+                sha256: sha.clone(),
+                changed: false,
+            }),
+        };
+        after_file::save(&w.paths, &given).unwrap();
+        let gh = green_pr(&w, vec![vec![plan_receipt(200, HEAD, "none", receipted)]]);
+        let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{name}");
+        assert_eq!(wait_reasons(&w), ["plan_unread"], "{name}");
+        assert_eq!(plans_of(&w).read, read, "{name}");
+        assert!(!merged(&gh.calls()), "{name}");
+    }
+}
+
+/// A plan that was replaced is told until it is read, and no longer.
+#[test]
+fn a_replaced_plan_is_no_longer_told_once_read() {
+    let (w, _) = planned(false, 3);
+    count_sessions(&w, 1);
+    record_plans(&w, Some("old"), None);
+    // No pull request, so a second session follows.
+    let mut gh = FakeGh::new();
+    let right = plan_receipt(200, HEAD, "none", &plan_sha());
+    comments_at(&mut gh, 0, vec![], vec![]);
+    comments_at(&mut gh, 1, vec![right], vec![]);
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    for state in ["open", "closed"] {
+        gh.on(Method::Get, &pulls_path(&w.cfg, "07", state), Ok(json!([])));
+    }
+    branch_head(&mut gh, Some(HEAD));
+    let starter = finishing(2);
+    run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(told(&starter), [true, false]);
+    assert!(!plans_of(&w).replaced);
+}
+
+/// The driver stopped between the two files: the rulings are saved as read and the plan is not, so
+/// nothing merges; the next run makes the step again, and the area merges without another session.
+#[test]
+fn a_crash_between_the_rulings_and_the_plan() {
+    let (w, _) = planned(true, 1);
+    let line = plan_receipt(200, HEAD, "101", &plan_sha());
+    let gh = green_pr(&w, vec![vec![ruling()], vec![ruling(), line.clone()]]);
+    let mut starter = Watching::new(&w.paths);
+    starter.inner = finishing(1);
+    starter.on_call = vec![(1, |p| {
+        std::fs::create_dir(p.dir.join(format!("plans.json.tmp-{}", std::process::id()))).unwrap();
+    })];
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::Config);
+    assert!(Record::load(&w.paths).unwrap().area("07").comments[0].read);
+    assert_eq!(plans_of(&w).read, None);
+    assert!(w.paths.after_session().exists(), "the step is still owed");
+    assert!(!merged(&gh.calls()));
+
+    let blocker = format!("plans.json.tmp-{}", std::process::id());
+    std::fs::remove_dir(w.paths.dir.join(blocker)).unwrap();
+    let gh = green_pr(&w, vec![vec![ruling(), line]]);
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(plans_of(&w).read, Some(plan_sha()));
+}
+
+/// The gate at a run's start, by what `plans.json` says: it merges only when the plan approved now is
+/// the one read and no session had another since.
+#[test]
+fn the_gate_merges_only_a_plan_read() {
+    let sha = plan_sha();
+    let rows = [
+        ("read", Some(&*sha), Some(&*sha), 1, true),
+        ("given, not read", Some(&*sha), None, 1, false),
+        ("another read", Some(&*sha), Some("old"), 1, false),
+        (
+            "read, replaced, put back",
+            Some("old"),
+            Some(&*sha),
+            1,
+            false,
+        ),
+        (
+            "read, then a session without a plan",
+            Some(&*sha),
+            Some(&*sha),
+            2,
+            false,
+        ),
+        ("no record", None, None, 1, false),
+    ];
+    for (name, given, read, sessions, merges) in rows {
+        let (w, _) = planned(false, sessions);
+        count_sessions(&w, sessions);
+        let mut record = PlansRecord::default();
+        let plans = AreaPlans {
+            given: given.map(str::to_string),
+            read: read.map(str::to_string),
+            session: 1,
+            ..Default::default()
+        };
+        record.areas.insert("07".into(), plans);
+        record.save(&w.paths).unwrap();
+        let gh = green_pr(&w, vec![vec![]]);
+        run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+        assert_eq!(merged(&gh.calls()), merges, "{name}");
+        let waits: &[&str] = if merges { &[] } else { &["plan_unread"] };
+        assert_eq!(wait_reasons(&w), waits, "{name}");
+    }
+}
+
+/// A `plans.json` that cannot be read never merges a green pull request: the run stops (`config`).
+/// With `plans_by = "session"` it is not looked at.
+#[test]
+fn an_unreadable_plans_record_never_merges() {
+    for by_session in [false, true] {
+        let (mut w, _) = planned(true, 5);
+        if by_session {
+            w.cfg.areas.plans = Plans::BySession;
+        }
+        std::fs::write(w.paths.plans(), "{").unwrap();
+        let gh = green_pr(&w, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert!(starter.calls().is_empty());
+        assert_eq!(merged(&gh.calls()), by_session);
+        if by_session {
+            assert_eq!(got, end(0, RunEndReason::Built));
+        } else {
+            let (reason, detail) = owner_event(&w);
+            assert_eq!(reason, OwnerReason::Config);
+            assert!(detail.contains("plans.json"), "{detail}");
+        }
+    }
+}
+
+/// `plans.json` says that area 07's session 1, the only one counted, was given the approved plan and
+/// read it.
+fn plan_read_by_session_1(w: &World) {
+    count_sessions(w, 1);
+    let mut record = PlansRecord::default();
+    let plans = AreaPlans {
+        given: Some(plan_sha()),
+        read: Some(plan_sha()),
+        session: 1,
+        ..Default::default()
+    };
+    record.areas.insert("07".into(), plans);
+    record.save(&w.paths).unwrap();
+}
+
+/// A plan read once, replaced for a session that failed, then put back: the old receipt does not count,
+/// though the next session is given it again and fails too. The area merges once a session read it.
+#[test]
+fn a_plan_put_back_must_be_read_again() {
+    let (mut w, _) = planned(false, 1);
+    plan_read_by_session_1(&w);
+    for (text, sessions) in [("plan A", 2), (PLAN_TEXT, 3)] {
+        replace_plan(&mut w, text, false, sessions);
+        let gh = green_pr(&w, vec![vec![]]);
+        let starter = FakeStarter::new();
+        starter.push_session(exited(1), &[]);
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert!(!merged(&gh.calls()), "{text}: merged unread");
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{text}");
+        assert_eq!(starter.calls().len(), 1, "{text}");
+    }
+    assert_eq!(wait_reasons(&w), ["plan_unread"; 4]);
+
+    w.cfg.sessions.max_sessions = 4;
+    let right = plan_receipt(200, HEAD, "none", &plan_sha());
+    let gh = green_pr(&w, vec![vec![], vec![right]]);
+    let got = run_keep(&w, &gh, &finishing(1), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(merged(&gh.calls()));
+}
+
+/// As above, but the driver died once it had recorded that session 3 is given the plan put back, and
+/// before it counted it: no session had it, and the gate waits.
+#[test]
+fn a_plan_put_back_and_never_given_is_unread() {
+    let (w, _) = planned(false, 2);
+    count_sessions(&w, 2);
+    let mut record = PlansRecord::default();
+    let had_another = AreaPlans {
+        given: Some("plan A's".into()),
+        read: Some(plan_sha()),
+        replaced: true,
+        session: 2,
+        ..Default::default()
+    };
+    let given = had_another.after_giving(&plan_sha(), true, 3);
+    record.areas.insert("07".into(), given);
+    record.save(&w.paths).unwrap();
+    let gh = green_pr(&w, vec![vec![]]);
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert!(!merged(&gh.calls()), "merged unread");
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(wait_reasons(&w), ["plan_unread"]);
+}
+
+/// A session given back, by a wait or by a stop, then one under `plans_by = "session"`: back to
+/// `"owner"` with the plan read before, that one's work is not merged on the old receipt, and the next
+/// session is told.
+#[test]
+fn a_session_given_back_hides_none_without_a_plan() {
+    let mut wrong = Vec::new();
+    for (name, why) in [
+        ("a usage limit", RunEndReason::WaitUsedUp),
+        ("an account error", RunEndReason::Owner),
+    ] {
+        let (mut w, gh) = planned(false, 9);
+        plan_read_by_session_1(&w);
+        let cap = std::mem::replace(&mut w.cfg.sessions.limit_wait_hours, 1);
+        // A wait longer than the cap: the session is given back, and the run ends.
+        let lines = match why {
+            RunEndReason::WaitUsedUp => {
+                limit(false, Some(w.clock.now().unix_timestamp() + 3 * 3600))
+            }
+            _ => failing(false, None, "billing_error"),
+        };
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let starter = FakeStarter::new();
+        starter.push_session(exited(1), &lines);
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got.reason, why, "{name}");
+        assert_eq!(used(&w, "07"), 1, "{name}: given back");
+
+        // Later, so that no run writes to the log of another.
+        w.clock.advance(HOUR);
+        w.cfg.sessions.limit_wait_hours = cap;
+        let owners = std::mem::replace(&mut w.cfg.areas.plans, Plans::BySession);
+        w.cfg.sessions.max_sessions = 2;
+        run(&w, no_issue(&w), &finishing(1), &Parts::good(), None);
+        assert_eq!(used(&w, "07"), 2, "{name}");
+
+        w.clock.advance(HOUR);
+        w.cfg.areas.plans = owners;
+        w.cfg.sessions.max_sessions = 3;
+        let gh = green_pr(&w, vec![vec![]]);
+        let starter = FakeStarter::new();
+        starter.push_session(exited(1), &[]);
+        run_keep(&w, &gh, &starter, &Parts::good());
+        if merged(&gh.calls()) || told(&starter) != [true] {
+            let merged = merged(&gh.calls());
+            wrong.push(format!(
+                "{name}: merged {merged}, told {:?}",
+                told(&starter)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A give-back that cannot save the plan's record gives nothing back, and the run stops for the owner.
+/// With `plans_by = "session"` the record is not looked at.
+#[test]
+fn a_give_back_needs_the_plans_record() {
+    for by_session in [false, true] {
+        let (mut w, gh) = planned(false, 1);
+        if by_session {
+            w.cfg.areas.plans = Plans::BySession;
+        }
+        let lines = failing(false, None, "billing_error");
+        let mut starter = Watching::new(&w.paths);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        starter.inner.push_session(exited(1), &lines);
+        starter.on_call = vec![(1, |p| std::fs::write(p.plans(), "{").unwrap())];
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(3, RunEndReason::Owner));
+        let (reason, detail) = owner_event(&w);
+        if by_session {
+            assert_eq!(reason, OwnerReason::ClaudeAccount);
+            assert_eq!(used(&w, "07"), 0);
+        } else {
+            assert_eq!(reason, OwnerReason::Config);
+            assert!(
+                detail.contains("plans.json") && detail.contains("nothing was given back"),
+                "{detail}"
+            );
+            assert_eq!(used(&w, "07"), 1);
+        }
+    }
+}
+
+// ---- 0.3.0, plan 2, Task 9: the owner's issues ----
+
+/// `issue`, created by the `User` `login`.
+fn by(mut issue: Value, login: &str) -> Value {
+    issue["user"] = json!({"login": login, "type": "User"});
+    issue
+}
+
+/// A world whose owner files the areas' issues.
+fn owner_issues(areas: &[&str]) -> World {
+    let mut w = world(areas);
+    w.cfg.areas.issues_by = Author::Owner;
+    w
+}
+
+/// `area` has no pull request, open or merged.
+fn no_pr(gh: &mut FakeGh, cfg: &BuildConfig, area: &str) {
+    for state in ["open", "closed"] {
+        gh.on(Method::Get, &pulls_path(cfg, area, state), Ok(json!([])));
+    }
+}
+
+/// With no issue by the owner, the run stops before anything is done for a session: nothing is
+/// counted, saved, updated or started, and an open pull request is not merged.
+#[test]
+fn no_session_without_the_owners_issue() {
+    for (name, filed, words) in [
+        ("no issue", None, vec!["area 07"]),
+        (
+            "someone else's",
+            Some("session-bot"),
+            vec!["#47", "session-bot", "accept comments m39 07"],
+        ),
+    ] {
+        let w = owner_issues(&["07"]);
+        let list = filed.map(|f| by(issue(&w.cfg, "07", &[]), f));
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![list.into_iter().collect()]);
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        let starter = finishing(1);
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason.as_str(), "issue_missing", "{name}: {detail}");
+        let title = "\"M39 build, area 07: <subject>\"";
+        for word in words.into_iter().chain([title, "the label m39-area"]) {
+            assert!(detail.contains(word), "{name}: no {word:?} in {detail}");
+        }
+        assert!(starter.calls().is_empty(), "{name}");
+        assert_eq!(starter.update_count(), 0, "{name}");
+        assert_eq!(used(&w, "07"), 0, "{name}");
+        assert_eq!(count_of(&w, "session_started"), 0, "{name}");
+        assert!(!w.paths.after_session().exists(), "{name}");
+        assert!(!merged(&gh.calls()), "{name}");
+    }
+}
+
+/// The owner's issue, in any letter case of the login, starts the area's sessions.
+#[test]
+fn the_owners_issue_starts_the_area() {
+    for login in ["owner", "OWNER"] {
+        let mut w = owner_issues(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let mut gh = FakeGh::new();
+        let list = vec![by(issue(&w.cfg, "07", &[]), login)];
+        issues(&mut gh, &w.cfg, vec![list]);
+        no_pr(&mut gh, &w.cfg, "07");
+        let starter = finishing(1);
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{login}");
+        assert_eq!(starter.calls().len(), 1, "{login}");
+    }
+}
+
+/// Only the area reached is asked for its issue: area 06, built, has a session's; area 07 is built
+/// though 08's is a session's and 09 has none; the run stops where 08 is reached.
+#[test]
+fn only_the_area_reached_needs_the_owners_issue() {
+    let w = owner_issues(&["06", "07", "08", "09"]);
+    let mut gh = FakeGh::new();
+    let list = vec![
+        by(issue(&w.cfg, "06", &[&w.cfg.labels.built]), "session-bot"),
+        by(issue(&w.cfg, "07", &[]), "owner"),
+        by(issue(&w.cfg, "08", &[]), "session-bot"),
+    ];
+    issues(&mut gh, &w.cfg, vec![list]);
+    built_on_github(&mut gh, &w.cfg, "06");
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    no_pr(&mut gh, &w.cfg, "08");
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(count_of(&w, "area_built"), 1);
+    assert!(merged(&gh.calls()));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason.as_str(), "issue_missing", "{detail}");
+    assert!(
+        detail.contains("area 08") && detail.contains("#48"),
+        "{detail}"
+    );
+}
+
+/// A merged area without the built label, its issue filed by a session before the owner filed them: it
+/// is marked built and the run goes on.
+#[test]
+fn a_merged_area_with_a_sessions_issue_is_built() {
+    let w = owner_issues(&["07"]);
+    let mut gh = FakeGh::new();
+    let list = vec![by(issue(&w.cfg, "07", &[]), "session-bot")];
+    issues(&mut gh, &w.cfg, vec![list]);
+    gh.on(
+        Method::Get,
+        &pulls_path(&w.cfg, "07", "open"),
+        Ok(json!([])),
+    );
+    built_on_github(&mut gh, &w.cfg, "07");
+    let merged = json!({"number": 17, "merge_commit_sha": MERGE_SHA, "head": {"sha": HEAD}});
+    gh.on(Method::Get, &format!("{R}/pulls/17"), Ok(merged));
+    for to in ["labels", "comments"] {
+        gh.on(
+            Method::Post,
+            &format!("{R}/issues/47/{to}"),
+            Ok(json!({"id": 1})),
+        );
+    }
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(count_of(&w, "area_built"), 1);
+    assert!(starter.calls().is_empty());
+    assert_eq!(used(&w, "07"), 0);
+}
+
+/// What the stop says to do works: the look recorded the other issue, so once the owner's has
+/// replaced it the run stops until `accept comments`, then the area starts.
+#[test]
+fn the_owners_issue_replaces_another() {
+    let mut w = owner_issues(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let reason_of = |w: &World| match last_owner_stop(w) {
+        Some((reason, _)) => reason,
+        None => panic!("no stop"),
+    };
+    let mut gh = FakeGh::new();
+    let other = by(issue(&w.cfg, "07", &[]), "session-bot");
+    issues(&mut gh, &w.cfg, vec![vec![other]]);
+    no_pr(&mut gh, &w.cfg, "07");
+    run(&w, gh, &finishing(1), &Parts::good(), None);
+    assert_eq!(reason_of(&w).as_str(), "issue_missing");
+
+    w.clock.advance(HOUR);
+    let replaced = |w: &World| {
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![by(issue_v(60, true), "owner")]]);
+        no_pr(&mut gh, &w.cfg, "07");
+        gh
+    };
+    run(&w, replaced(&w), &finishing(1), &Parts::good(), None);
+    assert_eq!(reason_of(&w), OwnerReason::CommentsChanged);
+
+    // As `accept comments` saves it.
+    let mut record = Record::load(&w.paths).unwrap();
+    let accepted = record
+        .area("07")
+        .accept(Some(60), &Default::default(), "owner")
+        .unwrap();
+    record.areas.insert("07".into(), accepted);
+    record.save(&w.paths).unwrap();
+    w.clock.advance(HOUR);
+    let starter = finishing(1);
+    run(&w, replaced(&w), &starter, &Parts::good(), None);
+    assert_eq!(starter.calls().len(), 1);
+}
+
+/// The last `stopped_for_owner`.
+fn last_owner_stop(w: &World) -> Option<(OwnerReason, String)> {
+    events(w).iter().rev().find_map(|e| match &e.event {
+        Event::StoppedForOwner { reason, detail, .. } => Some((reason.clone(), detail.clone())),
+        _ => None,
+    })
+}
+
+// ---- 0.3.0, plan 2, Task 10: protected files changed on the base branch (#84) ----
+
+use factoryctl::driver::{BaseChange, base_changes};
+
+const BASE_AT: &str = "b00000000000000000000000000000000000000b";
+const BUILD_AT: &str = "c00000000000000000000000000000000000000c";
+const MET_AT: &str = "d00000000000000000000000000000000000000d";
+
+/// `(path, mode, sha)` of a tree's files.
+type Files<'a> = &'a [(&'a str, &'a str, &'a str)];
+
+fn branch_read(branch: &str) -> String {
+    format!("{R}/branches/{branch}")
+}
+
+fn compare_read() -> String {
+    format!("{R}/compare/{BASE_AT}...{BUILD_AT}?per_page=1")
+}
+
+fn commit_read(commit: &str) -> String {
+    format!("{R}/git/commits/{commit}")
+}
+
+/// The read of the tree of `commit` ([`on_tree`]).
+fn tree_read(commit: &str) -> String {
+    format!("{R}/git/trees/tree-{commit}?recursive=1")
+}
+
+fn on_tree(gh: &mut FakeGh, commit: &str, files: Files) {
+    let entries: Vec<Value> = files
+        .iter()
+        .map(|(path, mode, sha)| {
+            let kind = if *mode == "160000" { "commit" } else { "blob" };
+            json!({"path": path, "mode": mode, "type": kind, "sha": sha})
+        })
+        .collect();
+    gh.on(
+        Method::Get,
+        &commit_read(commit),
+        Ok(json!({"tree": {"sha": format!("tree-{commit}")}})),
+    );
+    gh.on(
+        Method::Get,
+        &tree_read(commit),
+        Ok(json!({"truncated": false, "tree": entries})),
+    );
+}
+
+/// The two branches at their commits, meeting at `MET_AT`, and the trees of all three.
+fn branches_at(gh: &mut FakeGh, met: Files, base: Files, build: Files) {
+    for (branch, at) in [("main", BASE_AT), ("m39-build", BUILD_AT)] {
+        let head = json!({"commit": {"sha": at}});
+        gh.on(Method::Get, &branch_read(branch), Ok(head));
+    }
+    gh.on(
+        Method::Get,
+        &compare_read(),
+        Ok(json!({"status": "diverged", "merge_base_commit": {"sha": MET_AT}})),
+    );
+    on_tree(gh, MET_AT, met);
+    on_tree(gh, BASE_AT, base);
+    on_tree(gh, BUILD_AT, build);
+}
+
+const FILE: &str = "100644";
+const CI: &str = ".github/workflows/ci.yml";
+
+/// `ci.yml` changed on the base branch only.
+fn ci_changed(gh: &mut FakeGh) {
+    let old: Files = &[(CI, FILE, "old")];
+    branches_at(gh, old, &[(CI, FILE, "new")], old);
+}
+
+fn failed(status: Option<u16>, kind: GhErrorKind) -> Result<Value, GhError> {
+    Err(GhError {
+        status,
+        message: "no answer".into(),
+        kind,
+    })
+}
+
+/// Which protected files are reported, from the three trees: the merge base's, the base branch's
+/// and the integration branch's.
+#[test]
+fn base_changes_by_tree() {
+    type Row<'a> = (
+        &'a str,
+        Files<'a>,
+        Files<'a>,
+        Files<'a>,
+        &'a [(&'a str, bool)],
+    );
+    let old: Files = &[(CI, FILE, "old")];
+    let new: Files = &[(CI, FILE, "new")];
+    let own: Files = &[(CI, FILE, "own")];
+    let rows: Vec<Row> = vec![
+        ("changed on the base branch", old, new, old, &[(CI, false)]),
+        ("added on the base branch", &[], new, &[], &[(CI, false)]),
+        ("removed on the base branch", old, &[], old, &[(CI, false)]),
+        (
+            "its mode alone",
+            old,
+            &[(CI, "100755", "old")],
+            old,
+            &[(CI, false)],
+        ),
+        (
+            "a file turned into a link",
+            &[("CLAUDE.md", FILE, "a")],
+            &[("CLAUDE.md", "120000", "b")],
+            &[("CLAUDE.md", FILE, "a")],
+            &[("CLAUDE.md", false)],
+        ),
+        (
+            "a submodule's commit",
+            &[("sub/.claude", "160000", "a")],
+            &[("sub/.claude", "160000", "b")],
+            &[("sub/.claude", "160000", "a")],
+            &[("sub/.claude", false)],
+        ),
+        ("changed on the integration branch", old, old, own, &[]),
+        ("added on the integration branch", &[], &[], own, &[]),
+        ("removed on the integration branch", old, old, &[], &[]),
+        // As after a squash of the base branch's change too: the merge base stays.
+        ("the same change on both", old, new, new, &[]),
+        ("added alike on both", &[], new, new, &[]),
+        ("removed on both", old, &[], &[], &[]),
+        ("changed differently on both", old, new, own, &[(CI, true)]),
+        ("added differently on both", &[], new, own, &[(CI, true)]),
+        ("changed and removed", old, new, &[], &[(CI, true)]),
+        ("removed and changed", old, &[], own, &[(CI, true)]),
+        (
+            "unprotected files",
+            &[("src/a.rs", FILE, "old")],
+            &[("src/a.rs", FILE, "new"), ("docs/b.md", FILE, "new")],
+            &[("src/a.rs", FILE, "old")],
+            &[],
+        ),
+        // Merged in: the merge base is then the base branch's commit of that time.
+        ("after the base branch was merged in", new, new, new, &[]),
+        ("merged in, then changed there", new, new, own, &[]),
+        (
+            "several, by path",
+            old,
+            &[("src/CLAUDE.md", FILE, "n"), (CI, FILE, "new")],
+            own,
+            &[(CI, true), ("src/CLAUDE.md", false)],
+        ),
+    ];
+    let w = world(&["07"]);
+    for (name, met, base, build, want) in rows {
+        let mut gh = FakeGh::new();
+        branches_at(&mut gh, met, base, build);
+        let want: Vec<BaseChange> = want
+            .iter()
+            .map(|(path, both_sides)| BaseChange {
+                path: path.to_string(),
+                both_sides: *both_sides,
+            })
+            .collect();
+        assert_eq!(base_changes(&gh, &w.cfg, &w.protected), Ok(want), "{name}");
+    }
+}
+
+/// A plan named in `[areas.plans]` is left out, of whatever area and whatever other pattern covers
+/// it; every other file of its folder is compared.
+#[test]
+fn base_changes_leave_the_approved_plans_out() {
+    let (mut w, _) = owner_plans(&["07", "08"], false, 1);
+    w.cfg.protected_extra.push("docs/plans/".into());
+    let (seven, eight) = (plan_path("07"), plan_path("08"));
+    let base: Files = &[
+        (&seven, FILE, "new"),
+        (&eight, FILE, "new"),
+        ("docs/plans/README.md", FILE, "new"),
+    ];
+    let mut gh = FakeGh::new();
+    branches_at(&mut gh, &[], base, &[]);
+    for (approved, want) in [
+        (vec![], vec![&*seven, &*eight, "docs/plans/README.md"]),
+        (vec!["08"], vec![&*seven, "docs/plans/README.md"]),
+        (vec!["07", "08"], vec!["docs/plans/README.md"]),
+    ] {
+        for area in &approved {
+            approve(&mut w, area, b"any");
+        }
+        let protected = Protected::for_build(&w.cfg).unwrap();
+        let mut got: Vec<String> = base_changes(&gh, &w.cfg, &protected)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        got.sort();
+        let mut want = want;
+        want.sort();
+        assert_eq!(got, want, "{approved:?}");
+    }
+}
+
+/// A read that fails, or a tree cut short, is never "no change": an error, with whether it is an
+/// outage. Only an integration branch that is not there yet is nothing to report.
+#[test]
+fn base_changes_reads_that_fail() {
+    let w = world(&["07"]);
+    let cut = || Ok(json!({"truncated": true, "tree": []}));
+    let not_found = || failed(Some(404), GhErrorKind::Other);
+    let mut rows: Vec<(String, Result<Value, GhError>, bool)> = Vec::new();
+    for path in [
+        branch_read("main"),
+        branch_read("m39-build"),
+        compare_read(),
+        commit_read(MET_AT),
+        commit_read(BASE_AT),
+        commit_read(BUILD_AT),
+        tree_read(MET_AT),
+        tree_read(BASE_AT),
+        tree_read(BUILD_AT),
+    ] {
+        rows.push((path.clone(), failed(None, GhErrorKind::Unreachable), true));
+        rows.push((path.clone(), failed(Some(502), GhErrorKind::Busy), true));
+        rows.push((
+            path.clone(),
+            failed(Some(401), GhErrorKind::Rejected),
+            false,
+        ));
+        rows.push((path.clone(), Ok(json!({})), false));
+        if path.contains("git/trees") {
+            rows.push((path.clone(), cut(), false));
+        }
+        if path != branch_read("m39-build") {
+            rows.push((path, not_found(), false));
+        }
+    }
+    for (path, answer, waits) in rows {
+        let name = format!("{path}: {answer:?}");
+        let mut gh = FakeGh::new();
+        gh.on(Method::Get, &path, answer);
+        ci_changed(&mut gh);
+        let (why, waited) = base_changes(&gh, &w.cfg, &w.protected).expect_err(&name);
+        assert_eq!(waited, waits, "{name}: {why}");
+    }
+
+    let mut gh = FakeGh::new();
+    gh.on(Method::Get, &branch_read("m39-build"), not_found());
+    ci_changed(&mut gh);
+    assert_eq!(base_changes(&gh, &w.cfg, &w.protected), Ok(vec![]));
+}
+
+/// The fixture's one area and session with `stop_on_base_change` as given, and `ci.yml` changed on
+/// the base branch.
+fn base_changed(stop: bool) -> (World, FakeGh) {
+    let (mut w, mut gh) = one_session();
+    w.cfg.stop_on_base_change = stop;
+    ci_changed(&mut gh);
+    (w, gh)
+}
+
+/// The files of every `base_changed`.
+fn base_events(w: &World) -> Vec<Vec<BaseChange>> {
+    let of = |e: &Envelope| match &e.event {
+        Event::BaseChanged { area, files } => {
+            assert_eq!(area, "07");
+            Some(files.clone())
+        }
+        _ => None,
+    };
+    events(w).iter().filter_map(of).collect()
+}
+
+/// `stop_on_base_change = true`: the run stops before the area's first session, also when the area
+/// was granted more, and nothing is counted.
+#[test]
+fn base_change_stops_before_the_first_session() {
+    for granted in [0, 2] {
+        let (w, gh) = base_changed(true);
+        let mut c = Counts::load(&w.paths).unwrap();
+        c.grant("07", granted);
+        c.save(&w.paths).unwrap();
+        let (starter, parts) = (finishing(1), Parts::good());
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner));
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason.as_str(), "base_changed", "{detail}");
+        for word in [CI, "main", "m39-build"] {
+            assert!(detail.contains(word), "no {word:?} in {detail}");
+        }
+        assert!(!detail.contains("both sides"), "{detail}");
+        assert_no_session(&w, &starter, "base_changed");
+        assert!(!w.paths.after_session().exists());
+        let sent = parts.notifier.sent.lock().unwrap().clone();
+        assert!(
+            sent.iter()
+                .any(|(_, m)| m.contains(CI) && m.contains("a merge commit")),
+            "{sent:?}"
+        );
+    }
+}
+
+/// The detail names at most 20 files, and which of them changed on both sides.
+#[test]
+fn base_change_stop_names_twenty_files() {
+    let (mut w, mut gh) = one_session();
+    w.cfg.stop_on_base_change = true;
+    let paths: Vec<String> = (0..23).map(|n| format!(".github/f{n:02}")).collect();
+    let base: Vec<(&str, &str, &str)> = paths.iter().map(|p| (p.as_str(), FILE, "new")).collect();
+    branches_at(&mut gh, &[], &base, &[(".github/f00", FILE, "own")]);
+    run(&w, gh, &finishing(1), &Parts::good(), None);
+    let (_, detail) = owner_event(&w);
+    assert!(
+        detail.contains(".github/f00 (changed on both sides), .github/f01,"),
+        "{detail}"
+    );
+    assert!(detail.contains(".github/f19 and 3 more"), "{detail}");
+    assert!(!detail.contains("f20"), "{detail}");
+}
+
+/// `stop_on_base_change = false`: logged and notified once for the area's start, and the session
+/// starts.
+#[test]
+fn base_change_is_told_and_the_run_goes_on() {
+    let (mut w, gh) = base_changed(false);
+    w.cfg.sessions.max_sessions = 2;
+    let (starter, parts) = (finishing(2), Parts::good());
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 2);
+    let want = BaseChange {
+        path: CI.into(),
+        both_sides: false,
+    };
+    assert_eq!(base_events(&w), [vec![want]]);
+    let at = |event: &str| names(&w).iter().position(|n| n == event).unwrap();
+    assert!(at("base_changed") < at("session_started"));
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    let told = sent.iter().filter(|(_, m)| m.contains(CI)).count();
+    assert_eq!(told, 1, "{sent:?}");
+    assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+}
+
+/// A first session that is given back leaves the area at its start: not told again in this run.
+#[test]
+fn base_change_is_told_once_for_a_start() {
+    let (w, gh) = base_changed(false);
+    let starter = Timed::new(&w);
+    starter.push(200, 1, &failing(false, None, "server_error"));
+    starter.push(600, 0, &worked());
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(starter.calls.get(), 2);
+    assert_eq!(*starter.used_during.borrow(), [1, 1]);
+    assert_eq!(base_events(&w).len(), 1);
+}
+
+/// An area that has had a session is never stopped in the middle, whatever the setting: the
+/// branches are not even read.
+#[test]
+fn base_change_is_not_looked_for_after_the_first_session() {
+    for (stop, first_area_started) in [(true, true), (false, true), (true, false)] {
+        let (mut w, gh) = base_changed(stop);
+        w.cfg.sessions.max_sessions = 2;
+        count_sessions(&w, u32::from(first_area_started));
+        let starter = finishing(2);
+        run_keep(&w, &gh, &starter, &Parts::good());
+        let read = gh.calls().iter().any(|(_, p, _)| *p == branch_read("main"));
+        assert_eq!(read, !first_area_started, "{stop}");
+        let sessions = if first_area_started { 1 } else { 0 };
+        assert_eq!(starter.calls().len(), sessions, "{stop}");
+        assert!(base_events(&w).is_empty(), "{stop}");
+    }
+}
+
+/// Nothing is said, and the session starts, when there is nothing to report or no integration
+/// branch yet.
+#[test]
+fn no_base_change_starts_the_session() {
+    let old: Files = &[(CI, FILE, "old")];
+    for there in [true, false] {
+        let (mut w, mut gh) = one_session();
+        w.cfg.stop_on_base_change = true;
+        if !there {
+            let gone = failed(Some(404), GhErrorKind::Other);
+            gh.on(Method::Get, &branch_read("m39-build"), gone);
+        }
+        branches_at(&mut gh, old, old, &[(CI, FILE, "own")]);
+        let starter = finishing(1);
+        run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(starter.calls().len(), 1, "{there}");
+        assert_eq!(count_of(&w, "stopped_for_owner"), 0, "{there}");
+        assert!(base_events(&w).is_empty(), "{there}");
+    }
+}
+
+/// A failed read is tried three times, a minute apart, then waited out when it is an outage, and
+/// the owner's when it is not, as a truncated tree is. No session is counted meanwhile.
+#[test]
+fn base_change_reads_are_tried_and_waited_out() {
+    let outage = || failed(Some(502), GhErrorKind::Busy);
+    let cut = || Ok(json!({"truncated": true, "tree": []}));
+    for stop in [true, false] {
+        for (name, path, answer, times) in [
+            ("twice", branch_read("main"), outage(), 2),
+            ("lasting", compare_read(), outage(), 3),
+        ] {
+            let (mut w, mut gh) = one_session();
+            w.cfg.stop_on_base_change = stop;
+            for _ in 0..times {
+                gh.on(Method::Get, &path, answer.clone());
+            }
+            ci_changed(&mut gh);
+            let starter = finishing(1);
+            run(&w, gh, &starter, &Parts::good(), None);
+            assert_eq!(w.clock.sleeps()[..2], [MINUTE, MINUTE], "{name}");
+            assert_eq!(waits(&w).len(), usize::from(times == 3), "{name}");
+            // Found once GitHub is back.
+            assert_eq!(starter.calls().len(), usize::from(!stop), "{name}");
+            assert_eq!(base_events(&w).len(), usize::from(!stop), "{name}");
+            if stop {
+                assert_eq!(owner_event(&w).0.as_str(), "base_changed", "{name}");
+                assert_eq!(used(&w, "07"), 0, "{name}");
+            }
+        }
+        for (path, answer, word) in [
+            (tree_read(BUILD_AT), cut(), "truncated"),
+            (
+                compare_read(),
+                failed(Some(401), GhErrorKind::Rejected),
+                "no answer",
+            ),
+        ] {
+            let (mut w, mut gh) = one_session();
+            w.cfg.stop_on_base_change = stop;
+            gh.on(Method::Get, &path, answer);
+            // The last answer repeats: never read well.
+            let mut again = FakeGh::new();
+            ci_changed(&mut again);
+            for p in [
+                branch_read("main"),
+                branch_read("m39-build"),
+                compare_read(),
+                commit_read(MET_AT),
+                commit_read(BASE_AT),
+                commit_read(BUILD_AT),
+                tree_read(MET_AT),
+                tree_read(BASE_AT),
+            ] {
+                if p != path {
+                    gh.on(Method::Get, &p, again.call(Method::Get, &p, &[]));
+                }
+            }
+            let starter = finishing(1);
+            let got = run(&w, gh, &starter, &Parts::good(), None);
+            assert_eq!(got, end(3, RunEndReason::Owner), "{word}");
+            let (reason, detail) = owner_event(&w);
+            assert_eq!(reason, OwnerReason::GithubError, "{word}");
+            assert!(detail.contains(word), "{detail}");
+            assert_no_session(&w, &starter, word);
+        }
+    }
+}
+
+/// The stop file and an interrupt are obeyed between two tries.
+#[test]
+fn base_change_retry_obeys_a_stop() {
+    for interrupt in [false, true] {
+        let (w, mut gh) = one_session();
+        gh.on(
+            Method::Get,
+            &branch_read("main"),
+            failed(Some(502), GhErrorKind::Busy),
+        );
+        let want = if interrupt {
+            w.clock.interrupt.set(Some(Interrupt::Signal));
+            end(1, RunEndReason::Interrupted)
+        } else {
+            let paths = StatePaths::for_build(&w.cfg);
+            *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+                write_stop(&paths, StopMode::Session).unwrap();
+            }));
+            end(0, RunEndReason::StopSession)
+        };
+        let starter = finishing(1);
+        assert_eq!(run(&w, gh, &starter, &Parts::good(), None), want);
+        assert_eq!(w.clock.sleeps(), [MINUTE]);
+        assert_no_session(&w, &starter, "stopped");
+    }
+}
+
+/// The tamper check and the plan's checks come first.
+#[test]
+fn base_change_comes_after_the_plan() {
+    let (mut w, mut gh) = owner_plans(&["07"], false, 1);
+    w.cfg.stop_on_base_change = true;
+    ci_changed(&mut gh);
+    run(&w, gh, &finishing(1), &Parts::good(), None);
+    assert_eq!(owner_event(&w).0, OwnerReason::PlanMissing);
+
+    let (w, gh) = base_changed(true);
+    let parts = parts_with(vec![Err(TamperFailure::Problems(vec!["changed".into()]))]);
+    run(&w, gh, &finishing(1), &parts, None);
+    assert_eq!(owner_event(&w).0, OwnerReason::Tamper);
 }
