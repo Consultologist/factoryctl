@@ -689,9 +689,14 @@ these `gh` commands; every other one is refused, and the refusal names the list:
   …`, `which gh`): that program may give it words the guard never sees;
 - `gh pr edit` and `gh issue edit` without `--remove-label` (a label is only added), and `gh pr
   edit` without `--base`/`-B` (a pull request's base is set when it is created);
-- `gh api` with GET, anywhere (fields with `-X GET` are a query). GraphQL (any path or address that
-  holds `graphql`, in any case, percent-decoded, so `x/../graphql`, `graphql;x` and
-  `/Graph%51L/` count; whatever the method) only with its query written out (`-f query='…'`) and without `mutation`. On any path, a query field
+- `gh api` with GET, anywhere (fields with `-X GET` are a query). GraphQL is read by its path as
+  GitHub reads it: cut at `?` and `#`, percent-decoded, in any case, without a scheme and host,
+  each segment without `;` parameters, `.` and `..` resolved. A path that is then exactly `graphql`
+  (`graphql`, `/graphql`, its full address, `GraphQL/`, `graphql?x`, `x/../graphql`) is GraphQL,
+  whatever the method; any other path that names `graphql` (`repos/o/r/issues/7?x=graphql`) is
+  refused as ambiguous, so a REST write never reaches the GraphQL checks alone. In the blunt
+  reading only the first path word is judged, since a quoted value is split into words. GraphQL
+  runs only with its query written out (`-f query='…'`) and without `mutation`. On any path, a query field
   holding `mutation` is refused, and so is one that cannot be read: from a file (`-F query=@…`,
   `@-`), from a variable, or with no value; so is `--input` on GraphQL. A method override is refused: a header whose
   name holds `method` (`X-HTTP-Method-Override`, any case, `-H` or `--header`), a header whose name

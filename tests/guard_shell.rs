@@ -2466,23 +2466,56 @@ fn runners_of_git_gh_and_factoryctl_are_refused() {
     ]);
 }
 
-/// Any path that holds `graphql`, in any case and percent-decoded, is GraphQL (#97, S7).
+/// A path is read as GitHub would read it: exactly `graphql` is GraphQL, anything else naming
+/// `graphql` is refused as ambiguous, and a REST write never reaches the GraphQL checks (#97, S12).
 #[test]
-fn any_path_holding_graphql_is_graphql() {
+fn a_graphql_path_is_read_as_github_reads_it() {
     check_all(&[
-        ("gh api -X GET graphql/. -f query=\"$Q\"", false),
-        ("gh api -X GET x/../graphql --input /tmp/q.json", false),
+        // A REST write that names graphql elsewhere is refused.
         (
-            "gh api -X GET 'x/../graphql' -f query='mutation { x }'",
+            "gh api -X PATCH 'repos/o/r/issues/7?x=graphql' -f state=closed",
             false,
         ),
-        ("gh api -X GET 'graphql;x' --input /tmp/q.json", false),
-        ("gh api -X GET /Graph%51L/ --input /tmp/q.json", false),
         (
-            "gh api -X POST 'x/../graphql' -f query='{ viewer { login } }'",
+            "gh api -X PATCH 'repos/o/r/issues/7?q=graphql' -f body=x",
+            false,
+        ),
+        (
+            "gh api -X PATCH 'repos/o/r/issues/7#graphql' -f body=x",
+            false,
+        ),
+        (
+            "gh api -X PATCH repos/o/r/graphql/../issues/7 -f state=closed",
+            false,
+        ),
+        ("gh api -X GET 'search/issues?q=graphql'", false),
+        ("gh api -X GET graphql/x -f query='{ a }'", false),
+        (
+            "bash -c \"gh api -X PATCH repos/o/r/issues/7 -f state=closed -f body=graphql\"",
+            false,
+        ),
+        // GraphQL however written: its checks hold.
+        ("gh api graphql -f query='mutation { x }'", false),
+        ("gh api /graphql -f query='mutation { x }'", false),
+        (
+            "gh api https://api.github.com/graphql -X GET -f query='mutation { x }'",
+            false,
+        ),
+        ("gh api GraphQL/ -f query='mutation { x }'", false),
+        ("gh api 'graphql?x' -f query='mutation { x }'", false),
+        ("gh api x/../graphql -f query='mutation { x }'", false),
+        ("gh api './graphql;p' --input /tmp/q.json", false),
+        ("gh api /Graph%51L/ --input /tmp/q.json", false),
+        ("gh api graphql -f query='{ viewer { login } }'", true),
+        ("gh api /graphql -f query='{ viewer { login } }'", true),
+        (
+            "gh api https://api.github.com/graphql -f query='{ viewer { login } }'",
             true,
         ),
-        ("gh api repos/o/r/issues --input /tmp/q.json -X GET", true),
+        ("gh api GraphQL/ -f query='{ viewer { login } }'", true),
+        ("gh api 'graphql?x' -f query='{ viewer { login } }'", true),
+        ("gh api x/../graphql -f query='{ viewer { login } }'", true),
+        ("gh api -X PATCH repos/o/r/issues/7 -f body=x", true),
     ]);
 }
 
