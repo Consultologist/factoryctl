@@ -22,6 +22,7 @@ use crate::fingerprint::{
     template_link_into, worktree_git_file,
 };
 use crate::service::above::instruction_files_above;
+use crate::service::journal::{self, Decided};
 use crate::service::repos::find_repositories;
 use crate::service::{build_from_env, control_line, escape_into, peer_allowed, peer_uid_of};
 use crate::session::worded_refusal;
@@ -990,6 +991,11 @@ pub struct RootEnv<'a> {
     pub users: &'a dyn crate::doctor::sys::Users,
     /// The build user's lingering and user manager, read by name.
     pub user_manager: &'a dyn Fn(&str) -> crate::user_manager::Facts,
+    /// factoryctl's journal, where each decision is recorded (0.3.0, #94).
+    pub journal: &'a dyn crate::service::journal::Journal,
+    /// What the request is, as its line is peeked at on the connection: called once, after the
+    /// decision.
+    pub request: &'a dyn Fn() -> crate::service::journal::Seen,
 }
 
 /// The build's own managed settings: [`check_settings`] from `stop` with `owner`, then
@@ -1011,14 +1017,80 @@ fn check_builds_settings(
     Ok(())
 }
 
-/// The root step: its control line and exit code. On `Accept` the new baseline is recorded
-/// before the line is made; if it cannot be, the line is a refusal.
-pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
-    let d = gather_and_decide(env);
-    (render(&d), exit_code(&d))
+/// What the decision's journal entry needs beside the decision, found while it is made.
+#[derive(Debug, Default)]
+struct Found {
+    /// The build, once read from the environment.
+    build: Option<String>,
+    /// The tool config's `stop_on_write_failure`, once it is read: always read before anything
+    /// but a refusal can be decided.
+    stop_on_write_failure: Option<bool>,
+    /// The entry's reason in place of the refusal's, when the refusal quotes a file's content
+    /// (the build config's parser quotes the line it refuses).
+    reason: Option<String>,
 }
 
-fn gather_and_decide(env: &RootEnv) -> RootDecision {
+/// The root step: its control line and exit code, its decision recorded in factoryctl's journal
+/// (0.3.0, #94). On `Accept` the new baseline is recorded before the line is made; if it cannot
+/// be, the line is a refusal.
+///
+/// The entry is written after the decision is made, and read back ([`journal::record`]). When
+/// it is not known written, the reply starts with `factoryctl: unjournaled <why>`, then the line:
+/// a refusal stays the same refusal; anything else stands with `stop_on_write_failure = false`,
+/// and is refused (`journal: …`) with `true`, an accepted baseline staying recorded.
+pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
+    let mut found = Found::default();
+    let d = gather_and_decide(env, &mut found);
+    let decided = match &d {
+        RootDecision::Ready => Decided::Ready,
+        RootDecision::Accept { paths, .. } => Decided::Accepted {
+            names: paths.clone(),
+        },
+        RootDecision::Refuse(reason) => Decided::Refused {
+            reason: found.reason.clone().unwrap_or_else(|| reason.clone()),
+        },
+    };
+    // Only root can write factoryctl's journal: a root step that is not root does not try (nor
+    // asks journalctl anything), and says so.
+    let written = if env.euid == 0 {
+        let entry = journal::Entry {
+            build: found.build.clone(),
+            request: (env.request)(),
+            decided,
+        };
+        journal::record(env.journal, &entry)
+    } else {
+        Err("the root step does not run as root, so it cannot write factoryctl's journal".into())
+    };
+    let Err(why) = written else {
+        return (render(&d), exit_code(&d));
+    };
+    let note = control_line("unjournaled ", why.as_bytes());
+    let d = match (d, found.stop_on_write_failure) {
+        (d @ RootDecision::Refuse(_), _) | (d, Some(false)) => d,
+        // `true`, or (never: it is read before anything else is decided) not read: refused.
+        (d, _) => {
+            let what = match &d {
+                RootDecision::Accept { .. } => {
+                    "; the new baseline was recorded all the same (the accept request is spent: \
+                     a new accept config says no change)"
+                }
+                _ => "",
+            };
+            RootDecision::Refuse(worded_refusal(
+                "journal",
+                &format!(
+                    "the root step's decision could not be written to factoryctl's journal, and \
+                     stop_on_write_failure = true in {}, so nothing starts{what}: {why}",
+                    crate::config::tool::TOOL_CONFIG
+                ),
+            ))
+        }
+    };
+    (format!("{note}{}", render(&d)), exit_code(&d))
+}
+
+fn gather_and_decide(env: &RootEnv, found: &mut Found) -> RootDecision {
     use RootDecision::Refuse;
     if env.euid != 0 {
         return Refuse(format!(
@@ -1031,6 +1103,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         Ok(b) => b,
         Err(e) => return Refuse(e),
     };
+    found.build = Some(build.clone());
     // One build per server in this release: exactly one config, this build's. Before anything
     // else is read or acted on, a pending accept request included.
     let cfg = match load_only(env.config_dir, &build) {
@@ -1041,7 +1114,17 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
             | crate::config::ConfigError::NotThisBuild { .. }
             | crate::config::ConfigError::NoBuilds { .. }),
         ) => return Refuse(worded_refusal("several_builds", &e.to_string())),
-        Err(e) => return Refuse(e.to_string()),
+        Err(e) => {
+            // The parser quotes the line it refuses: the journal's entry names the file alone.
+            if let crate::config::ConfigError::Parse { path, .. } = &e {
+                found.reason = Some(format!(
+                    "{}: cannot be parsed as a build config (what the parser said is left out, \
+                     since it quotes the file)",
+                    path.display()
+                ));
+            }
+            return Refuse(e.to_string());
+        }
     };
     // Who connected (0.2.0, Task 16; review B4): only the build's own driver user or root,
     // checked before anything else is read or acted on, a pending accept request included. The
@@ -1062,11 +1145,14 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     }
     // The tool's own config (0.3.0, #94): without a valid one no session starts, and a pending
     // accept request is not acted on.
-    if let Err(e) = crate::config::tool::load_tool_owned(env.tool_config, env.baseline_owner) {
-        return Refuse(worded_refusal(
-            "tool_config",
-            &crate::config::tool::refusal(&e),
-        ));
+    match crate::config::tool::load_tool_owned(env.tool_config, env.baseline_owner) {
+        Ok(tool) => found.stop_on_write_failure = Some(tool.stop_on_write_failure),
+        Err(e) => {
+            return Refuse(worded_refusal(
+                "tool_config",
+                &crate::config::tool::refusal(&e),
+            ));
+        }
     }
     if let Err(e) = check_accounts(&cfg, env.homes) {
         return Refuse(e);
@@ -1951,6 +2037,10 @@ fn copy_file(
     out.sync_all().map_err(|e| err(&e))
 }
 
+/// How long the root step waits for the request's line to arrive, to name it in the journal's
+/// entry: the driver sends it as it connects, so it is there long before the decision is made.
+const PEEK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// `factoryctl session --fingerprint`: the root step with the real system, its line on stdout.
 pub fn root_main() -> ExitCode {
     let build = std::env::var_os("FACTORYCTL_BUILD");
@@ -1981,6 +2071,11 @@ pub fn root_main() -> ExitCode {
         settings_root: Path::new(SETTINGS_ROOT),
         users: &crate::doctor::sys::SystemUsers,
         user_manager: &crate::user_manager::read_system,
+        journal: &crate::service::journal::SystemJournal::installed(),
+        request: &|| {
+            use std::os::fd::AsFd;
+            crate::service::journal::seen_on(io::stdin().as_fd(), PEEK_WAIT)
+        },
     });
     let mut out = io::stdout().lock();
     if out

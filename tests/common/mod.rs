@@ -174,6 +174,7 @@ impl FakeStarter {
         self.push_update_run(Ok(UpdateRun {
             accepted: None,
             answer,
+            unjournaled: None,
         }));
     }
 
@@ -310,6 +311,7 @@ impl SessionStarter for FakeStarter {
             .unwrap_or(Ok(UpdateRun {
                 accepted: None,
                 answer: Ok(Updated::Current),
+                unjournaled: None,
             }))
     }
 
@@ -338,6 +340,7 @@ impl SessionStarter for FakeStarter {
                     result: Err(factoryctl::session::DoctorFailure::Failed(
                         "FakeStarter: cannot connect to the session socket".into(),
                     )),
+                    unjournaled: None,
                 };
             }
             return fixture_rows_pass();
@@ -347,6 +350,7 @@ impl SessionStarter for FakeStarter {
             result: self
                 .doctor(build)
                 .map_err(factoryctl::session::DoctorFailure::Failed),
+            unjournaled: None,
         }
     }
 
@@ -381,6 +385,7 @@ pub fn fixture_rows_pass() -> factoryctl::session::DoctorRun {
     factoryctl::session::DoctorRun {
         accepted: None,
         result: Ok((FIXTURE_ROWS.iter().map(|r| format!("✓ {r}")).collect(), 0)),
+        unjournaled: None,
     }
 }
 

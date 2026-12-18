@@ -300,6 +300,7 @@ fn exited(code: i32) -> SessionRun {
     SessionRun {
         reply: SessionReply::Exited(code),
         accepted: None,
+        unjournaled: None,
     }
 }
 
@@ -670,6 +671,7 @@ fn run_with_tamper(
         tool_config: &w.tool_config,
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     run_driver(&d, from)
 }
@@ -1049,6 +1051,7 @@ fn refused_exits_3_config_changed() {
         SessionRun {
             reply: SessionReply::Refused("~/.claude/settings.json changed".into()),
             accepted: None,
+            unjournaled: None,
         },
         &[],
     );
@@ -1088,6 +1091,7 @@ fn failed_session_waits() {
             Some(SessionRun {
                 reply: SessionReply::Closed,
                 accepted: None,
+                unjournaled: None,
             }),
             -1,
         ),
@@ -1799,6 +1803,7 @@ fn nonce_matches_config_accepted() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: accepted(NONCE, ".claude/settings.json"),
+            unjournaled: None,
         },
         &[],
     );
@@ -1886,6 +1891,7 @@ fn driver_removes_staged_copy_after_install() {
             SessionRun {
                 reply: SessionReply::Exited(0),
                 accepted: accepted(echoed, ".claude/settings.json"),
+                unjournaled: None,
             },
             &[],
         );
@@ -1964,6 +1970,7 @@ fn nonce_mismatch_needs_owner() {
             SessionRun {
                 reply: SessionReply::Exited(0),
                 accepted: accepted(NONCE, ".claude/settings.json"),
+                unjournaled: None,
             },
             &[],
         );
@@ -1995,6 +2002,7 @@ fn accepted_without_request_needs_owner() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: accepted(NONCE, ".claude/settings.json"),
+            unjournaled: None,
         },
         &[],
     );
@@ -2036,6 +2044,7 @@ fn accepted_request_not_removed_needs_owner() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: accepted(NONCE, ".claude/settings.json"),
+            unjournaled: None,
         },
         &[],
     );
@@ -2065,6 +2074,7 @@ fn late_refused_is_a_failed_session() {
         SessionRun {
             reply: SessionReply::LateRefused("no such area".into()),
             accepted: None,
+            unjournaled: None,
         },
         &[],
     );
@@ -2642,6 +2652,7 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: accepted(NONCE, ".claude/settings.json"),
+            unjournaled: None,
         },
         &[],
     );
@@ -2789,6 +2800,7 @@ fn interrupted_run(i: Interrupt) -> SessionRun {
     SessionRun {
         reply: SessionReply::Interrupted(i),
         accepted: None,
+        unjournaled: None,
     }
 }
 
@@ -3142,6 +3154,7 @@ fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts:
         tool_config: &w.tool_config,
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -3352,6 +3365,7 @@ fn run_keep(w: &World, gh: &FakeGh, starter: &dyn SessionStarter, parts: &Parts)
         tool_config: &w.tool_config,
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -3392,6 +3406,7 @@ fn only_a_finished_session_reads_a_ruling() {
                 SessionRun {
                     reply: reply.clone(),
                     accepted: None,
+                    unjournaled: None,
                 },
                 &["{\"type\":\"result\"}"],
             );
@@ -3536,6 +3551,7 @@ fn saved_before_use() {
             Ok(UpdateRun {
                 accepted: None,
                 answer: Ok(Updated::Current),
+                unjournaled: None,
             })
         }
         fn session(
@@ -4277,14 +4293,17 @@ fn a_decided_stop_is_not_held_by_the_login_check() {
     next.push_doctor_run(DoctorRun {
         accepted: None,
         result: Err(DoctorFailure::Failed("cannot connect".into())),
+        unjournaled: None,
     });
     next.push_doctor_run(DoctorRun {
         accepted: None,
         result: Err(DoctorFailure::Failed("cannot connect".into())),
+        unjournaled: None,
     });
     next.push_doctor_run(DoctorRun {
         accepted: None,
         result: Err(DoctorFailure::Failed("cannot connect".into())),
+        unjournaled: None,
     });
     let w2_got = run_keep(&w, &gh, &next, &Parts::good());
     assert_eq!(w2_got, end(3, RunEndReason::Owner));
@@ -4300,6 +4319,7 @@ fn a_decided_stop_is_not_held_by_the_login_check() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: accepted(NONCE, "~/.claude/settings.json"),
+            unjournaled: None,
         },
         &[],
     );
@@ -5308,6 +5328,7 @@ fn the_stop_names_failed_checks() {
         Some(DoctorRun {
             accepted: None,
             result: Ok((lines, 1)),
+            unjournaled: None,
         }),
         false,
     );
@@ -5323,6 +5344,7 @@ fn the_stop_names_failed_checks() {
         Some(DoctorRun {
             accepted: None,
             result: Ok((vec!["✓ signing".into()], 0)),
+            unjournaled: None,
         }),
         false,
     );
@@ -5331,6 +5353,7 @@ fn the_stop_names_failed_checks() {
         Some(DoctorRun {
             accepted: None,
             result: Ok((vec!["✗ invented: x".into()], 1)),
+            unjournaled: None,
         }),
         false,
     );
@@ -5339,6 +5362,7 @@ fn the_stop_names_failed_checks() {
         Some(DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::Failed("no socket".into())),
+            unjournaled: None,
         }),
         false,
     );
@@ -5347,6 +5371,7 @@ fn the_stop_names_failed_checks() {
         Some(DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::TimedOut),
+            unjournaled: None,
         }),
         false,
     );
@@ -5362,6 +5387,7 @@ fn the_stop_names_failed_checks() {
                 received: RECEIVED.into(),
             }),
             result: Ok((vec![], 0)),
+            unjournaled: None,
         }),
         true,
     );
@@ -5440,6 +5466,7 @@ fn stop_during_the_diagnosis() {
         starter.inner.push_doctor_run(DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::Interrupted(i)),
+            unjournaled: None,
         });
         if i == Interrupt::Abort {
             write_stop(&w.paths, StopMode::Abort).unwrap();
@@ -5845,6 +5872,7 @@ fn run_notified(
         tool_config: &w.tool_config,
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -6179,6 +6207,7 @@ fn run_down_at(
         tool_config: &w.tool_config,
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     let end = run_driver(&d, None);
     (end, down.seen.into_inner())
@@ -6456,6 +6485,7 @@ fn outage_waits_share_the_cap() {
         tool_config: &w.tool_config,
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     let got = run_driver(&d, None);
     assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
@@ -6585,6 +6615,7 @@ fn claude_and_github_both_down() {
         tool_config: &w.tool_config,
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     let got = run_driver(&d, None);
     let seen = down.seen.into_inner();
@@ -6996,6 +7027,7 @@ fn login_answer(changed: &[(&str, &str)]) -> DoctorRun {
     DoctorRun {
         accepted: None,
         result: Ok((lines, i32::from(!changed.is_empty()))),
+        unjournaled: None,
     }
 }
 
@@ -7074,6 +7106,7 @@ fn login_check_after_every_end() {
             SessionRun {
                 reply: reply.clone(),
                 accepted: None,
+                unjournaled: None,
             },
             &[],
         );
@@ -7174,6 +7207,7 @@ fn login_check_network() {
         starter.push_doctor_run(DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::TimedOut),
+            unjournaled: None,
         });
     }
     let got = run_keep(&w, &gh, &starter, &Parts::good());
@@ -7316,6 +7350,7 @@ fn login_check_carries_an_accept_request() {
             received: RECEIVED.into(),
         }),
         result: login_answer(&[]).result,
+        unjournaled: None,
     };
     // Written during the wait.
     let w = world(&["07"]);
@@ -7389,6 +7424,7 @@ fn login_check_refusals() {
         result: Err(DoctorFailure::Refused(
             "the build user's configuration changed: ~/.claude/settings.json".into(),
         )),
+        unjournaled: None,
     });
     run_keep(&w, &gh, &starter, &Parts::good());
     let (reason, detail) = owner_event(&w);
@@ -7408,6 +7444,7 @@ fn login_check_refusals() {
         result: Err(DoctorFailure::Refused(
             "user_manager: the build user builder lingers".into(),
         )),
+        unjournaled: None,
     });
     let mut lingering = common::no_user_manager();
     lingering.linger = Ok(true);
@@ -7430,6 +7467,7 @@ fn login_check_refusals() {
         starter.push_doctor_run(DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::LateRefused("SECRET-REASON".into())),
+            unjournaled: None,
         });
     }
     run_keep(&w, &gh, &starter, &Parts::good());
@@ -7716,6 +7754,7 @@ fn config_accepted_received_comes_from_the_drivers_clock() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: accepted(NONCE, ".claude/settings.json"),
+            unjournaled: None,
         },
         &[],
     );
@@ -7909,6 +7948,7 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
             Ok(UpdateRun {
                 accepted: None,
                 answer: Ok(Updated::FetchFailed("no route to host".into())),
+                unjournaled: None,
             }),
         ),
         (
@@ -7916,6 +7956,7 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
             Ok(UpdateRun {
                 accepted: None,
                 answer: Err("no route to host".into()),
+                unjournaled: None,
             }),
         ),
         (
@@ -7927,6 +7968,7 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
             Ok(UpdateRun {
                 accepted: None,
                 answer: Ok(Updated::NotMoved("no route to host".into())),
+                unjournaled: None,
             }),
         ),
     ];
@@ -8160,6 +8202,19 @@ fn update_refused_by_the_root_step() {
         ("several_builds: two configs", OwnerReason::SeveralBuilds),
         ("user_manager: builder lingers", OwnerReason::UserManager),
         ("groups: shared", OwnerReason::Config),
+        // 0.3.0, #94: `stop_on_write_failure = true` and the entry not written: the run stops
+        // before the session is counted.
+        (
+            "journal: the root step's decision could not be written to factoryctl's journal: no \
+             journal socket",
+            OwnerReason::Journal,
+        ),
+        // A refusal not written to the journal stays its own refusal.
+        (
+            "several_builds: two configs (this decision was not written to factoryctl's \
+             journal: no journal socket)",
+            OwnerReason::SeveralBuilds,
+        ),
     ] {
         let (w, gh) = one_session();
         write_accept_request(&w.paths);
@@ -8228,6 +8283,7 @@ fn update_spends_the_accept_request() {
         starter.push_update_run(Ok(UpdateRun {
             accepted: accepted(NONCE, ".claude/settings.json"),
             answer,
+            unjournaled: None,
         }));
         starter.push_session(exited(0), &[]);
         let got = run(&w, gh, &starter, &Parts::good(), None);
@@ -8261,6 +8317,7 @@ fn update_accepting_another_request_stops() {
     starter.push_update_run(Ok(UpdateRun {
         accepted: accepted(NONCE, ".claude/settings.json"),
         answer: Ok(Updated::Current),
+        unjournaled: None,
     }));
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(3, RunEndReason::Owner));
@@ -8313,6 +8370,7 @@ fn stop_between_two_updates() {
             Ok(UpdateRun {
                 accepted: None,
                 answer: Ok(Updated::FetchFailed("down".into())),
+                unjournaled: None,
             }),
             behind(),
         ),
@@ -8321,6 +8379,7 @@ fn stop_between_two_updates() {
             Ok(UpdateRun {
                 accepted: None,
                 answer: Ok(Updated::Current),
+                unjournaled: None,
             }),
             Err(TamperFailure::Unreachable("down".into())),
         ),
@@ -8484,6 +8543,7 @@ fn move_logged_beside_a_foreign_accept() {
     starter.push_update_run(Ok(UpdateRun {
         accepted: accepted(NONCE, ".claude/settings.json"),
         answer: Ok(moved()),
+        unjournaled: None,
     }));
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(3, RunEndReason::Owner));
@@ -9073,6 +9133,7 @@ fn run_moving(
         tool_config: &w.tool_config,
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -9953,6 +10014,7 @@ fn a_failed_session_reads_no_plan() {
         let run = SessionRun {
             reply,
             accepted: None,
+            unjournaled: None,
         };
         starter.push_session(run, &[]);
         run_keep(&w, &gh, &starter, &Parts::good());
@@ -11833,6 +11895,7 @@ fn no_clean_up_with_a_step_after_a_session_owed() {
         next.push_doctor_run(DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::Failed("cannot connect".into())),
+            unjournaled: None,
         });
     }
     let got = run_keep(&w, &gh, &next, &Parts::good());
@@ -11873,4 +11936,101 @@ fn logs_removed_reads_and_renders() {
         "{text}"
     );
     assert!(!factoryctl::notify::notifies(&e));
+}
+
+// ---- 0.3.0, #94: the root step's decisions in the journal ----
+
+/// A session's reply whose root step's decision was not written to the journal.
+fn unjournaled(reply: SessionReply, why: &str) -> SessionRun {
+    SessionRun {
+        reply,
+        accepted: None,
+        unjournaled: Some(why.to_string()),
+    }
+}
+
+/// The notifications of `journal_missed` sent.
+fn journal_notices(parts: &Parts) -> usize {
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    sent.iter()
+        .filter(|(_, m)| m.contains("was not written to factoryctl's journal"))
+        .count()
+}
+
+/// With `stop_on_write_failure = false` the root step's line goes on after `unjournaled`: the
+/// session starts, each request not written is an event (the update, the session, the doctor
+/// after it), and the owner is notified once per session.
+#[test]
+fn journal_missed_is_notified_once_per_session() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 2;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    for _ in 0..2 {
+        starter.push_update_run(Ok(UpdateRun {
+            accepted: None,
+            answer: Ok(Updated::Current),
+            unjournaled: Some("no journal socket".into()),
+        }));
+        starter.push_session(unjournaled(SessionReply::Exited(0), "journal full"), &[]);
+        let mut doctor = common::fixture_rows_pass();
+        doctor.unjournaled = Some("not saved".into());
+        starter.push_doctor_run(doctor);
+    }
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 2);
+    assert_eq!(used(&w, "07"), 2);
+    let missed: Vec<(String, String)> = events(&w)
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::JournalMissed {
+                area,
+                request,
+                detail,
+            } => {
+                assert_eq!(area, "07");
+                Some((request, detail))
+            }
+            _ => None,
+        })
+        .collect();
+    let one = [
+        ("update".to_string(), "no journal socket".to_string()),
+        ("session".to_string(), "journal full".to_string()),
+        ("doctor".to_string(), "not saved".to_string()),
+    ];
+    assert_eq!(missed, [one.clone(), one].concat());
+    assert_eq!(journal_notices(&parts), 2);
+    let logs = session_logs(&w);
+    assert_eq!(
+        logs.matches("factoryctl-driver: the root step's decision on the session request was not written to factoryctl's journal: journal full").count(),
+        2,
+        "{logs}"
+    );
+}
+
+/// A session refused as `journal` (the entry not written with `true`): the run stops for it.
+#[test]
+fn session_refused_as_journal_stops() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::Refused("journal: not written: journal full".into()),
+            accepted: None,
+            unjournaled: None,
+        },
+        &[],
+    );
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Journal);
+    assert!(detail.contains("journal full"), "{detail}");
+    assert!(!OwnerReason::Journal.advice().is_empty());
+    assert_eq!(count_of(&w, "journal_missed"), 0);
 }

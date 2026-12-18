@@ -2509,6 +2509,7 @@ fn foreground_wiring() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: None,
+            unjournaled: None,
         },
         &["{\"type\":\"result\"}"],
     );
@@ -2551,6 +2552,7 @@ fn foreground_wiring() {
         tool_config: &tool_config,
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let disabled = Mutex::new(0);

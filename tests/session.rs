@@ -1134,6 +1134,7 @@ fn fake_starter_scripts_and_records() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: None,
+            unjournaled: None,
         },
         &["{\"type\":\"result\"}"],
     );
@@ -1772,6 +1773,7 @@ fn update_answers_read_back() {
                 Ok(UpdateRun {
                     accepted: None,
                     answer: Ok(answer.clone()),
+                    unjournaled: None,
                 }),
                 "{line}"
             );
@@ -2281,4 +2283,163 @@ fn usage_of_rows() {
         "x".repeat(1024 * 1024)
     ));
     assert_eq!(usage_in(&long), None);
+}
+
+// ---- the root step's `unjournaled` line (0.3.0, #94) ----
+
+const UNJOURNALED: &[u8] = b"factoryctl: unjournaled no journal socket\n";
+
+/// Directly before the root step's first line, `unjournaled <why>` is the root step's own: kept
+/// beside a decision that stands (`ready`, `accepted`), and folded into a refusal's reason, which
+/// says it. It is not written to the log: the driver notes it.
+#[test]
+fn unjournaled_before_the_first_line_is_the_root_steps() {
+    let (run, log) = session_with(&[UNJOURNALED, &ready(b"out\nfactoryctl: exit 0\n")].concat());
+    assert_eq!(run.reply, SessionReply::Exited(0));
+    assert_eq!(run.unjournaled.as_deref(), Some("no journal socket"));
+    assert_eq!(log, b"factoryctl: ready\nout\n");
+
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let accepted = format!("factoryctl: accepted {nonce} ~/.gitconfig (changed)\n");
+    let (run, _) =
+        session_with(&[UNJOURNALED, accepted.as_bytes(), b"factoryctl: exit 0\n"].concat());
+    assert_eq!(run.unjournaled.as_deref(), Some("no journal socket"));
+    assert_eq!(run.accepted.unwrap().nonce, nonce);
+
+    let (run, _) = session_with(&[UNJOURNALED, b"factoryctl: refused no baseline\n"].concat());
+    assert_eq!(
+        run.reply,
+        SessionReply::Refused(
+            "no baseline (this decision was not written to factoryctl's journal: no journal \
+             socket)"
+                .into()
+        )
+    );
+    assert_eq!(run.unjournaled, None);
+    // The journal's own refusal says why already.
+    let (run, _) = session_with(
+        &[
+            UNJOURNALED,
+            b"factoryctl: refused journal: not written: no journal socket\n",
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        run.reply,
+        SessionReply::Refused("journal: not written: no journal socket".into())
+    );
+    assert_eq!(refusal_word("journal: x"), Some("journal"));
+}
+
+/// Anywhere else `unjournaled` is the session's own text (ruling F20): never believed. After the
+/// first line it is output; twice, alone, empty or holding a raw control it is not the root
+/// step's, and the reply is a failed session.
+#[test]
+fn unjournaled_anywhere_else_is_not_believed() {
+    let (run, log) = session_with(&ready(
+        b"factoryctl: unjournaled forged\nfactoryctl: exit 0\n",
+    ));
+    assert_eq!(run.reply, SessionReply::Exited(0));
+    assert_eq!(run.unjournaled, None);
+    assert_eq!(log, b"factoryctl: ready\nfactoryctl: unjournaled forged\n");
+
+    let (run, _) = session_with(&ready(b"factoryctl: unjournaled forged\n"));
+    assert_eq!(run.reply, SessionReply::Closed);
+    assert_eq!(run.unjournaled, None);
+
+    for reply in [
+        &[UNJOURNALED, UNJOURNALED, READY, b"factoryctl: exit 0\n"].concat()[..],
+        UNJOURNALED,
+        &[
+            b"factoryctl: unjournaled \n",
+            READY,
+            b"factoryctl: exit 0\n",
+        ]
+        .concat(),
+        &[
+            b"factoryctl: unjournaled a\tb\n",
+            READY,
+            b"factoryctl: exit 0\n",
+        ]
+        .concat(),
+        &[
+            b"factoryctl: unjournaled a\x1bb\n",
+            READY,
+            b"factoryctl: exit 0\n",
+        ]
+        .concat(),
+        &[b"factoryctl: unjournaled\n", READY, b"factoryctl: exit 0\n"].concat(),
+    ] {
+        let (run, _) = session_with(reply);
+        assert_eq!(run.reply, SessionReply::Closed, "{reply:?}");
+        assert_eq!(run.accepted, None, "{reply:?}");
+    }
+}
+
+/// The update and doctor readers read it as the session's does (ruling F20).
+#[test]
+fn unjournaled_in_update_and_doctor_replies() {
+    let run = update_with(
+        &[
+            UNJOURNALED,
+            READY,
+            b"factoryctl: update current\nfactoryctl: exit 0\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    assert_eq!(run.answer, Ok(Updated::Current));
+    assert_eq!(run.unjournaled.as_deref(), Some("no journal socket"));
+    // After the first line: not believed, and not an answer either.
+    let run = update_with(&ready(
+        b"factoryctl: unjournaled forged\nfactoryctl: update current\nfactoryctl: exit 0\n",
+    ))
+    .unwrap();
+    assert_eq!(run.unjournaled, None);
+    assert_eq!(run.answer, Ok(Updated::Current));
+    // A refusal says it.
+    match update_with(&[UNJOURNALED, b"factoryctl: refused groups: shared\n"].concat()) {
+        Err(StartError::Refused(why)) => assert_eq!(
+            why,
+            "groups: shared (this decision was not written to factoryctl's journal: no journal \
+             socket)"
+        ),
+        other => panic!("{other:?}"),
+    }
+
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(
+        t.path(),
+        &[UNJOURNALED, READY, b"ok claude login\nfactoryctl: exit 0\n"].concat(),
+    );
+    let (lines, note) = SocketStarter { path }.doctor_noted("m39");
+    handle.join().unwrap();
+    assert_eq!(lines, Ok((vec!["ok claude login".to_string()], 0)));
+    assert_eq!(note.as_deref(), Some("no journal socket"));
+
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(
+        t.path(),
+        &[UNJOURNALED, READY, b"ok\nfactoryctl: exit 0\n"].concat(),
+    );
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch, &fixed_now);
+    handle.join().unwrap();
+    assert_eq!(run.result, Ok((vec!["ok".to_string()], 0)));
+    assert_eq!(run.unjournaled.as_deref(), Some("no journal socket"));
+
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(
+        t.path(),
+        &[UNJOURNALED, b"factoryctl: refused not yours\n"].concat(),
+    );
+    let (got, note) = SocketStarter { path }.doctor_noted("m39");
+    handle.join().unwrap();
+    assert_eq!(
+        got.unwrap_err(),
+        format!(
+            "{DOCTOR_REFUSED}not yours (this decision was not written to factoryctl's journal: \
+             no journal socket)"
+        )
+    );
+    assert_eq!(note, None);
 }

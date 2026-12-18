@@ -35,7 +35,7 @@ impl SessionStarter for Fake {
 }
 
 /// The report's text and `failed()`, with a request written first when `request` is given.
-fn rows(request: Option<&str>, fake: Fake) -> (String, bool) {
+fn rows(request: Option<&str>, fake: impl SessionStarter) -> (String, bool) {
     let t = tempfile::tempdir().unwrap();
     let cfg = common::fixture_build(t.path());
     let paths = StatePaths::for_build(&cfg);
@@ -156,4 +156,53 @@ fn refusal_reason_is_escaped() {
     );
     assert!(!out.as_bytes().contains(&0x1b), "{out:?}");
     assert!(out.contains("bad\\x1b]0;x\\x07"), "{out:?}");
+}
+
+/// A starter whose doctor answers with the root step's `unjournaled` note (0.3.0, #94).
+struct Noted(Result<(Vec<String>, i32), String>, Option<String>);
+
+impl SessionStarter for Noted {
+    fn session(
+        &self,
+        _: &str,
+        _: &str,
+        _: &Body,
+        _: &Path,
+        _: &dyn Fn() -> Option<Interrupt>,
+        _now: &dyn Fn() -> String,
+    ) -> Result<SessionRun, StartError> {
+        panic!("doctor never starts a session");
+    }
+    fn doctor(&self, _: &str) -> Result<(Vec<String>, i32), String> {
+        panic!("doctor asks for the note too");
+    }
+    fn doctor_noted(&self, _: &str) -> factoryctl::session::DoctorNoted {
+        (self.0.clone(), self.1.clone())
+    }
+}
+
+/// The root step's decision on doctor's request not written to factoryctl's journal: a warning
+/// row after the session service's, naming why and where to look; the rows go on as before.
+#[test]
+fn unjournaled_doctor_request_warns() {
+    let (out, failed) = rows(
+        None,
+        Noted(
+            Ok((vec!["✓ claude login".into()], 0)),
+            Some("no journal socket at /run/systemd/journal.factoryctl/socket".into()),
+        ),
+    );
+    assert!(!failed, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("✓ session service: "), "{out}");
+    assert_eq!(
+        lines[1],
+        "! journal entry: the root step's decision on this doctor request was not written to \
+         factoryctl's journal: no journal socket at /run/systemd/journal.factoryctl/socket; \
+         sudo factoryctl doctor m39 checks the rows journal socket and journal settings"
+    );
+    assert_eq!(lines[2], "  ✓ claude login");
+    // Without a note, no such row.
+    let (out, _) = rows(None, Noted(Ok((vec![], 0)), None));
+    assert!(!out.contains("journal entry"), "{out}");
 }

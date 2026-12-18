@@ -6,6 +6,7 @@
 pub mod above;
 pub mod exit_line;
 pub mod home;
+pub mod journal;
 pub mod org_policy;
 pub mod repos;
 pub mod root_step;

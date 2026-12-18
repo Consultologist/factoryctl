@@ -98,6 +98,8 @@ pub fn notifies(e: &Event) -> bool {
             | Event::CommentsUpdated { .. }
             | Event::CommentsAccepted { .. }
             | Event::RulingsAfterMerge { .. }
+            // Once per session: the driver says when (0.3.0, #94).
+            | Event::JournalMissed { .. }
     )
 }
 

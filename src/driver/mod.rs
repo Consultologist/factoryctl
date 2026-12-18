@@ -102,7 +102,14 @@ pub struct Driver<'a> {
     pub tool_config_owner: u32,
     /// The areas known built: the last look's, and those merged since (0.3.0, #94). Start it empty.
     pub built_seen: BuiltSeen,
+    /// Whether a `journal_missed` was notified in the session under way (0.3.0, #94): once per
+    /// session. Start it empty.
+    pub journal_told: JournalTold,
 }
+
+/// Whether the session under way has notified a `journal_missed` (0.3.0, #94).
+#[derive(Debug, Default)]
+pub struct JournalTold(std::cell::Cell<bool>);
 
 /// The areas known built, for the clean-up of the session logs (0.3.0, #94): `None` until a look
 /// has read them, so no clean-up is made before one.
@@ -958,6 +965,8 @@ fn owner_pr<T>(
 /// One session of `area`, after its checks: `Ok` to go round again. `rows` counts the sessions
 /// in a row of this run and area that ended the same way.
 fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -> Step {
+    // A new session: its first `journal_missed`, if any, is notified (0.3.0, #94).
+    d.journal_told.0.set(false);
     // Two in a row: the run stops here, where the next session would start, so a label or a
     // built area is still seen first.
     if rows.missing >= 2 {
@@ -1492,6 +1501,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             return owner(d, area, OwnerReason::Config, e);
         }
     };
+    journal_missed(d, area, "session", unjournaled_in(&result), log)?;
     let socket = socket_path(&d.cfg.name);
     let after = |e: &str| {
         format!(
@@ -1567,6 +1577,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                             return owner(d, area, OwnerReason::Config, e);
                         }
                     }
+                    journal_missed(d, area, "session", unjournaled_in(&result), log)?;
                     match &result {
                         Ok(_) => {}
                         Err(StartError::AfterConnect(e) | StartError::Refused(e)) => {
@@ -1745,15 +1756,42 @@ fn run_totals(d: &Driver) -> Option<crate::state::Totals> {
 }
 
 /// The reason to stop on for a refusal by the root step (its first line, trusted): its word
-/// ([`crate::session::refusal_word`]: `several_builds`, `user_manager`, `groups` and
-/// `tool_config`, the last two as `config`), or else a changed configuration, as for a session (0.2.0, Task 15, review M2).
+/// ([`crate::session::refusal_word`]: `several_builds`, `user_manager`, `journal` (0.3.0, #94),
+/// `groups` and `tool_config`, the last two as `config`), or else a changed configuration, as for a session (0.2.0, Task 15, review M2).
 fn refusal_reason(text: &str) -> OwnerReason {
     match crate::session::refusal_word(text) {
         Some("several_builds") => OwnerReason::SeveralBuilds,
         Some("user_manager") => OwnerReason::UserManager,
+        Some("journal") => OwnerReason::Journal,
         Some(_) => OwnerReason::Config,
         None => OwnerReason::ConfigChanged,
     }
+}
+
+/// The root step's decision on a `request` for `area` was not written to factoryctl's journal
+/// (`why`, its `unjournaled` line; 0.3.0, #94): a line in `log`, and `journal_missed`, notified
+/// for the first of the session under way only. Nothing when `why` is `None`.
+fn journal_missed(d: &Driver, area: &str, request: &str, why: Option<&String>, log: &Path) -> Step {
+    let Some(why) = why else {
+        return Ok(());
+    };
+    note(
+        log,
+        &format!(
+            "factoryctl-driver: the root step's decision on the {request} request was not \
+             written to factoryctl's journal: {why}"
+        ),
+    );
+    let first = !d.journal_told.0.get();
+    let event = Event::JournalMissed {
+        area: area.to_string(),
+        request: request.to_string(),
+        detail: why.clone(),
+    };
+    if emit_as(d, event, Some(first))? && first {
+        d.journal_told.0.set(true);
+    }
+    Ok(())
 }
 
 /// `first; second`, or `first` alone when `second` is empty.
@@ -1784,6 +1822,11 @@ fn result_end(result: &Result<SessionRun, StartError>, log: &Path) -> (i32, Sess
         Ok(run) => ended_as(&run.reply, log),
         Err(_) => (NO_EXIT_CODE, SessionEndReason::Failed),
     }
+}
+
+/// The root step's `unjournaled` note on a session call's connection.
+fn unjournaled_in(result: &Result<SessionRun, StartError>) -> Option<&String> {
+    result.as_ref().ok().and_then(|r| r.unjournaled.as_ref())
 }
 
 /// What the root step accepted on a session call's connection.
@@ -2070,6 +2113,8 @@ fn before_session(
         if let Err(e) = spent {
             return Ok(Err(Before::Owner(OwnerReason::Config, e)));
         }
+        let unjournaled = sent.as_ref().ok().and_then(|r| r.unjournaled.as_ref());
+        journal_missed(d, area, "update", unjournaled, log)?;
         let answer = match sent {
             Ok(UpdateRun { answer, .. }) => answer,
             Err(StartError::AfterConnect(e)) => Err(e),

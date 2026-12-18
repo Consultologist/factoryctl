@@ -113,6 +113,7 @@ reason_enum!(OwnerReason {
     SubmodulePin => "submodule_pin",
     LinkOut => "link_out",
     CommitListShort => "commit_list_short",
+    Journal => "journal",
 });
 
 impl OwnerReason {
@@ -274,6 +275,13 @@ impl OwnerReason {
                  commits, and if they are right merge the pull request yourself with a squash \
                  (the next run marks the area built); or have the area's work split into smaller \
                  pull requests."
+            }
+            OwnerReason::Journal => {
+                "The root step's decision could not be written to factoryctl's journal, and \
+                 `stop_on_write_failure = true` in /etc/factoryctl/factoryctl.toml stops the run \
+                 for it before the session (the detail says why): check `sudo factoryctl doctor \
+                 <build>`'s rows `journal socket` and `journal settings`, and `journalctl \
+                 --namespace=factoryctl`, put it right, then run the build again."
             }
             OwnerReason::Unknown(_) => "",
         }
@@ -526,6 +534,14 @@ pub enum Event {
         files: u64,
         bytes: u64,
         #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+    /// The root step's decision on a request for `area` (`request`: `session`, `update` or
+    /// `doctor`) was not written to factoryctl's journal, and `stop_on_write_failure = false` let
+    /// it go on (0.3.0, #94): `detail` is the root step's why. Notified once per session.
+    JournalMissed {
+        area: String,
+        request: String,
         detail: String,
     },
     /// The owner edited these comments on the area's issue: each is now an unread ruling.
@@ -960,6 +976,15 @@ pub fn render_text(e: &Envelope) -> String {
             "old session logs deleted: {}, {}{}",
             crate::state::prune::count_text(*files, "file"),
             crate::state::prune::size_text(*bytes),
+            detail_text(detail)
+        ),
+        Event::JournalMissed {
+            area,
+            request,
+            detail,
+        } => format!(
+            "area {area}: the root step's decision on the {request} request was not written to \
+             factoryctl's journal{}",
             detail_text(detail)
         ),
         Event::SessionsGranted { area, count } => {

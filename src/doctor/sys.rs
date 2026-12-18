@@ -376,11 +376,32 @@ fn run_bounded(
 }
 
 /// Why a bounded child gave no answer.
-enum Unfinished {
+pub(crate) enum Unfinished {
     /// It ran past its deadline and was killed: `<label> did not finish in <n> s`.
     TimedOut(String),
     /// It could not be run, or waited for.
     Failed(String),
+}
+
+/// [`run_bounded`] with a clean environment (a temporary home, run from `/`), the deadline kept
+/// apart from a child that could not be run: for the root step's `journalctl` (0.3.0, #94).
+pub(crate) fn run_clean(
+    prog: &Path,
+    args: &[String],
+    label: &str,
+    timeout: Duration,
+    keep: usize,
+) -> Result<Ran, Unfinished> {
+    let temp_root = std::env::temp_dir();
+    run_bounded_apart(
+        prog,
+        args,
+        label,
+        ChildEnv::Clean,
+        timeout,
+        keep,
+        &temp_root,
+    )
 }
 
 /// [`run_bounded`], a deadline kept apart from a child that could not be run.

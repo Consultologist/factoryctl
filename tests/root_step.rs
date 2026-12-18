@@ -6,6 +6,10 @@ use common::TestHomes;
 use factoryctl::fingerprint::{
     Entry, Fingerprint, collect_tree, content_hash, hashed_as_keys, normalised, sha256_hex,
 };
+use factoryctl::service::journal::{
+    Decided, Entry as JournalEntry, Found, Journal, MAX_DATAGRAM, MAX_MESSAGE, Seen, SystemJournal,
+    record, record_by, seen_in, seen_on,
+};
 use factoryctl::service::root_step::{
     Baseline, BaselineError, BaselineWriteError, RootDecision, RootEnv, RootInputs,
     check_read_only_source, check_template_claude_file, decide, install_from, read_baseline,
@@ -683,6 +687,11 @@ struct World {
     manager: std::cell::RefCell<factoryctl::user_manager::Facts>,
     /// Who connected, when not the driver user (the id `uid_of` gives it).
     peer: std::cell::RefCell<Option<Result<u32, String>>>,
+    /// factoryctl's journal, as the root step writes and reads it (0.3.0, #94): it keeps every
+    /// entry unless a fault is set.
+    journal: FakeJournal,
+    /// The request the root step sees on the connection.
+    seen: std::cell::RefCell<Seen>,
 }
 
 impl World {
@@ -700,6 +709,10 @@ impl World {
             users: common::healthy_users(),
             manager: std::cell::RefCell::new(common::no_user_manager()),
             peer: std::cell::RefCell::new(None),
+            journal: FakeJournal::default(),
+            seen: std::cell::RefCell::new(Seen::Session {
+                area: "07".to_string(),
+            }),
         };
         // Searchable by others, as `/` is: the build user reaches the settings from here.
         fs::set_permissions(w.tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -833,6 +846,8 @@ impl World {
                 assert_eq!(user, "builder");
                 self.manager.borrow().clone()
             },
+            journal: &self.journal,
+            request: &|| self.seen.borrow().clone(),
         })
     }
     fn run(&self) -> (String, ExitCode) {
@@ -1634,7 +1649,12 @@ fn unreadable_refused() {
 fn not_root_refused() {
     let w = World::new();
     w.request(NONCE);
-    assert_refused(&w.run_as(1000, Some("m39"), false), "root");
+    let got = w.run_as(1000, Some("m39"), false);
+    // Not root: no entry is sent (0.3.0, #94), and the reply says so first.
+    let (note, first) = two_lines(&got);
+    assert!(note.starts_with("factoryctl: unjournaled the root step does not run as root"));
+    assert_refused(&(first, got.1), "root");
+    assert!(w.journal.sent.borrow().is_empty());
     // Nothing was recorded.
     assert!(!w.var().exists());
 }
@@ -2174,11 +2194,19 @@ fn session_fingerprint_command() {
     let out = run(&["session", "--fingerprint"]);
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let stdout = String::from_utf8(out.stdout).unwrap();
+    // Not root: nothing is sent to a journal, nor journalctl run (0.3.0, #94), and the reply
+    // says the decision is not recorded before refusing.
+    let (note, first) = stdout.split_once('\n').unwrap();
+    assert_eq!(
+        note,
+        "factoryctl: unjournaled the root step does not run as root, so it cannot write \
+         factoryctl's journal"
+    );
     assert!(
-        stdout.starts_with("factoryctl: refused the root step must run as root"),
+        first.starts_with("factoryctl: refused the root step must run as root"),
         "{stdout:?}"
     );
-    one_line(&stdout);
+    one_line(first);
     for args in [
         &["session", "--fingerprint", "--help"][..],
         &["session", "--help"],
@@ -4125,4 +4153,808 @@ fn accepted_prefix_names_and_type_changes() {
         tree(vec![("template/a".into(), file("aa"))]),
     );
     assert_eq!(got, vec!["~/a (changed)", "~/a/f (removed)"]);
+}
+
+// ---- the system journal is the record of the root step's decisions (0.3.0, #94) ----
+
+/// How the fake journal fails, when it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// The datagram is not sent (no socket, a full one, an entry too large).
+    Send,
+    /// `journalctl --sync` fails (missing, failing, past the limit).
+    Sync,
+    /// The read back fails.
+    Find,
+    /// Sent and saved, but no entry with its id is found.
+    NeverFound,
+    /// An entry with its id, but another message.
+    OtherMessage,
+    /// An entry with its id and message, but another user's.
+    OtherUser,
+    /// An entry with its id and message, root's, under another identifier.
+    OtherIdentifier,
+}
+
+const FAULTS: [Fault; 7] = [
+    Fault::Send,
+    Fault::Sync,
+    Fault::Find,
+    Fault::NeverFound,
+    Fault::OtherMessage,
+    Fault::OtherUser,
+    Fault::OtherIdentifier,
+];
+
+/// A journal that keeps what it is sent and gives it back as journald would, unless `fault`.
+#[derive(Default)]
+struct FakeJournal {
+    sent: std::cell::RefCell<Vec<Vec<u8>>>,
+    fault: std::cell::Cell<Option<Fault>>,
+}
+
+impl FakeJournal {
+    /// The fields of the last datagram sent.
+    fn last(&self) -> Vec<(String, String)> {
+        fields(self.sent.borrow().last().expect("nothing was sent"))
+    }
+    fn last_text(&self) -> String {
+        String::from_utf8(self.sent.borrow().last().unwrap().clone()).unwrap()
+    }
+}
+
+impl Journal for FakeJournal {
+    fn send(&self, datagram: &[u8]) -> Result<(), String> {
+        if self.fault.get() == Some(Fault::Send) {
+            return Err("no journal socket at /run/systemd/journal.factoryctl/socket".into());
+        }
+        self.sent.borrow_mut().push(datagram.to_vec());
+        Ok(())
+    }
+    fn sync(&self, _: std::time::Instant) -> Result<(), String> {
+        match self.fault.get() {
+            Some(Fault::Sync) => Err("journalctl --sync: exit 1".into()),
+            _ => Ok(()),
+        }
+    }
+    fn find(&self, id: &str, _: std::time::Instant) -> Result<Vec<Found>, String> {
+        let f = self.last();
+        let get = |k: &str| {
+            f.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_bytes().to_vec())
+        };
+        if get("FACTORYCTL_ENTRY") != Some(id.as_bytes().to_vec()) {
+            return Ok(vec![]);
+        }
+        let mut found = Found {
+            entry: get("FACTORYCTL_ENTRY"),
+            message: get("MESSAGE"),
+            identifier: get("SYSLOG_IDENTIFIER"),
+            uid: Some("0".to_string()),
+        };
+        match self.fault.get() {
+            Some(Fault::Find) => return Err("journalctl: exit 1".into()),
+            Some(Fault::NeverFound) => return Ok(vec![]),
+            Some(Fault::OtherMessage) => found.message = Some(b"something else".to_vec()),
+            Some(Fault::OtherUser) => found.uid = Some("1000".to_string()),
+            Some(Fault::OtherIdentifier) => found.identifier = Some(b"factoryctl".to_vec()),
+            _ => {}
+        }
+        Ok(vec![found])
+    }
+}
+
+/// A datagram's `KEY=value` lines, in order. Every line must have a key and end with `\n`.
+fn fields(datagram: &[u8]) -> Vec<(String, String)> {
+    let text = std::str::from_utf8(datagram).unwrap();
+    let body = text
+        .strip_suffix('\n')
+        .expect("a datagram ends with a newline");
+    body.split('\n')
+        .map(|line| {
+            let (k, v) = line.split_once('=').unwrap_or_else(|| panic!("{line:?}"));
+            (k.to_string(), v.to_string())
+        })
+        .collect()
+}
+
+fn field<'a>(f: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    f.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+const ID: &str = "00112233445566778899aabbccddeeff";
+
+fn entry(build: &str, request: Seen, decided: Decided) -> JournalEntry {
+    JournalEntry {
+        build: Some(build.to_string()),
+        request,
+        decided,
+    }
+}
+
+/// One entry for each decision: the build, the request (and its area), the decision, the
+/// accepted entries with their count, the reason; under factoryctl's identifier and the id given.
+#[test]
+fn journal_entry_rows() {
+    let session = Seen::Session {
+        area: "07".to_string(),
+    };
+    let names = vec![
+        "~/.gitconfig (changed)".to_string(),
+        "~/.claude/plugins (added, 412 paths)".to_string(),
+        "1 entry too long to show".to_string(),
+        "and 3 more entries".to_string(),
+    ];
+    // The entry; the request, area, decision and count fields; the message.
+    type Row<'a> = (
+        JournalEntry,
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+    );
+    let rows: Vec<Row> = vec![
+        (
+            entry("m39", session.clone(), Decided::Ready),
+            "session",
+            Some("07"),
+            "ready",
+            None,
+            "m39: session request for area 07: ready",
+        ),
+        (
+            entry("m39", Seen::Update, Decided::Accepted { names }),
+            "update",
+            None,
+            "accepted",
+            // Two named, one too long, three more.
+            Some("6"),
+            "m39: update request: accepted 6 changes: ~/.gitconfig (changed), ~/.claude/plugins \
+             (added, 412 paths), 1 entry too long to show, and 3 more entries",
+        ),
+        (
+            entry(
+                "m39",
+                Seen::Doctor,
+                Decided::Accepted {
+                    names: vec!["first baseline".to_string()],
+                },
+            ),
+            "doctor",
+            None,
+            "accepted",
+            Some("0"),
+            "m39: doctor request: accepted 0 changes: first baseline",
+        ),
+        (
+            entry(
+                "m39",
+                Seen::Unknown("no request line within 1 s".into()),
+                Decided::Refused {
+                    reason: "no baseline: run `factoryctl accept config m39`".into(),
+                },
+            ),
+            "unknown",
+            None,
+            "refused",
+            None,
+            "m39: unknown request (no request line within 1 s): refused: no baseline: run \
+             `factoryctl accept config m39`",
+        ),
+    ];
+    for (e, request, area, decision, changes, message) in rows {
+        let f = fields(&e.datagram(ID));
+        assert_eq!(field(&f, "MESSAGE"), Some(message), "{f:?}");
+        assert_eq!(e.message(), message);
+        assert_eq!(field(&f, "SYSLOG_IDENTIFIER"), Some("factoryctl-root"));
+        assert_eq!(field(&f, "FACTORYCTL_ENTRY"), Some(ID));
+        assert_eq!(field(&f, "FACTORYCTL_BUILD"), Some("m39"));
+        assert_eq!(field(&f, "FACTORYCTL_REQUEST"), Some(request));
+        assert_eq!(field(&f, "FACTORYCTL_AREA"), area);
+        assert_eq!(field(&f, "FACTORYCTL_DECISION"), Some(decision));
+        assert_eq!(field(&f, "FACTORYCTL_CHANGES"), changes);
+        let priority = if decision == "refused" { "4" } else { "6" };
+        assert_eq!(field(&f, "PRIORITY"), Some(priority));
+        // Each key once.
+        let keys: std::collections::BTreeSet<&String> = f.iter().map(|(k, _)| k).collect();
+        assert_eq!(keys.len(), f.len(), "{f:?}");
+    }
+    // A build not read is named so.
+    let e = JournalEntry {
+        build: None,
+        request: Seen::Unknown("x".into()),
+        decided: Decided::Refused {
+            reason: "FACTORYCTL_BUILD is not set".into(),
+        },
+    };
+    let f = fields(&e.datagram(ID));
+    assert_eq!(field(&f, "FACTORYCTL_BUILD"), None);
+    assert!(
+        e.message().starts_with("(build not read): "),
+        "{}",
+        e.message()
+    );
+}
+
+/// A line break, or any control character, in a name, the build, an area or a reason is escaped:
+/// it never ends a field or adds one.
+#[test]
+fn journal_entry_line_breaks_add_no_field() {
+    let forged = [
+        "x\nSYSLOG_IDENTIFIER=forged",
+        "x\r\nFACTORYCTL_DECISION=ready",
+        "x\u{2028}PRIORITY=0",
+        "x\0MESSAGE=forged",
+        "x\x1b[2J",
+    ];
+    for f in forged {
+        let rows = [
+            entry(f, Seen::Update, Decided::Ready),
+            entry(
+                "m39",
+                Seen::Session {
+                    area: f.to_string(),
+                },
+                Decided::Ready,
+            ),
+            entry(
+                "m39",
+                Seen::Unknown(f.to_string()),
+                Decided::Accepted {
+                    names: vec![f.to_string(), format!("~/{f} (changed)")],
+                },
+            ),
+            entry(
+                "m39",
+                Seen::Doctor,
+                Decided::Refused {
+                    reason: f.to_string(),
+                },
+            ),
+        ];
+        for e in rows {
+            let datagram = e.datagram(ID);
+            let got = fields(&datagram);
+            let keys: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+            for k in &keys {
+                assert!(
+                    [
+                        "MESSAGE",
+                        "PRIORITY",
+                        "SYSLOG_IDENTIFIER",
+                        "FACTORYCTL_ENTRY",
+                        "FACTORYCTL_BUILD",
+                        "FACTORYCTL_REQUEST",
+                        "FACTORYCTL_AREA",
+                        "FACTORYCTL_DECISION",
+                        "FACTORYCTL_CHANGES",
+                    ]
+                    .contains(k),
+                    "{f:?}: {k:?} in {got:?}"
+                );
+            }
+            let unique: std::collections::BTreeSet<&&str> = keys.iter().collect();
+            assert_eq!(unique.len(), keys.len(), "{f:?}: {got:?}");
+            assert_eq!(field(&got, "SYSLOG_IDENTIFIER"), Some("factoryctl-root"));
+            for (_, v) in &got {
+                assert!(
+                    !v.chars().any(|c| c.is_control() || c == '\u{2028}'),
+                    "{f:?}: {v:?}"
+                );
+            }
+        }
+    }
+}
+
+/// An entry stays bounded whatever its reason or names: its message at most 3800 bytes, cut
+/// with `…`, and the datagram far under the limit.
+#[test]
+fn journal_entry_is_bounded() {
+    let long = "a".repeat(100_000);
+    for e in [
+        entry(
+            "m39",
+            Seen::Update,
+            Decided::Refused {
+                reason: long.clone(),
+            },
+        ),
+        entry(
+            "m39",
+            Seen::Update,
+            Decided::Accepted {
+                names: vec![long.clone(); 30],
+            },
+        ),
+        entry("m39", Seen::Session { area: long.clone() }, Decided::Ready),
+    ] {
+        let m = e.message();
+        assert!(m.len() <= MAX_MESSAGE, "{}", m.len());
+        assert!(m.ends_with('…'), "{m}");
+        assert!(e.datagram(ID).len() <= MAX_DATAGRAM / 2);
+    }
+}
+
+/// `record`: sent, saved and found with the same message and identifier, written by root.
+/// Anything else is not written, with why; the id is new for each entry.
+#[test]
+fn record_rows() {
+    let e = entry("m39", Seen::Update, Decided::Ready);
+    let j = FakeJournal::default();
+    assert_eq!(record(&j, &e), Ok(()));
+    record(&j, &e).unwrap();
+    let ids: Vec<String> = j
+        .sent
+        .borrow()
+        .iter()
+        .map(|d| field(&fields(d), "FACTORYCTL_ENTRY").unwrap().to_string())
+        .collect();
+    assert_ne!(ids[0], ids[1]);
+    assert!(ids.iter().all(|i| i.len() == 32), "{ids:?}");
+    for (fault, why) in [
+        (Fault::Send, "no journal socket"),
+        (Fault::Sync, "journalctl --sync"),
+        (Fault::Find, "journalctl"),
+        (Fault::NeverFound, "no entry with its id"),
+        (Fault::OtherMessage, "not with its message"),
+        (Fault::OtherUser, "user id 1000"),
+        (Fault::OtherIdentifier, "not under factoryctl-root"),
+    ] {
+        let j = FakeJournal::default();
+        j.fault.set(Some(fault));
+        let got = record(&j, &e).unwrap_err();
+        assert!(got.contains(why), "{fault:?}: {got}");
+    }
+    // Past the limit before the read back: not written, whatever is there.
+    let j = FakeJournal::default();
+    let got = record_by(&j, &e, std::time::Instant::now()).unwrap_err();
+    assert!(got.contains("5 s"), "{got}");
+}
+
+/// The tool config with `stop_on_write_failure` set to `stop`.
+fn stop_on_write_failure(w: &World, stop: bool) {
+    let text = common::TOOL_TOML.replace(
+        "stop_on_write_failure = false",
+        &format!("stop_on_write_failure = {stop}"),
+    );
+    fs::write(w.tool_config(), text).unwrap();
+}
+
+/// The root step journals each decision, with the request it saw: ready, accepted (first
+/// baseline) and refused, and its line is unchanged when the entry is written.
+#[test]
+fn root_step_journals_each_decision() {
+    let w = World::new();
+    w.request(NONCE);
+    *w.seen.borrow_mut() = Seen::Update;
+    let got = w.run();
+    assert_eq!(
+        got.0,
+        format!("factoryctl: accepted {NONCE} first baseline\n")
+    );
+    let f = w.journal.last();
+    assert_eq!(field(&f, "FACTORYCTL_DECISION"), Some("accepted"));
+    assert_eq!(field(&f, "FACTORYCTL_REQUEST"), Some("update"));
+    assert_eq!(field(&f, "FACTORYCTL_BUILD"), Some("m39"));
+    assert_eq!(
+        field(&f, "MESSAGE"),
+        Some("m39: update request: accepted 0 changes: first baseline")
+    );
+    w.unrequest();
+    *w.seen.borrow_mut() = Seen::Session {
+        area: "07".to_string(),
+    };
+    assert_eq!(
+        w.run(),
+        ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
+    );
+    let f = w.journal.last();
+    assert_eq!(field(&f, "FACTORYCTL_DECISION"), Some("ready"));
+    assert_eq!(field(&f, "FACTORYCTL_AREA"), Some("07"));
+    let got = w.run_as(0, Some("m39"), true);
+    assert_refused(&got, "ANTHROPIC_API_KEY");
+    let f = w.journal.last();
+    assert_eq!(field(&f, "FACTORYCTL_DECISION"), Some("refused"));
+    assert!(field(&f, "MESSAGE").unwrap().contains("ANTHROPIC_API_KEY"));
+    // A refusal before the build is read: journaled all the same.
+    let got = w.run_as(0, None, false);
+    assert!(got.0.starts_with("factoryctl: refused "), "{got:?}");
+    let f = w.journal.last();
+    assert_eq!(field(&f, "FACTORYCTL_BUILD"), None);
+    assert_eq!(w.journal.sent.borrow().len(), 4);
+}
+
+/// The accepted entry names what the accepted line names (Task 5's summary, ruling F21): at most
+/// 20 entries, then `and N more entries`, and counts them all.
+#[test]
+fn accepted_entry_names_the_accepted_line() {
+    let w = World::new().accepted();
+    let rules = w.template().join(".claude/rules");
+    for i in 0..25 {
+        fs::write(rules.join(format!("r{i:02}.md")), "x").unwrap();
+    }
+    w.request(OTHER);
+    let got = w.run();
+    let paths = got
+        .0
+        .strip_prefix(&format!("factoryctl: accepted {OTHER} "))
+        .unwrap()
+        .trim_end();
+    assert!(paths.ends_with("and 5 more entries"), "{paths}");
+    let f = w.journal.last();
+    assert_eq!(field(&f, "FACTORYCTL_CHANGES"), Some("25"));
+    assert_eq!(
+        field(&f, "MESSAGE").unwrap(),
+        format!("m39: session request for area 07: accepted 25 changes: {paths}")
+    );
+}
+
+/// No file's content in an entry: a changed file's new text, a build config that cannot be parsed
+/// (its parser quotes the line), a tool config holding a secret.
+#[test]
+fn no_file_content_in_an_entry() {
+    let w = World::new().accepted();
+    // A changed file's new text (a secret would be refused as a secret: see the template rows).
+    fs::write(
+        w.template().join(".gitconfig"),
+        "[user]\n\tname = CONTENT-OF-THE-FILE\n",
+    )
+    .unwrap();
+    w.request(OTHER);
+    let got = w.run();
+    assert!(got.0.starts_with("factoryctl: accepted "), "{got:?}");
+    let text = w.journal.last_text();
+    assert!(text.contains("~/.gitconfig (changed)"), "{text}");
+    assert!(!text.contains("CONTENT-OF-THE-FILE"), "{text}");
+    w.unrequest();
+
+    let etc = w.tmp.path().join("etc");
+    let good = fs::read_to_string(etc.join("m39.toml")).unwrap();
+    fs::write(
+        etc.join("m39.toml"),
+        format!("{good}\nnot toml = = \"{}\"\n", common::SECRET),
+    )
+    .unwrap();
+    let got = w.run();
+    assert!(got.0.starts_with("factoryctl: refused "), "{got:?}");
+    let text = w.journal.last_text();
+    assert!(!text.contains(common::SECRET), "{text}");
+    assert!(text.contains("m39.toml"), "{text}");
+    fs::write(etc.join("m39.toml"), good).unwrap();
+
+    fs::write(w.tool_config(), common::tool_toml_with_secret()).unwrap();
+    let got = w.run();
+    assert!(
+        got.0.starts_with("factoryctl: refused tool_config: "),
+        "{got:?}"
+    );
+    assert!(!w.journal.last_text().contains(common::SECRET));
+}
+
+/// The two lines of a reply after an entry that was not written.
+fn two_lines(got: &(String, ExitCode)) -> (String, String) {
+    let lines: Vec<&str> = got.0.split_inclusive('\n').collect();
+    assert_eq!(lines.len(), 2, "{got:?}");
+    one_line(lines[0]);
+    one_line(lines[1]);
+    (lines[0].to_string(), lines[1].to_string())
+}
+
+/// An entry not written, for each way it can fail: with `false` the session starts, after the
+/// `unjournaled` line; with `true` it is refused as `journal`. Either way the line says why.
+#[test]
+fn journal_failures_with_each_value() {
+    for fault in FAULTS {
+        for stop in [false, true] {
+            let w = World::new().accepted();
+            stop_on_write_failure(&w, stop);
+            w.journal.fault.set(Some(fault));
+            let got = w.run();
+            let (note, first) = two_lines(&got);
+            assert!(
+                note.starts_with("factoryctl: unjournaled ") && note.len() > 30,
+                "{fault:?} {stop}: {note:?}"
+            );
+            if stop {
+                assert!(
+                    first.starts_with("factoryctl: refused journal: "),
+                    "{fault:?}: {first:?}"
+                );
+                assert!(first.contains("stop_on_write_failure"), "{first:?}");
+                assert_eq!(got.1, ExitCode::from(3));
+            } else {
+                assert_eq!(first, "factoryctl: ready\n", "{fault:?}");
+                assert_eq!(got.1, ExitCode::SUCCESS);
+            }
+        }
+    }
+}
+
+/// A refusal stays the same refusal when its entry is not written, with either value.
+#[test]
+fn a_refusal_stays_a_refusal() {
+    for stop in [false, true] {
+        let w = World::new().accepted();
+        stop_on_write_failure(&w, stop);
+        w.journal.fault.set(Some(Fault::NeverFound));
+        let got = w.run_as(0, Some("m39"), true);
+        let (note, first) = two_lines(&got);
+        assert!(note.starts_with("factoryctl: unjournaled "), "{note:?}");
+        assert!(
+            first.starts_with("factoryctl: refused ANTHROPIC_API_KEY"),
+            "{stop}: {first:?}"
+        );
+        assert_eq!(got.1, ExitCode::from(3));
+    }
+}
+
+/// An accept whose entry is not written with `true`: refused, and the refusal says the baseline
+/// is recorded (the accept request is spent), so `accept config` again says `no change`.
+#[test]
+fn accept_not_journaled_with_true() {
+    let w = World::new();
+    stop_on_write_failure(&w, true);
+    w.request(NONCE);
+    w.journal.fault.set(Some(Fault::OtherUser));
+    let got = w.run();
+    let (_, first) = two_lines(&got);
+    assert!(
+        first.starts_with("factoryctl: refused journal: "),
+        "{first:?}"
+    );
+    assert!(first.contains("baseline was recorded"), "{first:?}");
+    let b = read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw())
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.nonce, NONCE);
+}
+
+// ---- the journal itself: the socket and journalctl, never this machine's ----
+
+/// A stand-in journalctl in `dir`: it notes its arguments in `dir/argv`; `--sync` runs `sync`;
+/// anything else runs `read`.
+fn stand_in(dir: &std::path::Path, sync: &str, read: &str) -> PathBuf {
+    let path = dir.join("journalctl");
+    let d = dir.display();
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {d}/argv; done\n\
+             for a in \"$@\"; do if [ \"$a\" = --sync ]; then {sync}; fi; done\n{read}\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn system(dir: &std::path::Path, journalctl: PathBuf) -> SystemJournal {
+    SystemJournal {
+        socket: dir.join("socket"),
+        journalctl,
+        namespace: "factoryctl".to_string(),
+        max_datagram: MAX_DATAGRAM,
+    }
+}
+
+/// Sending: no socket, a full one (nothing reads it: the send fails at once, never waits), an
+/// entry too large.
+#[test]
+fn system_journal_send_rows() {
+    let t = tempfile::tempdir().unwrap();
+    let j = system(t.path(), t.path().join("journalctl"));
+    let e = j.send(b"MESSAGE=x\n").unwrap_err();
+    assert!(e.contains("no journal socket"), "{e}");
+
+    let _listener = std::os::unix::net::UnixDatagram::bind(t.path().join("socket")).unwrap();
+    let started = std::time::Instant::now();
+    let mut full = None;
+    for _ in 0..100_000 {
+        if let Err(e) = j.send(&[b'x'; 4096]) {
+            full = Some(e);
+            break;
+        }
+    }
+    let full = full.expect("the socket never filled");
+    assert!(full.contains("is full"), "{full}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+    let small = SystemJournal {
+        max_datagram: 64,
+        ..system(t.path(), t.path().join("journalctl"))
+    };
+    let e = small.send(&[b'x'; 65]).unwrap_err();
+    assert!(e.contains("65 bytes") && e.contains("64"), "{e}");
+}
+
+/// journalctl: missing, failing, past the limit; each a failure, within the limit.
+#[test]
+fn system_journal_journalctl_rows() {
+    let t = tempfile::tempdir().unwrap();
+    let soon = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let missing = system(t.path(), t.path().join("nothing-here"));
+    let e = missing.sync(soon()).unwrap_err();
+    assert!(e.contains("journalctl"), "{e}");
+    assert!(missing.find(ID, soon()).is_err());
+
+    let failing = system(
+        t.path(),
+        stand_in(t.path(), "echo bad >&2; exit 1", "exit 1"),
+    );
+    let e = failing.sync(soon()).unwrap_err();
+    assert!(e.contains("exit 1") && e.contains("bad"), "{e}");
+    let e = failing.find(ID, soon()).unwrap_err();
+    assert!(e.contains("exit 1"), "{e}");
+
+    let slow = system(t.path(), stand_in(t.path(), "sleep 30", "sleep 30"));
+    let started = std::time::Instant::now();
+    let until = started + std::time::Duration::from_millis(400);
+    let e = slow.sync(until).unwrap_err();
+    assert!(e.contains("limit"), "{e}");
+    let e = slow.find(ID, until).unwrap_err();
+    assert!(e.contains("limit"), "{e}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    // Already past: not run at all.
+    fs::remove_file(t.path().join("argv")).ok();
+    let e = slow.sync(std::time::Instant::now()).unwrap_err();
+    assert!(e.contains("limit"), "{e}");
+    assert!(!t.path().join("argv").exists());
+}
+
+/// A whole entry through a socket of the test's and a stand-in journalctl that gives back what
+/// a thread received: written. Then the read back's answers that are not ours.
+#[test]
+fn system_journal_round_trip() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().to_path_buf();
+    let listener = std::os::unix::net::UnixDatagram::bind(dir.join("socket")).unwrap();
+    let found = dir.join("found.json");
+    let journalctl = stand_in(
+        &dir,
+        &format!(
+            "while [ ! -e {f} ]; do sleep 0.05; done; exit 0",
+            f = found.display()
+        ),
+        &format!("cat {}", found.display()),
+    );
+    let j = system(&dir, journalctl);
+    let e = entry("m39", Seen::Update, Decided::Ready);
+    // The stand-in journald: what arrived, as journalctl's JSON gives it, `answer` choosing how.
+    let journald = |answer: fn(&mut serde_json::Value)| {
+        let listener = listener.try_clone().unwrap();
+        let found = found.clone();
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            let n = listener.recv(&mut buf).unwrap();
+            let mut v = serde_json::json!({"__CURSOR": "s=1", "_UID": "0"});
+            for (k, val) in fields(&buf[..n]) {
+                v[k] = serde_json::Value::String(val);
+            }
+            answer(&mut v);
+            fs::write(&found, format!("{v}\n")).unwrap();
+        })
+    };
+    // How the stand-in changes what it gives back, and why the entry is then not written.
+    type Answer = fn(&mut serde_json::Value);
+    let rows: Vec<(Answer, Option<&str>)> = vec![
+        (|_| {}, None),
+        // The message as journalctl gives a field it does not print: its bytes.
+        (
+            |v| {
+                let bytes: Vec<serde_json::Value> = v["MESSAGE"]
+                    .as_str()
+                    .unwrap()
+                    .bytes()
+                    .map(serde_json::Value::from)
+                    .collect();
+                v["MESSAGE"] = serde_json::Value::Array(bytes);
+            },
+            None,
+        ),
+        (
+            |v| v["MESSAGE"] = serde_json::json!("forged"),
+            Some("not with its message"),
+        ),
+        (
+            |v| {
+                let m = v["MESSAGE"].clone();
+                v["MESSAGE"] = serde_json::json!([m, "second"]);
+            },
+            Some("not with its message"),
+        ),
+        (
+            |v| v["_UID"] = serde_json::json!("1000"),
+            Some("user id 1000"),
+        ),
+        (
+            |v| {
+                v.as_object_mut().unwrap().remove("_UID");
+            },
+            Some("no user id"),
+        ),
+        (
+            |v| v["FACTORYCTL_ENTRY"] = serde_json::json!("ffffffffffffffffffffffffffffffff"),
+            Some("no entry with its id"),
+        ),
+    ];
+    for (answer, want) in rows {
+        fs::remove_file(&found).ok();
+        fs::remove_file(dir.join("argv")).ok();
+        let thread = journald(answer);
+        let got = record(&j, &e);
+        thread.join().unwrap();
+        match want {
+            None => assert_eq!(got, Ok(())),
+            Some(why) => {
+                let e = got.unwrap_err();
+                assert!(e.contains(why), "{e}");
+            }
+        }
+        let argv = fs::read_to_string(dir.join("argv")).unwrap();
+        let argv: Vec<&str> = argv.lines().collect();
+        assert_eq!(argv[..2], ["--namespace=factoryctl", "--sync"], "{argv:?}");
+        assert_eq!(argv[2], "--namespace=factoryctl", "{argv:?}");
+        assert!(argv.contains(&"--output=json"), "{argv:?}");
+        assert!(
+            argv.last().unwrap().starts_with("FACTORYCTL_ENTRY="),
+            "{argv:?}"
+        );
+    }
+}
+
+/// The request's kind, from its line as it was peeked at.
+#[test]
+fn seen_in_rows() {
+    for (bytes, want) in [
+        (
+            &b"session m39 07\n"[..],
+            Seen::Session {
+                area: "07".to_string(),
+            },
+        ),
+        (
+            b"session m39 07 body 12\n{\"rulings\":[",
+            Seen::Session {
+                area: "07".to_string(),
+            },
+        ),
+        (b"update m39\n", Seen::Update),
+        (b"doctor m39\n", Seen::Doctor),
+    ] {
+        assert_eq!(seen_in(bytes), want, "{bytes:?}");
+    }
+    for bytes in [
+        &b"session m39 07"[..],
+        b"",
+        b"launch m39\n",
+        b"session m39 0\x017\n",
+        b"update  m39\n",
+    ] {
+        assert!(
+            matches!(seen_in(bytes), Seen::Unknown(ref why) if !why.is_empty()),
+            "{bytes:?}"
+        );
+    }
+}
+
+/// The line is peeked at, never read: the service's own step still reads the whole request. With
+/// nothing sent, the wait ends and the request is unknown.
+#[test]
+fn seen_on_peeks_without_reading() {
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    let (mut driver, service) = std::os::unix::net::UnixStream::pair().unwrap();
+    driver.write_all(b"update m39\n").unwrap();
+    let wait = std::time::Duration::from_millis(500);
+    assert_eq!(seen_on(service.as_fd(), wait), Seen::Update);
+    let mut got = [0u8; 11];
+    (&service).read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"update m39\n");
+
+    let started = std::time::Instant::now();
+    let got = seen_on(service.as_fd(), std::time::Duration::from_millis(200));
+    assert!(matches!(got, Seen::Unknown(_)), "{got:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }

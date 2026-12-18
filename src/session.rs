@@ -279,9 +279,16 @@ const CONTROL: &[u8] = b"factoryctl: ";
 /// The word a refusal by the root step begins with, `<word>: <text>`, when it is one the driver
 /// stops on with its own reason (0.2.0, Task 15, review M2): one build per server
 /// (`several_builds`), the build user's manager (`user_manager`), the groups the build user
-/// shares with the driver user (`groups`), and the tool's own config (`tool_config`, 0.3.0, #94).
-/// Any other refusal has no word.
-pub const REFUSAL_WORDS: [&str; 4] = ["several_builds", "user_manager", "groups", "tool_config"];
+/// shares with the driver user (`groups`), the tool's own config (`tool_config`, 0.3.0, #94), and
+/// a decision that could not be written to factoryctl's journal with `stop_on_write_failure =
+/// true` (`journal`, 0.3.0, #94). Any other refusal has no word.
+pub const REFUSAL_WORDS: [&str; 5] = [
+    "several_builds",
+    "user_manager",
+    "groups",
+    "tool_config",
+    "journal",
+];
 
 /// A refusal's text with its word in front: `<word>: <text>`.
 pub fn worded_refusal(word: &str, text: &str) -> String {
@@ -384,6 +391,10 @@ pub enum SessionReply {
 pub struct SessionRun {
     pub reply: SessionReply,
     pub accepted: Option<Accepted>,
+    /// The root step's `unjournaled <why>` line, directly before its first line (0.3.0, #94): its
+    /// decision was not written to factoryctl's journal, and the reply goes on. A refusal's own
+    /// reason carries it instead, so this is `None` when the root step refused.
+    pub unjournaled: Option<String>,
 }
 
 /// The root step's `accepted <nonce> <paths>`: the accept request's nonce it echoed, and the
@@ -422,6 +433,10 @@ impl std::fmt::Display for StartError {
     }
 }
 
+/// A `doctor` request's check lines and exit code (or why there are none), and the root step's
+/// `unjournaled` note when it sent one ([`SessionStarter::doctor_noted`]).
+pub type DoctorNoted = (Result<(Vec<String>, i32), String>, Option<String>);
+
 /// Starts work as the build user. `SocketStarter` is the real one; tests script a fake.
 pub trait SessionStarter {
     /// `now` is the driver's clock as an RFC 3339 time: it stamps the root step's `accepted`
@@ -447,6 +462,11 @@ pub trait SessionStarter {
     }
     /// The build user's side of `doctor`: its check lines and its exit code.
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String>;
+    /// [`SessionStarter::doctor`], with the root step's `unjournaled` note when it sent one before
+    /// its first line (0.3.0, #94). By default, `doctor` and no note.
+    fn doctor_noted(&self, build: &str) -> DoctorNoted {
+        (self.doctor(build), None)
+    }
     /// `doctor` as the driver sends it before a stop for the owner (0.2.0, Task 11): it carries
     /// a pending accept request (the root step's `accepted` line comes back, for the driver to
     /// spend), and `watch` is looked at while it runs: once it gives `Some`, the request is ended
@@ -460,6 +480,7 @@ pub trait SessionStarter {
         DoctorRun {
             accepted: None,
             result: self.doctor(build).map_err(DoctorFailure::Failed),
+            unjournaled: None,
         }
     }
     /// Brings the build's checkout up to its base branch, before the tamper check (0.3.0, #72):
@@ -542,6 +563,8 @@ impl Updated {
 pub struct UpdateRun {
     pub accepted: Option<Accepted>,
     pub answer: Result<Updated, String>,
+    /// As [`SessionRun::unjournaled`].
+    pub unjournaled: Option<String>,
 }
 
 /// A watched `doctor` request: what the root step accepted on the connection, if it did
@@ -551,6 +574,8 @@ pub struct UpdateRun {
 pub struct DoctorRun {
     pub accepted: Option<Accepted>,
     pub result: Result<(Vec<String>, i32), DoctorFailure>,
+    /// As [`SessionRun::unjournaled`].
+    pub unjournaled: Option<String>,
 }
 
 /// Why a watched `doctor` request gave no answer.
@@ -686,6 +711,22 @@ impl SocketStarter {
         build: &str,
         timeout: Duration,
     ) -> Result<(Vec<String>, i32), String> {
+        self.doctor_noted_within(build, timeout).0
+    }
+
+    /// [`SocketStarter::doctor_within`], with the root step's `unjournaled` note (0.3.0, #94).
+    pub fn doctor_noted_within(&self, build: &str, timeout: Duration) -> DoctorNoted {
+        let mut note = None;
+        let result = self.doctor_reply(build, timeout, &mut note);
+        (result, note)
+    }
+
+    fn doctor_reply(
+        &self,
+        build: &str,
+        timeout: Duration,
+        note: &mut Option<String>,
+    ) -> Result<(Vec<String>, i32), String> {
         check_word("build", build)?;
         let stream = self
             .connect(&format!("doctor {build}\n"))
@@ -719,6 +760,7 @@ impl SocketStarter {
                 _ => format!("reading the doctor reply from {}: {e}", self.path.display()),
             });
         }
+        note.clone_from(&outcome.run.unjournaled);
         // The root step accepted a pending accept request on this connection (one written
         // after the caller found none pending): the baseline changed, and the driver did not
         // log it. Never a pass, whatever the exit code.
@@ -1056,6 +1098,7 @@ impl SocketStarter {
         Ok(UpdateRun {
             accepted: run.accepted,
             answer,
+            unjournaled: run.unjournaled,
         })
     }
 
@@ -1070,6 +1113,7 @@ impl SocketStarter {
         let failed = |e: String| DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::Failed(e)),
+            unjournaled: None,
         };
         if let Err(e) = check_word("build", build) {
             return failed(e);
@@ -1105,6 +1149,7 @@ impl SocketStarter {
         DoctorRun {
             accepted: run.accepted,
             result,
+            unjournaled: run.unjournaled,
         }
     }
 }
@@ -1137,6 +1182,10 @@ impl SessionStarter for SocketStarter {
 
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.doctor_within(build, DOCTOR_TIMEOUT)
+    }
+
+    fn doctor_noted(&self, build: &str) -> DoctorNoted {
+        self.doctor_noted_within(build, DOCTOR_TIMEOUT)
     }
 
     fn doctor_watched(
@@ -1209,6 +1258,25 @@ fn first_line(line: &[u8], now: &dyn Fn() -> String) -> First {
     }
 }
 
+/// The reason of a complete `factoryctl: unjournaled <why>` line: not blank, with no tab or raw
+/// control character (the root step escapes it). `None` for anything else.
+fn unjournaled_of(line: &[u8]) -> Option<String> {
+    let why = control(line, "unjournaled")?;
+    (!why.trim().is_empty() && !why.contains('\t') && escape_controls(why) == why)
+        .then(|| why.to_string())
+}
+
+/// A refusal's reason, saying when the root step's decision was not written to factoryctl's
+/// journal; a refusal for that reason (`journal: …`) says it already.
+fn with_unjournaled(reason: String, unjournaled: Option<String>) -> String {
+    match unjournaled {
+        Some(why) if refusal_word(&reason) != Some("journal") => {
+            format!("{reason} (this decision was not written to factoryctl's journal: {why})")
+        }
+        _ => reason,
+    }
+}
+
 /// Could `bytes`, the start of a line, still be a control line we must hold?
 fn may_be_control(bytes: &[u8]) -> bool {
     bytes.len() <= MAX_CONTROL_LINE && (bytes.starts_with(CONTROL) || CONTROL.starts_with(bytes))
@@ -1241,6 +1309,8 @@ fn read_reply<R: BufRead>(
     let mut held: Option<Vec<u8>> = None;
     // How the first line read, once it is decided.
     let mut first: Option<First> = None;
+    // The root step's `unjournaled <why>`, when it came directly before its first line.
+    let mut unjournaled: Option<String> = None;
     let mut read_error = None;
     let mut interrupted = None;
     // When the watch was last looked at: a session that keeps writing never lets a read time
@@ -1305,10 +1375,19 @@ fn read_reply<R: BufRead>(
         if line_done {
             if !streaming {
                 let line = std::mem::take(&mut current);
-                if first.is_none() {
-                    first = Some(first_line(&line, now));
+                // The root step's `unjournaled` line, once, directly before its first line
+                // (0.3.0, #94): kept, never logged, never held as a final line.
+                let note = (first.is_none() && unjournaled.is_none())
+                    .then(|| unjournaled_of(&line))
+                    .flatten();
+                if note.is_some() {
+                    unjournaled = note;
+                } else {
+                    if first.is_none() {
+                        first = Some(first_line(&line, now));
+                    }
+                    held = Some(line);
                 }
-                held = Some(line);
             }
             streaming = false;
         }
@@ -1354,8 +1433,11 @@ fn read_reply<R: BufRead>(
     let is_final_control = final_exit.is_some() || final_refused.is_some();
     let mut accepted = None;
     let reply = match (first.unwrap_or(First::Invalid), interrupted) {
-        // The root step refused: the session never started, whatever came after.
-        (First::Refused(reason), _) => SessionReply::Refused(reason),
+        // The root step refused: the session never started, whatever came after. A decision
+        // not written to the journal says so in the reason.
+        (First::Refused(reason), _) => {
+            SessionReply::Refused(with_unjournaled(reason, unjournaled.take()))
+        }
         // Ended by the driver: no exit line came. What the root step accepted stands.
         (valid, Some(i)) => {
             if let First::Accepted(a) = valid {
@@ -1381,7 +1463,11 @@ fn read_reply<R: BufRead>(
         sink(&l)?;
     }
     Ok(ReplyOutcome {
-        run: SessionRun { reply, accepted },
+        run: SessionRun {
+            reply,
+            accepted,
+            unjournaled,
+        },
         read_error,
     })
 }

@@ -900,7 +900,16 @@ fn sessions_side(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems:
             return;
         }
     }
-    match p.starter.doctor(b) {
+    let (answer, unjournaled) = p.starter.doctor_noted(b);
+    // The root step's decision on this request is not in factoryctl's journal (0.3.0, #94): said
+    // on the driver's output; a session's requests say it again if it still fails, and notify.
+    if let Some(why) = unjournaled {
+        eprintln!(
+            "factoryctl: the root step's decision on run's doctor request was not written to \
+             factoryctl's journal: {why}"
+        );
+    }
+    match answer {
         Ok((_, 0)) => {}
         Ok((lines, code)) => problems.push(format!(
             "The build user's side of doctor failed (exit {code}):\n  {}\nFix what it names; \

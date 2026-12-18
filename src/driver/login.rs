@@ -233,6 +233,7 @@ pub(super) fn login_check(
         if let Err(e) = spent {
             return owner(d, area, OwnerReason::Config, e);
         }
+        super::journal_missed(d, area, "doctor", answer.unjournaled.as_ref(), &log)?;
         let verdict = match answer.result {
             Err(DoctorFailure::Interrupted(i)) => return interrupt(d, i),
             Err(DoctorFailure::Refused(reason)) => return refused(d, area, session, &reason),

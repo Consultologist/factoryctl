@@ -399,6 +399,16 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             "2026-11-23 10:15:00Z  checkout updated from 1111111111111111111111111111111111111111 to 2222222222222222222222222222222222222222",
         ),
         (
+            "journal_missed",
+            Event::JournalMissed {
+                area: "07".into(),
+                request: "update".into(),
+                detail: "no journal socket at /run/systemd/journal.factoryctl/socket".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"journal_missed","area":"07","request":"update","detail":"no journal socket at /run/systemd/journal.factoryctl/socket"}"#,
+            "2026-11-23 10:15:00Z  area 07: the root step's decision on the update request was not written to factoryctl's journal: no journal socket at /run/systemd/journal.factoryctl/socket",
+        ),
+        (
             "plan_changed",
             Event::PlanChanged {
                 area: "07".into(),
@@ -595,6 +605,7 @@ fn reason_words() {
         (OwnerReason::SessionFailing, "session_failing"),
         (OwnerReason::SubmodulePin, "submodule_pin"),
         (OwnerReason::LinkOut, "link_out"),
+        (OwnerReason::Journal, "journal"),
     ];
     for (r, w) in owner {
         assert_eq!(

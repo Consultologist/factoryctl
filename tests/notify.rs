@@ -114,6 +114,16 @@ fn notifies_table() {
             Event::ConfigAcceptWithdrawn {},
             true,
         ),
+        // 0.3.0 (#94): the driver notifies the first of each session only.
+        (
+            "journal_missed",
+            Event::JournalMissed {
+                area: "07".into(),
+                request: "session".into(),
+                detail: "journal full".into(),
+            },
+            true,
+        ),
         // 0.3.0 (#72): logged only.
         (
             "checkout_updated",
