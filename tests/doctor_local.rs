@@ -227,7 +227,10 @@ fn users_row_fails_on_another_home() {
     assert_fail(
         &out,
         "users",
-        &["builder's home is /srv/builder", "declares /home/builder"],
+        &[
+            "accounts.build.home is not the home",
+            "which is /srv/builder",
+        ],
     );
 }
 

@@ -274,7 +274,7 @@ path, and matches shell text, is in [06](06-safety.md#4-the-guard-factoryctl-gua
 |---|---|---|---|
 | `forbid_commands` | commands a session may not run at all (cloud CLIs) | required | `["az"]` |
 | `plugins` | the runbook's Claude Code plugins, each `<plugin>@<marketplace>` (letters, digits, `._-`); `doctor` and every session check that the build's own managed settings force-enable exactly this list, and `init settings <build>` writes it (0.2.0: per build, no longer the union of every build's) | required (may be empty) | `["superpowers@claude-plugins-official"]` (*to verify* against the plugin installed on the M39 server) |
-| `skills_refused` | **0.3.0.** Skills a session may not use: the guard refuses a `Skill` call naming one ([06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)), each a name as Claude Code gives it: `<plugin>:<skill>`, `<skill>`, or `<folder>/<folder>:<skill>` for a skill of a folder in the repository (one or more folders before the `:`); each part letters, digits and `._-` only; none twice. Matched with letter case folded; a bare name that equals the part after the `:` of a listed skill is refused too, in case Claude Code accepts the short form, and a listed bare name refuses that skill of every plugin and folder | required (may be empty) | `[]` |
+| `skills_refused` | **0.3.0.** Skills a session may not use: the guard refuses a `Skill` call naming one ([06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)), each a name as Claude Code gives it: `<plugin>:<skill>`, `<skill>`, or `<folder>/<folder>:<skill>` for a skill of a folder in the repository (one or more folders before the `:`); each part letters, digits and `._-` only, and no part `.` or `..` (the guard refuses a skill so named whatever the list holds, so such an entry could never act; 0.3.0, final review); none twice. Matched with letter case folded; a bare name that equals the part after the `:` of a listed skill is refused too, in case Claude Code accepts the short form, and a listed bare name refuses that skill of every plugin and folder | required (may be empty) | `[]` |
 
 ### `[sessions]`
 
@@ -742,6 +742,23 @@ upgrade as a whole, with the package, is in
 
 ## Validation (proposed)
 
+**A refusal repeats nothing of the file (0.3.0, final review I1; ruling R21's rule, as for the tool's
+own settings).** Wherever it is written (the root step's refusal and its journal entry,
+`driver.log`, the `session_refused` event, `doctor`, `run`, the guard, `init`, `add`), a refusal of
+a build config names the file and either the line and column and the kind of error (`not valid
+TOML`, `an unknown key`, `a missing key, <key>`, `a value of the wrong type for <key>`, `a value that
+is not allowed`, `a key given twice`, with what was expected when that is factoryctl's own text,
+such as `expected one of merge, squash, rebase`) or the key and the rule broken. It never quotes a
+line or a value of the file, which could be a secret written there by mistake: a path, a user name,
+a login, a pattern, a plan's hash are found by their key. A list's entry is named by its place,
+counted from 1 (`home.binds entry 2`), and a table's entry by its place in the order of its keys
+(`home.read_only_binds entry 1`, `content_repositories entry 3 (in name order)`), except where the
+key has passed its own rule and is a name factoryctl shows elsewhere anyway: an area id that is one
+of `ids` (`areas.plans."07"`) and a repository that is `owner/name`
+(`content_repositories."<owner>/<name>".deploy_key`). The account checks against the system name
+the keys too (`accounts.build.home is not the home the system gives the build account
+(accounts.build.user), which is <the system's home>`), and the same for two builds' accounts.
+
 - Required keys present, unknown keys refused.
 - `format = 3` (0.3.0). A `format = 1` config (0.1.0's) or a `format = 2` config (0.2.x's) is
   refused before any other key is read, with one message that names every change to make, in the
@@ -786,9 +803,9 @@ upgrade as a whole, with the package, is in
 - **Deploy keys (0.3.0).** `[build] deploy_key` and each `[content_repositories]` entry's
   `deploy_key` are valid `ssh-<alias>` credential ids (letters, digits and `._-`, not starting with
   `.`, not a name ssh reads in `~/.ssh`), and **no alias serves two repositories**. The refusals name
-  the key: `build.deploy_key: "<alias>" is not a host alias: …`, and
-  `content_repositories."<repo>".deploy_key: "<alias>" serves both build.deploy_key and this
-  repository; GitHub accepts a deploy key on one repository only, so give each its own`. A content
+  the key, never the alias: `build.deploy_key is not a host alias: …`, and
+  `content_repositories."<repo>".deploy_key is build.deploy_key's alias too; GitHub accepts a
+  deploy key on one repository only, so give each its own`. A content
   repository's entry that is not a table `{ checkout = "…", deploy_key = "…" }` is refused saying so.
 - **`[content_repositories]` names** are `owner/name`; the build's own repository is refused there
   (its key is `[build] deploy_key`), and so are two names that differ only in letter case.

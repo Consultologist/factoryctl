@@ -358,6 +358,8 @@ apart:
   `an unknown key`, `a value of the wrong type for keep_days`, `a key given twice`), never a key or a
   value of the file, which could be a secret written there by mistake. The key is named only when
   it is one of the file's own (`format`, `keep_days`, `max_megabytes`, `stop_on_write_failure`).
+  A build config's refusal follows the same rule (0.3.0, final review I1;
+  [05](05-configuration.md#validation-proposed)).
 - Each clean-up that deleted a file, or could not, writes `logs_removed` with the number of files
   and their size. A file that cannot be deleted is named there and stops nothing.
 - `doctor`'s `logs` row shows the space the logs use; `delete logs unlisted|unneeded` deletes them by

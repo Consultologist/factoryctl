@@ -3,7 +3,7 @@
 use super::raw::{Raw, RawAuthor, RawNotifyMethod};
 use super::{ApprovedPlan, Plans};
 use crate::protected::Pattern;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 /// Arguments a session's `claude -p` must never get from the config.
 const FORBIDDEN_ARGS: &[&str] = &[
@@ -66,6 +66,12 @@ pub const CHECK_NAME_MAX: usize = 40;
 /// 40 characters, and never one of factoryctl's own row names. The driver's check after each
 /// session reads it from the build user's answer, and it is shown in events and notices.
 pub fn check_doctor_check_name(name: &str) -> Result<(), String> {
+    check_doctor_check_name_at("doctor.checks: the name", name)
+}
+
+/// [`check_doctor_check_name`], the message beginning `at`: the name is not repeated (final
+/// review I1), so `at` says which entry.
+fn check_doctor_check_name_at(at: &str, name: &str) -> Result<(), String> {
     let form = !name.is_empty()
         && name.len() <= CHECK_NAME_MAX
         && name
@@ -73,13 +79,13 @@ pub fn check_doctor_check_name(name: &str) -> Result<(), String> {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     if !form {
         return Err(format!(
-            "doctor.checks: the name {name:?} must be 1 to {CHECK_NAME_MAX} characters of a-z, \
-             0-9 and -, such as \"playwright-browser\": it is shown in events and notices"
+            "{at} must be 1 to {CHECK_NAME_MAX} characters of a-z, 0-9 and -, such as \
+             \"playwright-browser\": it is shown in events and notices"
         ));
     }
     if OWN_DOCTOR_ROWS.contains(&name) {
         return Err(format!(
-            "doctor.checks: the name {name:?} is one of factoryctl's own rows: choose another"
+            "{at} is one of factoryctl's own rows ({name}): choose another"
         ));
     }
     Ok(())
@@ -87,10 +93,13 @@ pub fn check_doctor_check_name(name: &str) -> Result<(), String> {
 
 /// A `[doctor] checks` entry's fix: one line, with no control character.
 pub fn check_doctor_fix(name: &str, fix: &str) -> Result<(), String> {
+    check_doctor_fix_at(&format!("doctor.checks: the fix of {name:?}"), fix)
+}
+
+/// [`check_doctor_fix`], the message beginning `at`.
+fn check_doctor_fix_at(at: &str, fix: &str) -> Result<(), String> {
     if fix.chars().any(char::is_control) {
-        return Err(format!(
-            "doctor.checks: the fix of {name:?} must be one line, with no control character"
-        ));
+        return Err(format!("{at} must be one line, with no control character"));
     }
     Ok(())
 }
@@ -98,16 +107,18 @@ pub fn check_doctor_fix(name: &str, fix: &str) -> Result<(), String> {
 /// Every `[doctor] checks` entry: its name ([`check_doctor_check_name`]), unique, and its fix
 /// ([`check_doctor_fix`]).
 fn doctor_checks(raw: &Raw) -> Result<(), String> {
-    let mut seen = std::collections::BTreeSet::new();
-    for c in &raw.doctor.checks {
-        check_doctor_check_name(&c.name)?;
-        check_doctor_fix(&c.name, &c.fix)?;
-        if !seen.insert(c.name.as_str()) {
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, c) in raw.doctor.checks.iter().enumerate() {
+        let at = super::entry("doctor.checks", i);
+        check_doctor_check_name_at(&format!("{at}: the name"), &c.name)?;
+        check_doctor_fix_at(&format!("{at}: the fix"), &c.fix)?;
+        if let Some(j) = seen.iter().position(|n| *n == c.name) {
             return Err(format!(
-                "doctor.checks: the name {:?} is given twice: each check needs its own",
-                c.name
+                "{at}: the name is {}'s: each check needs its own",
+                super::entry("doctor.checks", j)
             ));
         }
+        seen.push(&c.name);
     }
     Ok(())
 }
@@ -116,8 +127,7 @@ fn format_is_current(raw: &Raw) -> Result<(), String> {
     let current = crate::commands::version::CONFIG_FORMAT;
     if raw.format != current {
         return Err(format!(
-            "format must be {current}, not {} (this factoryctl reads format {current})",
-            raw.format
+            "format must be {current} (this factoryctl reads format {current})"
         ));
     }
     Ok(())
@@ -151,42 +161,50 @@ fn repository_form(raw: &Raw) -> Result<(), String> {
     if is_owner_name(repo) {
         Ok(())
     } else {
-        Err(format!(
-            "build.repository must be owner/name, not \"{repo}\""
-        ))
+        Err("build.repository must be owner/name, letters, digits and . _ - only".to_string())
     }
 }
 
 /// One area id: it goes into file names, `[A-Za-z0-9][A-Za-z0-9._-]*`, and git must not rename
 /// the worktree's admin folder named after it. The one check of `areas.ids` and of the editor.
 pub fn check_area_id(id: &str) -> Result<(), String> {
+    check_area_id_at("areas.ids: an id", id)
+}
+
+/// [`check_area_id`], the message beginning `at`: the id is not repeated (final review I1).
+fn check_area_id_at(at: &str, id: &str) -> Result<(), String> {
     let mut chars = id.chars();
     let ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     if !ok {
         return Err(format!(
-            "areas.ids: \"{id}\" is not allowed; an id matches [A-Za-z0-9][A-Za-z0-9._-]*"
+            "{at} is not allowed; an id matches [A-Za-z0-9][A-Za-z0-9._-]*"
         ));
     }
     if id.ends_with(".lock") || id.contains("..") || id == "HEAD" {
         return Err(format!(
-            "areas.ids: \"{id}\" is not allowed; git renames a worktree's admin folder named \
-             like that (an id ending .lock, holding .., or equal to HEAD)"
+            "{at} is not allowed; git renames a worktree's admin folder named like that (an id \
+             ending .lock, holding .., or equal to HEAD)"
         ));
     }
     Ok(())
 }
 
 fn area_ids_safe(raw: &Raw) -> Result<(), String> {
-    raw.areas.ids.iter().try_for_each(|id| check_area_id(id))
+    raw.areas
+        .ids
+        .iter()
+        .enumerate()
+        .try_for_each(|(i, id)| check_area_id_at(&super::entry("areas.ids", i), id))
 }
 
 fn plugins_valid(raw: &Raw) -> Result<(), String> {
-    for p in &raw.guard.plugins {
+    for (i, p) in raw.guard.plugins.iter().enumerate() {
         if !crate::config::valid_plugin(p) {
             return Err(format!(
-                "guard.plugins: \"{p}\" is not allowed; a plugin is <plugin>@<marketplace>, \
-                 each part letters, digits and . _ - only"
+                "{} is not allowed; a plugin is <plugin>@<marketplace>, each part letters, \
+                 digits and . _ - only",
+                super::entry("guard.plugins", i)
             ));
         }
     }
@@ -194,11 +212,20 @@ fn plugins_valid(raw: &Raw) -> Result<(), String> {
 }
 
 /// One name of `[guard] skills_refused`, as Claude Code gives it: `<plugin>:<skill>` or `<skill>`,
-/// each part ASCII letters, digits and `._-` only. A skill of a folder in the repository has the
-/// folder before the `:`, so `/` may separate parts there, and nowhere else.
+/// each part ASCII letters, digits and `._-` only, and never `.` or `..` (the guard refuses a skill
+/// so named before it reads the lists, so such an entry could never act: final review M-12). A
+/// skill of a folder in the repository has the folder before the `:`, so `/` may separate parts
+/// there, and nowhere else.
 pub fn check_skill(name: &str) -> Result<(), String> {
+    check_skill_at("guard.skills_refused: a name", name)
+}
+
+/// [`check_skill`], the message beginning `at`: the name is not repeated (final review I1).
+fn check_skill_at(at: &str, name: &str) -> Result<(), String> {
     let part_ok = |p: &str| {
         !p.is_empty()
+            && p != "."
+            && p != ".."
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     };
@@ -208,29 +235,34 @@ pub fn check_skill(name: &str) -> Result<(), String> {
     };
     if !ok {
         return Err(format!(
-            "guard.skills_refused: \"{name}\" is not a skill's name; write <plugin>:<skill>, \
-             <folder>/<folder>:<skill> or <skill>, each part letters, digits and . _ - only"
+            "{at} is not a skill's name; write <plugin>:<skill>, <folder>/<folder>:<skill> or \
+             <skill>, each part letters, digits and . _ - only, and no part . or .."
         ));
     }
     Ok(())
 }
 
 /// The whole `[guard] skills_refused` list: each a skill's name ([`check_skill`]), none twice
-/// (the wizard asks this as the list is answered).
+/// (the wizard asks this as the list is answered). An entry is named by its place.
 pub fn check_skills(names: &[String]) -> Result<(), String> {
-    let mut seen = HashSet::new();
-    for name in names {
-        check_skill(name)?;
-        if !seen.insert(name.as_str()) {
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let at = super::entry("guard.skills_refused", i);
+        check_skill_at(&at, name)?;
+        if let Some(j) = seen.iter().position(|n| n == name) {
             return Err(format!(
-                "guard.skills_refused: \"{name}\" is listed twice; remove one"
+                "{at} is {} again; remove one",
+                super::entry("guard.skills_refused", j)
             ));
         }
+        seen.push(name);
     }
     Ok(())
 }
 
-/// The config key of one field of a content repository, for a message.
+/// The config key of one field of a content repository, for a message. Only for a repository whose
+/// name has passed its form check (owner/name, letters, digits and `._-`): a name factoryctl shows
+/// elsewhere too; an entry whose name fails it is named by its place (final review I1).
 pub fn content_key(repo: &str, field: &str) -> String {
     format!("content_repositories.\"{repo}\".{field}")
 }
@@ -264,10 +296,11 @@ pub fn check_content_repository<'a>(
 
 fn content_repositories(raw: &Raw) -> Result<(), String> {
     let mut earlier: Vec<&String> = Vec::new();
-    for repo in raw.content_repositories.keys() {
+    for (i, repo) in raw.content_repositories.keys().enumerate() {
         if !is_owner_name(repo) {
             return Err(format!(
-                "content_repositories.\"{repo}\" must be owner/name, letters, digits and . _ - only"
+                "{} (in name order) must be owner/name, letters, digits and . _ - only",
+                super::entry("content_repositories", i)
             ));
         }
         check_content_repository(&raw.build.repository, earlier.iter().copied(), repo)?;
@@ -286,14 +319,14 @@ pub fn check_deploy_key(
 ) -> Result<(), String> {
     if !crate::config::valid_credential_id(&format!("ssh-{alias}")) {
         return Err(format!(
-            "{key}: \"{alias}\" is not a host alias: letters, digits and ._- only, not starting \
-             with ., and not a name ssh reads in ~/.ssh"
+            "{key} is not a host alias: letters, digits and ._- only, not starting with ., and \
+             not a name ssh reads in ~/.ssh"
         ));
     }
     if let Some((other, _)) = earlier.iter().find(|(_, a)| a == alias) {
         return Err(format!(
-            "{key}: \"{alias}\" serves both {other} and this repository; GitHub accepts a deploy \
-             key on one repository only, so give each its own"
+            "{key} is {other}'s alias too; GitHub accepts a deploy key on one repository only, \
+             so give each its own"
         ));
     }
     Ok(())
@@ -389,25 +422,30 @@ pub fn check_plan(
     area: &str,
     plan: &ApprovedPlan,
 ) -> Result<(), String> {
-    let key = format!("areas.plans.\"{area}\"");
+    // An area that is one of areas.ids is a name factoryctl shows elsewhere (its branch, its
+    // events); any other key, and every value, is not repeated (final review I1).
     if !ids.iter().any(|i| i == area) {
-        return Err(format!("{key}: \"{area}\" is not one of areas.ids"));
+        return Err(format!(
+            "{} (in name order) is not one of areas.ids",
+            super::entry("areas.plans", earlier.len())
+        ));
     }
+    let key = format!("areas.plans.\"{area}\"");
     let path = &plan.path;
     if !is_plan_path(path) {
         return Err(format!(
-            "{key}: the path {path:?} must name a file, relative to the repository's root, with \
-             no empty, . or .. part, no / at either end, no * and no control character"
+            "{key}: the path must name a file, relative to the repository's root, with no empty, \
+             . or .. part, no / at either end, no * and no control character"
         ));
     }
     if path == runbook {
         return Err(format!(
-            "{key}: the path \"{path}\" is the build's runbook; a plan is a file of its own"
+            "{key}: the path is build.runbook, the build's runbook; a plan is a file of its own"
         ));
     }
     if let Some((other, _)) = earlier.iter().find(|(a, p)| a != area && &p.path == path) {
         return Err(format!(
-            "{key}: the path \"{path}\" is area {other}'s plan; each area has its own file"
+            "{key}: the path is area {other}'s plan; each area has its own file"
         ));
     }
     let hex = |s: &str, len: usize| {
@@ -417,27 +455,31 @@ pub fn check_plan(
     };
     if !hex(&plan.sha256, 64) {
         return Err(format!(
-            "{key}: sha256 \"{}\" must be 64 lower-case hex digits, as sha256sum prints them",
-            plan.sha256
+            "{key}: sha256 must be 64 lower-case hex digits, as sha256sum prints them"
         ));
     }
     if let Some(commit) = &plan.commit
         && !hex(commit, 40)
     {
         return Err(format!(
-            "{key}: commit \"{commit}\" must be 40 lower-case hex digits, as git rev-parse prints \
-             them; or leave it out"
+            "{key}: commit must be 40 lower-case hex digits, as git rev-parse prints them; or \
+             leave it out"
         ));
     }
     Ok(())
 }
 
 fn area_ids_unique(raw: &Raw) -> Result<(), String> {
-    let mut seen = HashSet::new();
-    for id in &raw.areas.ids {
-        if !seen.insert(id.as_str()) {
-            return Err(format!("area ids must be unique, \"{id}\" appears twice"));
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, id) in raw.areas.ids.iter().enumerate() {
+        if let Some(j) = seen.iter().position(|s| s == id) {
+            return Err(format!(
+                "area ids must be unique: {} is {} again",
+                super::entry("areas.ids", i),
+                super::entry("areas.ids", j)
+            ));
         }
+        seen.push(id);
     }
     Ok(())
 }
@@ -457,7 +499,7 @@ fn area_placeholders(raw: &Raw, area_branch: &str) -> Result<(), String> {
 /// begin `Area 10`; and no area's expanded prefix may begin another's.
 fn title_prefixes(raw: &Raw) -> Result<(), String> {
     let prefix = &raw.areas.issue_title_prefix;
-    check_title_prefix_form(prefix).map_err(|e| format!("areas.issue_title_prefix {e}"))?;
+    check_title_prefix_form(prefix).map_err(|e| format!("areas.issue_title_prefix: {e}"))?;
     let expanded: Vec<(&String, String)> = raw
         .areas
         .ids
@@ -468,8 +510,8 @@ fn title_prefixes(raw: &Raw) -> Result<(), String> {
         for (b, pb) in &expanded {
             if a != b && pb.starts_with(pa.as_str()) {
                 return Err(format!(
-                    "areas.issue_title_prefix: area {a}'s title prefix \"{pa}\" begins area {b}'s \
-                     \"{pb}\", so one area's issue would be taken for the other's"
+                    "areas.issue_title_prefix: area {a}'s title prefix begins area {b}'s, so one \
+                     area's issue would be taken for the other's"
                 ));
             }
         }
@@ -483,16 +525,18 @@ pub fn check_title_prefix_form(prefix: &str) -> Result<(), String> {
     for (i, _) in prefix.match_indices("{area}") {
         match prefix[i + "{area}".len()..].chars().next() {
             None => {
-                return Err(format!(
-                    "\"{prefix}\" must not end with {{area}}: area 1's title would begin area \
-                     10's; follow it with a character such as \":\""
-                ));
+                return Err(
+                    "the prefix must not end with {area}: area 1's title would begin area 10's; \
+                     follow it with a character such as \":\""
+                        .to_string(),
+                );
             }
             Some(c) if c.is_alphanumeric() || c == '_' || c == '-' => {
-                return Err(format!(
-                    "\"{prefix}\": the character after {{area}} must not be a letter, digit, _ \
-                     or -, or one area's title could begin another's; use one such as \":\""
-                ));
+                return Err(
+                    "the character after {area} must not be a letter, digit, _ or -, or one \
+                     area's title could begin another's; use one such as \":\""
+                        .to_string(),
+                );
             }
             Some(_) => {}
         }
@@ -517,16 +561,18 @@ pub fn valid_github_login(login: &str) -> bool {
 fn session_account(raw: &Raw) -> Result<(), String> {
     let account = &raw.gate.session_account;
     if !valid_github_login(account) {
-        return Err(format!(
+        return Err(
             "gate.session_account must be the GitHub login of the sessions' token (letters, \
-             digits and single hyphens, at most 39), not \"{account}\""
-        ));
+             digits and single hyphens, at most 39)"
+                .to_string(),
+        );
     }
     if account.eq_ignore_ascii_case(&raw.gate.owner) {
-        return Err(format!(
-            "gate.session_account \"{account}\" is the owner's account (gate.owner): the \
-             sessions' token must be a machine account's, never the owner's"
-        ));
+        return Err(
+            "gate.session_account is the owner's account (gate.owner): the sessions' token must \
+             be a machine account's, never the owner's"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -541,9 +587,11 @@ pub fn check_integration_differs(
     integration_branch: &str,
 ) -> Result<(), String> {
     if integration_branch == base_branch {
-        return Err(format!(
-            "the integration branch must not be the base branch (\"{integration_branch}\")"
-        ));
+        return Err(
+            "the integration branch (build.integration_branch, or its default <build>-build) \
+             must not be the base branch (build.base_branch)"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -562,10 +610,11 @@ fn required_checks_not_empty(raw: &Raw) -> Result<(), String> {
 fn check_limit_wait_hours(raw: &Raw) -> Result<(), String> {
     let h = raw.sessions.limit_wait_hours;
     if !(1..=720).contains(&h) {
-        return Err(format!(
-            "sessions.limit_wait_hours must be a whole number of hours from 1 to 720, not {h}: it \
-             is the most one area may wait on usage limits, outages and sign-in retries, in all"
-        ));
+        return Err(
+            "sessions.limit_wait_hours must be a whole number of hours from 1 to 720: it is the \
+             most one area may wait on usage limits, outages and sign-in retries, in all"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -594,10 +643,12 @@ pub fn valid_user_name(user: &str) -> bool {
 /// The `[accounts]` rules: both roles and no other, valid user names that are not root, absolute
 /// homes that are not `/` or `/root`, and the two users and the two homes different.
 fn accounts(raw: &Raw) -> Result<(), String> {
-    for role in raw.accounts.keys() {
+    for (i, role) in raw.accounts.keys().enumerate() {
         if role != "build" && role != "driver" {
             return Err(format!(
-                "accounts.{role}: unknown role (this factoryctl has \"build\" and \"driver\")"
+                "{} (in name order) is an unknown role (this factoryctl has \"build\" and \
+                 \"driver\")",
+                super::entry("accounts", i)
             ));
         }
     }
@@ -612,14 +663,12 @@ fn accounts(raw: &Raw) -> Result<(), String> {
         }
         if !valid_user_name(&a.user) {
             return Err(format!(
-                "accounts.{role}.user: \"{}\" is not a valid user name (lower-case letters, digits, _ and -, starting with a letter or _, at most 32 characters)",
-                a.user
+                "accounts.{role}.user is not a valid user name (lower-case letters, digits, _ and -, starting with a letter or _, at most 32 characters)"
             ));
         }
         if !a.home.starts_with('/') {
             return Err(format!(
-                "accounts.{role}.home: \"{}\": write the absolute path of the home",
-                a.home
+                "accounts.{role}.home is not absolute: write the absolute path of the home"
             ));
         }
         let home = std::path::Path::new(&a.home);
@@ -630,17 +679,11 @@ fn accounts(raw: &Raw) -> Result<(), String> {
             )
         });
         if !plain {
-            return Err(format!(
-                "accounts.{role}.home: \"{}\" must not hold . or .. parts",
-                a.home
-            ));
+            return Err(format!("accounts.{role}.home must not hold . or .. parts"));
         }
         let cleaned: std::path::PathBuf = home.components().collect();
         if cleaned == std::path::Path::new("/") || cleaned == std::path::Path::new("/root") {
-            return Err(format!(
-                "accounts.{role}.home must not be \"{}\"",
-                cleaned.display()
-            ));
+            return Err(format!("accounts.{role}.home must not be / or /root"));
         }
         // At or above a settings folder, the session's empty home would cover it; inside one,
         // the home would be in factoryctl's or Claude Code's own configuration.
@@ -651,17 +694,15 @@ fn accounts(raw: &Raw) -> Result<(), String> {
             })
         {
             return Err(format!(
-                "accounts.build.home \"{}\" is, holds or is inside {f}: the session's home must not cover it or lie in it",
-                cleaned.display()
+                "accounts.build.home is, holds or is inside {f}: the session's home must not cover it or lie in it"
             ));
         }
     }
     let (b, d) = (&raw.accounts["build"], &raw.accounts["driver"]);
     if b.user == d.user {
-        return Err(format!(
-            "accounts.build.user and accounts.driver.user must be different accounts (both \"{}\")",
-            b.user
-        ));
+        return Err(
+            "accounts.build.user and accounts.driver.user must be different accounts".to_string(),
+        );
     }
     let same = |a: &str, b: &str| {
         std::path::Path::new(a)
@@ -672,10 +713,7 @@ fn accounts(raw: &Raw) -> Result<(), String> {
                 .collect::<std::path::PathBuf>()
     };
     if same(&b.home, &d.home) {
-        return Err(format!(
-            "accounts.build.home and accounts.driver.home must be different (both \"{}\")",
-            b.home
-        ));
+        return Err("accounts.build.home and accounts.driver.home must be different".to_string());
     }
     let (bh, dh) = (
         std::path::Path::new(&b.home)
@@ -686,10 +724,10 @@ fn accounts(raw: &Raw) -> Result<(), String> {
             .collect::<std::path::PathBuf>(),
     );
     if bh.starts_with(&dh) || dh.starts_with(&bh) {
-        return Err(format!(
-            "accounts.build.home \"{}\" and accounts.driver.home \"{}\" must not lie one inside the other",
-            b.home, d.home
-        ));
+        return Err(
+            "accounts.build.home and accounts.driver.home must not lie one inside the other"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -705,9 +743,11 @@ fn claude_args(raw: &Raw) -> Result<(), String> {
 /// asks this as the list is answered).
 pub fn check_claude_arg(arg: &str) -> Result<(), String> {
     let name = arg.split_once('=').map_or(arg, |(n, _)| n);
-    if FORBIDDEN_ARGS.contains(&name) {
+    // The flag's name is factoryctl's own word; a value after its = is not repeated (final
+    // review I1).
+    if let Some(flag) = FORBIDDEN_ARGS.iter().find(|f| **f == name) {
         return Err(format!(
-            "sessions.claude_args must not contain \"{arg}\": it could override a safety flag"
+            "sessions.claude_args must not contain {flag}: it could override a safety flag"
         ));
     }
     Ok(())
@@ -752,8 +792,8 @@ fn notify(raw: &Raw) -> Result<(), String> {
 
 fn protected_patterns(raw: &Raw) -> Result<(), String> {
     Pattern::parse(&raw.build.runbook).map_err(|e| format!("build.runbook: {e}"))?;
-    for text in &raw.protected.extra {
-        Pattern::parse(text).map_err(|e| format!("protected.extra: {e}"))?;
+    for (i, text) in raw.protected.extra.iter().enumerate() {
+        Pattern::parse(text).map_err(|e| format!("{}: {e}", super::entry("protected.extra", i)))?;
     }
     Ok(())
 }

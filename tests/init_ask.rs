@@ -391,10 +391,9 @@ fn content_repository_gets_its_key() {
     assert_eq!(out.matches(&format!("key of {agents}: ")).count(), 5);
     for want in [
         "An answer is needed.",
-        "\"config\" is not a host alias",
-        "\".hidden\" is not a host alias",
-        "\"blazor\" serves both build.deploy_key",
-        "\"agents\" serves both content_repositories.\"Consultologist/consultologist-agents\".deploy_key",
+        "deploy_key is not a host alias",
+        "is build.deploy_key's alias too",
+        "is content_repositories.\"Consultologist/consultologist-agents\".deploy_key's alias too",
     ] {
         assert!(out.contains(want), "no {want:?} in {out}");
     }
@@ -474,8 +473,14 @@ fn skills_refused_asked_again() {
         "a b\n\nx:y\nx:y\n\nsuperpowers:brainstorming\nsimplify\n\n".into(),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
-    assert!(out.contains("\"a b\" is not a skill's name"), "{out}");
-    assert!(out.contains("\"x:y\" is listed twice"), "{out}");
+    assert!(
+        out.contains("guard.skills_refused entry 1 is not a skill's name"),
+        "{out}"
+    );
+    assert!(
+        out.contains("guard.skills_refused entry 2 is guard.skills_refused entry 1 again"),
+        "{out}"
+    );
     let cfg = parse_build("m39", &render("m39", &r.unwrap()), Path::new("x")).unwrap();
     assert_eq!(
         cfg.skills_refused,
@@ -890,7 +895,10 @@ fn read_only_target_overlapping_a_bind_asked_again() {
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
     assert!(r.is_ok());
-    assert!(out.contains("overlaps the bind"), "{out}");
+    assert!(
+        out.contains("the target overlaps home.binds entry 1"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -940,7 +948,10 @@ fn forbidden_claude_args_asked_again() {
         );
         let (r, out) = run_ask("m39", &script("m39", &a));
         assert!(
-            out.contains(&format!("must not contain \"{bad}\"")),
+            out.contains(&format!(
+                "must not contain {}",
+                bad.split('=').next().unwrap_or(bad)
+            )),
             "{bad}: {out}"
         );
         let r = r.unwrap();

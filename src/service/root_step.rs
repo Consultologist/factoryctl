@@ -1115,17 +1115,10 @@ fn gather_and_decide(env: &RootEnv, found: &mut Found) -> RootDecision {
             | crate::config::ConfigError::NotThisBuild { .. }
             | crate::config::ConfigError::NoBuilds { .. }),
         ) => return Refuse(worded_refusal("several_builds", &e.to_string())),
-        Err(e) => {
-            // The parser quotes the line it refuses: the journal's entry names the file alone.
-            if let crate::config::ConfigError::Parse { path, .. } = &e {
-                found.reason = Some(format!(
-                    "{}: cannot be parsed as a build config (what the parser said is left out, \
-                     since it quotes the file)",
-                    path.display()
-                ));
-            }
-            return Refuse(e.to_string());
-        }
+        // A refusal of the config names the file, the line or the key, and the rule broken,
+        // never a value of the file (final review I1), so the reply and the journal's entry may
+        // carry it as it is.
+        Err(e) => return Refuse(e.to_string()),
     };
     // Who connected (0.2.0, Task 16; review B4): only the build's own driver user or root,
     // checked before anything else is read or acted on, a pending accept request included. The

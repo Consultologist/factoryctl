@@ -2228,9 +2228,8 @@ fn wrapper_refuses_other_home() {
     assert_eq!(w.code, 1, "{}", w.out);
     assert!(w.out.starts_with("factoryctl: refused "), "{}", w.out);
     assert!(
-        w.out.contains("builder's home is")
-            && w.out
-                .contains(&format!("the config declares {}", declared.display())),
+        w.out.contains("accounts.build.home is not the home")
+            && !w.out.contains(&declared.display().to_string()),
         "{}",
         w.out
     );

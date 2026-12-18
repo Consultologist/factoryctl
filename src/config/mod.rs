@@ -42,17 +42,20 @@ pub fn check_accounts(cfg: &BuildConfig, homes: &dyn HomeLookup) -> Result<(), S
         ("driver", &cfg.driver_user, &cfg.driver_home),
     ] {
         match homes.home(user) {
+            // The keys, never the names or the homes (final review I1).
             None => {
                 return Err(format!(
-                    "the {role} account {user} does not exist: run sudo factoryctl init accounts {}",
+                    "the {role} account, accounts.{role}.user, does not exist: run sudo \
+                     factoryctl init accounts {}",
                     cfg.name
                 ));
             }
             Some(actual) if clean(&actual) != clean(declared) => {
+                // The system's home is not the file's, so it may be shown.
                 return Err(format!(
-                    "{user}'s home is {}, but the config declares {}",
-                    actual.display(),
-                    declared.display()
+                    "accounts.{role}.home is not the home the system gives the {role} account \
+                     (accounts.{role}.user), which is {}",
+                    actual.display()
                 ));
             }
             Some(_) => {}
@@ -452,9 +455,147 @@ pub fn parse_build(name: &str, text: &str, shown: &Path) -> Result<BuildConfig, 
         })?;
     let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse {
         path: path.clone(),
-        message: e.to_string(),
+        message: parse_error(text, &e, BUILD_KEYS),
     })?;
     build(raw, name).map_err(|problem| ConfigError::Invalid { path, problem })
+}
+
+/// The keys of a build config (every table's and field's name, factoryctl's own words), which a
+/// parse error may name ([`parse_error`]).
+const BUILD_KEYS: &[&str] = &[
+    "format",
+    "accounts",
+    "build",
+    "areas",
+    "labels",
+    "gate",
+    "tamper",
+    "protected",
+    "guard",
+    "home",
+    "sessions",
+    "content_repositories",
+    "notify",
+    "doctor",
+    "paths",
+    "user",
+    "title",
+    "repository",
+    "checkout",
+    "deploy_key",
+    "worktrees",
+    "base_branch",
+    "stop_on_base_change",
+    "integration_branch",
+    "runbook",
+    "ids",
+    "branch",
+    "issue_title_prefix",
+    "issues_by",
+    "plans_by",
+    "stop_on_plan_change",
+    "plans",
+    "path",
+    "sha256",
+    "commit",
+    "area",
+    "parent",
+    "built",
+    "needs_decision",
+    "owner",
+    "session_account",
+    "required_checks",
+    "accepted_conclusions",
+    "merge_method",
+    "check_minutes",
+    "folder_links",
+    "submodules",
+    "extra",
+    "forbid_commands",
+    "plugins",
+    "skills_refused",
+    "max_sessions",
+    "wait_minutes",
+    "limit_wait_hours",
+    "claude_args",
+    "stop_on_skill_choice",
+    "method",
+    "ntfy_topic",
+    "ntfy_server",
+    "silent_hours",
+    "checks",
+    "name",
+    "command",
+    "fix",
+    "state",
+    "binds",
+    "read_only_binds",
+    "playwright_browsers_path",
+];
+
+/// A parse error in words that carry nothing of the file (ruling R21; final review I1): the line
+/// and column, and the kind of error. toml's own text quotes the line, and its messages name the
+/// key or the value, so neither is used; where they are written (an event, `driver.log`, the root
+/// step's refusal, the journal, `doctor`, `run`, the guard) a value that should not have been there
+/// could be a secret. A key is named only when it is one of `keys`, the file's own keys (words of
+/// factoryctl's, never of the file's): the key a wrong value was given to, or a missing one.
+pub(crate) fn parse_error(text: &str, e: &toml::de::Error, keys: &[&str]) -> String {
+    let message = e.message();
+    let kind = if message.starts_with("invalid type") {
+        "a value of the wrong type"
+    } else if message.starts_with("invalid value")
+        || message.starts_with("invalid length")
+        || message.starts_with("unknown variant")
+    {
+        "a value that is not allowed"
+    } else if message.starts_with("unknown field") {
+        "an unknown key"
+    } else if message.starts_with("missing field") {
+        "a missing key"
+    } else if message.contains("duplicate key") {
+        "a key given twice"
+    } else {
+        "not valid TOML"
+    };
+    let before = e.span().and_then(|span| text.get(..span.start));
+    let at = before
+        .map(|before| {
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!("line {line}, column {column}: ")
+        })
+        .unwrap_or_default();
+    let known = |k: &str| keys.contains(&k);
+    let key = if kind == "a missing key" {
+        // toml names the missing field in backquotes: one of factoryctl's own keys.
+        message
+            .split('`')
+            .nth(1)
+            .filter(|k| known(k))
+            .map(|k| format!(", {k}"))
+    } else {
+        // The key a wrong value was given to.
+        before
+            .and_then(|b| b.rsplit('\n').next())
+            .and_then(|l| l.trim_end().strip_suffix('='))
+            .map(str::trim)
+            .filter(|k| known(k))
+            .map(|k| format!(" for {k}"))
+    }
+    .unwrap_or_default();
+    // What serde expected is factoryctl's own text (a type, its words, its keys), and serde writes
+    // it last, after the value it got: the text after the last ", expected " is never the file's.
+    let expected = matches!(
+        kind,
+        "a value of the wrong type" | "a value that is not allowed" | "an unknown key"
+    )
+    .then(|| message.rsplit_once(", expected "))
+    .flatten()
+    .map(|(_, e)| format!("; expected {}", e.trim_end()))
+    .unwrap_or_default();
+    format!(
+        "{at}{kind}{key}{expected} (the line is not shown, so no value from the file is repeated)"
+    )
 }
 
 /// The build configs in `dir`, as `(build, path)` sorted by name: every `*.toml`, nothing else
@@ -562,27 +703,25 @@ pub fn other_configs(dir: &Path, build: &str) -> Result<Vec<PathBuf>, ConfigErro
 /// session of one build would then hold the other's driver groups or reach its files. A shared
 /// driver user is not refused here. `Err` names the account, the other build and the roles.
 pub fn check_roles_across(cfg: &BuildConfig, others: &[BuildConfig]) -> Result<(), String> {
+    // The keys and the builds, never the user names (final review I1).
     for o in others.iter().filter(|o| o.name != cfg.name) {
         let (b, d) = (&cfg.name, &o.name);
         if o.build_user == cfg.driver_user {
             return Err(format!(
-                "{} is the driver user of {b} and the build user of {d}: an account is the driver \
-                 user or a build user, never both",
-                cfg.driver_user
+                "accounts.driver.user of {b} is accounts.build.user of {d}: an account is the \
+                 driver user or a build user, never both"
             ));
         }
         if o.driver_user == cfg.build_user {
             return Err(format!(
-                "{} is the build user of {b} and the driver user of {d}: an account is the driver \
-                 user or a build user, never both",
-                cfg.build_user
+                "accounts.build.user of {b} is accounts.driver.user of {d}: an account is the \
+                 driver user or a build user, never both"
             ));
         }
         if o.build_user == cfg.build_user {
             return Err(format!(
-                "{} is the build user of both {b} and {d}: a build user belongs to one build \
-                 only",
-                cfg.build_user
+                "accounts.build.user of {b} is accounts.build.user of {d}: a build user belongs \
+                 to one build only"
             ));
         }
     }
@@ -827,11 +966,11 @@ fn absolute(key: &str, value: &str) -> Result<PathBuf, String> {
         Ok(PathBuf::from(value))
     } else if value.starts_with('~') {
         Err(format!(
-            "{key}: \"{value}\" starts with ~; write the absolute path (for example /home/<user>/...)"
+            "{key} starts with ~; write the absolute path (for example /home/<user>/...)"
         ))
     } else {
         Err(format!(
-            "{key}: \"{value}\" is not absolute; write the absolute path (starting with /)"
+            "{key} is not absolute; write the absolute path (starting with /)"
         ))
     }
 }
@@ -890,14 +1029,12 @@ fn not_nested_all(paths: &[(String, PathBuf)]) -> Result<(), String> {
     Ok(())
 }
 
-/// The folder `p` (already resolved) cleaned, and strictly inside `home`.
+/// The folder `p` (already resolved) cleaned, and strictly inside `home`, `accounts.<who>.home`.
 fn under_home(key: &str, p: &Path, home: &Path, who: &str) -> Result<PathBuf, String> {
     let cleaned = clean(p);
     if cleaned == clean(home) || !cleaned.starts_with(clean(home)) {
         return Err(format!(
-            "{key}: {} must be inside the {who} user's home {}",
-            p.display(),
-            home.display()
+            "{key} must be inside the {who} user's home (accounts.{who}.home)"
         ));
     }
     Ok(cleaned)
@@ -924,47 +1061,54 @@ fn directly_in_home(p: &Path, home: &Path) -> bool {
 
 /// One `home.binds` entry, resolved: strictly inside the build user's home, not in a dot folder,
 /// directly in the home, and not nested with an `earlier` bind. `resolve_home` and
-/// `init config ask` both call this, so the wizard asks again at the answer that breaks it.
+/// `init config ask` both call this, so the wizard asks again at the answer that breaks it. The
+/// entry is named by its place in the list, counted from 1 (`earlier` is the entries before it),
+/// never by its value (final review I1).
 pub fn check_bind(value: &str, build_home: &Path, earlier: &[PathBuf]) -> Result<PathBuf, String> {
-    let p = absolute("home.binds", value)?;
-    let bind = under_home("home.binds", &p, build_home, "build")?;
+    let key = entry("home.binds", earlier.len());
+    let p = absolute(&key, value)?;
+    let bind = under_home(&key, &p, build_home, "build")?;
     if in_a_dot_folder(&bind, build_home) {
         return Err(format!(
-            "home.binds: {} is in or is a folder whose name starts with `.`, where \
-             configuration lives, which may not persist",
-            bind.display()
+            "{key} is in or is a folder whose name starts with `.`, where configuration lives, \
+             which may not persist"
         ));
     }
     if !directly_in_home(&bind, build_home) {
         return Err(format!(
-            "home.binds: {} must be a folder directly in the build user's home {} (systemd \
-             makes the folders on the way to a bind root's, where the session could write \
-             nothing)",
-            bind.display(),
-            build_home.display()
+            "{key} must be a folder directly in the build user's home (accounts.build.home): \
+             systemd makes the folders on the way to a bind root's, where the session could write \
+             nothing"
         ));
     }
     if let Some(f) = overlapped(&bind, SETTINGS_FOLDERS) {
         return Err(format!(
-            "home.binds: {} is, holds or is inside {f}, which a session must never cover",
-            bind.display()
+            "{key} is, holds or is inside {f}, which a session must never cover"
         ));
     }
-    if let Some(a) = earlier
+    if let Some(i) = earlier
         .iter()
-        .find(|a| a.starts_with(&bind) || bind.starts_with(a))
+        .position(|a| a.starts_with(&bind) || bind.starts_with(a))
     {
         return Err(format!(
-            "home.binds: {} and {} are nested (equal or one inside the other)",
-            a.display(),
-            bind.display()
+            "{} and {key} are nested (equal or one inside the other)",
+            entry("home.binds", i)
         ));
     }
     Ok(bind)
 }
 
+/// `key`'s entry at the 0-based place `i`, as a message names it: counted from 1. A list's entry
+/// is named by its place, a table's by its place in the order of its keys, never by its value
+/// (final review I1).
+pub(crate) fn entry(key: &str, i: usize) -> String {
+    format!("{key} entry {}", i + 1)
+}
+
 /// One `read_only_binds` entry, resolved: the target directly in the home and not overlapping a
-/// bind or an `earlier` target, the source absolute, clean and outside the home.
+/// bind or an `earlier` target, the source absolute, clean and outside the home. The entry is
+/// named by its place among the targets in name order, counted from 1 (`earlier` is the entries
+/// before it), never by its target or its source (final review I1).
 pub fn check_read_only_bind(
     target: &str,
     source: &str,
@@ -972,25 +1116,27 @@ pub fn check_read_only_bind(
     binds: &[PathBuf],
     earlier: &[(PathBuf, PathBuf)],
 ) -> Result<(PathBuf, PathBuf), String> {
-    let key = "home.read_only_binds";
-    let t = under_home(key, &absolute(key, target)?, build_home, "build")?;
+    let key = entry("home.read_only_binds", earlier.len());
+    let t = under_home(
+        &format!("{key}: the target"),
+        &absolute(&format!("{key}: the target"), target)?,
+        build_home,
+        "build",
+    )?;
     if in_a_dot_folder(&t, build_home) {
         return Err(format!(
-            "{key}: the target {} is in or is a folder whose name starts with `.`, where \
-             configuration lives",
-            t.display()
+            "{key}: the target is in or is a folder whose name starts with `.`, where \
+             configuration lives"
         ));
     }
     if !directly_in_home(&t, build_home) {
         return Err(format!(
-            "{key}: the target {} must be a folder directly in the build user's home {} \
-             (systemd makes the folders on the way to a bind root's, where the session could \
-             write nothing)",
-            t.display(),
-            build_home.display()
+            "{key}: the target must be a folder directly in the build user's home \
+             (accounts.build.home): systemd makes the folders on the way to a bind root's, where \
+             the session could write nothing"
         ));
     }
-    absolute(key, source)?;
+    absolute(&format!("{key}: the source"), source)?;
     let src = Path::new(source);
     if src.components().any(|c| {
         matches!(
@@ -998,47 +1144,45 @@ pub fn check_read_only_bind(
             std::path::Component::ParentDir | std::path::Component::CurDir
         )
     }) {
-        return Err(format!(
-            "{key}: the source \"{source}\" of {target} must not hold . or .. parts"
-        ));
+        return Err(format!("{key}: the source must not hold . or .. parts"));
     }
     if clean(src).starts_with(clean(build_home)) {
         return Err(format!(
-            "{key}: the source \"{source}\" of {target} is inside the build user's home, where a session could write it"
+            "{key}: the source is inside the build user's home, where a session could write it"
         ));
     }
     if let Some(f) = overlapped(&t, SETTINGS_FOLDERS) {
         return Err(format!(
-            "{key}: the target {} is, holds or is inside {f}, which a session must never cover",
-            t.display()
+            "{key}: the target is, holds or is inside {f}, which a session must never cover"
         ));
     }
     let cleaned = clean(src);
     if cleaned == Path::new("/") {
         return Err(format!(
-            "{key}: the source \"{source}\" of {target} is the whole system, which would bring back what the session's unit hides"
+            "{key}: the source is the whole system, which would bring back what the session's unit hides"
         ));
     }
     if let Some(f) = overlapped(&cleaned, HIDDEN_FROM_SESSIONS) {
         return Err(format!(
-            "{key}: the source \"{source}\" of {target} is, holds or is inside {f}, which the session's unit hides or makes its own; a bind from it would bring that back"
+            "{key}: the source is, holds or is inside {f}, which the session's unit hides or makes its own; a bind from it would bring that back"
         ));
     }
-    if let Some(b) = binds.iter().find(|b| t.starts_with(b) || b.starts_with(&t)) {
-        return Err(format!(
-            "{key}: the target {} overlaps the bind {} in home.binds",
-            t.display(),
-            b.display()
-        ));
-    }
-    if let Some((other, _)) = earlier
+    if let Some(i) = binds
         .iter()
-        .find(|(o, _)| t.starts_with(o) || o.starts_with(&t))
+        .position(|b| t.starts_with(b) || b.starts_with(&t))
     {
         return Err(format!(
-            "{key}: the targets {} and {} are nested (equal or one inside the other)",
-            other.display(),
-            t.display()
+            "{key}: the target overlaps {}",
+            entry("home.binds", i)
+        ));
+    }
+    if let Some(i) = earlier
+        .iter()
+        .position(|(o, _)| t.starts_with(o) || o.starts_with(&t))
+    {
+        return Err(format!(
+            "{key}: the target and that of {} are nested (equal or one inside the other)",
+            entry("home.read_only_binds", i)
         ));
     }
     Ok((t, PathBuf::from(source)))
@@ -1060,19 +1204,19 @@ pub fn check_playwright_browsers_path(value: &str, build_home: &Path) -> Result<
         .all(|part| !matches!(part, "" | "." | ".."));
     if !plain || !parts_ok {
         return Err(format!(
-            "{key}: \"{value}\" must be absolute and clean (no empty, . or .. part, no trailing \
+            "{key} must be absolute and clean (no empty, . or .. part, no trailing \
              /), and use only letters, digits and . _ / -"
         ));
     }
     if clean(&p).starts_with(clean(build_home)) {
         return Err(format!(
-            "{key}: \"{value}\" is inside the build user's home, where a session could write it; \
+            "{key} is inside the build user's home, where a session could write it; \
              use a root-owned folder outside it, such as /opt/ms-playwright"
         ));
     }
     if let Some(f) = overlapped(&p, HIDDEN_FROM_SESSIONS) {
         return Err(format!(
-            "{key}: \"{value}\" is, holds or is inside {f}, which the session's unit hides or \
+            "{key} is, holds or is inside {f}, which the session's unit hides or \
              makes its own"
         ));
     }
@@ -1145,8 +1289,7 @@ fn inside_a_bind(binds: &[PathBuf], all: &[(String, PathBuf)]) -> Result<(), Str
         let c = clean(p);
         if !binds.iter().any(|b| c.starts_with(b)) {
             return Err(format!(
-                "{key} ({}) is not inside any folder of home.binds; only those persist",
-                p.display()
+                "{key} is not inside any folder of home.binds; only those persist"
             ));
         }
     }

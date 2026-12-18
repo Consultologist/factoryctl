@@ -714,7 +714,10 @@ fn account_with_another_home_refused() {
     let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &FakeMeta::good());
     named(
         &errs,
-        &["builder's home is /elsewhere/home/builder", "declares"],
+        &[
+            "accounts.build.home is not the home",
+            "which is /elsewhere/home/builder",
+        ],
     );
 }
 

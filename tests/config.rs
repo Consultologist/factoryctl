@@ -217,14 +217,14 @@ fn invalid_configs() {
     let cases: Vec<(String, &str)> = vec![
         (
             edit("[build]\n", "[build]\ncolour = \"x\"\n"),
-            "unknown field",
+            "an unknown key",
         ),
         (
             edit(
                 "repository = \"Consultologist/Consultologist-Blazor\"\n",
                 "",
             ),
-            "missing field",
+            "a missing key",
         ),
         (
             edit(
@@ -432,18 +432,21 @@ fn invalid_configs() {
             ),
             "nested",
         ),
-        (edit("format = 3\n", ""), "missing field `format`"),
+        (edit("format = 3\n", ""), "a missing key, format"),
         (
             edit("format = 3", "format = 4"),
-            "format must be 3, not 4 (this factoryctl reads format 3)",
+            "format must be 3 (this factoryctl reads format 3)",
         ),
-        (edit("format = 3", "format = 0"), "format must be 3, not 0"),
+        (
+            edit("format = 3", "format = 0"),
+            "format must be 3 (this factoryctl reads format 3)",
+        ),
         (
             edit(
                 "[tamper]\nfolder_links = \"refuse\"\nsubmodules = \"refuse\"\n",
                 "",
             ),
-            "missing field `tamper`",
+            "a missing key, tamper",
         ),
         (
             edit("folder_links = \"refuse\"", "folder_links = \"sometimes\""),
@@ -686,7 +689,7 @@ fn problem(text: &str) -> String {
 #[test]
 fn home_table_required() {
     let e = problem(&with_home(""));
-    assert!(e.contains("missing field `home`"), "{e}");
+    assert!(e.contains("a missing key, home"), "{e}");
 }
 
 #[test]
@@ -955,7 +958,7 @@ fn home_unknown_key_refused() {
     let e = problem(&with_home(
         "[home]\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {}\ncolour = 1\n",
     ));
-    assert!(e.contains("unknown field"), "{e}");
+    assert!(e.contains("an unknown key"), "{e}");
 }
 
 #[test]
@@ -991,7 +994,7 @@ const PLUGINS_LINE: &str = "plugins = [\"superpowers@claude-plugins-official\"]\
 #[test]
 fn plugins_required() {
     let e = problem(&edit(PLUGINS_LINE, ""));
-    assert!(e.contains("missing field `plugins`"), "{e}");
+    assert!(e.contains("a missing key, plugins"), "{e}");
 }
 
 #[test]
@@ -1020,7 +1023,8 @@ fn plugin_bad_forms_refused() {
         "p@é",
     ] {
         let e = problem(&edit(PLUGINS_LINE, &format!("plugins = [\"{bad}\"]\n")));
-        assert!(e.contains("guard.plugins") && e.contains(bad), "{bad}: {e}");
+        // Named by its place, never by its value (final review I1).
+        assert!(e.contains("guard.plugins entry 1"), "{bad}: {e}");
     }
 }
 
@@ -1028,7 +1032,10 @@ fn plugin_bad_forms_refused() {
 fn area_id_git_names_refused() {
     for bad in ["x.lock", "a..b", "HEAD"] {
         let e = problem(&edit("ids = [", &format!("ids = [\"{bad}\", ")));
-        assert!(e.contains(bad) && e.contains("git renames"), "{bad}: {e}");
+        assert!(
+            e.contains("areas.ids entry 1") && e.contains("git renames"),
+            "{bad}: {e}"
+        );
     }
 }
 
@@ -1119,7 +1126,7 @@ fn content_repository_names_are_owner_slash_name() {
             &format!("\"{bad}\" = "),
         ));
         assert!(
-            e.contains("content_repositories") && e.contains("owner/name") && e.contains(bad),
+            e.contains("content_repositories entry") && e.contains("owner/name"),
             "{bad:?}: {e}"
         );
     }
@@ -1143,7 +1150,7 @@ fn new_keys_required() {
         ),
     ] {
         let e = problem(&edit(line, ""));
-        assert!(e.contains(&format!("missing field `{key}`")), "{key}: {e}");
+        assert!(e.contains(&format!("a missing key, {key}")), "{key}: {e}");
     }
 }
 
@@ -1176,7 +1183,7 @@ fn new_keys_take_only_their_values() {
         (
             "deploy_key = \"agents\" }",
             "deploy_key = \"agents\", branch = \"x\" }",
-            "unknown field `branch`",
+            "an unknown key",
         ),
     ] {
         let e = problem(&edit(from, to));
@@ -1299,10 +1306,13 @@ fn approved_plan_rules() {
             "stop_on_plan_change = true\n",
             &format!("[areas.plans]\n{entries}"),
         ));
-        assert!(
-            e.contains(&format!("areas.plans.\"{area}\"")) && e.contains(want),
-            "{row}: {e}"
-        );
+        // An area not in areas.ids is named by its place, never by its key (final review I1).
+        let key = if area == "99" {
+            "areas.plans entry 1".to_string()
+        } else {
+            format!("areas.plans.\"{area}\"")
+        };
+        assert!(e.contains(&key) && e.contains(want), "{row}: {e}");
     };
     for (row, area, path, commit, want) in cases {
         refused(row, area, &entry(area, path, SHA, commit), want);
@@ -1325,7 +1335,7 @@ fn approved_plan_rules() {
             "[areas.plans]\n\"02\" = {{ path = \"{good}\", sha256 = \"{SHA}\", by = \"x\" }}\n"
         ),
     ));
-    assert!(e.contains("unknown field `by`"), "{e}");
+    assert!(e.contains("an unknown key"), "{e}");
 
     // The function alone: an area may take its own path again (its entry is being replaced).
     let ids = ["02".to_string(), "03".to_string()];
@@ -1343,7 +1353,9 @@ fn approved_plan_rules() {
 /// `[guard] skills_refused`: each a skill's name, none twice.
 #[test]
 fn skills_refused_rules() {
-    for (list, want) in [
+    // The second of each pair is the value, which the refusal no longer repeats (final review
+    // I1): it names the entry by its place.
+    for (list, _value) in [
         ("\"\"", "\"\""),
         ("\"a b\"", "a b"),
         ("\"a:b:c\"", "a:b:c"),
@@ -1357,16 +1369,25 @@ fn skills_refused_rules() {
         ("\"a//b:c\"", "a//b:c"),
         ("\"a:b/c\"", "a:b/c"),
         ("\"a/b:\"", "a/b:"),
+        // A part `.` or `..`, which the guard refuses before it reads the list (final review
+        // M-12): an entry that could never act.
+        ("\".\"", "."),
+        ("\"..\"", ".."),
+        ("\"a:..\"", "a:.."),
+        ("\"./b:c\"", "./b:c"),
+        ("\"a/../b:c\"", "a/../b:c"),
         ("\"x:y\", \"z\", \"x:y\"", "twice"),
     ] {
         let e = problem(&edit(
             "skills_refused = []",
             &format!("skills_refused = [{list}]"),
         ));
-        assert!(
-            e.contains("guard.skills_refused") && e.contains(want),
-            "{list}: {e}"
-        );
+        let named = if list.contains(", ") {
+            "guard.skills_refused entry 3 is guard.skills_refused entry 1 again"
+        } else {
+            "guard.skills_refused entry 1 is not a skill's name"
+        };
+        assert!(e.contains(named), "{list}: {e}");
     }
     for good in [
         "superpowers:brainstorming",
@@ -1401,7 +1422,7 @@ fn alias_rules_kept() {
                 &format!("deploy_key = \"{bad}\""),
             ));
             assert!(
-                e.contains(key) && e.contains(&format!("\"{bad}\" is not a host alias")),
+                e.contains(&format!("{key} is not a host alias")),
                 "{key} {bad:?}: {e}"
             );
         }
@@ -1420,9 +1441,7 @@ fn alias_rules_kept() {
             &format!("deploy_key = \"{alias}\""),
         ));
         assert!(
-            e.contains(&format!("\"{alias}\" serves both"))
-                && e.contains(AGENTS)
-                && e.contains(other),
+            e.contains(AGENTS) && e.contains("alias too") && e.contains(other),
             "{alias}: {e}"
         );
     }
@@ -1633,7 +1652,7 @@ fn accounts_rules() {
                 both,
                 &format!("{both}review = {{ user = \"rev\", home = \"/home/rev\" }}\n"),
             ),
-            "accounts.review",
+            "unknown role",
         ),
         (
             "equal users",
@@ -1705,7 +1724,7 @@ fn accounts_rules() {
                 "home = \"/home/driver\" }",
                 "home = \"/home/driver\", uid = 1 }",
             ),
-            "uid",
+            "an unknown key",
         ),
         (
             "accounts missing",
@@ -1729,7 +1748,7 @@ fn paths_checked_against_declared_homes() {
                 "binds = [\"/home/builder/Projects\"]",
                 "binds = [\"/home/builder/a/b\"]",
             ),
-            "directly in the build user's home /home/builder",
+            "home.binds entry 1 must be a folder directly in the build user's home",
         ),
         (
             "a bind under the driver's home",
@@ -1737,7 +1756,7 @@ fn paths_checked_against_declared_homes() {
                 "binds = [\"/home/builder/Projects\"]",
                 "binds = [\"/home/driver/Projects\"]",
             ),
-            "must be inside the build user's home /home/builder",
+            "home.binds entry 1 must be inside the build user's home (accounts.build.home)",
         ),
         (
             "a checkout not under a bind",
@@ -1753,7 +1772,7 @@ fn paths_checked_against_declared_homes() {
                 "state = \"/home/driver/.local/state/factoryctl\"",
                 "state = \"/var/lib/x\"",
             ),
-            "must be inside the driver user's home /home/driver",
+            "paths.state must be inside the driver user's home (accounts.driver.home)",
         ),
     ];
     for (row, text, want) in rows {
@@ -1785,7 +1804,8 @@ fn check_accounts_cases() {
     assert_eq!(
         check_accounts(&cfg, &no_builder),
         Err(
-            "the build account builder does not exist: run sudo factoryctl init accounts m39"
+            "the build account, accounts.build.user, does not exist: run sudo factoryctl init \
+             accounts m39"
                 .to_string()
         )
     );
@@ -1795,13 +1815,18 @@ fn check_accounts_cases() {
     ]);
     assert_eq!(
         check_accounts(&cfg, &other_home),
-        Err("builder's home is /srv/builder, but the config declares /home/builder".to_string())
+        Err(
+            "accounts.build.home is not the home the system gives the build account \
+             (accounts.build.user), which is /srv/builder"
+                .to_string()
+        )
     );
     let no_driver = Fake(vec![("builder", "/home/builder")]);
     assert_eq!(
         check_accounts(&cfg, &no_driver),
         Err(
-            "the driver account driver does not exist: run sudo factoryctl init accounts m39"
+            "the driver account, accounts.driver.user, does not exist: run sudo factoryctl init \
+             accounts m39"
                 .to_string()
         )
     );
@@ -1809,7 +1834,7 @@ fn check_accounts_cases() {
     assert!(
         check_accounts(&cfg, &other_driver)
             .unwrap_err()
-            .contains("driver's home is /srv/d")
+            .contains("accounts.driver.home is not the home the system gives the driver account (accounts.driver.user), which is /srv/d")
     );
 }
 
@@ -1875,7 +1900,7 @@ fn no_bind_covers_the_settings() {
         bad.extend(refused(
             format!("home {home}"),
             config(home, "\"/home/builder/Projects\"", ""),
-            &["accounts.build.home", &format!("\"{home}\"")],
+            &["accounts.build.home", "is, holds or is inside"],
         ));
     }
     // The bind and target rules on their own (the home rule above already keeps a home's binds
@@ -1933,7 +1958,7 @@ fn no_bind_covers_the_settings() {
                 "\"/home/builder/Projects\"",
                 &format!("\"/home/builder/n\" = \"{source}\"\n"),
             ),
-            &["home.read_only_binds", &format!("\"{source}\"")],
+            &["home.read_only_binds entry 1: the source"],
         ));
     }
     // A source beside them is still fine.
@@ -2064,7 +2089,10 @@ fn doctor_check_names() {
     }
     let twice = format!("{}\n{}", entry("x", "a"), entry("x", "b"));
     let e = load_text(&with(&twice)).unwrap_err().to_string();
-    assert!(e.contains("is given twice"), "{e}");
+    assert!(
+        e.contains("doctor.checks entry 2: the name is doctor.checks entry 1's"),
+        "{e}"
+    );
     // factoryctl's own rows are refused by name, organisation policy (Task 7's) included; its
     // words have a space, which the form refuses first.
     for own in factoryctl::config::validate::OWN_DOCTOR_ROWS {
@@ -2525,4 +2553,440 @@ mod tool {
         assert_eq!(load_all(&builds).unwrap().len(), 1);
         assert!(load_only(&builds, "m39").is_ok());
     }
+}
+
+// ---- a build config's refusal quotes nothing of the file (final review I1, ruling R21) ----
+
+/// Each row puts a made-up secret into one value (or key) of the build config so that the config
+/// is refused there. The refusal, as every caller shows it (the root step's reply and its journal
+/// entry, `driver.log`, the events, `doctor`, `run`, the guard), must name the file and the key,
+/// and never repeat the secret.
+#[test]
+fn a_build_config_refusal_quotes_nothing_of_the_file() {
+    let s = common::SECRET;
+    // A user name, a skill, a login: lower case, so only the rule broken refuses it.
+    let low = "madeupsecretvalue";
+    let owner_plans = |entries: &str| {
+        edit(
+            "plans_by = \"session\"\n",
+            &format!("plans_by = \"owner\"\nstop_on_plan_change = true\nplans = {{ {entries} }}\n"),
+        )
+    };
+    let sha = "a".repeat(64);
+    let rows: Vec<(&str, String, &str, &str)> = vec![
+        // The parser's own refusals: line, column and kind only.
+        (
+            "a value of the wrong type",
+            edit("max_sessions = 8", &format!("max_sessions = \"{s}\"")),
+            "line ",
+            "a value of the wrong type",
+        ),
+        (
+            "an unknown key",
+            edit("[build]\n", &format!("[build]\n{s} = 1\n")),
+            "line ",
+            "an unknown key",
+        ),
+        (
+            "an unknown key holding a string",
+            edit("[build]\n", &format!("[build]\ntoken = \"{s}\"\n")),
+            "line ",
+            "an unknown key",
+        ),
+        (
+            "an unknown key that reads like serde's words",
+            edit("[build]\n", &format!("[build]\n\"x, expected {s}\" = 1\n")),
+            "line ",
+            "an unknown key; expected one of",
+        ),
+        (
+            "a value that reads like serde's words",
+            edit("checkout = \"/home/builder/Projects/consultologist-agents\", ", &format!("checkout = [\"x, expected {s}\"], ")),
+            "line ",
+            "a value of the wrong type; expected a string",
+        ),
+        (
+            "an unclosed string",
+            edit("base_branch = \"main\"", &format!("base_branch = \"{s}")),
+            "line ",
+            "not valid TOML",
+        ),
+        (
+            "an unknown variant",
+            edit("merge_method = \"merge\"", &format!("merge_method = \"{s}\"")),
+            "line ",
+            "a value that is not allowed",
+        ),
+        // The checks after the parser: the key, never the value.
+        (
+            "build.repository",
+            edit(
+                "repository = \"Consultologist/Consultologist-Blazor\"",
+                &format!("repository = \"{s}\""),
+            ),
+            "build.repository",
+            "owner/name",
+        ),
+        (
+            "areas.ids",
+            edit("ids = [\"00\",", &format!("ids = [\"{s}!\", \"00\",")),
+            "areas.ids",
+            "entry 1",
+        ),
+        (
+            "guard.plugins",
+            edit(
+                "plugins = [\"superpowers@claude-plugins-official\"]",
+                &format!("plugins = [\"{s}\"]"),
+            ),
+            "guard.plugins",
+            "entry 1",
+        ),
+        (
+            "guard.skills_refused",
+            edit("skills_refused = []", &format!("skills_refused = [\"{s}!\"]")),
+            "guard.skills_refused",
+            "entry 1",
+        ),
+        (
+            "content_repositories, a name",
+            edit(
+                "\"Consultologist/consultologist-agents\" =",
+                &format!("\"{s}\" ="),
+            ),
+            "content_repositories",
+            "owner/name",
+        ),
+        (
+            "build.deploy_key",
+            edit("deploy_key = \"blazor\"", &format!("deploy_key = \"{s}/x\"")),
+            "build.deploy_key",
+            "host alias",
+        ),
+        (
+            "areas.issue_title_prefix",
+            edit(
+                "issue_title_prefix = \"M39 build, area {area}:\"",
+                &format!("issue_title_prefix = \"{s} {{area}}x\""),
+            ),
+            "areas.issue_title_prefix",
+            "after {area}",
+        ),
+        (
+            "gate.session_account",
+            edit(
+                "session_account = \"session-bot\"",
+                &format!("session_account = \"{s}!\""),
+            ),
+            "gate.session_account",
+            "GitHub login",
+        ),
+        (
+            "the integration branch",
+            edit(
+                "base_branch = \"main\"",
+                &format!("base_branch = \"{s}\"\nintegration_branch = \"{s}\""),
+            ),
+            "build.base_branch",
+            "integration branch",
+        ),
+        (
+            "accounts.build.user",
+            edit("user = \"builder\"", &format!("user = \"{s}\"")),
+            "accounts.build.user",
+            "user name",
+        ),
+        (
+            "accounts.build.home, relative",
+            edit("home = \"/home/builder\"", &format!("home = \"{s}\"")),
+            "accounts.build.home",
+            "absolute",
+        ),
+        (
+            "accounts.build.home, a .. part",
+            edit(
+                "home = \"/home/builder\"",
+                &format!("home = \"/home/{s}/..\""),
+            ),
+            "accounts.build.home",
+            ". or ..",
+        ),
+        (
+            "an unknown role",
+            edit("[accounts]\n", &format!("[accounts]\n{low} = {{ user = \"x\", home = \"/x\" }}\n")),
+            "accounts",
+            "unknown role",
+        ),
+        (
+            "the same user twice",
+            edit("user = \"builder\"", &format!("user = \"{low}\""))
+                .replacen("user = \"driver\"", &format!("user = \"{low}\""), 1),
+            "accounts.build.user",
+            "different",
+        ),
+        (
+            "sessions.claude_args",
+            edit("claude_args = []", &format!("claude_args = [\"--settings={s}\"]")),
+            "sessions.claude_args",
+            "--settings",
+        ),
+        (
+            "protected.extra",
+            edit("extra = []", &format!("extra = [\"/{s}\"]")),
+            "protected.extra",
+            "entry 1",
+        ),
+        (
+            "build.runbook",
+            edit(
+                "runbook = \"docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md\"",
+                &format!("runbook = \"/{s}\""),
+            ),
+            "build.runbook",
+            "relative",
+        ),
+        (
+            "doctor.checks, a name",
+            edit(
+                "{ name = \"playwright-browser\"",
+                &format!("{{ name = \"{s}\""),
+            ),
+            "doctor.checks",
+            "entry 1",
+        ),
+        (
+            "doctor.checks, a fix",
+            edit(
+                "fix = \"copy it from",
+                &format!("fix = \"{s}\\ncopy it from"),
+            ),
+            "doctor.checks",
+            "one line",
+        ),
+        (
+            "areas.plans, an area",
+            owner_plans(&format!("\"{s}\" = {{ path = \"p.md\", sha256 = \"{sha}\" }}")),
+            "areas.plans",
+            "areas.ids",
+        ),
+        (
+            "areas.plans, a path",
+            owner_plans(&format!("\"07\" = {{ path = \"/{s}\", sha256 = \"{sha}\" }}")),
+            "areas.plans.\"07\"",
+            "path",
+        ),
+        (
+            "areas.plans, the runbook",
+            edit(
+                "runbook = \"docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md\"",
+                &format!("runbook = \"{s}.md\""),
+            )
+            .replacen(
+                "plans_by = \"session\"\n",
+                &format!(
+                    "plans_by = \"owner\"\nstop_on_plan_change = true\nplans = {{ \"07\" = {{ path = \"{s}.md\", sha256 = \"{sha}\" }} }}\n"
+                ),
+                1,
+            ),
+            "areas.plans.\"07\"",
+            "build.runbook",
+        ),
+        (
+            "areas.plans, a sha256",
+            owner_plans(&format!("\"07\" = {{ path = \"p.md\", sha256 = \"{s}\" }}")),
+            "areas.plans.\"07\"",
+            "sha256",
+        ),
+        (
+            "areas.plans, a commit",
+            owner_plans(&format!(
+                "\"07\" = {{ path = \"p.md\", sha256 = \"{sha}\", commit = \"{s}\" }}"
+            )),
+            "areas.plans.\"07\"",
+            "commit",
+        ),
+        (
+            "build.checkout, relative",
+            edit(
+                "checkout = \"/home/builder/Projects/Consultologist-Blazor\"",
+                &format!("checkout = \"{s}\""),
+            ),
+            "build.checkout",
+            "absolute",
+        ),
+        (
+            "build.checkout, ~",
+            edit(
+                "checkout = \"/home/builder/Projects/Consultologist-Blazor\"",
+                &format!("checkout = \"~/{s}\""),
+            ),
+            "build.checkout",
+            "~",
+        ),
+        (
+            "build.worktrees, outside every bind",
+            edit(
+                "worktrees = \"/home/builder/Projects/worktrees\"",
+                &format!("worktrees = \"/home/builder/{s}\""),
+            ),
+            "build.worktrees",
+            "home.binds",
+        ),
+        (
+            "paths.state, outside the driver's home",
+            edit(
+                "state = \"/home/driver/.local/state/factoryctl\"",
+                &format!("state = \"/var/{s}\""),
+            ),
+            "paths.state",
+            "accounts.driver.home",
+        ),
+        (
+            "home.binds, outside the home",
+            with_home(&format!(
+                "[home]\nbinds = [\"/home/builder/Projects\", \"/srv/{s}\"]\nread_only_binds = {{}}\n"
+            )),
+            "home.binds entry 2",
+            "accounts.build.home",
+        ),
+        (
+            "home.binds, not directly in the home",
+            with_home(&format!(
+                "[home]\nbinds = [\"/home/builder/Projects\", \"/home/builder/{s}/x\"]\nread_only_binds = {{}}\n"
+            )),
+            "home.binds entry 2",
+            "directly",
+        ),
+        (
+            "home.binds, a dot folder",
+            with_home(&format!(
+                "[home]\nbinds = [\"/home/builder/Projects\", \"/home/builder/.{s}\"]\nread_only_binds = {{}}\n"
+            )),
+            "home.binds entry 2",
+            "`.`",
+        ),
+        (
+            "home.binds, nested",
+            with_home(&format!(
+                "[home]\nbinds = [\"/home/builder/Projects\", \"/home/builder/{s}\", \"/home/builder/{s}\"]\nread_only_binds = {{}}\n"
+            )),
+            "home.binds entry 3",
+            "entry 2",
+        ),
+        (
+            "home.read_only_binds, a relative source",
+            with_home(&format!(
+                "[home]\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {{ \"/home/builder/{s}\" = \"{s}\" }}\n"
+            )),
+            "home.read_only_binds entry 1",
+            "absolute",
+        ),
+        (
+            "home.read_only_binds, a source in the home",
+            with_home(&format!(
+                "[home]\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {{ \"/home/builder/{s}\" = \"/home/builder/x{s}\" }}\n"
+            )),
+            "home.read_only_binds entry 1",
+            "inside the build user's home",
+        ),
+        (
+            "home.read_only_binds, a source with ..",
+            with_home(&format!(
+                "[home]\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {{ \"/home/builder/{s}\" = \"/opt/{s}/..\" }}\n"
+            )),
+            "home.read_only_binds entry 1",
+            ". or ..",
+        ),
+        (
+            "home.read_only_binds, a hidden source",
+            with_home(&format!(
+                "[home]\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {{ \"/home/builder/{s}\" = \"/tmp/{s}\" }}\n"
+            )),
+            "home.read_only_binds entry 1",
+            "hides or makes its own",
+        ),
+        (
+            "home.read_only_binds, a target over a bind",
+            with_home(&format!(
+                "[home]\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {{ \"/home/builder/Projects\" = \"/opt/{s}\" }}\n"
+            )),
+            "home.read_only_binds entry 1",
+            "home.binds entry 1",
+        ),
+        (
+            "home.playwright_browsers_path, not clean",
+            with_home(&format!(
+                "[home]\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {{}}\nplaywright_browsers_path = \"/opt/{s}/\"\n"
+            )),
+            "home.playwright_browsers_path",
+            "clean",
+        ),
+        (
+            "home.playwright_browsers_path, in the home",
+            with_home(&format!(
+                "[home]\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {{}}\nplaywright_browsers_path = \"/home/builder/{s}\"\n"
+            )),
+            "home.playwright_browsers_path",
+            "inside the build user's home",
+        ),
+        (
+            "home.playwright_browsers_path, hidden",
+            with_home(&format!(
+                "[home]\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {{}}\nplaywright_browsers_path = \"/tmp/{s}\"\n"
+            )),
+            "home.playwright_browsers_path",
+            "hides or makes its own",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (row, text, key, rule) in rows {
+        let said = match load_text(&text) {
+            Ok(_) => {
+                failures.push(format!("{row}: loaded"));
+                continue;
+            }
+            Err(e) => e.to_string(),
+        };
+        let quiet = !said.contains(s) && !said.contains("MADEUP") && !said.contains(low);
+        if !(quiet && said.contains("m39.toml") && said.contains(key) && said.contains(rule)) {
+            failures.push(format!("{row}: {said}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The declared accounts against the system's, and against the other builds' configs: the keys,
+/// never the user names or the homes.
+#[test]
+fn an_account_refusal_names_the_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let low = "madeupsecretvalue";
+    let text = FIXTURE
+        .replace("\"builder\"", &format!("\"{low}b\""))
+        .replace("\"driver\"", &format!("\"{low}d\""));
+    let cfg = load_text(&text).unwrap();
+    struct Homes(Option<PathBuf>);
+    impl HomeLookup for Homes {
+        fn home(&self, _: &str) -> Option<PathBuf> {
+            self.0.clone()
+        }
+    }
+    for (homes, says) in [
+        (Homes(None), "accounts.build.user"),
+        (
+            Homes(Some(tmp.path().join("elsewhere"))),
+            "accounts.build.home",
+        ),
+    ] {
+        let e = factoryctl::config::check_accounts(&cfg, &homes).unwrap_err();
+        assert!(e.contains(says) && !e.contains(low), "{e}");
+    }
+    let mut other = cfg.clone();
+    other.name = "other".into();
+    other.build_user = cfg.driver_user.clone();
+    let e = factoryctl::config::check_roles_across(&cfg, &[other]).unwrap_err();
+    assert!(
+        e.contains("accounts.driver.user") && e.contains("accounts.build.user") && !e.contains(low),
+        "{e}"
+    );
 }

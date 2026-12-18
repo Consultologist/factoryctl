@@ -10,7 +10,9 @@ factoryctl (0.3.0-1) unstable; urgency=medium
     plans_by, stop_on_plan_change, [areas.plans], skills_refused and
     stop_on_skill_choice. A format 2 config is refused with every change to
     make; it is converted by hand (docs/05, "Converting a format 2 config").
-    add area, add plan and add protected edit one entry of the config.
+    add area, add plan and add protected edit one entry of the config. A
+    refusal of a build config names its line or its key and the rule broken,
+    never a value of the file, wherever it is written.
   * The guard (#88, #97, #108 to #110): every Bash command is read five ways,
     and a git, gh or factoryctl whose subcommand cannot be read is refused;
     gh runs only from an allow list (closing an issue or a pull request, a

@@ -320,7 +320,8 @@ names them) or the refusal's reason; its fields are `SYSLOG_IDENTIFIER=factoryct
 `FACTORYCTL_AREA` (a session's), `FACTORYCTL_DECISION` (`ready`, `accepted`, `refused`),
 `FACTORYCTL_CHANGES` (an accept's count) and `PRIORITY` (6, or 4 for a refusal). Every value is
 escaped as a control line is, so no name can add a field; there is no secret and no file content in
-an entry (a build config the parser refuses is named, not quoted).
+an entry (a build config refused is named, with the line or the key and the rule broken, never
+quoted: [05](05-configuration.md#validation-proposed)).
 
 The entry is sent as one datagram of journald's native protocol to
 `/run/systemd/journal.factoryctl/socket`, never waiting; then `journalctl --namespace=factoryctl

@@ -4622,6 +4622,45 @@ fn no_file_content_in_an_entry() {
     let text = w.journal.last_text();
     assert!(!text.contains(common::SECRET), "{text}");
     assert!(text.contains("m39.toml"), "{text}");
+    // Final review I1: a value of the wrong type, and a path the checks refuse, are named by
+    // their line or their key, in the reply (which the driver writes to driver.log and the
+    // session_refused event) and in the journal's entry alike.
+    for (row, spoilt, says) in [
+        (
+            "a value of the wrong type",
+            good.replacen(
+                "max_sessions = 8",
+                &format!("max_sessions = \"{}\"", common::SECRET),
+                1,
+            ),
+            "a value of the wrong type",
+        ),
+        (
+            "a path the checks refuse",
+            good.replacen(
+                "[paths]\nstate = \"",
+                &format!("[paths]\nstate = \"{}/", common::SECRET),
+                1,
+            ),
+            "paths.state",
+        ),
+    ] {
+        assert_ne!(spoilt, good, "{row}");
+        fs::write(etc.join("m39.toml"), &spoilt).unwrap();
+        let got = w.run();
+        assert!(
+            got.0.starts_with("factoryctl: refused ")
+                && got.0.contains("m39.toml")
+                && got.0.contains(says)
+                && !got.0.contains(common::SECRET),
+            "{row}: {got:?}"
+        );
+        let text = w.journal.last_text();
+        assert!(
+            !text.contains(common::SECRET) && text.contains(says),
+            "{row}: {text}"
+        );
+    }
     fs::write(etc.join("m39.toml"), good).unwrap();
 
     fs::write(w.tool_config(), common::tool_toml_with_secret()).unwrap();
