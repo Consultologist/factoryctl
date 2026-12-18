@@ -1229,6 +1229,17 @@ fn status_gh(fx: &Fx) -> FakeGh {
 
 /// [`status_gh`] without the branches' trees.
 fn status_gh_alone(fx: &Fx) -> FakeGh {
+    let mut gh = status_gh_areas(fx);
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/compare/main...m39-build"),
+        Ok(json!({"behind_by": 0, "ahead_by": 5})),
+    );
+    gh
+}
+
+/// [`status_gh_alone`] without the comparison of the base and the integration branch.
+fn status_gh_areas(fx: &Fx) -> FakeGh {
     let mut gh = FakeGh::new();
     gh.on(
         Method::Get,
@@ -1273,15 +1284,16 @@ fn status_gh_alone(fx: &Fx) -> FakeGh {
     );
     gh.on(
         Method::Get,
-        &format!("{REPO}/compare/main...m39-build"),
-        Ok(json!({"behind_by": 0, "ahead_by": 5})),
-    );
-    gh.on(
-        Method::Get,
         &format!("{REPO}/compare/m39-build...m39-area-01"),
         Ok(json!({"behind_by": 2, "ahead_by": 3})),
     );
     gh
+}
+
+fn status_json_of(fx: &Fx, gh: &FakeGh) -> Value {
+    let mut out = Vec::new();
+    status::run(&fx.env(), gh, "tester", true, PLAIN, &mut out).unwrap();
+    serde_json::from_slice(&out).unwrap()
 }
 
 fn status_json(fx: &Fx, gh: FakeGh) -> Value {
@@ -1356,6 +1368,96 @@ fn status_json_shape() {
                 "error": null
             }
         })
+    );
+}
+
+/// Carried from plan 2 (C6a): an integration branch not made yet has no protected files to report,
+/// and its comparison is said to be unreadable; the rest of the status stays.
+#[test]
+fn status_without_an_integration_branch() {
+    let fx = status_fx();
+    let mut gh = status_gh_areas(&fx);
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/branches/main"),
+        Ok(json!({"commit": {"sha": BASE_AT}})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/branches/m39-build"),
+        Err(factoryctl::github::GhError {
+            status: Some(404),
+            message: "Branch not found".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
+        }),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/compare/main...m39-build"),
+        Err(factoryctl::github::GhError {
+            status: Some(404),
+            message: "Not Found".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
+        }),
+    );
+    let got = status_json_of(&fx, &gh);
+    assert_eq!(
+        got["base_changes"],
+        json!({"files": [], "error": null}),
+        "{got}"
+    );
+    assert!(got["integration"]["behind_by"].is_null(), "{got}");
+    assert!(
+        got["integration"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Not Found"),
+        "{got}"
+    );
+    assert_eq!(got["areas"][0]["state"], "built", "{got}");
+    let mut out = Vec::new();
+    status::run(&fx.env(), &gh, "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    assert!(
+        text.contains("Protected files changed on main that m39-build does not have: none"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Integration branch m39-build: could not read: "),
+        "{text}"
+    );
+    // No tree was read.
+    assert!(
+        !gh.calls().iter().any(|(_, p, _)| p.contains("/git/")),
+        "{:?}",
+        gh.calls()
+    );
+}
+
+/// Carried from plan 2 (C6a): protected paths that cannot be worked out from the config are said,
+/// never shown as no change; nothing is read for them, and the rest of the status stays.
+#[test]
+fn status_when_the_protected_paths_cannot_be_worked_out() {
+    let mut fx = status_fx();
+    fx.cfg.protected_extra = vec!["src/*.rs".into()];
+    let gh = status_gh(&fx);
+    let got = status_json_of(&fx, &gh);
+    assert!(got["base_changes"]["files"].is_null(), "{got}");
+    let error = got["base_changes"]["error"].as_str().unwrap();
+    assert!(error.contains("protected.extra \"src/*.rs\""), "{got}");
+    assert_eq!(got["integration"]["ahead_by"], 5, "{got}");
+    assert_eq!(got["areas"][1]["state"], "in_progress", "{got}");
+    assert!(
+        !gh.calls().iter().any(|(_, p, _)| p.contains("/git/")),
+        "{:?}",
+        gh.calls()
+    );
+    let mut out = Vec::new();
+    status::run(&fx.env(), &gh, "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    assert!(
+        text.contains("that m39-build does not have: could not read: protected.extra"),
+        "{text}"
     );
 }
 
