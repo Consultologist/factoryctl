@@ -18,27 +18,22 @@ config, `add area`, `add plan` and `add protected`, are in
 ### Settings that are read but do nothing yet
 
 0.3.0 is built in four plans (1, 1b, 2 and 3) and released when all
-four are merged. After plan 1 (the config and the `add` commands) the loader reads and checks
-every setting of format 3, but seven are not used by the driver, the gate or the guard until plans 2
-and 3 ([the design](superpowers/specs/2026-12-17-0.3.0-design.md#6-building-and-releasing-it)).
+four are merged. The loader reads and checks every setting of format 3 since plan 1, and since plan 2
+(approved plans and the base branch) all but two act. The two skills settings are not used by the
+driver, the gate or the guard until plan 3
+([the design](superpowers/specs/2026-12-17-0.3.0-design.md#6-building-and-releasing-it)).
 **Do not trust them in a build run from `main` before the release:**
 
 | Setting | What it will do | Does nothing until |
 |---|---|---|
-| `[build] stop_on_base_change` | stop the run when a protected file changed on the base branch and the integration branch does not have the change | plan 2 |
-| `[areas] issues_by` | with `"owner"`, an unbuilt area starts only when the owner created its issue | plan 2 |
-| `[areas] plans_by` | with `"owner"`, each session gets the plan the owner approved, and the gate merges only after a session confirmed it | plan 2 |
-| `[areas] stop_on_plan_change` | stop the run when the owner replaces a plan after its area started | plan 2 |
-| `[areas.plans]` | the approved plans; every path in it also becomes a protected path | plan 2 |
 | `[guard] skills_refused` | the guard refuses a `Skill` call naming one of them | plan 3 |
 | `[sessions] stop_on_skill_choice` | stop (or take the skill's recommended choice) when a skill asks for a choice | plan 3 |
 
-What works from plan 1: the loader checks all seven (a config that leaves one out, or sets one
-wrongly, is refused), `init config ask` asks for them, `add` edits `[areas] ids`, `[areas.plans]`
-and `[protected] extra`, and the deploy keys and the credentials worked out from them are used by
-`doctor`, `init units`, `init credentials` and `setup` as before. `factoryctl runbook` still prints
-the steps for `"session"` (filing the issues, writing the plan) whatever `issues_by` and `plans_by`
-say, until plan 2.
+What acts since plan 2: `[build] stop_on_base_change`, `[areas] issues_by`, `[areas] plans_by`,
+`[areas] stop_on_plan_change` and `[areas.plans]`, each as its row below says
+([03](03-build-model.md#one-area-start-to-finish), [06](06-safety.md#approved-plans)).
+`factoryctl runbook` prints the steps that fit `issues_by` and `plans_by`, and `doctor` has the rows
+`plans`, `area issues` and `base changes` ([04](04-commands.md#factoryctl-doctor-build)).
 
 **One build per server in this release (Decided, the owner, 2026-12-01, decision 2; 0.2.0's
 Task 8).** `/etc/factoryctl/builds` holds **one** config, counted as every loader counts
@@ -72,6 +67,7 @@ so the rule holds when several builds return. Several builds on one server are a
 | `<state>/<build>/home-next/` | driver user, `0700` | the staged copy of the template, made by `stage config` for the owner to edit, removed by the driver once the root step installed it ([04](04-commands.md#factoryctl-stage-config-build)) |
 | `<state>/<build>/from` | driver user | `run background --from`'s area, read and removed by the service |
 | `<state>/<build>/comments.json` | driver user, `0600` | **0.2.0, Task 14:** per unbuilt area, its issue's number and the owner's comments as last seen (id, full text, `lastEditedAt`, edit ids, read or not), and the deletion events the owner accepted ([06](06-safety.md#rulings)). **It must not be lost:** without it every owner comment is unread again and every edit and deletion in GitHub's history is checked anew (a long history may then pass Task 16's limit). A file that cannot be read or saved stops the run for the owner. A build is not upgraded in the middle of an area |
+| `<state>/<build>/plans.json` | driver user, `0600` | **0.3.0, with `plans_by = "owner"`:** per area, by SHA-256, the approved plan last given to a session (saved before that session is counted, with the session's number), last read (from a receipt), and last accepted with `accept plan`, and whether a plan given since a replacement is still unread ([06](06-safety.md#approved-plans)). A file that cannot be read stops the run, and the gate merges nothing. Without it, an area that already had sessions counts its plan as replaced, and nothing counts as read |
 | `<state>/<build>/after-session.json` | driver user, `0600` | **0.2.0, Task 14:** the snapshot of the owner's comments taken before a session and that session's exit, for the step after it ([03](03-build-model.md#after-a-session)); cleared once the step is done, kept when the driver ended the session or died |
 | `/run/user/<driver uid>/factoryctl/<build>.lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5). **Decided (2026-11-23):** in the driver user's runtime folder (the place `XDG_RUNTIME_DIR` names), not in `<state>`; see below |
 | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` | root, `0644` | the build's session socket and service, written by `factoryctl init units` (plan 4b), rendered from the config as `doctor` renders them ([07](07-build-server.md#the-session-service)); the admin then runs `daemon-reload` and enables the socket (printed by `setup`, plan 4c) |
@@ -180,7 +176,7 @@ and the message says `[accounts]` replaces it.
 | `deploy_key` | **0.3.0.** The host alias of this repository's deploy key: the file `ssh/<alias>` of the build's credentials, `IdentityFile ~/.ssh/<alias>` in the template's `.ssh/config`, and the host the checkout's `origin` uses. It moved here from `[home] deploy_keys` | required | `"blazor"` |
 | `worktrees` | where area worktrees go (the runbook tells sessions; the guard, the tamper check, `doctor` and `status` read it) | required | `"/home/builder/Projects/worktrees"` |
 | `base_branch` | the branch the integration branch starts from, and which the owner merges into | required | `"main"` |
-| `stop_on_base_change` | **0.3.0; does nothing until plan 2.** A boolean. `true`: the run stops, before an area's first session, when a protected file changed on the base branch since the branches split and now differs from the integration branch; `false`: the change is logged and notified, and the run goes on. The name says what `true` does | required | `false` |
+| `stop_on_base_change` | **0.3.0.** A boolean. Before an area's first session (none counted for it yet), the driver looks for protected files that changed on the base branch since the commit where the two branches meet (their merge base, on GitHub) and that differ now between the base and the integration branch; the files named in `[areas.plans]` are left out. `true`: the run stops (`base_changed`) until the owner brings the base branch in ([03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)); `false`: the files are logged (`base_changed`, notified), and the run goes on. An area is never stopped in the middle. The name says what `true` does | required | `false` |
 | `integration_branch` | where areas merge | `"{build}-build"` | `"m39-build"` |
 | `runbook` | path in the repository | required | `"docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"` |
 
@@ -191,9 +187,9 @@ and the message says `[accounts]` replaces it.
 | `ids` | the areas, in order | required | `["00", "01", …, "13"]` |
 | `branch` | an area's branch | `"{build}-area-{area}"` | `"m39-area-{area}"` |
 | `issue_title_prefix` | an area issue's title starts with this; the character after `{area}` must be there and not a letter, digit, `_` or `-`, and no area's prefix may begin another's (0.2.0, decision 17: one issue per area) | required | `"M39 build, area {area}:"` |
-| `issues_by` | **0.3.0; does nothing until plan 2.** Who files the areas' issues: `"owner"` (an unbuilt area starts only when `[gate] owner` created its issue) or `"session"` (as in 0.2.2). The words name who acts, so they are not a boolean | required | `"session"` |
-| `plans_by` | **0.3.0; does nothing until plan 2.** Who writes the areas' plans: `"owner"` (each area runs on the plan the owner approved for it, in `[areas.plans]`) or `"session"` (each session writes its own, as in 0.2.2) | required | `"session"` |
-| `stop_on_plan_change` | **0.3.0; does nothing until plan 2.** A boolean: `true`, the run stops when the owner replaces a plan after its area started, until `accept plan`; `false`, the next session is told that the plan changed | **only with `plans_by = "owner"`**, where it is required; refused with `"session"` | (not set) |
+| `issues_by` | **0.3.0.** Who files the areas' issues: `"owner"` (an unbuilt area starts, and merges, only when `[gate] owner` created its issue: without one the run stops before a session is counted, `issue_missing`) or `"session"` (as in 0.2.2). The words name who acts, so they are not a boolean | required | `"session"` |
+| `plans_by` | **0.3.0.** Who writes the areas' plans: `"owner"` (each session of an area is handed the plan the owner approved for it, in `[areas.plans]`, leaves a receipt naming its hash, and the gate merges only once a session read it, [06](06-safety.md#approved-plans)) or `"session"` (each session writes its own, as in 0.2.2) | required | `"session"` |
+| `stop_on_plan_change` | **0.3.0.** A boolean: `true`, the run stops (`plan_changed`) when the owner replaces a plan after its area's sessions began, until `factoryctl accept plan`; `false`, the next session is given the new plan and told that it changed (`plan_changed`, an event) | **only with `plans_by = "owner"`**, where it is required; refused with `"session"` | (not set) |
 
 **Decided (owner, 2026-12-17, 0.3.0).** `issues_by` and `plans_by` are words because they name who
 acts; the three `stop_on_…` settings (`[build] stop_on_base_change`, `[areas] stop_on_plan_change`,
@@ -204,7 +200,7 @@ merged pull request, whoever filed the issue.
 
 ### `[areas.plans]`
 
-**Decided (owner, 2026-12-17, 0.3.0); does nothing until plan 2.** The plans the owner approved,
+**Decided (owner, 2026-12-17, 0.3.0).** The plans the owner approved,
 one entry per area, **only with `plans_by = "owner"`**: the table is required then (it may be empty:
 the plans are added later, with `add plan`, as areas come up) and refused with `"session"`. Only an
 unbuilt area needs an entry, so a build may start while later plans are still being written.
@@ -223,8 +219,8 @@ unbuilt area needs an entry, so a build may start while later plans are still be
 
 The loader does not read GitHub, so it cannot tell that the path is a file; `add plan` does (it
 refuses a folder, a symbolic link, a submodule, an empty or non-UTF-8 file, and one too large to send
-to a session). **When plan 2 is built,** every path here joins the build's protected paths, so
-nothing needs listing in `[protected] extra`.
+to a session). Every path here joins the build's protected paths, so the guard, the gate and the
+tamper check cover it, with nothing to list in `[protected] extra`.
 
 ### `[labels]`
 
@@ -420,8 +416,8 @@ when the driver user's `XDG_STATE_HOME` is set and the configured folder is not 
 
 In format 3, the form 0.3.0 reads. `stop_on_base_change`, `issues_by` and `plans_by` are set to what
 M39 did (nothing stops for the base branch, and the sessions file their issues and write their
-plans). The seven new settings that the table [above](#settings-that-are-read-but-do-nothing-yet) lists
-do nothing until plans 2 and 3.
+plans). The two skills settings that the table [above](#settings-that-are-read-but-do-nothing-yet)
+lists do nothing until plan 3.
 
 ```toml
 # /etc/factoryctl/builds/m39.toml
@@ -508,7 +504,7 @@ credentials a session loads are worked out from the three `deploy_key`s: `claude
 
 ## A build with the owner's plans
 
-**Decided (owner, 2026-12-17, 0.3.0); the plan settings do nothing until plan 2.** The test build's
+**Decided (owner, 2026-12-17, 0.3.0).** The test build's
 shape: the owner files each area's issue and approves each area's plan. `stop_on_plan_change` and
 `[areas.plans]` are there because `plans_by` is `"owner"`; the plan's hash and commit are an example,
 not a real file's. Areas 00 and 01 are built, so only area 02 has a plan.

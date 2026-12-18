@@ -466,7 +466,7 @@ it before the session, with the time its reply arrived, and `info` and `doctor` 
 ### Upgrading from 0.2.2 to 0.3.0
 
 **Decided (owner, 2026-12-17, 0.3.0); plan 3 completes this section.** 0.3.0 is built in four
-plans and is released when all four are merged; what follows is what plan 1 settles. **0.3.0
+plans and is released when all four are merged; what follows is what plans 1 and 2 settle. **0.3.0
 changes the config's format** (`format = 3`), so the upgrade needs one step that 0.2.1 and 0.2.2 did
 not: **the config is converted by hand, with no build running.** 0.3.0 refuses a `format = 2` config
 with one message that names every change, and
@@ -485,8 +485,30 @@ one config before and after. In short:
 4. `sudo factoryctl doctor <build>`.
 
 The baseline's format stays 3 and the managed settings and unit templates do not change, so there is
-**no `accept config`** for plan 1's changes. Plans 2 and 3 add the rest of the section: the new
-`doctor` rows, the driver's new behaviour, and what the package test proves (`upgrade_from_0_2_2`).
-Until then the settings plans 2 and 3 use are read and checked but do nothing
+**no `accept config`** for plan 1's or plan 2's changes.
+
+**What plan 2 changes for an upgrade** (approved plans and the base branch; the upgrade steps
+themselves are plan 3's):
+
+- **A runbook in a build with approved plans needs one change** (ruling R24). With `plans_by =
+  "owner"` every session owes a receipt, with or without the owner's comments, and the prompt says
+  so; a runbook written from 0.2.x's skeleton says to post one only when the owner has commented,
+  "never post one otherwise", and the runbook ranks above the prompt, so obedient sessions would end
+  each run as `no_receipt`. Change that rule to post the receipt line the prompt gives at the end of
+  every session (`factoryctl runbook <build>` prints it,
+  [04](04-commands.md#factoryctl-runbook-build)), on the base branch, before the first run. With
+  `plans_by = "session"` nothing changes.
+- **Switching a build in progress** to `plans_by = "owner"` or `issues_by = "owner"` changes what
+  the area in progress meets (a stop, or a session told that its plan may have changed): [03](03-build-model.md#approved-plans-and-the-owners-issues) says what to
+  do.
+- **No manual fast-forward of the checkout:** the update before each session does it, and a
+  checkout only behind the base branch is not tampering
+  ([03](03-build-model.md#a-protected-change-on-the-base-branch)).
+- **`doctor` gains** the rows `plans`, `area issues` (each only when its setting asks) and `base
+  changes`, and its `tamper` row shows a checkout only behind as a `!`
+  ([04](04-commands.md#factoryctl-doctor-build)).
+
+Plan 3 adds the rest of the section: the upgrade steps, and what the package test proves
+(`upgrade_from_0_2_2`). Until then the two skills settings are read and checked but do nothing
 ([05](05-configuration.md#settings-that-are-read-but-do-nothing-yet)): no release is made from
 `main` in this state.

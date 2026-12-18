@@ -23,7 +23,7 @@ the details below unless marked.
   short flags: `-f` would be read as "follow" on one command and "force" or "foreground" on another.
   The only exceptions are `-h` and `-V`, which every Unix tool has ([below](#standard-options)).
 - **A verb that can take several objects has them as sub-subcommands, with a space:** `accept
-  config`, `accept claude-version`; `grant sessions`, `grant wait` (0.2.0); `stage config` (plan 3c); `add area`, `add plan`,
+  config`, `accept claude-version`, `accept plan` (0.3.0); `grant sessions`, `grant wait` (0.2.0); `stage config` (plan 3c); `add area`, `add plan`,
   `add protected` (0.3.0). A name of
   several words inside one level takes a hyphen: `claude-version`.
 - Commands with one thing to do have no mode: `status`, `rulings`, `events`, `list`, `doctor`, `setup`,
@@ -85,6 +85,7 @@ subcommand has no page. The `.deb` installs them ([08](08-distribution.md)).
 | `factoryctl accept config <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …`; with a staged copy, at a terminal | the template (a staged copy, installed by the root step) and the baseline, at the next session |
 | `factoryctl accept claude-version <build>` | anyone; **off since 0.2.0**: refuses for everyone, exit 1 | no |
 | `factoryctl accept comments <build> <area>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …`; at a terminal; refused while a driver runs | the record of the owner's comments (`comments.json`), on confirmation |
+| `factoryctl accept plan <build> <area>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …`; at a terminal; refused while a driver runs | the record of the approved plans (`plans.json`), on confirmation (0.3.0) |
 | `factoryctl grant sessions <build> <area> --count <n>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the area's session limit |
 | `factoryctl grant wait <build> <area> --hours <n>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the area's cap on waiting (0.2.0, Task 11) |
 | `factoryctl list [--json]` | anyone | no |
@@ -222,20 +223,52 @@ and asking GitHub) or by the session service's root step (the build user's confi
 
 **Sessions:** before each one, in this order: the session limit (counted across runs, with
 grants), no user manager of the build user (check 8's first half: `user_manager`), the installed
-Claude Code's version, no process of the build user, the tamper check (when GitHub's tree cannot be read, it is tried
-three times, a minute apart, then `github_error`, or for an outage the capped wait below); the look at every unbuilt area, and the owner's
-unread rulings too long to send (`rulings_too_long`, 0.2.0, Task 16); then the session is counted,
-`driver.json` and `session_started` are written, and the driver connects, handing the session the
-unread rulings ([below](#factoryctl-session)). A socket that cannot be reached is tried
-again after a minute, then stops for the owner (`config`); a failure after the request was sent
-counts as a session that ran, is never retried, and stops for the owner (`config`). Before the one
-retry after an unreachable socket, the stop file, the process check and the tamper check are read
-again, and the comments looked at again (the retry sends its own look's rulings, B7); the retry is
-the same counted session. It asks for a
-session of this build and area. Systemd starts `factoryctl session` as the build user, in its own service instance
-([below](#factoryctl-session)), which fetches (`git fetch --prune origin`) and fast-forwards the
-checkout to `origin/<base_branch>` if it is on the base branch and clean (housekeeping, not a
-check), and then runs:
+Claude Code's version; then, **since 0.3.0 (#72, #92, #93)**, no process of the build user, **the
+update**, no process of the build user again, and the tamper check of the checkout and then of the
+area's worktree ([06](06-safety.md#6-the-tamper-check-before-every-session)):
+
+- **The update.** The driver sends `update <build>` on the session socket
+  ([below](#factoryctl-session)). systemd runs the root step first, so the build user's git
+  configuration and hooks are compared with the baseline before any git command runs; then the build
+  user's side runs `git worktree prune`, `git fetch --prune origin`, and the fast-forward of the
+  checkout to the base branch when the checkout is on it and clean. The driver gives it 10 minutes
+  (the service's own git limits add up to 330 s, and the root step comes first). A pending `accept
+  config` is used by this root step, now the first of the session's, and is logged and spent as for a
+  session (`config_accepted`); a refusal by the root step stops the run before a session is counted. A
+  socket that cannot be reached is tried again after a minute, then stops for the owner (`config`).
+- **What it answers is a hint.** A session's leftover process could have written it, so it decides
+  only what to log and whether to try again: `checkout_updated` names the two commits it says the
+  checkout moved between. The tamper check decides.
+- **A checkout only behind the base branch** ([06](06-safety.md#6-the-tamper-check-before-every-session))
+  never gets a session. After an update that said it worked (the base branch moved just after it),
+  one more update and check; still behind, the run stops (`tamper`). After a failed fetch or no
+  answer, the update and the check are tried three times, a minute apart, then waited out as an
+  outage. After a fast-forward that was refused (local changes, another branch, a diverged branch),
+  the run stops at once (`tamper`), the detail saying why the checkout did not move in the service's
+  words, marked unverified and cut to 200 characters.
+- **A failed fetch with a checkout that passes** does not stop: the session starts on the checkout as
+  it is, and a line in its log says why it was not updated.
+- **GitHub not read:** when GitHub's tree cannot be read, the check is tried three times, a minute
+  apart, then `github_error`, or for an outage the capped wait below.
+
+Then, with `plans_by = "owner"`, the area's approved plan (`plan_missing`, `plan_mismatch`,
+`plan_changed`; [06](06-safety.md#approved-plans)); the config folder (`several_builds`); before the
+area's first session only (none counted for it yet), the protected files that changed on the base
+branch (`base_changed`: logged and notified, or with `stop_on_base_change = true` a stop; read and
+retried as the tamper check's tree is, so a retried read can add up to 2 minutes between the process
+check and the session); the look at every unbuilt area; and a request too long to send
+(`request_too_long`: the plan and the unread rulings together over 131072 bytes of JSON, nothing cut;
+0.2.0's `rulings_too_long`, for rulings alone, is no longer written). Then the plan given is recorded
+in `plans.json`, the session is counted, `driver.json` and `session_started` are written, and the
+driver connects, handing the session the plan and the unread rulings ([below](#factoryctl-session)).
+A socket that cannot be reached is tried again after a minute, then stops for the owner (`config`); a
+failure after the request was sent counts as a session that ran, is never retried, and stops for the
+owner (`config`). Before the one retry after an unreachable socket, the stop file and the whole order
+above (the processes, the update, the tamper checks) are made again, the plan read and recorded again,
+and the comments looked at again (the retry sends its own look's rulings, B7); the retry is the same
+counted session. It asks for a session of this build and area. Systemd starts `factoryctl session` as
+the build user, in its own service instance ([below](#factoryctl-session)), which no longer fetches
+or moves the checkout (0.3.0: the update did that before the tamper check), and runs:
 ```
 cd <checkout> && claude -p "<prompt>" --dangerously-skip-permissions \
   --setting-sources user \
@@ -266,7 +299,7 @@ that matter also go to the notifier.
 |---|---|
 | 0 | every area is built, or the build stopped on the stop file (`stop session`, `area` or `abort`) |
 | 1 | the driver received SIGTERM or SIGINT (`run_ended` reason `interrupted`): it ended the running session first, as `stop abort` does, but this is not a stop asked for through `stop` (**Decided**, plan 4d) |
-| 3 | needs the owner: a session ended on an account error, or on `authentication_failed` twice in a row (`claude_account`), three quick failures in a row that named nothing (`session_failing`), a block (`needs-decision`, answered on the area's issue: **Decided (owner, 2026-12-15, 0.2.1)**, #50), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, the build user lingering or with a user manager running (or the check cannot tell, `user_manager`), a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read; the new baseline is already recorded, so the owner checks the paths it names), another build's config installed (one build per server in this release, `several_builds`) |
+| 3 | needs the owner: a session ended on an account error, or on `authentication_failed` twice in a row (`claude_account`), three quick failures in a row that named nothing (`session_failing`), a block (`needs-decision`, answered on the area's issue: **Decided (owner, 2026-12-15, 0.2.1)**, #50), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, the build user lingering or with a user manager running (or the check cannot tell, `user_manager`), a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read; the new baseline is already recorded, so the owner checks the paths it names), another build's config installed (one build per server in this release, `several_builds`); since 0.3.0, a checkout still behind after two updates or whose fast-forward was refused (`tamper`), an area's approved plan missing, not as approved or replaced (`plan_missing`, `plan_mismatch`, `plan_changed` with `stop_on_plan_change = true`), a request too long to send (`request_too_long`), an area without an issue the owner created (`issue_missing`, `issues_by = "owner"`), protected files changed on the base branch (`base_changed`, `stop_on_base_change = true`) |
 | 4 | an area is still unfinished after its sessions, counted across runs (`grant sessions` gives it more), or its waiting on usage limits, outages and sign-in retries is used up (`wait_used_up`: `limit_wait_hours`, across runs; `grant wait` gives it more) |
 | 5 | the setup is wrong (any check before the loop) |
 
@@ -430,11 +463,11 @@ follow` stay the way to read it as text.
   | `event` | Fields |
   |---|---|
   | `run_started` | `version` (factoryctl's), `from_area`, `areas` (the list still to build) |
-  | `session_started` | `area`, `session` (the area's session number, counted across runs), `log` (the session log's file), `folder_links` (the folder links the tamper check accepted, by repository path; omitted when none); with the owner's unread rulings (0.2.0, Task 16; R3-10): `request_bytes` (the whole request, line and body, of the first try) and `send_buffer` (the `SO_SNDBUF` the kernel gives a socket that asks for 196608; omitted when it cannot be told), both omitted without rulings. The rulings' text is never in an event |
+  | `session_started` | `area`, `session` (the area's session number, counted across runs), `log` (the session log's file), `folder_links` (the folder links the tamper check accepted, by repository path; omitted when none); `handed` (0.3.0, #63: what the request's body held, `plan` or `plan_and_rulings`; omitted for the owner's unread rulings alone, as on every line from before 0.3.0, and without a body); with a body (0.2.0, Task 16; R3-10): `request_bytes` (the whole request, line and body, of the first try) and `send_buffer` (the `SO_SNDBUF` the kernel gives a socket that asks for 196608; omitted when it cannot be told), both omitted without one. The plan's and the rulings' text is never in an event |
   | `session_ended` | `area`, `session`, `exit_code` (`-1` when the session gave none: refused, closed, ended by the driver, or never started), `reason`: `finished`, `usage_limit`, `service` (an outage, servers busy), `account` (an account or sign-in error), `failed` (anything else), `aborted` (the driver ended it: `stop abort` or a signal), from Claude Code's own events ([why a session ended](#why-a-session-ended)); `detail` when the driver noted something (an unverified last-line refusal, a withdrawn accept request, a failure after connecting; omitted when empty) |
-  | `gate_waiting` | `area`, `pr` (or `null`), `reason`: `no_pr`, `draft`, `checks`, `ruling_unread`, `changed`, `checks_failed`, `merge_failed` (GitHub refused the merge: one fresh pass, no session), `merge_unknown` (0.2.0, Task 15: the merge call failed on an outage or its time limit, so whether it merged is not known: the driver waits, then reads the PR back first); `detail` |
+  | `gate_waiting` | `area`, `pr` (or `null`), `reason`: `no_pr`, `draft`, `checks`, `ruling_unread`, `plan_unread` (0.3.0, #63: the plan approved now is not one a finished session read and confirmed with its receipt; another session), `changed`, `checks_failed`, `merge_failed` (GitHub refused the merge: one fresh pass, no session), `merge_unknown` (0.2.0, Task 15: the merge call failed on an outage or its time limit, so whether it merged is not known: the driver waits, then reads the PR back first); `detail` |
   | `area_built` | `area`, `pr`, `merge_sha` (the merge commit), `head_sha` (the head that was checked) |
-  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `user_manager` (0.2.0, Task 17: the build user lingers, or `user@<uid>.service` is in an active state, or either cannot be read; checked before every session, before the version and the processes; the detail names `sudo loginctl disable-linger <builder>` or `sudo loginctl terminate-user <builder>`), `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `claude_version` (the installed Claude Code is not one of the versions this factoryctl was tested with, equal as a string, newer or older, or its version cannot be read: checked before every session; the detail names the installed version, the tested ones and `sudo apt install claude-code=<apt version of the newest tested>` then `sudo apt-mark hold claude-code`), `several_builds` (one build per server in this release: another build's config is in `/etc/factoryctl/builds`, or this build's is gone, at the start of the run or before a session is counted; the detail names the files, and the owner moves the others out while no build runs), `comments_changed` (0.2.0, Task 14: someone other than the owner, or someone GitHub does not name, edited or deleted a comment of the owner's on an unbuilt area's issue, a recorded comment has gone whoever removed it, a comment changed with no edit in GitHub's history, has 100 edits or more, or an unbuilt area's recorded issue was replaced, closed or is gone; found at any look or by the gate; the detail names the area, the ids, what was found, who did it if GitHub says, and `factoryctl accept comments <build> <area>`), `no_receipt` (two finished sessions in a row, in one run and area, left no valid receipt although a ruling was unread; found where the next session would start), `issue_ambiguous` (more than one issue, open or closed, matches an area; the detail names the numbers and says to close or retitle all but one), `rulings_too_long` (0.2.0, Task 16: the owner's unread rulings on the area's issue would make a JSON body over 131072 bytes; nothing is cut, and the run stops before the session is counted, or at the retry's look; the detail names the ids and the size, never the text, and the owner edits the rulings shorter; deleting one stops the run too, until `factoryctl accept comments`), `github_error` (a GitHub read or write that kept failing and is not an outage: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads, a refused login (`rejected`) or an answer that cannot be read (`other`); a merge call refused as `rejected`, at once; a PR read back after a merge call whose answer was lost, found merged with another head; an outage is waited out instead, [06](06-safety.md#3-the-gate-factoryctl)), `merge_refused` (0.2.0, Task 15: GitHub refused the gate's merge of the same head twice, a fresh pass between; the detail holds GitHub's message, escaped), `session_login` (0.2.0, Task 15: the check of the sessions' logins after a session found a row `rejected`, a `failed` login or signing, or a `failed` check of the config's with no row `unreachable`, or three answers in a row it could not read; the detail names the rows and their words, never a line's text; nothing was marked read, and the next run makes the check first, [the login check](#the-login-check)), `claude_account` (0.2.0, Task 11: a session ended on `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `model_not_found`, `cloud_credential_error` or a limit's `credits_required`, at once; or on `authentication_failed` twice in a row; the detail names the error, what to do for it, whether the session was counted, and the build user's `doctor` checks that failed), `session_failing` (three sessions in a row, in one run and area, failed within 3 minutes without any work and named nothing; all three counted; the detail names the failed `doctor` checks); `detail` |
+  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper` (the checkout differs from the base branch on GitHub, or the area's worktree from the integration branch, or either cannot be read; since 0.3.0 also a checkout still behind after two updates that said they worked, or one whose fast-forward was refused, the detail naming why it did not move), `user_manager` (0.2.0, Task 17: the build user lingers, or `user@<uid>.service` is in an active state, or either cannot be read; checked before every session, before the version and the processes; the detail names `sudo loginctl disable-linger <builder>` or `sudo loginctl terminate-user <builder>`), `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `claude_version` (the installed Claude Code is not one of the versions this factoryctl was tested with, equal as a string, newer or older, or its version cannot be read: checked before every session; the detail names the installed version, the tested ones and `sudo apt install claude-code=<apt version of the newest tested>` then `sudo apt-mark hold claude-code`), `several_builds` (one build per server in this release: another build's config is in `/etc/factoryctl/builds`, or this build's is gone, at the start of the run or before a session is counted; the detail names the files, and the owner moves the others out while no build runs), `comments_changed` (0.2.0, Task 14: someone other than the owner, or someone GitHub does not name, edited or deleted a comment of the owner's on an unbuilt area's issue, a recorded comment has gone whoever removed it, a comment changed with no edit in GitHub's history, has 100 edits or more, or an unbuilt area's recorded issue was replaced, closed or is gone; found at any look or by the gate; the detail names the area, the ids, what was found, who did it if GitHub says, and `factoryctl accept comments <build> <area>`), `no_receipt` (two finished sessions in a row, in one run and area, left no valid receipt although a ruling was unread; found where the next session would start), `issue_ambiguous` (more than one issue, open or closed, matches an area; the detail names the numbers with who created each, and says to retitle all but one or take the area label off: a closed issue still counts), `issue_missing` (0.3.0, #64, with `issues_by = "owner"`: an unbuilt area has no issue `[gate] owner` created; before a session is counted, the detail names the title and label the issue must have and, when an issue of someone else's matched, its number and creator, `factoryctl accept comments` for a recorded one, and where the area's work stays), `request_too_long` (0.3.0, #91, replacing `rulings_too_long`: the approved plan and the owner's unread rulings would make a JSON body over 131072 bytes; nothing is cut, and the run stops before the session is counted, or at the retry's look; the detail names the plan's path, the rulings' ids and the sizes, never a text; the owner edits the rulings shorter, deleting one stops the run too, until `factoryctl accept comments`, or shortens the plan and runs `add plan` again), `rulings_too_long` (0.2.0, Task 16; no longer written, only in older logs), `plan_missing` (0.3.0, #62: `[areas.plans]` has no entry for the area reached; later areas are not checked), `plan_mismatch` (0.3.0, #62: the plan's file in the checkout is missing, not a plain file or behind a symbolic link, not UTF-8, or has another SHA-256 than the config approves; the detail names the hash approved, and the one found; a plan over 131072 bytes is `request_too_long`, and one that cannot be read `config`), `plan_changed` (0.3.0, #63, with `stop_on_plan_change = true`: the plan was replaced after the area's sessions began, or which plan they had is not known; until `factoryctl accept plan`), `base_changed` (0.3.0, #84, with `stop_on_base_change = true`: before an area's first session, protected files changed on the base branch that the integration branch does not have; the detail names at most 20 of them, saying which changed on both sides, and the advice gives the steps of [03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)), `github_error` (a GitHub read or write that kept failing and is not an outage: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads, a refused login (`rejected`) or an answer that cannot be read (`other`); a merge call refused as `rejected`, at once; a PR read back after a merge call whose answer was lost, found merged with another head; an outage is waited out instead, [06](06-safety.md#3-the-gate-factoryctl)), `merge_refused` (0.2.0, Task 15: GitHub refused the gate's merge of the same head twice, a fresh pass between; the detail holds GitHub's message, escaped), `session_login` (0.2.0, Task 15: the check of the sessions' logins after a session found a row `rejected`, a `failed` login or signing, or a `failed` check of the config's with no row `unreachable`, or three answers in a row it could not read; the detail names the rows and their words, never a line's text; nothing was marked read, and the next run makes the check first, [the login check](#the-login-check)), `claude_account` (0.2.0, Task 11: a session ended on `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `model_not_found`, `cloud_credential_error` or a limit's `credits_required`, at once; or on `authentication_failed` twice in a row; the detail names the error, what to do for it, whether the session was counted, and the build user's `doctor` checks that failed), `session_failing` (three sessions in a row, in one run and area, failed within 3 minutes without any work and named nothing; all three counted; the detail names the failed `doctor` checks); `detail` |
   | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `stop_abort`, `interrupted` (SIGTERM or SIGINT, exit 1), `owner`, `sessions_used_up`, `wait_used_up` (0.2.0, Task 11: exit 4, the area's cap on waiting is used up; the `detail` names the area, what is left of `limit_wait_hours`, the reset Claude Code gave if any, and `factoryctl grant wait`), `setup`; the last event of every run; with `setup` and a `detail` naming the problems when the checks before the loop fail after the lock is taken |
   | `sessions_granted` | `area`, `count` (written by `grant sessions`; its `run` is the running driver's, or the command's own time when none runs) |
   | `session_wait_started` | `area`, `session`, `why`: `usage_limit`, `service`, `account`, `github` (0.2.0, Task 15: GitHub could not be reached, or was busy, in the driver's own reads or writes; `session` is then the area's last session, `counted` `true`); `counted` (whether the session counts), `kind` (the limit's `rateLimitType`, omitted when none), `until` (when the wait ends), `left_minutes` (the area's waiting left once its first slice is charged), `detail` (for `github`: what could not be read or written; omitted when empty). Notified, unless the area's previous wait in this run was for the same `why`; a notice that cannot be sent is tried again at each slice |
@@ -443,6 +476,10 @@ follow` stay the way to read it as text.
   | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
   | `config_accepted` | `paths` (the root step accepted the build user's configuration as the new baseline; the driver removed the request), `received` (when the driver read the root step's reply, which comes before the session starts; the text says "before the session" with that time, and an older line without it reads as it did before; **Decided (owner, 2026-12-16, 0.2.2)**, #58) |
   | `config_accept_withdrawn` | none (an accept request was there after a session, but the root step did not use it; the driver removed it, and `accept config` must be given again) |
+  | `checkout_updated` | `from`, `to` (0.3.0, #72: the update before a session says it moved the checkout's `HEAD` between these commits; a hint, which the tamper check after it does not rely on) |
+  | `plan_changed` | `area`, `from` (omitted when which plan the earlier sessions had is not known), `to` (0.3.0, #63: the plans' SHA-256; with `stop_on_plan_change = false`, the area's approved plan was replaced after its sessions began and the next session is given the new one and told; at least once for each replacement, again when the driver died or its state could not be saved before that session was counted; notified) |
+  | `plan_accepted` | `area`, `from` (omitted when not known), `to` (written by `accept plan`; same `run` rule; notified) |
+  | `base_changed` | `area`, `files` (each `path` and `both_sides`, whether the integration branch changed it too; all of them, while the text names at most 20) (0.3.0, #84, with `stop_on_base_change = false`: before the area's first session, protected files changed on the base branch that the integration branch does not have; written again only when the files differ from the last time in the run; notified) |
   | `comments_updated` | `area`, `ids` (0.2.0: the owner edited these comments; each is an unread ruling until a session reads it; notified once) |
   | `comments_accepted` | `area`, `ids` (written by `accept comments`: the comment ids, deletion event ids and issue numbers, `#<n>`, it accepted; ids only, never text) |
   | `rulings_after_merge` | `area`, `ids`, `detail` when the comments could not be read (the area was marked built and these owner comments were not marked read: posted after the gate's last read, or never read; notified) |
@@ -593,12 +630,31 @@ comment becomes known and **unread** (a session must read it), the accepted dele
 recorded, and a new issue's comments are all unread. It writes `comments_accepted` (ids only).
 Nothing changed: it says so and saves nothing. A comment with 100 edits or more cannot be accepted
 (who edited it can no longer be told): the owner posts the ruling anew, deletes that comment, and
-accepts that it has gone. Several issues for the area, or a closed one, are not settled here: close
-or retitle all but one, or reopen it.
+accepts that it has gone. Several issues for the area, or a closed one, are not settled here: retitle
+all but one, or take the area label off (a closed issue still counts), or reopen the closed one.
 
 Its help says: if you did not expect the change, do not accept it. Look at what the session did,
 put the comment right, then accept that. Putting it right does not remove the other account's edit
 from GitHub's history, so it still needs accepting.
+
+## `factoryctl accept plan <build> <area>`
+
+**Decided (owner, 2026-12-17, 0.3.0, #63); built in plan 2** (`src/commands/accept_plan.rs`). With
+`plans_by = "owner"` and `stop_on_plan_change = true`, the owner confirms the plan that replaced an
+area's approved plan after its sessions began, which stopped the run (`plan_changed`,
+[06](06-safety.md#approved-plans)). As the driver user, at a terminal only, and refused while a driver
+runs: it holds the run lock throughout. It shows the SHA-256 of the plan the area's last session had,
+or that it is not known (its record is lost, or sessions ran without an approved plan), and the
+SHA-256 and path of the plan in the config, and asks `Accept this plan? [y/N]`. On `y` it records the
+config's plan as accepted in `plans.json` and writes `plan_accepted`. The acceptance is good for that
+plan only: it is spent when a session is given a plan, so a further replacement stops again.
+
+It refuses, saving nothing: an area that is not in the build; a build with `plans_by = "session"`;
+an area with no entry in `[areas.plans]` (naming `add plan`); `stop_on_plan_change = false` (the next
+session is given the new plan and told, with nothing to accept); an area that is built, or whose
+issues are several (whether it is built cannot be told); a plan that was not replaced since a session
+was given it, or an area with no session; and a plan accepted already. Its help says: if you did not
+replace the plan, do not accept it.
 
 ## `factoryctl accept claude-version <build>`
 
@@ -666,8 +722,11 @@ to bring `main` in: [03](03-build-model.md#bringing-the-base-branch-into-the-int
 driver: running or not, the running session, any pending stop, any pending `accept config` or
 `grant sessions`, a wait after a failed session and until when (0.2.0, Task 11), the minutes each
 area has waited on limits, outages and sign-in retries and has left (`waits`, with `--json`), and the
-last event and exit code. What the owner otherwise checks by hand
-each morning.
+last event and exit code. Below the table (0.3.0, #84), the protected files changed on the base
+branch that the integration branch does not have, as the driver reads them before an area's first
+session (`base_changes` with `--json`: every file, with `path` and `both_sides`, or `null` and an
+`error` when they could not be read; the text names at most 20), whatever `stop_on_base_change`
+says. What the owner otherwise checks by hand each morning.
 
 An area is "not started" when it has no branch and no pull request, whether or not it has an
 issue (a session files the issues of the areas after its own, so an issue alone is not work begun).
@@ -714,23 +773,36 @@ the build's session socket, with the connection as its standard input and output
   connected (`SO_PEERCRED` on the connection) once, first, and allows only the build's own
   `[accounts] driver` user, or root for `doctor` (`sudo factoryctl doctor`). The wrapper checks it
   **before it reads a byte** of the request, then checks the request's kind against it (a `session`
-  request from the driver user only), and only then reads anything after the line. Any other user
+  or `update` request from the driver user only), and only then reads anything after the line. Any other user
   id, an error reading it, or a connection that is not a Unix socket is refused (`factoryctl:
   refused the connection is from user id <n>: …`). The socket's mode and group stay as they are.
 - It reads one request line from the socket and refuses anything but these:
   - `session <build> <area>`: the home filled from the template and the credentials placed (plan
-    3c), housekeeping in the checkout, then `claude -p` in the checkout with the fixed flags, the
-    fixed prompt and `claude_args`. Its output streams back over the socket.
-  - `session <build> <area> rulings <bytes>` (**Decided**, the owner, 2026-12-01; 0.2.0, Task 16):
-    the same, handing `claude` the owner's unread rulings on the area's issue. The line is followed
-    by exactly `<bytes>` bytes of JSON, `[{"id":<number>,"text":"<text>"}, …]`, the ids rising;
-    `<bytes>` is decimal, 1 to 131072, with no leading zero (review B3: nothing reads the
-    connection until the wrapper does, after the root step, and a write stalled after 219,264 bytes
-    on the laptop). The wrapper reads exactly that many bytes within the line's deadline, and
-    refuses bytes that are not UTF-8, unknown or missing keys, an empty list, and ids that are 0
-    or do not rise; an empty or blank text is accepted. The length frames the body, so nothing in
-    a comment's text can change the framing. Without unread rulings the driver sends the line
-    alone, as before (a 0.1.0 driver's request stays valid).
+    3c), then `claude -p` in the checkout with the fixed flags, the fixed prompt and `claude_args`.
+    Its output streams back over the socket. Since 0.3.0 it no longer fetches or moves the checkout:
+    the `update` request does that, before the tamper check.
+  - `session <build> <area> body <bytes>` (**Decided**, the owner, 2026-12-01; 0.2.0, Task 16, as
+    `rulings <bytes>`; renamed in 0.3.0, #63, since the driver and the service are always the same
+    installed version, so no older form is kept): the same, handing `claude` what the line is
+    followed by: exactly `<bytes>` bytes of one JSON object, `{"plan":{"path":…,"sha256":…,"text":…,
+    "changed":…},"rulings":[{"id":<number>,"text":"<text>"}, …]}`, `plan` only when the area has an
+    approved plan, the rulings' ids rising; `<bytes>` is decimal, 1 to 131072, with no leading zero
+    (review B3: nothing reads the connection until the wrapper does, after the root step, and a write
+    stalled after 219,264 bytes on the laptop). The wrapper reads exactly that many bytes within the
+    line's deadline, and refuses bytes that are not UTF-8, unknown or missing keys, a body with
+    neither a plan nor a ruling, ids that are 0 or do not rise, and a plan whose path is not clean
+    and relative or whose `sha256` is not that of its `text`; an empty or blank ruling is accepted.
+    Whether the owner approved the plan is not known there: the driver read and checked it. The
+    length frames the body, so nothing in a text can change the framing. With nothing to hand over
+    the driver sends the line alone.
+  - `update <build>` (0.3.0, #72): in the same fresh home, with the credentials placed, so the fetch
+    uses the deploy key: `git worktree prune` (at most 30 s; so a worktree's administrative folder
+    always takes its folder's name), then `git fetch --prune origin` (at most 120 s); then, only when
+    `git branch --show-current` is the build's `base_branch` and `git status --porcelain` is empty
+    (30 s each), `git merge --ff-only refs/remotes/origin/<base_branch>` (60 s; the full name, since
+    for the short one git takes a tag `origin/<base_branch>` first, which a session could make). The
+    answer is the last line (step 3 below). A failed prune is an output line and stops nothing;
+    after a failed fetch nothing is merged.
   - `doctor <build>`: the build user's side of `doctor`, in the same fresh home, as setup advice
     only (`claude auth status` with the token, `gh api user` with the session token, signing
     without a prompt, `ssh -T` through each deploy key, `[doctor] checks`). Nothing the driver
@@ -770,11 +842,11 @@ argument runs as the build user, after the root step has sent the first line:
 
 1. **The request.** First who connected (0.2.0, Task 16, [above](#factoryctl-session)), before
    a byte is read. Then one line, bounded: at most 4096 bytes before the `\n`, read a byte at a
-   time, and the whole request (with its rulings) within 30 seconds of starting (a client that
+   time, and the whole request (with its body) within 30 seconds of starting (a client that
    connects and sends nothing must not hold the service). It must be exactly `session <build>
-   <area>`, `session <build> <area> rulings <bytes>` or `doctor <build>`: ASCII, words separated
-   by one space, no other whitespace or control byte. Its kind is checked against who connected,
-   then the rulings' body is read, exactly `<bytes>` bytes. The rest of the input is never read.
+   <area>`, `session <build> <area> body <bytes>`, `doctor <build>` or `update <build>`: ASCII, words
+   separated by one space, no other whitespace or control byte. Its kind is checked against who
+   connected, then the body is read, exactly `<bytes>` bytes. The rest of the input is never read.
 2. **The checks.** `FACTORYCTL_BUILD` is set; the build's config loads; the process runs as the
    config's `[accounts] build` user (by uid); the request's build is the service's; the area is one of the
    config's `[areas] ids`. A failed read or check is one line, `factoryctl: refused <reason>`
@@ -785,24 +857,29 @@ argument runs as the build user, after the root step has sent the first line:
    home is filled from the template and the credentials are placed
    ([06](06-safety.md#the-wrapper-plan-3c)). A failure is a refusal, as above. `PATH` is
    `/usr/local/bin:/usr/bin`, and every tool is run by its absolute path.
-3. **Housekeeping** (`session` only; M39 parity). `git worktree prune` (at most 30 s; so a worktree's administrative folder always takes its folder's name), then `git fetch --prune origin` (at most 120 s); then,
-   only when `git branch --show-current` is the build's `base_branch` and `git status --porcelain`
-   is empty (30 s each), `git merge --ff-only origin/<base_branch>` (60 s). The base branch is the
-   config's, not a literal `main`. A failure or a skip is an output line starting `housekeeping:`,
-   never a refusal: the session starts either way, from whatever the checkout holds. A failed git
-   command's line carries git's whole message, its lines joined with ` / `, escaped as control
-   lines are, and cut to fit 4096 bytes. After a failed fetch there is no fast-forward.
+3. **The update** (`update` only; 0.3.0, #72; until then **housekeeping**, at the start of every
+   session, after the driver's tamper check, M39 parity). The git commands of `update <build>`
+   above. A failed or skipped step is an output line, and the last line answers the driver:
+   `factoryctl: updated <from> <to>` (the fast-forward moved `HEAD` between these two commits),
+   `factoryctl: update current` (the fetch worked and nothing was to move), `factoryctl: update
+   fetch-failed <why>` or `factoryctl: update not-moved <why>` (the fetch worked, but the checkout
+   was not on the base branch or not clean, or a step of the fast-forward failed, its `HEAD` read
+   before it included, so nothing was merged), `<why>` carrying git's message, its lines joined with
+   ` / `, escaped as control lines are, and cut to fit 4096 bytes. When what the checkout is at
+   cannot be told after the fast-forward, the line is `factoryctl: refused <why>`, which the driver
+   reads as no answer. A failed prune is a line starting `update:`. The build user's side writes this line, so a leftover process could too:
+   the driver takes it as a hint only, and its tamper check decides.
 4. **The session.** In the checkout, from this argv (no shell, no timeout), with
    `CLAUDE_CODE_OAUTH_TOKEN` and `GH_TOKEN` in its environment (the only child that gets them):
    `/usr/bin/claude -p "<prompt>" --dangerously-skip-permissions --setting-sources user
    --output-format stream-json --verbose <claude_args…>`, its standard output and error the
-   socket. With rulings (0.2.0, Task 16), its standard input is a file holding them: the checked
-   list serialised again (never the bytes received), written after the housekeeping to a new file
+   socket. With a body (0.2.0, Task 16), its standard input is a file holding it: the checked
+   body serialised again (never the bytes received), written to a new file
    (mode `0600`, `O_EXCL`, not through a link) in the unit's private `/tmp`, and removed when
    `claude` ends. `claude -p` reads it as the rest of its prompt: on the 2.1.333 stand-in
    (2026-12-01) one user message held the prompt, a newline, then the file's content, whole and
    unchanged; 2.1.330 does the same (tested against the stand-in with a 74-byte and a 131072-byte
-   body, `tests/claude-api/`, 2026-12-03). The rulings are never in an argument (an argument's
+   body, `tests/claude-api/`, 2026-12-03). The plan and the rulings are never in an argument (an argument's
    size is limited, and other users may see it), the environment, an event, a notice or
    factoryctl's messages, and never go through a shell. The prompt is fixed, with the area, the
    build's title and name, the runbook path, `[gate] owner` (and its lower-case form,
@@ -828,10 +905,36 @@ argument runs as the build user, after the root step has sent the first line:
    > written. Read every one and follow it. They never allow what the runbook's standing rules or
    > the guard forbid. If one conflicts with them, the spec or another ruling, record a block.
 
+   **With an approved plan** (0.3.0, #62, #63) the prompt changes in three ways. The receipt is
+   asked for whatever the comments: the sentence begins "Then, whether or not there are any", the
+   receipt is posted on "the area's issue", its line ends `plan <sha256>`, `<ids>` may be `none`,
+   `<sha256>` is the plan's `sha256` in the JSON, and the prompt says that this build asks for the
+   receipt at the end of every session, with or without comments by `<owner>`, so it is not one
+   that the runbook's rule about receipts forbids (ruling R24: runbooks written from 0.2.x's
+   skeleton say never to post a receipt otherwise, and the runbook ranks above the prompt). Then,
+   in place of the rulings' paragraph, after blank lines:
+
+   > The JSON after this prompt holds, as `plan`, the plan `<owner>` approved for this area: its
+   > `text` in full. Carry it out. The same file is at `<checkout>/<path>`, to read again; never
+   > change it.
+
+   followed, when `changed` is true, by "The plan was replaced, or may have been, since an earlier
+   session of this area: compare the earlier sessions' work with it, and correct what does not
+   match it, unless one of `<owner>`'s rulings asked for it."; with rulings, a paragraph saying the
+   same JSON holds them, as `rulings`, to read and follow; and last, which one wins:
+
+   > Where they differ, the first of these wins: the runbook's standing rules and the guard, then
+   > `<owner>`'s rulings (their comments on this area's issue, read before or not), then the plan,
+   > then a skill's advice. Follow a ruling that differs from the plan, and note the difference in
+   > the pull request. If a ruling conflicts with the standing rules, the guard or another ruling,
+   > record a block.
+
+   The plan's path is in the prompt; its text never is, only in the JSON.
+
    The wrapper exits with `claude`'s exit code (128 plus the signal when a signal ended it).
 5. **Every child** gets `/dev/null` as its standard input (the wrapper's own is the socket, and
-   `claude -p` appends a piped standard input to the prompt), except `claude` given rulings (its
-   standard input is their file, above), and runs from its argv, never from a shell built from the
+   `claude -p` appends a piped standard input to the prompt), except `claude` given a body (its
+   standard input is its file, above), and runs from its argv, never from a shell built from the
    request.
 
 **`doctor` over the socket.** One line per check, `✓ <name>` or `✗ <name> [<why>]: <fix>`, written
@@ -920,8 +1023,8 @@ the line stays advisory.
 `/run/factoryctl/session-<build>.sock`. The session runs as the build user and can print anything.
 Only the first line comes from a step the session cannot reach; the final line is advisory.
 
-- **Request:** one line, UTF-8, ending `\n`: `session <build> <area>` or `doctor <build>`. The
-  driver refuses to send a build or area that is empty or holds whitespace, so a request is always
+- **Request:** one line, UTF-8, ending `\n`: `session <build> <area>`, `session <build> <area>
+  body <bytes>` and its body, `doctor <build>` or `update <build>` (0.3.0). The driver refuses to send a build or area that is empty or holds whitespace, so a request is always
   one line of exactly its words.
 - **Reply:** lines, split on `\n` (a `\r` before it is part of the line). A line starting
   `factoryctl: ` is a control line; every other line is output (for `session`, the session's
@@ -938,6 +1041,10 @@ Only the first line comes from a step the session cannot reach; the final line i
   session did not start, and the connection closes). A reply whose first line
   is none of these is a failed session, logged as it is; a refusal as the first line stands
   whatever follows.
+- **For `update`** (0.3.0), the last line is one of the answers of the wrapper's step 3 (`updated`, `update current`, `update fetch-failed`, `update not-moved`); any other end, a
+  `refused` line, the driver's 10-minute limit or a closed connection, is no answer, never "current".
+  The root step's first line comes before it as for a session, and an `accepted` line there is acted
+  on as after a session.
 - **The last line before the connection closes** may be `factoryctl: exit <n>` (the session's or
   doctor's exit code, `n` a 32-bit signed integer in canonical form: `exit +5`, `exit 007` and
   `exit -0` are output) or `factoryctl: refused <reason>` (the service said it refused). A final-line `refused` is advisory:
@@ -1165,8 +1272,8 @@ parse, both texts are still shown, the old one is said to be invalid, and the qu
   credentials` or `[home] deploy_keys` (gone: the credentials are worked out, [05](05-configuration.md#home)).
   With `plans_by = "owner"` it writes `[areas.plans]` empty, since the plans are approved later with
   `add plan`; with `"session"` it writes no `stop_on_plan_change` and no `[areas.plans]`. The seven new
-  settings are asked even though plans 2 and 3 are what use them, so a config written now is
-  complete ([05](05-configuration.md#settings-that-are-read-but-do-nothing-yet)).
+  settings are asked even though the two skills settings act only from plan 3, so a config written
+  now is complete ([05](05-configuration.md#settings-that-are-read-but-do-nothing-yet)).
 - Two rules are checked only at the end, when the whole text is parsed back: the integration
   branch differs from the base branch, and the `claude_args` flag rules.
 - The text is written in docs/05's order and layout, every value quoted with `toml`'s own
@@ -1382,8 +1489,8 @@ and what it does not, is in [06](06-safety.md#editing-the-config-add-and-its-hel
 
 **What the next plans change.** Plan 1 adds no `doctor` row: `doctor` checks the deploy keys
 (`deploy key <repo>`, `remote`), the credentials (`credential files`) and the units through each
-repository's own `deploy_key`, as before through `[home] deploy_keys`. The rows `plans`, `area
-issues` and `base changes` come with plan 2 ([the design](superpowers/specs/2026-12-17-0.3.0-design.md)).
+repository's own `deploy_key`, as before through `[home] deploy_keys`. Plan 2 adds the rows `plans`,
+`area issues` and `base changes` ([below](#factoryctl-doctor-build)).
 
 ## `factoryctl doctor <build>`
 
@@ -1501,7 +1608,7 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `settings folder` | the build's folder `/etc/factoryctl/claude-code/<build>/` holds `managed-settings.json` alone: any other entry, hidden ones included, fails, naming each (Claude Code may read any file there) |
 | | `old settings` | a `!` while the server's own `/etc/claude-code/managed-settings.json` still has the guard's hook (every other account's Claude Code is then under the guard), or cannot be checked here; it says how to look and what to remove by hand, keeping the admin's own keys, and nothing is removed for the admin. It passes when the file is missing or has no such hook. The file is not factoryctl's: its owner and mode are not judged |
 | | `git system config` | `/etc/gitconfig` is a root-owned file setting `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |
-| run | `config`, `api key`, `claude version`, `session settings`, `credentials`, `gh`, `checkout`, `driver token`, `stop file`, `user manager`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `gh` (owner, 2026-11-27) fails unless `/usr/bin/gh` and every folder above it are root's and writable only by root, naming the path (the GitHub rows then fail the same way); `session settings` (0.2.0) fails unless the build's own managed settings pass the sessions' check, naming `sudo factoryctl init settings <build>`; `credentials` (D10) needs each credential the config implies present as a regular file of root's, mode exactly 0600, by `lstat` of its name; `user manager` (0.2.0, Task 17) fails while the build user lingers or `user@<uid>.service` is active (or either cannot be read), naming `sudo loginctl disable-linger <builder>` or the logout and `sudo loginctl terminate-user <builder>`, the same check as `run`'s and the root step's; `token owner` refuses a driver token whose login is `[gate] owner` (question 25) |
+| run | `config`, `api key`, `claude version`, `session settings`, `credentials`, `gh`, `checkout`, `driver token`, `stop file`, `user manager`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `gh` (owner, 2026-11-27) fails unless `/usr/bin/gh` and every folder above it are root's and writable only by root, naming the path (the GitHub rows then fail the same way); `session settings` (0.2.0) fails unless the build's own managed settings pass the sessions' check, naming `sudo factoryctl init settings <build>`; `credentials` (D10) needs each credential the config implies present as a regular file of root's, mode exactly 0600, by `lstat` of its name; `user manager` (0.2.0, Task 17) fails while the build user lingers or `user@<uid>.service` is active (or either cannot be read), naming `sudo loginctl disable-linger <builder>` or the logout and `sudo loginctl terminate-user <builder>`, the same check as `run`'s and the root step's; `token owner` refuses a driver token whose login is `[gate] owner` (question 25); `tamper` (0.3.0, #72) is a `!` when the checkout is only behind the base branch, "behind `<base>`: the next session's update brings it up to date", which `run` passes; the approved plans that name a commit, which `run` checks at its start, are shown by the `plans` row instead |
 | GitHub | `approving reviews` | warning when a `pull_request` rule on the base or the integration branch requires approving reviews (the driver's merge would wait forever) |
 | | `secrets` | no repository-level secrets in the repository or any content repository |
 | | `environments` | each environment with secrets limits its deployment branches to the build's `base_branch` (ruling R7) |
@@ -1510,7 +1617,10 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `checks: write` | warning when a workflow on the base branch grants `checks: write` or `write-all` (a text match). No `.github/workflows` (a 404) passes only when the base branch itself can be read: GitHub answers 404 for a missing ref too, so otherwise it is a `✗` naming both calls |
 | | `integration branch` | it exists; a warning when it does not: `run` will create it |
 | | `labels` | present; a warning naming those missing: `run` will create them |
-| build user | `session service`, then the build user's lines, then `build user's side` | a `doctor` request over the socket (its lines appear when the reply ends, not as each check ends: the connection's answer is read whole, within its 120 s without a byte). The root step's `ready` means the template and the persistent folders' repositories match the baseline (ruling R2: the baseline is root's `0600`, so it is checked through the connection, not read); a refusal names the change, a missing baseline, or what else it refused for. Then the build user's own lines, indented, as in [`session`](#factoryctl-session): `claude login`, `organisation policy` (no Team or Enterprise organisation's policy for the sessions' token, read from the files `claude doctor` writes in the build's unit, decision 19), `gh login`, `signing`, `deploy key <repo>` (`ssh -T` through the host alias `[home] deploy_keys` names for each repository), and the build's `[doctor] checks` (B9) |
+| | `plans` | only with `plans_by = "owner"` (0.3.0, #62): for each unbuilt area, an entry in `[areas.plans]` (a `!` when there is none, naming `add plan`: a build may start before every plan is written), and its file on the base branch's newest commit checked as the driver checks the checkout's before each session: a plain file with no link on the way, the SHA-256 approved, UTF-8, and small enough to send with no rulings; any of these wrong is a `✗`, a mistake rather than work still to do. Then each entry that names a `commit`, as `run`'s start checks it. A read that fails is a `✗` |
+| | `area issues` | only with `issues_by = "owner"` (0.3.0, #64): each unbuilt area has one issue `[gate] owner` created; none, or one someone else created, is a `!` naming what the owner does (the driver's `issue_missing` words); several is a `✗` (`issue_ambiguous`). Shares one read of the area issues with `plans` |
+| | `base changes` | always (0.3.0, #84, ruling R28): the protected files changed on the base branch since the commit where the two branches meet that the integration branch does not have, as the driver reads them before an area's first session, naming both branches' commits when there are none. With changes, a `!` with `stop_on_base_change = false` (the run goes on and logs them) and a `✗` with `true` (the run stops before the next area's first session), with the steps to bring the base branch in. An integration branch not there yet passes; a read that fails is a `✗` |
+| build user | `session service`, then the build user's lines, then `build user's side` | a `doctor` request over the socket (its lines appear when the reply ends, not as each check ends: the connection's answer is read whole, within its 120 s without a byte). The root step's `ready` means the template and the persistent folders' repositories match the baseline (ruling R2: the baseline is root's `0600`, so it is checked through the connection, not read); a refusal names the change, a missing baseline, or what else it refused for. Then the build user's own lines, indented, as in [`session`](#factoryctl-session): `claude login`, `organisation policy` (no Team or Enterprise organisation's policy for the sessions' token, read from the files `claude doctor` writes in the build's unit, decision 19), `gh login`, `signing`, `deploy key <repo>` (`ssh -T` through the host alias each repository's `deploy_key` names), and the build's `[doctor] checks` (B9) |
 
 The root half, before it:
 
@@ -1559,6 +1669,18 @@ build has content repositories, the other repositories. It ends with a line nami
 path and telling the owner to replace every `<...>` before committing it. The output passes through
 the same control-character escaping as `setup`'s. The model is the M39 runbook
 (`reference/m39/BUILD-RUNBOOK.md`).
+
+**The steps fit the config (0.3.0, #62, #64).** With `issues_by = "owner"` the step that files the
+issues is left out, and the steps are numbered without it. With `plans_by = "owner"` the two steps
+"Plan" and "Build" become one, "Carry out the plan you were given" (the prompt hands the plan in full
+and names its file; never change that file, write no plan of your own, and when the prompt says the
+plan was replaced, compare the branch's work with it and correct it); a rule says that a ruling of the
+owner's that differs from the plan is followed and named in the pull request, and one that conflicts
+with the standing rules, the guard or another ruling is a block; and the standing rule on receipts
+says to post the receipt line the prompt gives at the end of every session, whether or not the owner
+has commented (ruling R24). With `"session"` for both, the skeleton is 0.2.2's. A runbook written
+from an older skeleton is not changed by this: in a build with approved plans, its rule "never post
+one otherwise" must be changed by hand ([03](03-build-model.md#after-a-session)).
 
 **Worktrees with no upstream** (**Decided** (owner, 2026-12-15, 0.2.1), #48). The session's step 3
 makes the area's worktree with `git worktree add --no-track -b <area branch> <worktrees>/<area

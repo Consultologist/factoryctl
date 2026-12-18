@@ -162,6 +162,7 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | every other check concluded in `accepted_conclusions` | another session |
 | the area's one issue (decision 17) has no comment of the owner's changed or removed by anyone else (**0.2.0, Task 14**) | stop: the owner is needed (`comments_changed`, `issue_ambiguous`) |
 | every comment of the owner's on the area issue is **the same**, exactly, as one a session that finished has read (**0.2.0, Task 14**, replacing B1's "no owner comment newer than the last session's start") | another session, which reads the ruling |
+| with `plans_by = "owner"`, the area's plan **approved now** is one a session that finished read and confirmed with its receipt, and no plan given since a replacement is still unread (**0.3.0, #63**, [below](#approved-plans)); read from `plans.json` again just before the merge | another session (`plan_unread`); a record that cannot be read stops (`config`) |
 | GitHub merges **exactly the head SHA that was checked** (`sha=` on the merge call) | another session |
 
 - **The head SHA:** a push between the check and the merge makes GitHub refuse the merge, rather
@@ -287,8 +288,9 @@ So:
    snapshot of the look just before the session (all the owner's, every edit the owner's or
    accepted), unread comments only, by rising id, each with its recorded text; a ruling of spaces
    only (one blanked as a withdrawal) is sent too, and must be named in the receipt like any other.
-   The JSON body is at most 131072 bytes: over that, nothing is cut, and the run stops for the
-   owner before the session is counted (`rulings_too_long`). The one retry after an unreachable
+   The JSON body, with the approved plan when the area has one, is at most 131072 bytes: over that,
+   nothing is cut, and the run stops for the owner before the session is counted
+   (`request_too_long`; 0.2.0 named it `rulings_too_long`). The one retry after an unreachable
    socket looks again and sends its own snapshot's rulings, never the old one's (B7). They reach
    `claude` on its standard input, from a `0600` file in the unit's private `/tmp`, never in an
    argument, the environment, an event, a notice or factoryctl's messages, and never through a
@@ -348,6 +350,70 @@ The record is `comments.json` in the driver's state ([05](05-configuration.md#wh
   receipt. Accepted: these checks catch honest failures (a crash, a limit, a lost login), not a
   session set on cheating, which the gate's other checks and the owner's review still face. From
   0.2.0, marking rulings read relies on the exit line's `exit 0`.
+
+### Approved plans
+
+**Decided (owner, 2026-12-17, 0.3.0; #62, #63); built in plan 2.** With `plans_by = "owner"` the plan
+of each area is the owner's, approved by its SHA-256 in the root-owned config (`[areas.plans]`, written
+by `add plan`, [05](05-configuration.md#areasplans)). With `"session"`, sessions, receipts and the gate
+behave as in 0.2.2.
+
+1. **Checked before every session**, right after the tamper check compared the checkout with the base
+   branch: the area reached has an entry (`plan_missing`; later areas are not checked, so a build may
+   start while their plans are written); the file at its path in the checkout, read once, one part at
+   a time following no link, a plain file of at most 131072 bytes, has the SHA-256 the config
+   approves and is UTF-8 (`plan_mismatch`, naming the hashes); it was not replaced since a session of
+   the area was given a plan (point 4); and the plan and the unread rulings fit in one request
+   (`request_too_long`). The bytes hashed are the bytes sent. An entry with a `commit` is checked at
+   `run`'s start, and by `doctor`'s `plans` row, against the file at that commit on GitHub; not per
+   session.
+2. **Given to every session of the area**, in full, since each starts with no memory: in the
+   request's body, then on `claude`'s standard input, as rulings are ([Rulings](#rulings), point 7),
+   never in an argument, the environment, an event, a notice or factoryctl's messages, which carry
+   its path and SHA-256 only. The prompt says to carry it out, that the same file is in the checkout
+   to read again, never to change it, and which one wins where they differ: the runbook's standing
+   rules and the guard, then the owner's rulings, then the plan, then a skill's advice
+   ([04](04-commands.md#factoryctl-session)). Which plan each session is given is saved in
+   `plans.json` before the session is counted, with the session's number.
+3. **Read only with a receipt.** A session given a plan owes a receipt after every session, with or
+   without rulings, naming the plan's SHA-256 ([03](03-build-model.md#after-a-session)). The plan
+   counts as read by the rule for rulings: a session that exited 0 and left a right receipt. The
+   gate holds the merge (`plan_unread`) until the plan approved now is the one read.
+4. **A plan replaced after its area started.** When the config's plan is not the one the area's last
+   counted session was given, or which plan that was cannot be told (no record, the file lost, or
+   sessions ran under `plans_by = "session"` in between), the plan counts as replaced. With
+   `stop_on_plan_change = true` the run stops (`plan_changed`) until `factoryctl accept plan`, whose
+   acceptance is spent by the next plan given; with `false` the session is given the new plan and
+   told, and `plan_changed` is written (at least once for each replacement). A plan given after a
+   replacement stays marked replaced until a session has read it, so every session until then is
+   told, and a plan read once, replaced, then put back must be read again. Neither applies to an area
+   with no session counted, or one already built. A session given back (not counted, [03, point
+   4](03-build-model.md#one-area-start-to-finish)) lowers the recorded session number with it.
+5. **Protected by being named.** Every path in `[areas.plans]` joins the build's protected paths, so
+   the guard refuses a session's edit of it, the gate stops a pull request that touches it
+   (`protected_path`), and the tamper check compares it; nothing is listed in `[protected] extra`.
+   It is left out of the base branch's protected changes (#84), since the driver hands it over
+   itself.
+
+**State.** `plans.json`, beside `comments.json` in the driver's state
+([05](05-configuration.md#where-the-files-live)): per area, the plan last given (and to which
+session), last read, last accepted, and whether one given since a replacement is unread. A file that
+cannot be read stops the run, and the gate merges nothing. With no record for an area, nothing counts
+as read, and if sessions were already counted for it, the plan counts as replaced.
+
+**What this does not prove:** that the session followed the plan. A receipt proves that the session
+was handed the plan and confirmed it, as for rulings: delivery, not understanding. The plan's own
+tests, the required checks and the owner's review before the final merge do that work; a review
+session is #69. **What is left, accepted:**
+- A session can fake its exit line and post a receipt, as for rulings (decision 9).
+- An older session's receipt can count when GitHub lists the area's first issue late: same head,
+  same hash, and the older session had read that very plan (ruling R25). Telling them apart needs
+  times, which the design avoids.
+- A session given back whose lowered count cannot be saved after `plans.json` was saved leaves the
+  lowered session number: with `stop_on_plan_change = true` the next run then asks for one `accept
+  plan` too many.
+- A driver that crashes between saving the plan given and counting the session, together with two
+  config changes before the next session, can leave a session's "may have changed" unsaid.
 
 ### 4. The guard (`factoryctl guard`, a Claude Code hook)
 
@@ -782,8 +848,8 @@ Two parts, neither run by the build user (layer 1 says why). These must be uncha
 ([the session's home](#the-sessions-home-plan-3c)).
 
 **The repository's protected paths: the driver, against GitHub.** The driver reads the build user's
-checkout and worktrees (through an ACL, [07](07-build-server.md#accounts); git writes these files
-group-readable) and compares them with GitHub's copy:
+checkout and the area's worktree (through an ACL, [07](07-build-server.md#accounts); git writes these
+files group-readable) and compares them with GitHub's copy:
 
 - **the checkout's protected paths** equal the base branch's on GitHub exactly. The driver reads
   the branch's file list from the API (`git/trees/<sha>?recursive=1`, with the blob hash and mode of
@@ -793,18 +859,89 @@ group-readable) and compares them with GitHub's copy:
   edited its instructions or CI in the main checkout, which the next session would otherwise read.
   (Ignored files and nested instruction files were M39 review findings.) It does not trust the
   checkout's `.git`: no `origin/main` there, no git config, no git command.
-- **the area's worktree** (**new, B10**): its protected paths equal the integration branch's on
-  GitHub, the same way. A nested `CLAUDE.md` written there would be read by the next session
-  working in that worktree before the gate ever saw it. (If the owner changes a protected file on
-  the integration branch while an area is in progress, the area's worktree no longer matches and
-  the build stops for the owner: on purpose, it fails safe.) **Not built yet** (found reading the
-  code, 2026-12-16, #67): the driver's tamper check reads the checkout against the
-  base branch only (`RealTamper`, `driver::probe`), so no worktree is compared today.
+- **"Only behind" is not tampering (0.3.0, #72, #93).** A checkout that differs from the base
+  branch's newest commit is **behind**, not changed, when all three hold: the commit its `.git`
+  names as `HEAD` (read as a hint, never trusted) is on the base branch's **first-parent line** on
+  GitHub (the branch's newest commit, its first parent, that one's first parent, and so on: the
+  commits the branch itself once pointed at, at most 1,000 read; past that the check cannot tell, and
+  stops, saying so); that commit is not the newest; and **the whole comparison passes against that
+  commit's tree on GitHub**, the protected files and every symbolic link. Every commit id and hash
+  is GitHub's, so a session that changed a protected file, planted a link or committed locally never
+  gets "behind". Being in the branch's history is not enough: a session can change a protected file
+  in one commit of its area branch and put it back in the next, the gate sees the pull request's net
+  files only, and once merged that commit is in the base branch's history for good; the first-parent
+  line holds only the commits the branch pointed at. A checkout that is behind passes at `run`'s
+  start (`doctor` shows a `!`), and **never gets a session**: the update before it fast-forwards it
+  ([04](04-commands.md#factoryctl-run-backgroundforeground-build---from-area)). **What is left,
+  accepted, since its cost is small** (no session starts on a checkout that is behind, so the next
+  update undoes such a change, though without reporting it): integration commits brought into the
+  base branch by a rebase are each on the line, a session's among them; and so are an area's single
+  commits when the areas were merged with `[gate] merge_method = "rebase"` and the base branch was
+  then fast-forwarded to the integration branch. **One case fails closed instead:** a merge on the
+  base branch whose first parent is the owner's own commit (a plain `git pull` on the base branch,
+  then a push), or a fast-forward of the base branch to an integration branch that had the base
+  branch merged in, leaves the base branch's former newest commit as a second parent, off the line;
+  a checkout still at it is only behind, but stops (`tamper`), and the advice says to bring it up
+  to date and put right what kept it from moving. Both happen only when the owner pushes to the base
+  branch past its ruleset.
+- **the area's worktree** (**B10; built in 0.3.0, #92**), `<worktrees>/<area branch>`, its protected
+  files read as the checkout's are. A nested `CLAUDE.md` written there would be read by the next
+  session working in that worktree before the gate ever saw it. Its protected files must be, as a
+  whole, those of one of two commits, both read from GitHub: the integration branch's newest, or the
+  commit where the area's branch (as pushed) left it, their merge base, when that commit is on the
+  integration branch's first-parent line (the worktree is **behind**: the owner merged into the
+  integration branch during the area, [03](03-build-model.md#if-an-area-is-in-progress)). A
+  session does start on a worktree that is behind, so the commits that count must be the owner's;
+  the session's log says once per run that the worktree is behind, and the session reads the older
+  protected files. With `[gate] merge_method = "rebase"` an area's single commits are on that line,
+  so there only the newest commit counts; so it does when the area's branch is not on GitHub. Any
+  other difference stops (`tamper`), naming what differs; GitHub failing once there are differences
+  is tried again, then waited out or `github_error`. No worktree is nothing to check (the session's
+  log says so when the area had a session before); the worktrees folder and each folder below it on
+  the way must be a real folder, never a link. The unprotected files are the area's work and are not
+  looked at. **What the walk passes over** (decided with the owner, #92), since sessions' tools
+  leave these and none is read as instructions by its name:
+  - **folders of installed packages**, `node_modules` and `site-packages`, at any depth, on both
+    sides, unless the folder's own path is protected (`.claude/skills/node_modules`) or a protected
+    pattern lies under it (`vendor/node_modules/x/CONFIG`, or `**/node_modules/x/CONFIG`): then it is
+    walked whole. An instruction file planted in a passed-over folder is not caught (accepted). A path
+    matching an owner's `**/a/node_modules/b` that lies inside another, outer packages folder
+    (`node_modules/p/a/node_modules/b`) is not compared either, since the outer folder is passed over;
+  - a fifo, socket or device at an unprotected path (at a protected path it stops; a name that is not
+    UTF-8 stops anywhere, since a folder of that name could hold a protected file).
+
+  **Links in the worktree.** At a protected path a link must be the commit's own. An unprotected link
+  is judged by where it leads, followed one part and one link at a time: it stops when it leads to a
+  folder outside the worktree (other than under `/usr` or `/opt`), into a `.git`, into a passed-over
+  packages folder (file or folder), to a target the driver cannot read, or by a way through `/proc`,
+  `/dev` or `/run`, which are not the same for a session as for the driver; one that leads to a
+  protected path, or to a folder holding one, is compared where it lies. A link to nothing (only
+  `ENOENT` and `ENOTDIR` count) is judged by where its text leads inside the worktree, and passes when
+  that leads out of it: a session's home and `/tmp` are new each time. A link refused for where it
+  leads still passes when the commit compared holds the same link, mode and target, and either it
+  leads to a path compared where it lies (`GEMINI.md -> CLAUDE.md`) or the **base branch's** newest
+  commit holds it too: the integration branch alone is no proof that a link is the owner's, since it
+  also holds what areas merged, and the gate does not look at links. A worktree that is behind stops
+  when it still holds such a link after the owner changed or removed it on the base branch. **What the
+  owner accepts by committing such a link to the base branch** (a link out of the worktree, or into a
+  packages folder): what is there now is never compared, and a folder link above a protected path
+  makes that pattern protect nothing below it.
+
+  **How far behind (ruling R18).** How far back a worktree may be has no limit but the 1,000 commits
+  read. A session can put its area branch back only with a force push or by deleting it, which the
+  guard refuses (and GitHub, for force pushes, from 0.3.0's plan 3, #96, not built yet), and all it
+  gains is the owner's own older protected files, with the line in its log. **What is left:** an
+  area brought into the integration branch by hand with a rebase or a fast-forward, or while
+  `merge_method` was `rebase`, put its single commits on the line too. A session that merged the
+  integration branch into its worktree and did not push the merge stops the run once the owner
+  changes a protected file on the integration branch again (the merge base on GitHub is then older
+  than the worktree): it fails closed.
 
 What a merge of the base branch into the integration branch during a build does to these checks, when
-it is safe, and how to recover from the stop a protected change on the base branch brings:
+it is safe, and what the driver reports (or stops for) when a protected file changed on the base
+branch:
 [03, Bringing the base branch into the integration branch](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)
-(**Decided (owner, 2026-12-16, 0.2.2)**, #67).
+(**Decided (owner, 2026-12-16, 0.2.2)**, #67; 0.3.0, #84).
 
 Limits, all failing closed: GitHub's tree response holds at most 100,000 entries or 7 MB and says
 when it is `truncated` (*confirmed*); a truncated tree, a file or folder the driver cannot read, a
@@ -837,8 +974,29 @@ Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorit
   `"refuse"`, its only value for now.
 - **Worktrees lie outside the checkout:** one inside it would be walked as part of the checkout, and
   its protected files would fail the check.
-- **When it runs:** after the stray-process check (layer 1). The walk resolves each folder by path,
-  so it relies on no process of the build user running while it reads.
+- **When it runs (0.3.0, #72):** before every session, in this order: no process of the build user
+  (layer 1); **the update**, the session service's `update <build>` request; no process of the build
+  user again (an update with no answer may have left one); the check of the checkout; and, when the
+  checkout is current, the check of the area's worktree. The walk resolves each folder by path, so
+  it relies on no process of the build user running while it reads. The approved plan is read right
+  after it, while no process of the build user can have changed the file it compared. A retried read
+  of the base branch's protected changes, before an area's first session, can add up to 2 minutes
+  between the process check and the session. At `run`'s start the check of the checkout runs alone,
+  with no update.
+- **What an update may run.** The update runs as the build user, in the session's fresh home with
+  its credentials (the deploy key; git gets no token) and the system-only `PATH`: `git worktree
+  prune`, `git fetch --prune origin`, `git branch --show-current`, `git status --porcelain`, `git
+  rev-parse` of `HEAD`, and `git merge --ff-only refs/remotes/origin/<base>`, each from an argv with a
+  time limit. systemd runs the root step before it, as before every session, so the checkout's git
+  configuration and hooks, and those of every worktree and repository in the persistent folders, are
+  compared with the baseline before any git command runs: a hook or a program git runs from its
+  configuration is one the owner accepted. Which hooks these commands run (`reference-transaction`,
+  `post-merge`) is git's to say, *to verify* on git 2.47.3. Nothing the update answers is trusted:
+  it decides only what the driver logs and whether it tries again, and the tamper check decides. The
+  driver gives the whole request 10 minutes (its git limits add up to 330 s, and the root step comes
+  first); an update with no answer whose root step outlasted those 10 minutes would not be seen by
+  the second process check, but systemd's start timeout ends a unit's `ExecStartPre=` first (the
+  default `DefaultTimeoutStartSec=`, 90 s unless the server changes it; the session unit sets none).
 
 **The build user's configuration: a root step in the session service.** The files that change what
 a session does, listed in layer 5, were written in 3b by Claude Code itself with modes that shut the
@@ -899,8 +1057,9 @@ This closes the persistence gap (below).
   `read_only_binds` source read-only (`BindReadOnlyPaths=`), and loads the credentials from
   `/etc/factoryctl/credentials/<build>/` (`LoadCredential=`, one line per file); `PATH` is
   `/usr/local/bin:/usr/bin` ([07](07-build-server.md#the-session-service)).
-- **The wrapper** copies the template into the home, places the credentials, then runs
-  housekeeping and `claude` ([the wrapper](#the-wrapper-plan-3c)).
+- **The wrapper** copies the template into the home, places the credentials, then runs `claude`, or
+  for an `update` request the checkout's update (0.3.0; until then housekeeping, before `claude`)
+  ([the wrapper](#the-wrapper-plan-3c)).
 - **What persists:** the `binds` folders, which hold the checkout, the worktrees folder and every
   content repository (the config refuses one outside them, [05](05-configuration.md#home)). Every
   git repository in them has its `.git` fingerprinted
@@ -1220,7 +1379,7 @@ runs ([04](04-commands.md#factoryctl-session)):
 - **places the credentials:** each deploy key at `~/.ssh/<host-alias>` (`0600`, `~/.ssh` `0700`);
   the signing key imported into `~/.gnupg` (`0700`) with `gpg --batch --import`, **the key on
   standard input**, never an argument; and the two tokens, `CLAUDE_CODE_OAUTH_TOKEN` and `GH_TOKEN`,
-  **given to `claude` only** (and to `doctor`'s login checks), never to housekeeping's git. No
+  **given to `claude` only** (and to `doctor`'s login checks), never to the update's git. No
   credential is ever printed: errors name its id, never its content. **Only the known kinds**
   (**Decided**, plan 3c build, 2026-11-24): `claude-token`, `gh-token`, `signing-key` and `ssh-<host alias>`, the alias a plain
   name (`[A-Za-z0-9._-]`, not starting with `.`) and **not a file ssh reads in `~/.ssh` by name**
