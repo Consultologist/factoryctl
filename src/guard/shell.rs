@@ -434,6 +434,18 @@ impl ShellRules {
 
     /// `Err(reason)` refuses the command; the first rule that refuses gives the reason.
     pub fn check(&self, command: &str) -> Result<(), String> {
+        self.check_at(command, 0)
+    }
+
+    /// [`ShellRules::check`] of a command that `depth` others hold (a here-document's body, a
+    /// shell's `-c` argument, `eval`'s words). Past [`MAX_DEPTH`] it refuses (#97, R26d).
+    fn check_at(&self, command: &str, depth: usize) -> Result<(), String> {
+        if depth > MAX_DEPTH {
+            return Err(format!(
+                "commands nested more than {MAX_DEPTH} deep (here-documents, bash -c, eval) are \
+                 refused"
+            ));
+        }
         let plain: String = command
             .chars()
             .filter(|c| !matches!(c, '\'' | '"' | '\\'))
@@ -479,7 +491,8 @@ impl ShellRules {
             the_tokens_names,
         ];
         match self
-            .fed_to_a_shell(command)
+            .fed_to_a_shell(command, depth)
+            .or_else(|| self.inner_commands(command, depth))
             .or_else(|| {
                 apart
                     .into_iter()
@@ -514,11 +527,6 @@ impl ShellRules {
 struct Text<'a> {
     cmd: &'a str,
     pushes: Vec<&'a str>,
-}
-
-/// The command's separators, as [`ShellRules::fed_to_a_shell`] cuts it into commands.
-fn separates(c: char) -> bool {
-    matches!(c, ';' | '&' | '|' | '\n' | '(' | '`')
 }
 
 /// Programs known not to run what their input holds as shell commands. A here-string or a
@@ -593,6 +601,108 @@ fn program_of(before: &[char], after: &[char]) -> String {
     String::new()
 }
 
+/// The shells whose `-c` argument is read as a command.
+const SHELLS: [&str; 5] = ["bash", "sh", "dash", "zsh", "ksh"];
+
+/// A word as written holds a `$` or a backtick outside single quotes, so the shell expands it.
+fn expands(raw: &str) -> bool {
+    let mut single = false;
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => single = !single,
+            '\\' if !single => {
+                chars.next();
+            }
+            '$' | '`' if !single => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// How deep commands may nest in others (#97, R26d).
+const MAX_DEPTH: usize = 16;
+
+impl ShellRules {
+    /// What `bash -c`, `sh -c`, `dash -c`, `zsh -c` or `ksh -c` runs, and `eval`'s words, read as
+    /// a command by every rule (#97, R26a). The words are read from the command as written, with
+    /// the guard's own quote reading ([`read_word`]), so the argument keeps its inner quotes. One
+    /// that holds an expansion outside single quotes cannot be read and is refused.
+    fn inner_commands(&self, cmd: &str, depth: usize) -> Option<String> {
+        let unreadable = || {
+            "the guard cannot read the command a shell's -c or eval runs: write it out".to_string()
+        };
+        let c: Vec<char> = cmd.chars().collect();
+        // Each simple command's words: (without quotes, as written).
+        let mut commands: Vec<Vec<(String, String)>> = vec![Vec::new()];
+        let mut k = 0;
+        while k < c.len() {
+            match c.get(k) {
+                Some(' ' | '\t') => k += 1,
+                Some(';' | '&' | '|' | '\n' | '(' | ')' | '`' | '<' | '>') => {
+                    commands.push(Vec::new());
+                    k += 1;
+                }
+                _ => {
+                    let (word, end) = read_word(&c, k);
+                    let raw: String = c.get(k..end).unwrap_or_default().iter().collect();
+                    if let Some(command) = commands.last_mut() {
+                        command.push((word, raw));
+                    }
+                    k = end.max(k + 1);
+                }
+            }
+        }
+        for words in &commands {
+            let mut rest = words.iter();
+            while let Some((word, _)) = rest.next() {
+                let name = word.rsplit('/').next().unwrap_or_default();
+                if name == "eval" {
+                    let args: Vec<&(String, String)> = rest.by_ref().collect();
+                    if args.iter().any(|(_, raw)| expands(raw)) {
+                        return Some(unreadable());
+                    }
+                    let inner: Vec<&str> = args.iter().map(|(w, _)| w.as_str()).collect();
+                    if let Err(reason) = self.check_at(&inner.join(" "), depth + 1) {
+                        return Some(reason);
+                    }
+                    break;
+                }
+                if !SHELLS.contains(&name) {
+                    continue;
+                }
+                // Its options: `-c` alone or in a cluster (`-ec`); `-o` and `+o` take a value.
+                let mut command_next = false;
+                let mut value_next = false;
+                for (text, raw) in rest.by_ref() {
+                    if std::mem::replace(&mut value_next, false) {
+                        continue;
+                    }
+                    if command_next {
+                        if expands(raw) {
+                            return Some(unreadable());
+                        }
+                        if let Err(reason) = self.check_at(text, depth + 1) {
+                            return Some(reason);
+                        }
+                        break;
+                    }
+                    if !(text.starts_with('-') || text.starts_with('+')) {
+                        break;
+                    }
+                    if text == "-o" || text == "+o" {
+                        value_next = true;
+                    } else if !text.starts_with("--") && text.contains('c') {
+                        command_next = true;
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 /// A here-document waiting for its body.
 struct Waiting {
     marker: String,
@@ -610,7 +720,7 @@ impl ShellRules {
     /// holds an expansion where the shell expands it cannot be read and is refused, and so is a
     /// line whose here-documents cannot be followed (a marker that never comes). The bodies of a
     /// line's here-documents follow it in the operators' order.
-    fn fed_to_a_shell(&self, cmd: &str) -> Option<String> {
+    fn fed_to_a_shell(&self, cmd: &str, depth: usize) -> Option<String> {
         let c: Vec<char> = cmd.chars().collect();
         let text = |from: usize, to: usize| -> String {
             c.get(from..to).unwrap_or_default().iter().collect()
@@ -670,7 +780,7 @@ impl ShellRules {
                     if !here.quoted && body.contains(['$', '`']) {
                         return Some(unreadable());
                     }
-                    if let Err(reason) = self.check(&body) {
+                    if let Err(reason) = self.check_at(&body, depth + 1) {
                         return Some(reason);
                     }
                 }
@@ -695,38 +805,26 @@ impl ShellRules {
             }
             let (word, end) = read_word(&c, j);
             let raw = text(j, end);
-            // The command it belongs to, before it and after it on its line.
+            // Its line. It is read unless the line is one plain command (no separator, pipe,
+            // group, process substitution or expansion, escaped or not) whose program is a known
+            // non-shell (#97, R26b).
             let start = c
                 .get(..i)
                 .unwrap_or_default()
                 .iter()
-                .rposition(|&ch| separates(ch))
+                .rposition(|&ch| ch == '\n')
                 .map_or(0, |k| k + 1);
-            let stop = c
-                .get(end..)
+            let stop = line_end(end);
+            let plain = !c
+                .get(start..stop)
                 .unwrap_or_default()
                 .iter()
-                .position(|&ch| separates(ch))
-                .map_or(c.len(), |k| end + k);
+                .any(|ch| matches!(ch, ';' | '&' | '|' | '(' | ')' | '`'));
             let program = program_of(
                 c.get(start..i).unwrap_or_default(),
                 c.get(end..stop).unwrap_or_default(),
             );
-            // Its own command, and every later one of its pipeline on this line (`cat <<EOF | bash`).
-            let mut read = !NOT_SHELLS.contains(&program.as_str());
-            let mut at = stop;
-            while c.get(at) == Some(&'|') && c.get(at + 1) != Some(&'|') {
-                let from = at + 1 + usize::from(c.get(at + 1) == Some(&'&'));
-                let to = c
-                    .get(from..)
-                    .unwrap_or_default()
-                    .iter()
-                    .position(|&ch| separates(ch))
-                    .map_or(c.len(), |k| from + k);
-                let next = program_of(c.get(from..to).unwrap_or_default(), &[]);
-                read |= !NOT_SHELLS.contains(&next.as_str());
-                at = to;
-            }
+            let read = !plain || !NOT_SHELLS.contains(&program.as_str());
             i = end.max(i + 2);
             if string {
                 if !read {
@@ -735,7 +833,7 @@ impl ShellRules {
                 if raw.contains(['$', '`']) {
                     return Some(unreadable());
                 }
-                if let Err(reason) = self.check(&word) {
+                if let Err(reason) = self.check_at(&word, depth + 1) {
                     return Some(reason);
                 }
                 continue;
@@ -1356,6 +1454,11 @@ fn runners_command(reading: &Reading) -> Option<String> {
                         return Some(refuse("find -exec"));
                     }
                     program_next = false;
+                    if text.rsplit('/').next() == Some("rg")
+                        && let Some(reason) = runs_a_program(&mut words, "find -exec")
+                    {
+                        return Some(reason);
+                    }
                     continue;
                 }
                 if matches!(text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
@@ -1408,8 +1511,31 @@ fn runners_command(reading: &Reading) -> Option<String> {
         match command {
             Some((text, unreadable)) if !allowed(&text, unreadable) => return Some(refuse(what)),
             None if parallel => return Some(refuse(what)),
+            Some((text, _)) if text.rsplit('/').next() == Some("rg") => {
+                if let Some(reason) = runs_a_program(&mut words, what) {
+                    return Some(reason);
+                }
+            }
             _ => {}
         }
+    }
+    None
+}
+
+/// A reader's option that runs a program, among the words up to the end of its command: rg's
+/// `--pre` and `--pre-glob` (#97, R26e). The others in [`RUNNER_ALLOWED`] run none.
+fn runs_a_program(
+    words: &mut std::iter::Peekable<impl Iterator<Item = Token>>,
+    what: &str,
+) -> Option<String> {
+    while let Some(Token::Word { text, .. }) = words.peek() {
+        if text.starts_with("--pre") {
+            return Some(format!(
+                "{what} may not run rg with --pre or --pre-glob: it runs a program the guard \
+                 never sees"
+            ));
+        }
+        words.next();
     }
     None
 }
@@ -2219,6 +2345,15 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
         Parse::Lenient => leftovers.is_empty() || !leftovers.iter().all(plainly_graphql),
     };
     if named && ambiguous_beside {
+        return Err(ambiguous());
+    }
+    // S24: in the blunt reading, beside a word naming graphql, no path word, a value's words
+    // included, may hold a `/`, have a REST write's shape, or be unreadable.
+    let rest_like = |p: &&GhWord| {
+        graphql_kind(p) != Some(true)
+            && (p.unreadable || p.text.contains('/') || gh_api_shape(&p.text).is_some())
+    };
+    if named && parse == Parse::Lenient && paths.iter().any(rest_like) {
         return Err(ambiguous());
     }
     let graphql = named;

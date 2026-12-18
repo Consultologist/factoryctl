@@ -2553,8 +2553,10 @@ fn here_documents_are_read_in_their_queue() {
         ("cat <<'A'; bash <<B\n$x\nA\n$cmd\nB", false),
         ("cat <<A; bash <<'B'\n$x\nA\ngh issue close 7\nB", false),
         ("bash <<A\necho hi\n", false),
-        ("cat <<A; bash <<B\n$x\nA\necho hi\nB", true),
-        ("cat <<A; cat <<B\n$x\nA\n$y\nB", true),
+        // R26b: a line with a separator or a pipe reads what the here-document or here-string holds.
+        ("cat <<A; bash <<B\n$x\nA\necho hi\nB", false),
+        // R26b: a line with a separator or a pipe reads what the here-document or here-string holds.
+        ("cat <<A; cat <<B\n$x\nA\n$y\nB", false),
     ]);
 }
 
@@ -2637,8 +2639,10 @@ fn input_to_a_pipeline_that_reaches_a_shell_is_read() {
         ("cat <<< 'gh issue close 7' | grep gh | sh -s", false),
         ("sed 1p <<< \"$x\"", false),
         ("awk '{print}' <<< \"$x\"", false),
-        ("cat <<EOF | grep x\n$x\nEOF", true),
-        ("cat <<< 'gh issue close 7' | wc -l", true),
+        // R26b: a line with a separator or a pipe reads what the here-document or here-string holds.
+        ("cat <<EOF | grep x\n$x\nEOF", false),
+        // R26b: a line with a separator or a pipe reads what the here-document or here-string holds.
+        ("cat <<< 'gh issue close 7' | wc -l", false),
         ("cat <<EOF || bash\nhi\nEOF", true),
     ]);
 }
@@ -2757,17 +2761,20 @@ fn every_word_counts_and_mutation_anywhere_refuses() {
         ("gh api \"$U\" -f x=mUtAtIoN", false),
         // The words after a value may be that value (S23); the real calls only read, or gh
         // refuses a second path.
+        // S24: a value's words count too; this one holds a REST path.
         (
             "bash -c \"gh api graphql -f query='{ x } repos/o/r/issues/7' -X POST -f state=closed\"",
-            true,
+            false,
         ),
+        // R26a reads the -c argument strictly: two paths, refused (gh would refuse it too).
         (
             "bash -c \"gh api graphql -f query='{ a }' gists -f x=y\"",
-            true,
+            false,
         ),
+        // R26a reads the -c argument strictly: two paths, refused (gh would refuse it too).
         (
             "bash -c \"gh api -X POST graphql -f query='{ a b }' /markdown\"",
-            true,
+            false,
         ),
         (
             "bash -c \"gh api graphql -f query='{ viewer { login } }'\"",
@@ -2813,7 +2820,8 @@ fn writer_options_end_anywhere_and_ed_anywhere() {
 fn graphql_leftover_words_are_an_allow_list() {
     check_all(&[
         // `repos` may be the split query; gh would refuse a second path anyway.
-        ("bash -c \"gh api graphql -f query='{ a }' repos\"", true),
+        // R26a reads the -c argument strictly: two paths, refused (gh would refuse it too).
+        ("bash -c \"gh api graphql -f query='{ a }' repos\"", false),
         (
             "bash -c \"gh api graphql -f query='{ a }' -X POST orgs\"",
             false,
@@ -2822,8 +2830,9 @@ fn graphql_leftover_words_are_an_allow_list() {
         ("bash -c \"gh api graphql 'a?b' -f query='{ a }'\"", false),
         (
             // Its extra word may be the value of -F n, split; gh would refuse a second path.
+            // R26a reads the -c argument strictly: two paths, refused (gh would refuse it too).
             "bash -c \"gh api graphql -F n=1 'issues' -f query='{ a }'\"",
-            true,
+            false,
         ),
         ("gh api 'graphql?x' -f query='{ viewer { login } }'", false),
         (
@@ -2857,6 +2866,97 @@ fn a_graphql_word_inside_a_value_does_not_make_graphql() {
         ),
         (
             "bash -c \"gh api graphql -H 'Accept: x' -f query='{ a b }'\"",
+            true,
+        ),
+    ]);
+}
+
+/// What `bash -c`, `sh -c`, `dash -c`, `zsh -c` and `eval` run is read as a command, with every
+/// rule (#97, R26a).
+#[test]
+fn a_shells_c_argument_and_eval_are_read_as_commands() {
+    check_all(&[
+        (
+            "bash -c \"gh api -f a=b repos/o/r/hooks -f 'c=d -i graphql'\"",
+            false,
+        ),
+        (
+            "eval \"gh api -f a=b repos/o/r/hooks -f 'c=d -i graphql'\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api -X POST -H 'Accept: x' repos/o/r/hooks -f 'q=1 --silent graphql'\"",
+            false,
+        ),
+        ("sh -ec 'gh issue close 7'", false),
+        ("zsh -o pipefail -c 'gh pr close 12'", false),
+        ("eval gh issue close 7", false),
+        ("bash -c \"$cmd\"", false),
+        ("eval \"$(frob)\"", false),
+        ("bash -c 'gh pr view 12'", true),
+        ("eval echo hi", true),
+        ("sh -c 'cat CLAUDE.md'", true),
+    ]);
+}
+
+/// A here-string or here-document is read unless its command is a known non-shell on a line with
+/// no separator, pipe, process substitution or escaped separator (#97, R26b).
+#[test]
+fn input_is_read_unless_a_plain_non_shell_takes_it() {
+    check_all(&[
+        ("bash -s \\;cat <<< 'gh issue close 7'", false),
+        ("bash -s x\\&cat <<< 'gh issue close 7'", false),
+        ("bash -s x\\`cat <<< 'gh issue close 7'", false),
+        ("sh -s \\(cat <<< 'gh pr close 12'", false),
+        ("dash -s \\;tee <<< 'gh issue close 7'", false),
+        ("cat <<< 'gh issue close 7' > >(bash)", false),
+        ("cat <<< 'gh issue close 7'", true),
+        ("tee /tmp/x <<< 'gh issue close 7'", true),
+        ("jq . <<< \"$json\"", true),
+    ]);
+}
+
+/// Here-documents nested deeper than 16 levels are refused (#97, R26d).
+#[test]
+fn here_documents_nested_too_deep_are_refused() {
+    let nest = |n: usize| {
+        let mut cmd = "echo hi".to_string();
+        for k in 0..n {
+            cmd = format!("bash <<'E{k}'\n{cmd}\nE{k}");
+        }
+        cmd
+    };
+    check_all(&[(&nest(20), false), (&nest(3), true)]);
+}
+
+/// A reader under xargs, parallel or find -exec may not run a program of its own (#97, R26e).
+#[test]
+fn a_runners_reader_may_not_run_a_program() {
+    check_all(&[
+        ("echo x | xargs rg --pre git y", false),
+        ("echo x | xargs rg --pre=git y", false),
+        ("find . -exec rg --pre-glob '*' --pre sh x {} +", false),
+        ("parallel rg --pre gh x ::: a", false),
+        ("echo x | xargs rg -n y", true),
+    ]);
+}
+
+/// In the blunt reading, beside a word naming graphql, no path word may hold `/`, have a REST
+/// write's shape, or be unreadable, a value's words included (#97, S24).
+#[test]
+fn beside_graphql_no_rest_path_in_any_word() {
+    check_all(&[
+        (
+            "ssh h \"gh api -f a=b repos/o/r/hooks -f 'c=d -i graphql'\"",
+            false,
+        ),
+        (
+            "ssh h \"gh api -H 'x y' repos/o/r/issues -f 'q=1 --silent graphql'\"",
+            false,
+        ),
+        ("ssh h \"gh api graphql -f query='{ a }' $p\"", false),
+        (
+            "ssh h \"gh api graphql -f query='{ viewer { login } }'\"",
             true,
         ),
     ]);
