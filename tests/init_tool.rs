@@ -463,7 +463,9 @@ fn each_answer_is_checked_and_asked_again() {
     assert!(cfg.stop_on_write_failure);
     assert!(out.contains("\"-1\" is not a whole number"), "{out}");
     assert!(out.contains("\"1.5\" is not a whole number"), "{out}");
-    assert!(out.contains("no limit"), "{out}");
+    // R32: the age's 0 is systemd's "no limit", the size's 0 a limit of nothing.
+    assert!(out.contains("an age of 0 as no limit"), "{out}");
+    assert!(out.contains("a size of 0 as a limit of nothing"), "{out}");
     assert!(out.contains("at least 4"), "{out}");
     assert!(out.contains("Answer yes or no"), "{out}");
 }

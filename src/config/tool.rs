@@ -24,6 +24,13 @@ pub const INIT_TOOL: &str = "sudo factoryctl init tool";
 /// file is at least 512 KiB, and an eighth of `SystemMaxUse=` by default, so 4 MiB is where an
 /// eighth reaches that minimum (reference/systemd-notes.md).
 pub const MIN_JOURNAL_MEGABYTES: u32 = 4;
+/// Why `[journal] keep_days = 0` is refused: `MaxRetentionSec=0` turns the age limit off
+/// (journald.conf(5), systemd 257).
+pub const ZERO_DAYS_WHY: &str = "systemd reads an age of 0 as no limit";
+/// Why `[journal] max_megabytes = 0` is refused: `SystemMaxUse=0` is a limit of nothing, not "no
+/// limit" (seen on systemd 259.9 in the container test: `max 0B`; ruling R32).
+pub const ZERO_MEGABYTES_WHY: &str =
+    "systemd reads a size of 0 as a limit of nothing, so the journal would keep no entry";
 /// The most the file may hold: it is a few lines.
 const MAX_BYTES: u64 = 64 * 1024;
 
@@ -184,14 +191,18 @@ pub fn parse_tool(text: &str, shown: &Path) -> Result<ToolConfig, ConfigError> {
         keep_days: whole("journal", "keep_days", journal.keep_days).map_err(invalid)?,
         max_megabytes: whole("journal", "max_megabytes", journal.max_megabytes).map_err(invalid)?,
     };
-    for (key, v) in [
-        ("keep_days", journal_limits.keep_days),
-        ("max_megabytes", journal_limits.max_megabytes),
+    for (key, v, why) in [
+        ("keep_days", journal_limits.keep_days, ZERO_DAYS_WHY),
+        (
+            "max_megabytes",
+            journal_limits.max_megabytes,
+            ZERO_MEGABYTES_WHY,
+        ),
     ] {
         if v == Some(0) {
             return Err(invalid(format!(
-                "[journal] {key} = 0 is refused, since systemd reads 0 as no limit: give a number, \
-                 or leave it out to follow the server's limit"
+                "[journal] {key} = 0 is refused, since {why}: give a number, or leave it out to \
+                 follow the server's limit"
             )));
         }
     }

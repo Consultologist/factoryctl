@@ -2329,8 +2329,20 @@ mod tool {
                 max_megabytes: Some(64)
             }
         );
-        refused(&with("keep_days = 365", "keep_days = 0"), "no limit");
-        refused(&with("max_megabytes = 64", "max_megabytes = 0"), "no limit");
+        // An age of 0 is systemd's "no limit"; a size of 0 a limit of nothing (R32: seen on
+        // systemd 259.9 in the container, `max 0B`). Both are refused, each for its own reason.
+        refused(
+            &with("keep_days = 365", "keep_days = 0"),
+            "an age of 0 as no limit",
+        );
+        refused(
+            &with("max_megabytes = 64", "max_megabytes = 0"),
+            "a size of 0 as a limit of nothing",
+        );
+        match load(&with("max_megabytes = 64", "max_megabytes = 0")) {
+            Ok(c) => panic!("accepted {c:?}"),
+            Err(e) => assert!(!e.contains("no limit"), "{e}"),
+        }
         refused(
             &with("max_megabytes = 64", "max_megabytes = 3"),
             "at least 4",

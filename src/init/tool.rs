@@ -8,7 +8,10 @@ use super::install::{Confirm, Installed, Target, install_file};
 use super::journal::{
     NAMESPACE_CONF, SERVICE_UNIT, SOCKET_UNIT, read_server_limits, render, stricter, summary,
 };
-use crate::config::tool::{Limits, MIN_JOURNAL_MEGABYTES, TOOL_CONFIG, ToolConfig, parse_tool};
+use crate::config::tool::{
+    Limits, MIN_JOURNAL_MEGABYTES, TOOL_CONFIG, ToolConfig, ZERO_DAYS_WHY, ZERO_MEGABYTES_WHY,
+    parse_tool,
+};
 use crate::doctor::sys::Runner;
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -57,11 +60,13 @@ fn read_line(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<String, Str
     Ok(s.trim().to_string())
 }
 
-/// A limit: a whole number of at least `min`, or an empty answer for none. With `min` above 0,
-/// a `0` is refused as systemd's "no limit".
+/// A limit: a whole number of at least `min`, or an empty answer for none. With `zero` given, a
+/// `0` is refused for that reason (an age of 0 is systemd's "no limit", a size of 0 a limit of
+/// nothing; ruling R32).
 fn ask_limit(
     prompt: &str,
     min: u32,
+    zero: Option<&str>,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<Option<u32>, String> {
@@ -72,10 +77,13 @@ fn ask_limit(
             return Ok(None);
         }
         match line.parse::<u32>() {
-            Ok(0) if min > 0 => say(
+            Ok(0) if zero.is_some() => say(
                 out,
-                "0 is refused, since systemd reads 0 as no limit: give a number, or nothing to \
-                 follow the server's limit.\n",
+                &format!(
+                    "0 is refused, since {}: give a number, or nothing to follow the \
+                     server's limit.\n",
+                    zero.unwrap_or_default()
+                ),
             )?,
             Ok(n) if n >= min => return Ok(Some(n)),
             Ok(_) => say(out, &format!("The number must be at least {min}.\n"))?,
@@ -106,6 +114,7 @@ pub fn ask(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<ToolConfig, S
             "Session logs: delete a log once it is older than this many days (empty: no age \
              limit; 0: none kept once the whole build is finished)",
             0,
+            None,
             input,
             out,
         )?;
@@ -113,6 +122,7 @@ pub fn ask(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<ToolConfig, S
             "Session logs: delete the oldest once a build's logs pass this many megabytes \
              (empty: no size limit; 0: none kept once the whole build is finished)",
             0,
+            None,
             input,
             out,
         )?;
@@ -134,6 +144,7 @@ pub fn ask(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<ToolConfig, S
             "The journal of the root step's decisions: keep entries this many days (empty: the \
              server's limit)",
             1,
+            Some(ZERO_DAYS_WHY),
             input,
             out,
         )?,
@@ -143,6 +154,7 @@ pub fn ask(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<ToolConfig, S
                  least {MIN_JOURNAL_MEGABYTES})"
             ),
             MIN_JOURNAL_MEGABYTES,
+            Some(ZERO_MEGABYTES_WHY),
             input,
             out,
         )?,
