@@ -1612,8 +1612,8 @@ fn run_totals(d: &Driver) -> Option<crate::state::Totals> {
 }
 
 /// The reason to stop on for a refusal by the root step (its first line, trusted): its word
-/// ([`crate::session::refusal_word`]: `several_builds`, `user_manager`, `groups`, the last as
-/// `config`), or else a changed configuration, as for a session (0.2.0, Task 15, review M2).
+/// ([`crate::session::refusal_word`]: `several_builds`, `user_manager`, `groups` and
+/// `tool_config`, the last two as `config`), or else a changed configuration, as for a session (0.2.0, Task 15, review M2).
 fn refusal_reason(text: &str) -> OwnerReason {
     match crate::session::refusal_word(text) {
         Some("several_builds") => OwnerReason::SeveralBuilds,

@@ -260,6 +260,7 @@ fn init_alone_lists_its_subcommands() {
     assert!(text.contains("units"), "got {text:?}");
     assert!(text.contains("credentials"), "got {text:?}");
     assert!(text.contains("settings"), "got {text:?}");
+    assert!(text.contains("tool"), "got {text:?}");
 }
 
 #[test]
@@ -341,6 +342,37 @@ fn init_settings_as_non_root_says_sudo() {
     assert!(
         err.contains("/etc/factoryctl/claude-code/m39/managed-settings.json"),
         "got {err:?}"
+    );
+}
+
+/// `init tool` (0.3.0, #94): root only, with the run-as-root wording naming both files.
+#[test]
+fn init_tool_as_non_root_says_sudo() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let out = bin().args(["init", "tool"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("run it with sudo"), "got {err:?}");
+    assert!(
+        err.contains("/etc/factoryctl/factoryctl.toml")
+            && err.contains("/etc/systemd/journald@factoryctl.conf"),
+        "got {err:?}"
+    );
+}
+
+/// `init tool` takes no build: one is a usage error.
+#[test]
+fn init_tool_takes_no_build() {
+    let out = bin().args(["init", "tool", "m39"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let (ok, help) = help_of(&["init".to_string()]);
+    assert!(ok);
+    assert!(
+        help.lines().any(|l| l.trim_start().starts_with("tool ")),
+        "{help}"
     );
 }
 
@@ -483,6 +515,7 @@ fn who_may_run(name: &str) -> Option<&'static str> {
         }
         "init units" | "init credentials" | "init settings" | "add area" | "add plan"
         | "add protected" => "(run as root)",
+        "init tool" => "(run as root, at a terminal)",
         "init config ask" | "init config file" | "init accounts" => "run as root",
         "status" => "run as the driver user (the GitHub part needs only gh)",
         "rulings" => "run as the driver user (it needs only gh)",

@@ -182,6 +182,8 @@ pub enum InitCommand {
     Credentials(BuildArg),
     /// Write the build's own Claude Code managed settings, which its sessions alone see, after showing the change and asking; sessions started afterwards use them (run as root)
     Settings(BuildArg),
+    /// Write factoryctl's own settings, /etc/factoryctl/factoryctl.toml, and its journal's, /etc/systemd/journald@factoryctl.conf, asking for each value and showing each file before writing it (run as root, at a terminal)
+    Tool,
 }
 
 #[derive(Subcommand)]

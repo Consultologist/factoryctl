@@ -357,6 +357,13 @@ u=/usr/lib/systemd/user/factoryctl-driver@.service
 if [ "$(mode_of $u)" = "644 root:root" ] && grep -qx 'ExecStart=/usr/bin/factoryctl run foreground %i' $u \
     && grep -qx 'KillMode=mixed' $u; then pass driver_unit; else fail driver_unit "$(mode_of $u)"; fi
 
+# journal_socket_drop_in: the journal namespace's sockets root's alone and kept open (0.3.0, #94)
+j="/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf"
+if [ "$(mode_of "$j")" = "644 root:root" ] && cmp -s "$j" "$src/packaging/systemd/systemd-journald@factoryctl.socket.d/factoryctl.conf" \
+    && grep -qx 'SocketMode=0600' "$j" && grep -qx 'StopWhenUnneeded=no' "$j"; then
+    pass journal_socket_drop_in
+else fail journal_socket_drop_in "$(mode_of "$j")"; fi
+
 # man
 if man -w factoryctl 2>/dev/null | grep -q '\.gz$' \
     && man -w factoryctl-stop-abort 2>/dev/null | grep -q '\.gz$' && MANWIDTH=200 man factoryctl 2>/dev/null | col -b | grep -q 'EXIT STATUS'; then

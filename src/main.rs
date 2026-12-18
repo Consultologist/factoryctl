@@ -147,6 +147,11 @@ fn main() -> ExitCode {
                 choice,
             );
         }
+        Some(Command::Init {
+            cmd: InitCommand::Tool,
+        }) => {
+            return factoryctl::init::init_main(factoryctl::init::InitCommand::Tool, choice);
+        }
         Some(Command::Run { mode }) => {
             // The driver's own exit codes (3, 4, 5) and the usage error (2) are not 1.
             let code = match mode {

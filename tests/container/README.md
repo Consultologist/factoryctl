@@ -115,6 +115,9 @@ whole). Then `doctor`'s `claude login` and `organisation policy` must pass with 
 - `/usr/bin/factoryctl`, the release binary; `/etc/factoryctl/builds/m39.toml`, root-owned, written
   by `run.sh` (placeholders only, `notify.method = "none"`, `binds = ["~/Projects"]`, one
   `read_only_binds`: `~/ms-playwright` from `/opt/ms-playwright`, root's);
+  `/etc/factoryctl/factoryctl.toml`, the tool's own config (0.3.0, #94), root-owned, written by
+  the `Dockerfile` with the design's example values (without it the root step refuses every
+  session);
 - `/etc/systemd/system/factoryctl-session-m39.socket` and `factoryctl-session-m39@.service`, as
   `factoryctl` renders them, under the names `docs/07-build-server.md` gives, with one
   `LoadCredential=` per credential (`claude-token`, `gh-token`, `signing-key`,

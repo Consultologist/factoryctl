@@ -963,6 +963,9 @@ pub struct RootEnv<'a> {
     pub env_api_key: bool,
     /// The build configurations (`/etc/factoryctl/builds`).
     pub config_dir: &'a Path,
+    /// The tool's own config ([`TOOL_CONFIG`](crate::config::tool::TOOL_CONFIG)), which must be
+    /// `baseline_owner`'s (0.3.0, #94).
+    pub tool_config: &'a Path,
     /// The baseline folders' parent (`/var/lib/factoryctl`).
     pub baseline_root: &'a Path,
     /// The templates' parent ([`TEMPLATES_ROOT`]): the build's template is `<it>/<build>`, as
@@ -1056,6 +1059,14 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     };
     if let Err(e) = peer_allowed(peer, driver_uid) {
         return Refuse(e);
+    }
+    // The tool's own config (0.3.0, #94): without a valid one no session starts, and a pending
+    // accept request is not acted on.
+    if let Err(e) = crate::config::tool::load_tool_owned(env.tool_config, env.baseline_owner) {
+        return Refuse(worded_refusal(
+            "tool_config",
+            &crate::config::tool::refusal(&e),
+        ));
     }
     if let Err(e) = check_accounts(&cfg, env.homes) {
         return Refuse(e);
@@ -1954,6 +1965,7 @@ pub fn root_main() -> ExitCode {
         build: build.as_deref(),
         env_api_key: std::env::var_os("ANTHROPIC_API_KEY").is_some(),
         config_dir: Path::new(crate::guard::CONFIG_DIR),
+        tool_config: Path::new(crate::config::tool::TOOL_CONFIG),
         baseline_root: Path::new(BASELINE_ROOT),
         templates_root: Path::new(TEMPLATES_ROOT),
         baseline_owner: 0,

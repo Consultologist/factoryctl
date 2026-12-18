@@ -2139,3 +2139,303 @@ fn docs_has_the_conversion_section() {
     let docs = include_str!("../docs/05-configuration.md");
     assert!(docs.contains("\n## Converting a format 2 config\n"));
 }
+
+// ---- the tool's own config, /etc/factoryctl/factoryctl.toml (0.3.0, #94) ----
+
+mod tool {
+    use factoryctl::config::tool::{
+        Limits, TOOL_CONFIG, ToolConfig, load_tool, load_tool_owned, parse_tool, refusal,
+        render_tool,
+    };
+    use factoryctl::config::{config_files, load_all, load_only};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+
+    /// The design's example.
+    const EXAMPLE: &str = "format = 1\n\n[logs]                  # session logs\nkeep_days = 90          # example values\nmax_megabytes = 1024\n\n[journal]               # the root step's decisions\nkeep_days = 365\nmax_megabytes = 64\nstop_on_write_failure = false\n";
+
+    fn uid() -> u32 {
+        nix::unistd::getuid().as_raw()
+    }
+
+    /// `<tmp>/etc/factoryctl/factoryctl.toml` holding `text`, the folders 0755 and the file 0644.
+    fn installed(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("etc/factoryctl");
+        fs::create_dir_all(&dir).unwrap();
+        for d in [tmp.path().join("etc"), dir.clone()] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let f = dir.join("factoryctl.toml");
+        fs::write(&f, text).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        (tmp, f)
+    }
+
+    fn load(text: &str) -> Result<ToolConfig, String> {
+        let (_tmp, f) = installed(text);
+        load_tool_owned(&f, uid()).map_err(|e| e.to_string())
+    }
+
+    /// The example with `old` replaced by `new` (which must occur once).
+    fn with(old: &str, new: &str) -> String {
+        assert_eq!(EXAMPLE.matches(old).count(), 1, "{old}");
+        EXAMPLE.replace(old, new)
+    }
+
+    fn refused(text: &str, says: &str) {
+        match load(text) {
+            Ok(c) => panic!("accepted {c:?} from:\n{text}"),
+            Err(e) => assert!(e.contains(says), "{e:?} should say {says:?}"),
+        }
+    }
+
+    #[test]
+    fn the_path_is_the_designs() {
+        assert_eq!(TOOL_CONFIG, "/etc/factoryctl/factoryctl.toml");
+    }
+
+    #[test]
+    fn the_designs_example_loads() {
+        assert_eq!(
+            load(EXAMPLE).unwrap(),
+            ToolConfig {
+                logs: Limits {
+                    keep_days: Some(90),
+                    max_megabytes: Some(1024),
+                },
+                journal: Limits {
+                    keep_days: Some(365),
+                    max_megabytes: Some(64),
+                },
+                stop_on_write_failure: false,
+            }
+        );
+        let c = load(&with("= false", "= true")).unwrap();
+        assert!(c.stop_on_write_failure);
+    }
+
+    #[test]
+    fn logs_need_one_limit_and_take_zero() {
+        let age_only = load(&with("max_megabytes = 1024\n", "")).unwrap();
+        assert_eq!(
+            age_only.logs,
+            Limits {
+                keep_days: Some(90),
+                max_megabytes: None
+            }
+        );
+        let size_only = load(&with("keep_days = 90          # example values\n", "")).unwrap();
+        assert_eq!(
+            size_only.logs,
+            Limits {
+                keep_days: None,
+                max_megabytes: Some(1024)
+            }
+        );
+        // `0`: no session log kept once the whole build is finished.
+        let zero = load(&with("keep_days = 90 ", "keep_days = 0 ")).unwrap();
+        assert_eq!(zero.logs.keep_days, Some(0));
+        let zero = load(&with("max_megabytes = 1024", "max_megabytes = 0")).unwrap();
+        assert_eq!(zero.logs.max_megabytes, Some(0));
+        refused(
+            &with(
+                "keep_days = 90          # example values\nmax_megabytes = 1024\n",
+                "",
+            ),
+            "at least one",
+        );
+    }
+
+    #[test]
+    fn journal_limits_are_optional_and_never_zero_or_too_small() {
+        let neither = load(&with("keep_days = 365\nmax_megabytes = 64\n", "")).unwrap();
+        assert_eq!(
+            neither.journal,
+            Limits {
+                keep_days: None,
+                max_megabytes: None
+            }
+        );
+        let one = load(&with("keep_days = 365\n", "")).unwrap();
+        assert_eq!(
+            one.journal,
+            Limits {
+                keep_days: None,
+                max_megabytes: Some(64)
+            }
+        );
+        refused(&with("keep_days = 365", "keep_days = 0"), "no limit");
+        refused(&with("max_megabytes = 64", "max_megabytes = 0"), "no limit");
+        refused(
+            &with("max_megabytes = 64", "max_megabytes = 3"),
+            "at least 4",
+        );
+        assert_eq!(
+            load(&with("max_megabytes = 64", "max_megabytes = 4"))
+                .unwrap()
+                .journal
+                .max_megabytes,
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn stop_on_write_failure_is_required() {
+        refused(
+            &with("stop_on_write_failure = false\n", ""),
+            "stop_on_write_failure",
+        );
+        refused(
+            &with(
+                "[journal]               # the root step's decisions\nkeep_days = 365\nmax_megabytes = 64\nstop_on_write_failure = false\n",
+                "",
+            ),
+            "[journal]",
+        );
+        refused(&with("= false", "= \"no\""), "stop_on_write_failure");
+    }
+
+    #[test]
+    fn unknown_keys_and_tables_are_refused() {
+        refused(
+            &with(
+                "max_megabytes = 1024\n",
+                "max_megabytes = 1024\nkeep_files = 3\n",
+            ),
+            "keep_files",
+        );
+        refused(&format!("{EXAMPLE}\n[other]\nx = 1\n"), "other");
+        refused(
+            &with("format = 1\n", "format = 1\nbuild = \"m39\"\n"),
+            "build",
+        );
+        refused(
+            &with(
+                "stop_on_write_failure = false\n",
+                "stop_on_write_failure = false\nidentifier = \"x\"\n",
+            ),
+            "identifier",
+        );
+    }
+
+    #[test]
+    fn only_format_1() {
+        refused(&with("format = 1", "format = 3"), "format 1");
+        refused(&with("format = 1\n", ""), "format");
+        refused(&with("format = 1", "format = \"1\""), "format");
+    }
+
+    #[test]
+    fn numbers_are_whole_and_not_negative() {
+        refused(&with("keep_days = 90 ", "keep_days = -1 "), "keep_days");
+        refused(
+            &with("max_megabytes = 64", "max_megabytes = -64"),
+            "max_megabytes",
+        );
+        refused(&with("keep_days = 90 ", "keep_days = 1.5 "), "keep_days");
+        refused(&with("keep_days = 365", "keep_days = 36.5"), "keep_days");
+        refused(
+            &with("max_megabytes = 1024", "max_megabytes = 4294967296"),
+            "max_megabytes",
+        );
+        refused(&with("keep_days = 90 ", "keep_days = \"90\" "), "keep_days");
+    }
+
+    #[test]
+    fn a_missing_file_is_named_with_the_command_that_makes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let e = load_tool_owned(&tmp.path().join("factoryctl.toml"), uid()).unwrap_err();
+        let shown = refusal(&e);
+        assert!(shown.contains("factoryctl.toml"), "{shown}");
+        assert!(shown.contains("sudo factoryctl init tool"), "{shown}");
+    }
+
+    #[test]
+    fn a_link_is_refused() {
+        let (tmp, f) = installed(EXAMPLE);
+        let link = tmp.path().join("etc/factoryctl/linked.toml");
+        symlink(&f, &link).unwrap();
+        let e = load_tool_owned(&link, uid()).unwrap_err().to_string();
+        assert!(e.contains("link"), "{e}");
+    }
+
+    #[test]
+    fn not_the_owners_or_writable_by_others_is_refused() {
+        let (_tmp, f) = installed(EXAMPLE);
+        let e = load_tool_owned(&f, uid() + 1).unwrap_err().to_string();
+        assert!(e.contains("owned by"), "{e}");
+        // In production the owner is root.
+        if uid() != 0 {
+            let e = load_tool(&f).unwrap_err().to_string();
+            assert!(e.contains("owned by"), "{e}");
+        }
+        for mode in [0o664, 0o646, 0o666] {
+            fs::set_permissions(&f, fs::Permissions::from_mode(mode)).unwrap();
+            let e = load_tool_owned(&f, uid()).unwrap_err().to_string();
+            assert!(e.contains("writ"), "{mode:o}: {e}");
+        }
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_tool_owned(&f, uid()).is_ok());
+    }
+
+    #[test]
+    fn a_folder_others_can_write_is_refused() {
+        let (tmp, f) = installed(EXAMPLE);
+        for d in ["etc/factoryctl", "etc"] {
+            let d = tmp.path().join(d);
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o777)).unwrap();
+            let e = load_tool_owned(&f, uid()).unwrap_err().to_string();
+            assert!(e.contains("writ"), "{e}");
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(load_tool_owned(&f, uid()).is_ok());
+    }
+
+    #[test]
+    fn the_rendered_text_loads_as_itself() {
+        for c in [
+            ToolConfig {
+                logs: Limits {
+                    keep_days: Some(90),
+                    max_megabytes: None,
+                },
+                journal: Limits {
+                    keep_days: None,
+                    max_megabytes: None,
+                },
+                stop_on_write_failure: true,
+            },
+            ToolConfig {
+                logs: Limits {
+                    keep_days: Some(0),
+                    max_megabytes: Some(1024),
+                },
+                journal: Limits {
+                    keep_days: Some(365),
+                    max_megabytes: Some(64),
+                },
+                stop_on_write_failure: false,
+            },
+        ] {
+            let text = render_tool(&c);
+            assert_eq!(parse_tool(&text, Path::new("x")).unwrap(), c, "{text}");
+        }
+    }
+
+    /// The tool's file sits beside the builds' folder: `several_builds`, `list` and the guard
+    /// (which all count with `config_files`) still see only the builds.
+    #[test]
+    fn the_builds_folder_still_holds_only_builds() {
+        let (tmp, _f) = installed(EXAMPLE);
+        let builds = tmp.path().join("etc/factoryctl/builds");
+        fs::create_dir(&builds).unwrap();
+        fs::write(builds.join("m39.toml"), super::FIXTURE).unwrap();
+        let files = config_files(&builds).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "m39");
+        assert_eq!(load_all(&builds).unwrap().len(), 1);
+        assert!(load_only(&builds, "m39").is_ok());
+    }
+}

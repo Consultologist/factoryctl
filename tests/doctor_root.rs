@@ -21,6 +21,24 @@ const PARENT: &str = "/etc/factoryctl/credentials";
 const TEMPLATE: &str = "/etc/factoryctl/templates/m39";
 const HOME: &str = "/home/builder";
 const TOKEN: &str = "sk-ant-oat01-SECRET";
+const TOOL: &str = "/etc/factoryctl/factoryctl.toml";
+const NAMESPACE: &str = "/etc/systemd/journald@factoryctl.conf";
+const SOCKET_DIR: &str = "/run/systemd/journal.factoryctl";
+const ANALYZE: &str = "/usr/bin/systemd-analyze";
+const CAT_CMD: &str = "/usr/bin/systemd-analyze --no-pager cat-config systemd/journald.conf";
+/// The server's journal limits: 2 GiB and 30 days, 1 GiB kept free.
+const SERVER_CAT: &str = "# /etc/systemd/journald.conf\n[Journal]\nSystemMaxUse=2G\nMaxRetentionSec=30day\nSystemKeepFree=1G\n";
+
+/// The namespace's settings for [`common::TOOL_TOML`] and [`SERVER_CAT`], as `init tool` writes
+/// them: 64 MiB (the tool's), 30 days (the server's), 1 GiB kept free.
+fn healthy_namespace() -> String {
+    use factoryctl::init::journal::{render, server_limits, stricter};
+    let tool = factoryctl::config::tool::parse_tool(common::TOOL_TOML, Path::new("x")).unwrap();
+    render(&stricter(
+        &tool.journal,
+        &server_limits(SERVER_CAT).unwrap(),
+    ))
+}
 
 /// The scripted runner, and gpg answered by its leading fixed arguments (the folder varies):
 /// it checks the folder is a fresh 0700 one and records it, to see it removed after.
@@ -201,7 +219,30 @@ impl World {
         w.dir("/tmp", 0o1777);
         w.dir(HOME, 0o750);
         w.file(&format!("{HOME}/.gitconfig"), "[user]\n", 0o600);
+        // The journal namespace factoryctl (0.3.0, #94): the tool's config, the server's limits
+        // read through systemd-analyze, the namespace's settings as init tool writes them, and
+        // its sockets root's alone.
+        w.file(TOOL, common::TOOL_TOML, 0o644);
+        w.file(ANALYZE, "\x7fELF", 0o755);
+        w.runner.inner.answer(CAT_CMD, 0, SERVER_CAT);
+        w.file(NAMESPACE, &healthy_namespace(), 0o644);
+        w.dir(SOCKET_DIR, 0o755);
+        for s in ["socket", "dev-log"] {
+            w.socket(&format!("{SOCKET_DIR}/{s}"), true);
+        }
+        w.socket(&format!("{SOCKET_DIR}/stdout"), false);
         w
+    }
+    /// A socket at `p`, root's alone (0600): a datagram one, or a stream one.
+    fn socket(&self, p: &str, datagram: bool) {
+        let at = self.at(p);
+        let _ = fs::remove_file(&at);
+        if datagram {
+            std::os::unix::net::UnixDatagram::bind(&at).unwrap();
+        } else {
+            std::os::unix::net::UnixListener::bind(&at).unwrap();
+        }
+        self.chmod(p, 0o600);
     }
     fn at(&self, p: &str) -> PathBuf {
         self.root.path().join(p.trim_start_matches('/'))
@@ -1729,4 +1770,203 @@ fn signing_subkeys_table() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ---- the journal namespace factoryctl (0.3.0, #94) ----
+
+#[test]
+fn journal_socket_rows() {
+    type Spoil = fn(&World);
+    let rows: Vec<(&str, Spoil, &str)> = vec![
+        (
+            "a socket missing",
+            |w| fs::remove_file(w.at(&format!("{SOCKET_DIR}/socket"))).unwrap(),
+            "/run/systemd/journal.factoryctl/socket is not there",
+        ),
+        (
+            "the folder missing",
+            |w| fs::remove_dir_all(w.at(SOCKET_DIR)).unwrap(),
+            "sudo systemctl enable --now systemd-journald@factoryctl.socket",
+        ),
+        (
+            "others may write",
+            |w| w.chmod(&format!("{SOCKET_DIR}/dev-log"), 0o666),
+            "/run/systemd/journal.factoryctl/dev-log is mode 0666",
+        ),
+        (
+            "the group may write",
+            |w| w.chmod(&format!("{SOCKET_DIR}/stdout"), 0o660),
+            "SocketMode=0600",
+        ),
+        (
+            "not a socket",
+            |w| {
+                fs::remove_file(w.at(&format!("{SOCKET_DIR}/socket"))).unwrap();
+                w.file(&format!("{SOCKET_DIR}/socket"), "", 0o600);
+            },
+            "is not a socket",
+        ),
+    ];
+    for (name, spoil, says) in rows {
+        let w = World::new();
+        spoil(&w);
+        let (out, failed) = w.rows();
+        assert!(failed, "{name}: {out}");
+        let lines = lines_of(&out, "journal socket");
+        assert!(
+            lines.iter().any(|l| l.starts_with('✗') && l.contains(says)),
+            "{name}: {out}"
+        );
+    }
+    // Another owner: not root's.
+    let w = World::new();
+    let (out, _) = w.rows_owned_by(nix::unistd::getuid().as_raw() + 1);
+    assert!(
+        lines_of(&out, "journal socket")
+            .iter()
+            .any(|l| l.starts_with('✗') && l.contains("not root's")),
+        "{out}"
+    );
+}
+
+#[test]
+fn journal_settings_missing_fail() {
+    type Spoil = fn(&World);
+    let rows: Vec<(&str, Spoil, &str)> = vec![
+        (
+            "no namespace file",
+            |w| fs::remove_file(w.at(NAMESPACE)).unwrap(),
+            "sudo factoryctl init tool",
+        ),
+        (
+            "not kept on disk",
+            |w| {
+                let text = healthy_namespace().replace("Storage=persistent", "Storage=volatile");
+                w.file(NAMESPACE, &text, 0o644);
+            },
+            "Storage=persistent",
+        ),
+        (
+            "no new file each day",
+            |w| {
+                let text = healthy_namespace().replace("MaxFileSec=1day\n", "");
+                w.file(NAMESPACE, &text, 0o644);
+            },
+            "MaxFileSec=1day",
+        ),
+        (
+            "a limit gone",
+            |w| {
+                let text = healthy_namespace().replace("SystemMaxUse=64M\n", "");
+                w.file(NAMESPACE, &text, 0o644);
+            },
+            "SystemMaxUse",
+        ),
+        (
+            "writable by others",
+            |w| w.chmod(NAMESPACE, 0o666),
+            "sudo chmod go-w",
+        ),
+        (
+            "a drop-in folder",
+            |w| w.dir("/etc/systemd/journald@factoryctl.conf.d", 0o755),
+            "/etc/systemd/journald@factoryctl.conf.d",
+        ),
+        (
+            "the server's limits unreadable",
+            |w| {
+                w.file(NAMESPACE, &healthy_namespace(), 0o644);
+                // Scripted below.
+            },
+            "",
+        ),
+    ];
+    for (name, spoil, says) in rows {
+        let mut w = World::new();
+        spoil(&w);
+        if name == "the server's limits unreadable" {
+            w.runner
+                .inner
+                .answer(CAT_CMD, 0, "[Journal]\nSystemMaxUse=plenty\n");
+        }
+        let (out, failed) = w.rows();
+        assert!(failed, "{name}: {out}");
+        let lines = lines_of(&out, "journal settings");
+        let says = if says.is_empty() {
+            "SystemMaxUse=plenty"
+        } else {
+            says
+        };
+        assert!(
+            lines.iter().any(|l| l.starts_with('✗') && l.contains(says)),
+            "{name}: {out}"
+        );
+    }
+}
+
+/// The settings are no longer the stricter of the two: a warning naming `init tool`, and doctor
+/// passes.
+#[test]
+fn journal_settings_no_longer_the_stricter_warn() {
+    type Spoil = fn(&mut World);
+    let rows: Vec<(&str, Spoil, &str)> = vec![
+        (
+            "the server's age shorter now",
+            |w| {
+                w.runner.inner.answer(
+                    CAT_CMD,
+                    0,
+                    "[Journal]\nSystemMaxUse=2G\nMaxRetentionSec=7day\nSystemKeepFree=1G\n",
+                )
+            },
+            "MaxRetentionSec",
+        ),
+        (
+            "the tool's size changed",
+            |w| {
+                let text = common::TOOL_TOML.replace("max_megabytes = 64", "max_megabytes = 32");
+                w.file(TOOL, &text, 0o644);
+            },
+            "SystemMaxUse",
+        ),
+        (
+            "the server's room kept free gone",
+            |w| {
+                w.runner.inner.answer(
+                    CAT_CMD,
+                    0,
+                    "[Journal]\nSystemMaxUse=2G\nMaxRetentionSec=30day\n",
+                )
+            },
+            "SystemKeepFree",
+        ),
+    ];
+    for (name, spoil, says) in rows {
+        let mut w = World::new();
+        spoil(&mut w);
+        let (out, failed) = w.rows();
+        assert!(!failed, "{name}: {out}");
+        let lines = lines_of(&out, "journal settings");
+        assert!(
+            lines.iter().any(|l| l.starts_with('!')
+                && l.contains(says)
+                && l.contains("sudo factoryctl init tool")),
+            "{name}: {out}"
+        );
+    }
+}
+
+/// Without a valid tool config the settings cannot be compared: a failure naming `init tool`.
+#[test]
+fn journal_settings_without_the_tool_config_fail() {
+    let w = World::new();
+    fs::remove_file(w.at(TOOL)).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert!(
+        lines_of(&out, "journal settings")
+            .iter()
+            .any(|l| l.starts_with('✗') && l.contains("sudo factoryctl init tool")),
+        "{out}"
+    );
 }

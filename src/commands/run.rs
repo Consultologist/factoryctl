@@ -214,6 +214,8 @@ pub(crate) fn with_real_preflight<T>(
         tool_root: Path::new("/"),
         tool_owner: 0,
         users: &crate::doctor::sys::SystemUsers,
+        tool_config: Path::new(crate::config::tool::TOOL_CONFIG),
+        tool_config_owner: 0,
     };
     f(&p)
 }

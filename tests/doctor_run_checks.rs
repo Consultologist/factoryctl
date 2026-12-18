@@ -247,6 +247,7 @@ struct World {
     gh_program: PathBuf,
     tool_root: PathBuf,
     users: common::FakeUsers,
+    tool_config: PathBuf,
 }
 
 impl World {
@@ -266,6 +267,7 @@ impl World {
             gh_program: PathBuf::from("/usr/bin/gh"),
             tool_root,
             users: common::healthy_users(),
+            tool_config: common::tool_config_in(&tmp.path().join("tool")),
             cfg,
             _tmp: tmp,
         }
@@ -297,6 +299,8 @@ impl World {
             tool_root: &self.tool_root,
             tool_owner: nix::unistd::getuid().as_raw(),
             users: &self.users,
+            tool_config: &self.tool_config,
+            tool_config_owner: nix::unistd::getuid().as_raw(),
         }
     }
 }
@@ -329,7 +333,31 @@ fn all_pass_gives_every_name() {
         .map(|n| format!("✓ {n}\n"))
         .collect();
     assert_eq!(String::from_utf8(buf).unwrap(), want);
-    assert_eq!(READ_ONLY_CHECKS.len(), 17);
+    assert_eq!(READ_ONLY_CHECKS.len(), 18);
+    assert_eq!(READ_ONLY_CHECKS[1], "tool config");
+}
+
+/// Without a valid tool config (0.3.0, #94) `doctor` fails its `tool config` row, naming `sudo
+/// factoryctl init tool`; every other row is still checked.
+#[test]
+fn tool_config_missing_fails_its_row() {
+    let w = World::new();
+    std::fs::remove_file(&w.tool_config).unwrap();
+    let gh = good_gh(&w.cfg);
+    let mut buf = Vec::new();
+    let mut r = Report::new(&mut buf, plain());
+    let p = w.preflight(&gh);
+    run_rows(&p, &no_env, &GOOD_META, &mut r);
+    assert!(r.failed());
+    let out = String::from_utf8(buf).unwrap();
+    let row: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("✗ tool config:"))
+        .collect();
+    assert_eq!(row.len(), 1, "{out}");
+    assert!(row[0].contains("sudo factoryctl init tool"), "{out}");
+    assert!(out.contains("✓ config\n"), "{out}");
+    assert!(out.contains("✓ session counts\n"), "{out}");
 }
 
 /// A checkout that is only behind is a warning: `!`, never `✗` nor `✓`, and doctor passes.

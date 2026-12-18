@@ -3,7 +3,8 @@
 # session runs (git, ssh, gh, gpg) and a root-owned stub claude. An ssh server on localhost stands
 # in for GitHub. Built and run by tests/container/run.sh (see README.md); the build context is the
 # folder run.sh assembles: factoryctl, m39.toml, factoryctl-session-m39.socket,
-# factoryctl-session-m39@.service, claude-stub. Also built by home-probe.sh, with placeholders.
+# factoryctl-session-m39@.service, claude-stub; the tool's own config is written here. Also built
+# by home-probe.sh, with placeholders.
 FROM ubuntu:26.04
 
 # polkitd, libpam-systemd and dbus-user-session as on the server (0.2.0, Task 17): polkit lets any
@@ -29,8 +30,24 @@ RUN groupadd factoryctl-drivers \
 # The binary and the root-owned config.
 COPY factoryctl /usr/bin/factoryctl
 COPY m39.toml /etc/factoryctl/builds/m39.toml
+# The tool's own config (0.3.0, #94), as `init tool` writes it: without it the root step refuses
+# every session. After the apt layer, so that layer stays cached.
+COPY <<'EOF' /etc/factoryctl/factoryctl.toml
+format = 1
+
+[logs]
+keep_days = 90
+max_megabytes = 1024
+
+[journal]
+keep_days = 365
+max_megabytes = 64
+stop_on_write_failure = false
+EOF
 RUN chown root:root /usr/bin/factoryctl /etc/factoryctl/builds/m39.toml \
- && chmod 0755 /usr/bin/factoryctl && chmod 0644 /etc/factoryctl/builds/m39.toml
+      /etc/factoryctl/factoryctl.toml \
+ && chmod 0755 /usr/bin/factoryctl \
+ && chmod 0644 /etc/factoryctl/builds/m39.toml /etc/factoryctl/factoryctl.toml
 
 # The units, under docs/07's names, and the socket enabled.
 COPY factoryctl-session-m39.socket factoryctl-session-m39@.service /etc/systemd/system/

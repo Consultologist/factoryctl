@@ -95,6 +95,7 @@ subcommand has no page. The `.deb` installs them ([08](08-distribution.md)).
 | `factoryctl init units <build>` | root (`sudo`) | the build's socket and service units in `/etc/systemd/system/` |
 | `factoryctl init credentials <build>` | root (`sudo`) | the credentials folders, never a token |
 | `factoryctl init settings <build>` | root (`sudo`) | the build's own managed settings, `/etc/factoryctl/claude-code/<build>/managed-settings.json`, which only its sessions see |
+| `factoryctl init tool` | root (`sudo`); needs a terminal | factoryctl's own settings, `/etc/factoryctl/factoryctl.toml`, and its journal's, `/etc/systemd/journald@factoryctl.conf` (0.3.0, #94) |
 | `factoryctl add area <build> <id>` | root | `[areas] ids` of the installed config, one id at the end, on confirmation (0.3.0) |
 | `factoryctl add plan <build> <area> <path>` | root | the area's entry in `[areas.plans]`, read from the base branch, on confirmation (0.3.0) |
 | `factoryctl add protected <build> <pattern>` | root | `[protected] extra`, one pattern at the end, on confirmation (0.3.0) |

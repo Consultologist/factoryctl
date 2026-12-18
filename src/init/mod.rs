@@ -5,7 +5,9 @@ pub mod accounts;
 pub mod ask;
 pub mod credentials;
 pub mod install;
+pub mod journal;
 pub mod settings;
+pub mod tool;
 pub mod units;
 
 use crate::commands::{ColorChoice, Style};
@@ -23,6 +25,8 @@ pub enum InitCommand {
     Accounts { build: String },
     Credentials { build: String },
     Settings { build: String },
+    // `init tool` (0.3.0, #94): the tool's own config and its journal's settings; no build.
+    Tool,
 }
 
 /// `init config file <build> <file>`: check the file with the loader `run` uses, then install it
@@ -159,6 +163,7 @@ fn writes(cmd: &InitCommand) -> String {
             crate::doctor::probe::socket_unit(build),
             crate::doctor::probe::service_unit(build)
         ),
+        InitCommand::Tool => tool::writes(),
     }
 }
 
@@ -182,10 +187,31 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         | InitCommand::Units { build }
         | InitCommand::Accounts { build }
         | InitCommand::Credentials { build }
-        | InitCommand::Settings { build } => build.clone(),
+        | InitCommand::Settings { build } => Some(build.clone()),
+        InitCommand::Tool => None,
     };
-    if !config::valid_name(&build) {
+    if let Some(build) = build
+        && !config::valid_name(&build)
+    {
         return fail(config::ConfigError::BadName { name: build }.to_string());
+    }
+    if matches!(cmd, InitCommand::Tool) {
+        let stdin = std::io::stdin();
+        let is_terminal = can_ask(stdin.is_terminal(), std::io::stdout().is_terminal());
+        if let Err(e) = tool::may_run(nix::unistd::getuid().is_root(), is_terminal) {
+            return fail(e);
+        }
+        let t = Target {
+            base: Path::new("/"),
+            owner: 0,
+        };
+        let runner = crate::doctor::sys::SystemRunner {
+            timeout: crate::doctor::sys::CHILD_TIMEOUT,
+        };
+        return match tool::init_tool(&t, &runner, &mut stdin.lock(), &mut std::io::stdout()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(e),
+        };
     }
     if !nix::unistd::getuid().is_root() {
         return fail(format!(
@@ -276,6 +302,8 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
                 Err(e) => fail(e),
             };
         }
+        // Handled above, before the root check every build's command shares.
+        InitCommand::Tool => return ExitCode::from(1),
     };
     match result {
         Ok(Installed::Declined) => ExitCode::from(1),

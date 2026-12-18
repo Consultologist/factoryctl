@@ -1318,7 +1318,7 @@ as_driver 'factoryctl doctor m39' >"$WORK/doctor-driver.out" 2>&1 || DRIVER_DOCT
 say "   doctor as driver (exit $DRIVER_DOCTOR_RC; its last lines):"
 tail -n 8 "$WORK/doctor-driver.out" | sed 's/^/   | /'
 check "D4. doctor as the driver user prints the reminder line, last" \
-    [ "$(tail -n1 "$WORK/doctor-driver.out")" = "! 9 checks need root (passwords, sudo, cloud-init sudo rule, ssh, credential files, claude token age, signing key, cron and at, real home): sudo factoryctl doctor m39" ]
+    [ "$(tail -n1 "$WORK/doctor-driver.out")" = "! 11 checks need root (passwords, sudo, cloud-init sudo rule, ssh, credential files, claude token age, signing key, cron and at, real home, journal socket, journal settings): sudo factoryctl doctor m39" ]
 check "D4. doctor as the driver user: no root row, no heading" \
     sh -c "! grep -q -e '^[^ ]* passwords' -e '^factoryctl doctor m39:' '$WORK/doctor-driver.out'"
 OTHER_RC=0

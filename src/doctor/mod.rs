@@ -4,6 +4,7 @@
 pub mod areas;
 pub mod drop;
 pub mod github;
+pub mod journal;
 pub mod local;
 pub mod probe;
 pub mod remote;

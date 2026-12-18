@@ -278,9 +278,10 @@ const CONTROL: &[u8] = b"factoryctl: ";
 
 /// The word a refusal by the root step begins with, `<word>: <text>`, when it is one the driver
 /// stops on with its own reason (0.2.0, Task 15, review M2): one build per server
-/// (`several_builds`), the build user's manager (`user_manager`), and the groups the build user
-/// shares with the driver user (`groups`). Any other refusal has no word.
-pub const REFUSAL_WORDS: [&str; 3] = ["several_builds", "user_manager", "groups"];
+/// (`several_builds`), the build user's manager (`user_manager`), the groups the build user
+/// shares with the driver user (`groups`), and the tool's own config (`tool_config`, 0.3.0, #94).
+/// Any other refusal has no word.
+pub const REFUSAL_WORDS: [&str; 4] = ["several_builds", "user_manager", "groups", "tool_config"];
 
 /// A refusal's text with its word in front: `<word>: <text>`.
 pub fn worded_refusal(word: &str, text: &str) -> String {

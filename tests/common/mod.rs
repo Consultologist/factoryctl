@@ -76,6 +76,24 @@ pub fn fixture_build_declared(tmp: &Path) -> BuildConfig {
     load_build(&dir, "m39").unwrap()
 }
 
+/// The tool's own config (0.3.0, #94), the design's example values.
+pub const TOOL_TOML: &str = "format = 1\n\n[logs]\nkeep_days = 90\nmax_megabytes = 1024\n\n[journal]\nkeep_days = 365\nmax_megabytes = 64\nstop_on_write_failure = false\n";
+
+/// [`TOOL_TOML`] at `<dir>/etc/factoryctl/factoryctl.toml`, as `init tool` writes it: the
+/// folders 0755 and the file 0644, the test's own.
+pub fn tool_config_in(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = dir.join("etc/factoryctl");
+    fs::create_dir_all(&folder).unwrap();
+    for d in [dir.join("etc"), folder.clone()] {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let f = folder.join("factoryctl.toml");
+    fs::write(&f, TOOL_TOML).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+    f
+}
+
 /// A watch that never interrupts: for session calls in tests that do not stop them.
 pub fn no_watch() -> Option<Interrupt> {
     None

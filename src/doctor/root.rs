@@ -32,6 +32,8 @@ pub const ROOT_ROWS: &[&str] = &[
     "signing key",
     "cron and at",
     "real home",
+    super::journal::SOCKET_ROW,
+    super::journal::SETTINGS_ROW,
 ];
 
 /// A Claude Code token from `claude setup-token` is "a one-year OAuth token" (Claude Code's
@@ -110,6 +112,8 @@ pub fn root_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     }
     cron_and_at(sys, &cfg.build_user, r);
     real_home(sys, cfg, r);
+    super::journal::socket_row(sys, r);
+    super::journal::settings_row(sys, r);
 }
 
 /// `lstat`: `Ok(None)` only when the path does not exist.

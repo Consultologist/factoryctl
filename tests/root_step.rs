@@ -706,6 +706,8 @@ impl World {
         let etc = w.tmp.path().join("etc");
         fs::create_dir_all(&etc).unwrap();
         fs::write(etc.join("m39.toml"), common::fixture_text(w.tmp.path())).unwrap();
+        // The tool's own config, as `init tool` writes it (0.3.0, #94).
+        common::tool_config_in(&w.tmp.path().join("tool"));
         // The build's managed settings, as `init settings m39` writes them.
         let settings = w.settings_root().join("m39");
         fs::create_dir_all(&settings).unwrap();
@@ -725,6 +727,10 @@ impl World {
     }
     fn home(&self) -> PathBuf {
         self.tmp.path().join("home/builder")
+    }
+    /// The tool's own config.
+    fn tool_config(&self) -> PathBuf {
+        self.tmp.path().join("tool/etc/factoryctl/factoryctl.toml")
     }
     fn templates(&self) -> PathBuf {
         self.tmp.path().join("etc/templates")
@@ -813,6 +819,7 @@ impl World {
             build: build.map(OsStr::new),
             env_api_key: key,
             config_dir: &etc,
+            tool_config: &self.tool_config(),
             baseline_root: &var,
             templates_root: &templates,
             baseline_owner: nix::unistd::geteuid().as_raw(),
@@ -933,6 +940,72 @@ fn one_build_rows() {
                     && got.1 == ExitCode::from(3)
                     && needles.iter().all(|n| got.0.contains(n))
                     // Refused before the request was acted on.
+                    && w.state().join("accept-config").exists()
+                    && !w.baseline_dir().exists()
+            }
+        };
+        if !ok {
+            failures.push(format!("{name}: got {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Without a valid tool config (0.3.0, #94) the root step refuses the session, naming `sudo
+/// factoryctl init tool`, with its word for the driver, before it acts on a pending accept
+/// request (the request stays and no baseline is made).
+#[test]
+fn tool_config_rows() {
+    type Spoil = fn(&World);
+    let rows: Vec<(&str, Spoil, Option<&[&str]>)> = vec![
+        ("a valid tool config", |_| {}, None),
+        (
+            "missing",
+            |w| fs::remove_file(w.tool_config()).unwrap(),
+            Some(&["factoryctl.toml", "No such file"]),
+        ),
+        (
+            "broken",
+            |w| fs::write(w.tool_config(), "format = 1\n").unwrap(),
+            Some(&["factoryctl.toml", "[logs] is missing"]),
+        ),
+        (
+            "writable by others",
+            |w| fs::set_permissions(w.tool_config(), fs::Permissions::from_mode(0o666)).unwrap(),
+            Some(&["factoryctl.toml", "sudo chmod go-w"]),
+        ),
+        (
+            "a link",
+            |w| {
+                let f = w.tool_config();
+                let real = f.with_file_name("real.toml");
+                fs::rename(&f, &real).unwrap();
+                std::os::unix::fs::symlink(&real, &f).unwrap();
+            },
+            Some(&["factoryctl.toml", "symbolic link"]),
+        ),
+        (
+            "another format",
+            |w| {
+                let text = common::TOOL_TOML.replace("format = 1", "format = 2");
+                fs::write(w.tool_config(), text).unwrap()
+            },
+            Some(&["format = 2"]),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, spoil, want) in rows {
+        let w = World::new();
+        w.request(NONCE);
+        spoil(&w);
+        let got = w.run();
+        let ok = match want {
+            None => !got.0.contains("tool_config"),
+            Some(needles) => {
+                got.0.starts_with("factoryctl: refused tool_config: ")
+                    && got.0.contains("sudo factoryctl init tool")
+                    && got.1 == ExitCode::from(3)
+                    && needles.iter().all(|n| got.0.contains(n))
                     && w.state().join("accept-config").exists()
                     && !w.baseline_dir().exists()
             }

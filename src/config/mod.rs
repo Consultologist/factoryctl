@@ -1,6 +1,7 @@
 //! A build's configuration: loaded from TOML, validated, paths resolved.
 
 mod raw;
+pub mod tool;
 pub mod validate;
 
 pub use validate::{
