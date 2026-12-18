@@ -407,7 +407,7 @@ tests, the required checks and the owner's review before the final merge do that
 session is #69. **What is left, accepted:**
 - A session can fake its exit line and post a receipt, as for rulings (decision 9).
 - An older session's receipt can count when GitHub lists the area's first issue late: same head,
-  same hash, and the older session had read that very plan (ruling R25). Telling them apart needs
+  same hash, and the older session had read that very plan (decided with the owner). Telling them apart needs
   times, which the design avoids.
 - A session given back whose lowered count cannot be saved after `plans.json` was saved leaves the
   lowered session number: with `stop_on_plan_change = true` the next run then asks for one `accept
@@ -927,13 +927,26 @@ files group-readable) and compares them with GitHub's copy:
   packages folder): what is there now is never compared, and a folder link above a protected path
   makes that pattern protect nothing below it.
 
-  **How far behind (ruling R18).** How far back a worktree may be has no limit but the 1,000 commits
-  read. A session can put its area branch back only with a force push or by deleting it, which the
-  guard refuses (and GitHub, for force pushes, from 0.3.0's plan 3, #96, not built yet), and all it
-  gains is the owner's own older protected files, with the line in its log. **What is left:** an
-  area brought into the integration branch by hand with a rebase or a fast-forward, or while
-  `merge_method` was `rebase`, put its single commits on the line too. A session that merged the
-  integration branch into its worktree and did not push the merge stops the run once the owner
+  **How far behind.** The session that creates an area's branch chooses the commit it starts from:
+  a branch made from an older commit on the integration branch's first-parent line and pushed as
+  usual (no force push, no deletion, nothing the guard refuses) would put every later session of the
+  area on that commit's protected files, the owner's older instructions. So before an area's first
+  session, with none counted, the driver records the integration branch's newest commit in the
+  area's state (`sessions.toml`, `integration_at_start`), saved before the session is counted, and
+  from then on a worktree is behind only when its merge base is that commit or comes after it on the
+  first-parent line; an older one stops (`tamper`), naming both commits and saying to rebase the
+  area's branch onto the integration branch, or to delete it and its worktree. A record that is gone
+  or is not a commit id stops the run (`config`) before the worktree is looked at, never "behind".
+  An area that had sessions before the record was kept (an upgrade during an area) is recorded at its
+  next session, whose worktree is not bounded, with a line in that session's log. **What it costs:**
+  an area whose branch the owner deliberately based on an older commit stops once, and the owner
+  rebases or deletes it; such an older area whose worktree is behind at that next session stops at
+  the one after it, for the same reason. Within the bound a session still reads the owner's own
+  older protected files, those of the commit where its branch left the integration branch, with the
+  line in its log: what the owner brought into the integration branch since the area began. **What
+  is left:** an area brought into the integration branch by hand with a rebase or a fast-forward, or
+  while `merge_method` was `rebase`, put its single commits on the line too. A session that merged
+  the integration branch into its worktree and did not push the merge stops the run once the owner
   changes a protected file on the integration branch again (the merge base on GitHub is then older
   than the worktree): it fails closed.
 

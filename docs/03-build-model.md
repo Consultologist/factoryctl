@@ -208,7 +208,7 @@ wrong receipt is read again twice, a minute apart; then the rulings stay unread 
 on. Two finished sessions in a row (in one run and area) that left none although one was needed stop
 the run where the next session would start (`no_receipt`). The session's prompt asks for the
 receipt, so without approved plans no runbook has to change. **With approved plans, a runbook written
-from 0.2.x's skeleton does** (ruling R24): its rule says to post a receipt only when the owner has
+from 0.2.x's skeleton does** (decided with the owner while plan 2 was built): its rule says to post a receipt only when the owner has
 commented, "never post one otherwise", and the runbook ranks above the prompt. The prompt says that
 this build asks for the receipt at the end of every session, and `factoryctl runbook` prints the rule
 that fits ([04](04-commands.md#factoryctl-runbook-build)); an existing runbook is changed by hand (the
@@ -412,6 +412,10 @@ older protected files. It stops (`tamper`) when:
   newest commit counts, and the detail says to bring the integration branch into the worktree or
   remove it;
 - the area's branch is not on GitHub (never pushed, or deleted), so only the newest commit counts;
+- the merge base is older than the integration branch's newest commit recorded before the area's
+  first session (a session started the area's branch from an older commit): the detail names both
+  and says to rebase the area's branch onto the integration branch or delete it
+  ([06](06-safety.md#6-the-tamper-check-before-every-session), "How far behind");
 - a session merged the integration branch into its worktree and did not push the merge: the
   worktree then holds the integration branch's files of that moment, the merge base on GitHub is
   older, and the run stops once the owner changes a protected file on the integration branch again

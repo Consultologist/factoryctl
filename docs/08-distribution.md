@@ -490,7 +490,7 @@ The baseline's format stays 3 and the managed settings and unit templates do not
 **What plan 2 changes for an upgrade** (approved plans and the base branch; the upgrade steps
 themselves are plan 3's):
 
-- **A runbook in a build with approved plans needs one change** (ruling R24). With `plans_by =
+- **A runbook in a build with approved plans needs one change**. With `plans_by =
   "owner"` every session owes a receipt, with or without the owner's comments, and the prompt says
   so; a runbook written from 0.2.x's skeleton says to post one only when the owner has commented,
   "never post one otherwise", and the runbook ranks above the prompt, so obedient sessions would end
@@ -504,6 +504,11 @@ themselves are plan 3's):
 - **No manual fast-forward of the checkout:** the update before each session does it, and a
   checkout only behind the base branch is not tampering
   ([03](03-build-model.md#a-protected-change-on-the-base-branch)).
+- **Upgrade between areas.** An area that already had sessions before the upgrade has no record of
+  where it started; its next session records the integration branch's newest commit. If its
+  worktree was already behind (the owner merged into the integration branch during the area), the
+  session after that stops (`tamper`) until the area branch is rebased onto the integration branch,
+  or deleted with its worktree ([06](06-safety.md)).
 - **`doctor` gains** the rows `plans`, `area issues` (each only when its setting asks) and `base
   changes`, and its `tamper` row shows a checkout only behind as a `!`
   ([04](04-commands.md#factoryctl-doctor-build)).

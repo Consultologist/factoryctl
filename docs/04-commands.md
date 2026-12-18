@@ -243,11 +243,13 @@ area's worktree ([06](06-safety.md#6-the-tamper-check-before-every-session)):
   never gets a session. After an update that said it worked (the base branch moved just after it),
   one more update and check; still behind, the run stops (`tamper`). After a failed fetch or no
   answer, the update and the check are tried three times, a minute apart, then waited out as an
-  outage. After a fast-forward that was refused (local changes, another branch, a diverged branch),
+  outage (after no answer, the wait's detail says it was the update before the session, not
+  GitHub). After a fast-forward that was refused (local changes, another branch, a diverged branch),
   the run stops at once (`tamper`), the detail saying why the checkout did not move in the service's
   words, marked unverified and cut to 200 characters.
-- **A failed fetch with a checkout that passes** does not stop: the session starts on the checkout as
-  it is, and a line in its log says why it was not updated.
+- **An update that did not work, with a checkout that passes** (a failed fetch, a fast-forward that
+  was refused, `not-moved`, or no answer) does not stop: the checkout is the base branch's newest,
+  so the session starts on it as it is, and a line in its log says why it was not updated.
 - **GitHub not read:** when GitHub's tree cannot be read, the check is tried three times, a minute
   apart, then `github_error`, or for an outage the capped wait below.
 
@@ -910,7 +912,7 @@ argument runs as the build user, after the root step has sent the first line:
    receipt is posted on "the area's issue", its line ends `plan <sha256>`, `<ids>` may be `none`,
    `<sha256>` is the plan's `sha256` in the JSON, and the prompt says that this build asks for the
    receipt at the end of every session, with or without comments by `<owner>`, so it is not one
-   that the runbook's rule about receipts forbids (ruling R24: runbooks written from 0.2.x's
+   that the runbook's rule about receipts forbids (runbooks written from 0.2.x's
    skeleton say never to post a receipt otherwise, and the runbook ranks above the prompt). Then,
    in place of the rulings' paragraph, after blank lines:
 
@@ -1619,7 +1621,7 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `labels` | present; a warning naming those missing: `run` will create them |
 | | `plans` | only with `plans_by = "owner"` (0.3.0, #62): for each unbuilt area, an entry in `[areas.plans]` (a `!` when there is none, naming `add plan`: a build may start before every plan is written), and its file on the base branch's newest commit checked as the driver checks the checkout's before each session: a plain file with no link on the way, the SHA-256 approved, UTF-8, and small enough to send with no rulings; any of these wrong is a `✗`, a mistake rather than work still to do. Then each entry that names a `commit`, as `run`'s start checks it. A read that fails is a `✗` |
 | | `area issues` | only with `issues_by = "owner"` (0.3.0, #64): each unbuilt area has one issue `[gate] owner` created; none, or one someone else created, is a `!` naming what the owner does (the driver's `issue_missing` words); several is a `✗` (`issue_ambiguous`). Shares one read of the area issues with `plans` |
-| | `base changes` | always (0.3.0, #84, ruling R28): the protected files changed on the base branch since the commit where the two branches meet that the integration branch does not have, as the driver reads them before an area's first session, naming both branches' commits when there are none. With changes, a `!` with `stop_on_base_change = false` (the run goes on and logs them) and a `✗` with `true` (the run stops before the next area's first session), with the steps to bring the base branch in. An integration branch not there yet passes; a read that fails is a `✗` |
+| | `base changes` | always (0.3.0, #84): the protected files changed on the base branch since the commit where the two branches meet that the integration branch does not have, as the driver reads them before an area's first session, naming both branches' commits when there are none. With changes, a `!` with `stop_on_base_change = false` (the run goes on and logs them) and a `✗` with `true` (the run stops before the next area's first session), with the steps to bring the base branch in. An integration branch not there yet passes; a read that fails is a `✗` |
 | build user | `session service`, then the build user's lines, then `build user's side` | a `doctor` request over the socket (its lines appear when the reply ends, not as each check ends: the connection's answer is read whole, within its 120 s without a byte). The root step's `ready` means the template and the persistent folders' repositories match the baseline (ruling R2: the baseline is root's `0600`, so it is checked through the connection, not read); a refusal names the change, a missing baseline, or what else it refused for. Then the build user's own lines, indented, as in [`session`](#factoryctl-session): `claude login`, `organisation policy` (no Team or Enterprise organisation's policy for the sessions' token, read from the files `claude doctor` writes in the build's unit, decision 19), `gh login`, `signing`, `deploy key <repo>` (`ssh -T` through the host alias each repository's `deploy_key` names), and the build's `[doctor] checks` (B9) |
 
 The root half, before it:
@@ -1678,7 +1680,7 @@ plan was replaced, compare the branch's work with it and correct it); a rule say
 owner's that differs from the plan is followed and named in the pull request, and one that conflicts
 with the standing rules, the guard or another ruling is a block; and the standing rule on receipts
 says to post the receipt line the prompt gives at the end of every session, whether or not the owner
-has commented (ruling R24). With `"session"` for both, the skeleton is 0.2.2's. A runbook written
+has commented, so that obedient sessions do not end each run as `no_receipt`. With `"session"` for both, the skeleton is 0.2.2's. A runbook written
 from an older skeleton is not changed by this: in a build with approved plans, its rule "never post
 one otherwise" must be changed by hand ([03](03-build-model.md#after-a-session)).
 
