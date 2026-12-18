@@ -2743,3 +2743,28 @@ fn links_before_pins() {
     );
     assert!(!pins_read(&gh));
 }
+
+/// A plain file on the base branch that the pull request turns into a link of the same text is
+/// not the owner's link: it stops.
+#[test]
+fn a_file_turned_into_a_link_stops() {
+    let (_t, cfg, protected) = m39();
+    let target: &[u8] = b"/etc/passwd";
+    let gh = linked(
+        &cfg,
+        &["notes"],
+        &[("notes", target)],
+        vec![json!({"path": "notes", "mode": "100644", "type": "blob",
+                    "sha": factoryctl::tamper::git_blob_sha(target)})],
+    );
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
+            assert!(
+                d.contains("notes -> /etc/passwd (its target is absolute)"),
+                "{d}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(puts(&gh).is_empty());
+}

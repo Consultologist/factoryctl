@@ -163,7 +163,7 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | the area's one issue (decision 17) has no comment of the owner's changed or removed by anyone else (**0.2.0, Task 14**) | stop: the owner is needed (`comments_changed`, `issue_ambiguous`) |
 | every comment of the owner's on the area issue is **the same**, exactly, as one a session that finished has read (**0.2.0, Task 14**, replacing B1's "no owner comment newer than the last session's start") | another session, which reads the ruling |
 | with `plans_by = "owner"`, the area's plan **approved now** is one a session that finished read and confirmed with its receipt, and no plan given since a replacement is still unread (**0.3.0, #63**, [below](#approved-plans)); read from `plans.json` again just before the merge | another session (`plan_unread`); a record that cannot be read stops (`config`) |
-| no symbolic link it adds or changes (mode `120000`, its net files, read from GitHub's tree of its head, each target the blob's text) leads outside the project: an absolute target, one above the repository's root counted from the link's own folder, one into a `.git` or a packages folder, to a protected path or a folder that is the root, protected or holding one, one through another link of the head's tree, or a link with a protected path under it; a link the base branch's newest commit holds at the same path with the same target passes (**0.3.0, #101**, below); checked only when every rule above would merge, before the pins | stop: the owner is needed (`link_out`); an outage is waited out |
+| no symbolic link it adds or changes (mode `120000`, its net files, read from GitHub's tree of its head, each target the blob's text) leads outside the project: an absolute target, one above the repository's root counted from the link's own folder, one into a `.git` or a packages folder, to a protected path or a folder that is the root, protected or holding one, one with a `..` after a named part, one through another link of the head's tree, or a link with a protected path under it; a link the base branch's newest commit holds at the same path with the same target passes (**0.3.0, #101**, below); checked only when every rule above would merge, before the pins | stop: the owner is needed (`link_out`); an outage is waited out |
 | every submodule pin it moves (mode `160000`, its head against its merge base with the integration branch, from GitHub's trees) is of a repository in `[content_repositories]`, read from `.gitmodules` at the head, its new commit on that repository's branch of the integration branch's name and its old commit an ancestor of the new one; the same for a submodule whose `.gitmodules` address or path changed; no submodule removed or moved (**0.3.0, #65**, below); checked last, only when every rule above would merge | stop: the owner is needed (`submodule_pin`); an outage is waited out |
 | GitHub merges **exactly the head SHA that was checked** (`sha=` on the merge call) | another session |
 
@@ -201,14 +201,20 @@ factoryctl merges an area's pull request only when **all** of these hold:
   the gate merged is in the integration branch's history for good, and in the base branch's after
   the final merge, where the tamper check takes it as the owner's. So the gate judges each link the
   pull request adds or changes by its target's text, with the worktree's rules for a link to
-  nothing, from one function (`tamper::by_its_text`), so the two cannot disagree. Seeing only the
-  text, never the disk where sessions run, the gate is stricter on purpose: every absolute target
-  stops (`/usr` and `/opt` too, which the worktree accepts), so does a target above the root (the
-  worktree passes a link to nothing outside it), a way through another link of the head's tree,
-  which the gate cannot follow, a target that is not UTF-8, empty or holds a NUL byte, and a link
-  with a protected path under it wherever it leads. The detail names each path, its target and why,
-  escaped, at most 300 bytes each and 20 links. A link added in one commit and removed in a later
-  one is not in the net files: #100.
+  nothing, from one function (`tamper::by_its_text`), so the two judge a link's text alike. Seeing
+  only the text, never the disk where sessions run, and judging only the links the pull request
+  lists, the gate adds rules of its own: every absolute target stops (`/usr` and `/opt` too, which
+  the worktree accepts); so does a target above the root (the worktree passes a link to nothing
+  outside it); a `..` after a named part (`a/../b`), which on disk climbs from wherever that part
+  leads, so that a later pull request making the part a link would turn a link already merged
+  outward without the gate judging it again (a target's leading `..` climb through the link's own
+  folders, which git keeps real); a way through another link of the head's tree, which the gate
+  cannot follow; a target that is not UTF-8, empty or holds a NUL byte; and a link with a
+  protected path under it wherever it leads. The detail names each path, its target and why,
+  escaped, at most 300 bytes each and 20 links. **Limits:** a link added in one commit and removed
+  in a later one is not in the net files (#100); and links inside a submodule's own repository are
+  not seen by this check, which reads only the build's repository (the pins' rules cover which of
+  its commits is used).
 - **Renames** were an M39 review finding: a PR that moves a protected file elsewhere changes it as
   surely as one that edits it.
 - **The file list's limit:** GitHub's PR files endpoint returns at most 3000 files (*confirmed*). A

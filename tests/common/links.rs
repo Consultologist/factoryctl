@@ -19,6 +19,9 @@ pub enum Judged {
     /// The gate stops, for this reason, and the worktree lets it through: why the gate is
     /// stricter.
     GateOnly(&'static str, &'static str),
+    /// Both stop, the gate first for its own reason (the first), the worktree for the second (`{root}`
+    /// as in [`Judged::Stops`]): why the gate is stricter.
+    GateFirst(&'static str, &'static str, &'static str),
 }
 
 /// A link at `path` whose text is `target`, with the other links `also` beside it. In a worktree
@@ -36,7 +39,7 @@ impl Row {
     pub fn gate(&self) -> Option<String> {
         match self.judged {
             Judged::Stops(why) => Some(why.replace("{root}", "repository")),
-            Judged::GateOnly(why, _) => Some(why.to_string()),
+            Judged::GateOnly(why, _) | Judged::GateFirst(why, _, _) => Some(why.to_string()),
             Judged::Passes => None,
         }
     }
@@ -44,13 +47,17 @@ impl Row {
     /// Why the worktree's tamper check stops, if it does.
     pub fn worktree(&self) -> Option<String> {
         match self.judged {
-            Judged::Stops(why) => Some(why.replace("{root}", "worktree")),
+            Judged::Stops(why) | Judged::GateFirst(_, why, _) => {
+                Some(why.replace("{root}", "worktree"))
+            }
             Judged::GateOnly(..) | Judged::Passes => None,
         }
     }
 }
 
-const PACKAGES: &str = "among installed packages, which are not compared";
+/// The gate's reason for a `..` after a named part (R11).
+pub const DOWN_AND_UP: &str =
+    "`..` after a named part: on disk it climbs from wherever that part leads";
 
 /// Every row. The fixture's protected paths: `CLAUDE.md`, `AGENTS.md` and `.claude` at any depth,
 /// `.github/`, and the runbook under `docs/customizable-workflow/package-format-v31/`.
@@ -114,7 +121,7 @@ pub fn rows() -> Vec<Row> {
         row(
             "to a folder holding a protected path",
             "x",
-            "docs/customizable-workflow/gone/..",
+            "docs/customizable-workflow",
             Judged::Stops(
                 "it leads to a folder holding the protected path docs/customizable-workflow/\
                  package-format-v31/BUILD-RUNBOOK.md",
@@ -123,7 +130,7 @@ pub fn rows() -> Vec<Row> {
         row(
             "to the root itself",
             "x",
-            "gone/..",
+            ".",
             Judged::Stops("it leads to the {root} itself"),
         ),
         row("inside", "x", "src/gone", Judged::Passes),
@@ -135,6 +142,12 @@ pub fn rows() -> Vec<Row> {
         ),
         row("inside, with dots", "x", "./src/./gone", Judged::Passes),
         row("under a file", "x", "src/main.rs/gone", Judged::Passes),
+        row(
+            "up two folders, then inside",
+            "a/b/l",
+            "../../src/x",
+            Judged::Passes,
+        ),
         // The gate is stricter on purpose: it sees only the text, never the disk where a session
         // runs (R2).
         row(
@@ -173,6 +186,42 @@ pub fn rows() -> Vec<Row> {
                 "it leads above the repository's root",
                 "the gate does not know the folder's name on the server",
             ),
+        ),
+        row(
+            "above the root, from two folders down",
+            "a/b/l",
+            "../../../x",
+            Judged::GateOnly(
+                "it leads above the repository's root",
+                "#101: the worktree passes a link to nothing outside it",
+            ),
+        ),
+        row(
+            "back up after a name",
+            "l",
+            "a/../b",
+            Judged::GateOnly(
+                DOWN_AND_UP,
+                "R11: on disk `..` climbs from wherever `a` leads, which a later pull request can \
+                 change; the worktree resolves it where it lies",
+            ),
+        ),
+        row(
+            "to a folder holding a protected path, back up after a name",
+            "x",
+            "docs/customizable-workflow/gone/..",
+            Judged::GateFirst(
+                DOWN_AND_UP,
+                "it leads to a folder holding the protected path docs/customizable-workflow/\
+                 package-format-v31/BUILD-RUNBOOK.md",
+                "R11",
+            ),
+        ),
+        row(
+            "to the root itself, back up after a name",
+            "x",
+            "gone/..",
+            Judged::GateFirst(DOWN_AND_UP, "it leads to the {root} itself", "R11"),
         ),
         Row {
             name: "through another link",

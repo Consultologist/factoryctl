@@ -302,3 +302,24 @@ fn with_the_rest(gh: FakeGh, cfg: &BuildConfig, target: &[u8]) -> FakeGh {
     }
     gh
 }
+
+/// Two pull requests in turn (the review of #101, R11): the first adds a link whose text, read
+/// alone, stays inside; the second, of another area, makes a part of its way a link, after which
+/// the first leads two folders above the root. The second is judged alone and passes; the first
+/// must stop, since the gate never judges it again.
+#[test]
+fn a_link_whose_way_a_later_pr_changes() {
+    let (_t, cfg, protected) = m39();
+    let first: (&str, &[u8]) = ("p/q/r/x", b"../a/../../../src");
+    let gh = script(&cfg, &[first], vec![]);
+    let got = links_out(&gh, &cfg, &protected, HEAD, &files(&["p/q/r/x"]));
+    assert_eq!(
+        got,
+        Ok(vec![out(first.0, first.1, common::links::DOWN_AND_UP)])
+    );
+
+    let second: (&str, &[u8]) = ("p/q/a", b"../../src");
+    let gh = script(&cfg, &[first, second], vec![link(first.0, first.1)]);
+    let got = links_out(&gh, &cfg, &protected, HEAD, &files(&["p/q/a"]));
+    assert_eq!(got, Ok(vec![]));
+}

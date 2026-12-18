@@ -13,7 +13,9 @@
 //! path, or to a folder that is the root, protected or holding a protected path. The gate sees only
 //! the text, never the disk where sessions run, so it is stricter on purpose (R2): every absolute
 //! target stops (`/usr` and `/opt` too), so does a target above the repository's root counted from
-//! the link's own folder, a way through another link of the head's tree, which it cannot follow,
+//! the link's own folder, a `..` after a named part, which on disk climbs from wherever that part
+//! leads and so changes meaning when a later pull request makes the part a link (R11), a way
+//! through another link of the head's tree, which it cannot follow,
 //! and a link with a protected path under it, wherever it leads. A link the base branch's newest
 //! commit holds at the same path with the same target is the owner's and passes.
 //!
@@ -124,6 +126,10 @@ pub fn links_out(
     Ok(out)
 }
 
+/// Why the gate stops a target with a `..` after a named part (R11).
+const DOWN_AND_UP: &str =
+    "`..` after a named part: on disk it climbs from wherever that part leads";
+
 /// Why the link at `path` whose text is `target`, in the head's tree `tree`, leads out of the
 /// project; `None` when it does not. The gate's own rules first (the text, the root, other links, a
 /// protected path under the link), then [`by_its_text`], the tamper check's.
@@ -145,18 +151,24 @@ pub fn leads_out(
     if text.starts_with('/') {
         return Some("its target is absolute".to_string());
     }
-    // The way from the link's own folder, one part at a time.
+    // The way from the link's own folder, one part at a time. Its leading `..` climb through the
+    // link's own folders, which are real: git keeps no file below a link. A `..` after a named part
+    // climbs from wherever that part leads on disk, which a later pull request can change by making
+    // it a link, and the gate never judges this link again (R11).
     let mut at: Vec<&str> = path.split('/').collect();
     at.pop();
+    let mut named = false;
     for part in text.split('/') {
         match part {
             "" | "." => {}
+            ".." if named => return Some(DOWN_AND_UP.to_string()),
             ".." => {
                 if at.pop().is_none() {
                     return Some("it leads above the repository's root".to_string());
                 }
             }
             name => {
+                named = true;
                 at.push(name);
                 let so_far = at.join("/");
                 if tree.get(&so_far).is_some_and(|e| e.mode == SYMLINK) {
