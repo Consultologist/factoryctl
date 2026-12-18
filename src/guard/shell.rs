@@ -178,24 +178,25 @@ const GIT_OPT: &str = r"\bgit\b[^;&|\n]*\s--";
 const GIT: &str = concat!(r"\bgit", opts!());
 /// [`OPTS`] backwards, character by character.
 const OPTS_BACKWARDS: &str = r#"\s+(?:(?:(?:"[^"]*"|'[^']*'|.\\|\S)*(?:"[^"]*"|'[^']*'|.\\|[^\s-])\s+)?(?:"[^"]*"|'[^']*'|.\\|\S)+-\s+)*"#;
-/// Rule 2's writers that take an option to write, or that write only as a command's first word
-/// (#97): `sort -o`, `curl -o`/`-O`, `awk -i inplace`, `prettier --write`, `eslint --fix`, `dotnet
-/// format`, `find … -delete`, `tar -x` (also `tar xf`), and `ed` and `ex`.
+/// Rule 2's writers that take an option to write (#97): `sort -o`, `curl -o`/`-O`, `awk -i
+/// inplace`, `prettier --write`, `eslint --fix`, `dotnet format`, `find … -delete`, `tar -x`
+/// (also `tar xf`). A long option counts from its shortest unambiguous prefix, as GNU getopt
+/// reads it (sort `--o`, curl `--out`, gawk `--i`, tar `--ext` and `--ge`), and ends at a blank,
+/// `=` or any shell terminator ([`OPTION_END`]).
 const OTHER_WRITERS: &str = concat!(
-    // A long option may be written as any unambiguous prefix (GNU getopt): `--o` for `--output`.
-    r"\bsort\b[^;&|\n]*\s(?:-[A-Za-z0-9]*o|--o(?:u(?:t(?:p(?:u(?:t)?)?)?)?)?(?:$|[\s=\x01]))",
-    r"|\bcurl\b[^;&|\n]*\s(?:-[A-Za-z0-9]*[oO]|--out(?:p(?:u(?:t)?)?)?(?:$|[\s=\x01-])|--remote-name)",
-    r"|\bg?awk\b[^;&|\n]*\s(?:-i\s*|--inc(?:l(?:u(?:d(?:e)?)?)?)?[\s=]+)inplace\b",
-    r"|\bprettier\b[^;&|\n]*\s(?:--write\b|-[A-Za-z]*w\b)",
-    r"|\beslint\b[^;&|\n]*\s--fix(?:$|[\s=\x01])",
+    r#"\bsort\b[^;&|\n]*\s(?:-[A-Za-z0-9]*o|--o(?:u(?:t(?:p(?:u(?:t)?)?)?)?)?(?:$|[\s=\x01;&|()<>`"']))"#,
+    r#"|\bcurl\b[^;&|\n]*\s(?:-[A-Za-z0-9]*[oO]|--out(?:p(?:u(?:t(?:-(?:d(?:i(?:r)?)?)?)?)?)?)?(?:$|[\s=\x01;&|()<>`"'])|--remote-name)"#,
+    r#"|\bg?awk\b[^;&|\n]*\s(?:-i\s*|--i(?:n(?:c(?:l(?:u(?:d(?:e)?)?)?)?)?)?[\s=]+)inplace\b"#,
+    r#"|\bprettier\b[^;&|\n]*\s(?:--write|-[A-Za-z]*w)(?:$|[\s=\x01;&|()<>`"'])"#,
+    r#"|\beslint\b[^;&|\n]*\s--fix(?:$|[\s=\x01;&|()<>`"'])"#,
     r"|\bdotnet",
     opts!(),
     r"format\b",
     r"|\bfind\b[^;&|\n]*\s-delete\b",
-    r"|\btar\b[^;&|\n]*\s(?:-[A-Za-z0-9]*x|--ext(?:r(?:a(?:c(?:t)?)?)?)?(?:$|[\s=\x01])|--get\b)|\btar\s+[A-Za-z]*x[A-Za-z]*(?:$|\s)",
-    // `ed` and `ex` as a command, also after assignments and wrappers (`timeout 5 ed …`).
-    r"|(?:^|[\n;&|(){}`\x01!]|\$\()\s*(?:(?:[A-Za-z_]\w*=\S*|then|do|else|sudo|xargs|exec|command|nohup|env|nice|timeout|time|stdbuf|setsid|-\S+|\d+(?:\.\d+)?[smhd]?)\s+)*(?:\S*/)?(?:ed|ex)(?:$|\s)",
+    r#"|\btar\b[^;&|\n]*\s(?:-[A-Za-z0-9]*x|--ext(?:r(?:a(?:c(?:t)?)?)?)?(?:$|[\s=\x01;&|()<>`"'])|--ge(?:t)?(?:$|[\s=\x01;&|()<>`"']))|\btar\s+[A-Za-z]*x[A-Za-z]*(?:$|\s)"#,
 );
+/// What ends a writer's option: the end, a blank, `=`, or any shell terminator.
+const OPTION_END: &str = r#"(?:$|[\s=\x01;&|()<>`"'])"#;
 /// The git keys that make a command do something other than it says, in three
 /// classes, each with its own reason (rule 11). Git section and key names are
 /// case-insensitive.
@@ -859,7 +860,7 @@ impl ShellRules {
             git_config,
             run_dir: re(&format!("{}{AFTER}", regex::escape(RUN_DIR)))?,
             writes: re(&format!(
-                r"(?s)\b(?:tee|mv|cp|rm|truncate|chmod|patch|touch|ln|install|dd|rsync|unlink|mkdir|wget|shred|rmdir|sponge|unzip)\b|\bsed\b.*\s(?:-[A-Za-z0-9]*i|--i(?:n(?:-(?:p(?:l(?:a(?:c(?:e)?)?)?)?)?)?)?(?:$|[\s=\x01]))|\b(?:perl|ruby)\b.*\s-[A-Za-z0-9]*i|{GIT}(?:add|mv|rm|checkout|restore|apply|am|reset|stash)\b|{OTHER_WRITERS}"
+                r"(?s)\b(?:tee|mv|cp|rm|truncate|chmod|patch|touch|ln|install|dd|rsync|unlink|mkdir|wget|shred|rmdir|sponge|unzip|ed|ex)\b|\bsed\b.*\s(?:-[A-Za-z0-9]*i|--i(?:n(?:-(?:p(?:l(?:a(?:c(?:e)?)?)?)?)?)?)?{OPTION_END})|\b(?:perl|ruby)\b.*\s-[A-Za-z0-9]*i|{GIT}(?:add|mv|rm|checkout|restore|apply|am|reset|stash)\b|{OTHER_WRITERS}"
             ))?,
             merge: re(&format!(
                 r"\bgh{OPTS}pr{OPTS}merge\b|pulls/(?:[^/\s\x01]|{EXPANSION})+/merge\b|repos/(?:[^\s\x01]|{EXPANSION})*/merges\b"

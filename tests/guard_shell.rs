@@ -2233,8 +2233,8 @@ fn more_ways_of_writing_a_file() {
         ("ed CLAUDE.md < /tmp/script", false),
         ("x; ex -s CLAUDE.md < /tmp/script", false),
         ("printf '%s\\n' w | ed -s .github/ci.yml", false),
-        ("echo ed CLAUDE.md", true),
-        ("git log --grep ex CLAUDE.md", true),
+        ("echo ed CLAUDE.md", false),
+        ("git log --grep ex CLAUDE.md", false),
     ]);
 }
 
@@ -2704,7 +2704,8 @@ fn writers_with_abbreviated_options_and_after_wrappers() {
         ("tar --exclude=x -cf /tmp/a.tar .github", true),
         ("sed --quiet 1p CLAUDE.md", true),
         ("timeout 5 cat CLAUDE.md", true),
-        ("X=1 echo ed CLAUDE.md", true),
+        // `ed` anywhere beside a protected path refuses (S22).
+        ("X=1 echo ed CLAUDE.md", false),
     ]);
 }
 
@@ -2768,5 +2769,35 @@ fn every_word_counts_and_mutation_anywhere_refuses() {
             true,
         ),
         ("gh api repos/o/r/issues -X GET -f q='a b'", true),
+    ]);
+}
+
+/// A writer's option ends at any shell terminator, counts from its shortest unambiguous prefix,
+/// and `ed` or `ex` anywhere beside a protected path refuses (#97, S20-S22).
+#[test]
+fn writer_options_end_anywhere_and_ed_anywhere() {
+    check_all(&[
+        ("sed s/a/b/ CLAUDE.md --in-place; true", false),
+        ("sed s/a/b/ CLAUDE.md --i&& true", false),
+        ("tar -f a.tar CLAUDE.md --extract>/dev/null", false),
+        ("tar -f a.tar CLAUDE.md --ge|cat", false),
+        ("sort x --output=CLAUDE.md;true", false),
+        ("sort x CLAUDE.md --o)", false),
+        ("curl https://example.com/x .github/a --output;true", false),
+        ("eslint .claude/x.js --fix;true", false),
+        ("prettier CLAUDE.md --write;true", false),
+        ("prettier CLAUDE.md -w|cat", false),
+        ("gawk --i inplace '{print}' CLAUDE.md", false),
+        ("gawk --in inplace '{print}' CLAUDE.md", false),
+        ("tar --ge -f a.tar CLAUDE.md", false),
+        ("timeout -s KILL 5 ed CLAUDE.md < /tmp/s", false),
+        ("/usr/bin/timeout 5 ed CLAUDE.md < /tmp/s", false),
+        ("X='a b' ed CLAUDE.md < /tmp/s", false),
+        ("echo ed CLAUDE.md", false),
+        ("tar --gzip -cf /tmp/a.tgz .github", true),
+        ("sed --quiet 1p CLAUDE.md; true", true),
+        ("eslint .claude/x.js --fix-dry-run", true),
+        ("ed /tmp/notes.txt < /tmp/s", true),
+        ("cat CLAUDE.md", true),
     ]);
 }
