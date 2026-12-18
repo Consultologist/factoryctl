@@ -231,18 +231,47 @@ fn check_lsp(event: &HookEvent) -> Result<(), String> {
     }
 }
 
-/// A `Skill` call is refused when its `skill` is named in any loaded build's `[guard]
-/// skills_refused`, or is the `<skill>` alone of a listed `<plugin>:<skill>` (or
-/// `<folder>/<folder>:<skill>`), in case Claude Code accepts the short form (#77). Matched exactly,
-/// letter case too. A `skill` that cannot be read is refused, whatever the lists hold.
+/// A skill's name the guard can compare (Ruling R13): `<skill>` or `<plugin>:<skill>`, each part
+/// ASCII letters, digits and `. _ -`, the part before the `:` possibly `<folder>/<folder>`, none
+/// of `.` or `..`. Anything else (spaces, a leading `/`, a second `:`, a control character,
+/// another letter) is refused outright rather than tidied: Claude Code may tidy it into a listed
+/// name.
+fn plain_skill(name: &str) -> bool {
+    let part_ok = |p: &str| {
+        !p.is_empty()
+            && p != "."
+            && p != ".."
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    match name.split_once(':') {
+        Some((plugin, skill)) => plugin.split('/').all(part_ok) && part_ok(skill),
+        None => part_ok(name),
+    }
+}
+
+/// A `Skill` call (#77, Ruling R13) is refused when its `skill` cannot be read or is not
+/// [`plain_skill`], whatever the lists hold; and, letter case folded, when for an entry of any
+/// loaded build's `[guard] skills_refused` it equals the entry, its part after `:` equals the entry
+/// (a bare entry refuses that skill of every plugin and folder), or it equals the entry's part
+/// after `:` (in case Claude Code accepts the short form).
 fn check_skill(event: &HookEvent, builds: &[BuildConfig]) -> Result<(), String> {
     let name = string_input(event, "skill")?;
+    if !plain_skill(name) {
+        return Err(format!(
+            "Skill: {name:?} is not a plain skill's name (letters, digits and . _ - only, one : at \
+             most, / only between folders before it)"
+        ));
+    }
+    let called = name.to_ascii_lowercase();
+    let called_skill = called.split_once(':').map(|(_, s)| s);
     for b in builds {
-        let hit = b.skills_refused.iter().find(|listed| {
-            listed.as_str() == name
-                || listed
-                    .split_once(':')
-                    .is_some_and(|(_, skill)| skill == name)
+        let hit = b.skills_refused.iter().find(|entry| {
+            let entry = entry.to_ascii_lowercase();
+            let entry_skill = entry.split_once(':').map(|(_, s)| s);
+            called == entry
+                || called_skill == Some(entry.as_str())
+                || entry_skill == Some(called.as_str())
         });
         if let Some(listed) = hit {
             return Err(format!(

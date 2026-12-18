@@ -930,10 +930,12 @@ fn refusing(t: &Tree, skills: &[&str]) -> BuildConfig {
     b
 }
 
-/// `Skill` (#77): refused when its `skill` is listed in `[guard] skills_refused`, or is a listed
-/// `<plugin>:<skill>`'s `<skill>` alone; matched exactly (letter case too, as the design says
-/// nothing of case); refused when its `skill` cannot be read, whatever the list; every readable
-/// name allowed with an empty list. The refusal names the setting and the skill, escaped.
+/// `Skill` (#77, Ruling R13): refused when its `skill` cannot be read or is not a plain skill's
+/// name (letters, digits and `. _ -`, one `:` at most, `/` only between folders before it; spaces
+/// and a leading `/` are refused outright, as Claude Code may tidy them away), whatever the list;
+/// and, letter case folded, when it equals a listed name, its part after `:` equals a listed bare
+/// name, or it equals a listed name's part after `:`. Every other plain name is allowed. The
+/// refusal names the setting and the skill, escaped.
 #[test]
 fn skill_tool_refuses_listed_skills_by_name() {
     let t = Tree::new();
@@ -943,6 +945,7 @@ fn skill_tool_refuses_listed_skills_by_name() {
         &t,
         &["superpowers:brainstorming", "apps/web:deploy"],
     )];
+    let bare = [refusing(&t, &["brainstorming"])];
     let none = [refusing(&t, &[])];
     let skill = |name: Value| event("Skill", json!({"skill": name}), &wt);
     let listed = "is in [guard] skills_refused";
@@ -965,21 +968,43 @@ fn skill_tool_refuses_listed_skills_by_name() {
         ("deploy", &two[..], Expect::Refuse(listed)),
         ("web:deploy", &two[..], Expect::Allow),
         ("apps:deploy", &two[..], Expect::Allow),
-        ("apps/web", &two[..], Expect::Allow),
         ("superpowers", &two[..], Expect::Allow),
         (
             "superpowers:brainstorming",
             &two[..],
             Expect::Refuse(listed),
         ),
-        // Matched exactly: a name in other letters, or with more around it, is another name.
-        ("Superpowers:Brainstorming", &one[..], Expect::Allow),
+        // Letter case is folded; a name with more to it is another name.
+        (
+            "Superpowers:Brainstorming",
+            &one[..],
+            Expect::Refuse(listed),
+        ),
+        (
+            "superpowers:Brainstorming",
+            &one[..],
+            Expect::Refuse(listed),
+        ),
+        ("BRAINSTORMING", &one[..], Expect::Refuse(listed)),
+        ("APPS/WEB:DEPLOY", &two[..], Expect::Refuse(listed)),
         ("superpowers:brainstorming2", &one[..], Expect::Allow),
         ("xsuperpowers:brainstorming", &one[..], Expect::Allow),
-        // An empty list allows every readable name.
+        // A bare listed name refuses that skill of any plugin or folder.
+        ("brainstorming", &bare[..], Expect::Refuse(listed)),
+        ("x:brainstorming", &bare[..], Expect::Refuse(listed)),
+        (
+            "superpowers:Brainstorming",
+            &bare[..],
+            Expect::Refuse(listed),
+        ),
+        ("apps/web:brainstorming", &bare[..], Expect::Refuse(listed)),
+        ("brainstorming:x", &bare[..], Expect::Allow),
+        ("superpowers:writing-plans", &bare[..], Expect::Allow),
+        // An empty list allows every plain name.
         ("superpowers:brainstorming", &none[..], Expect::Allow),
         ("brainstorming", &none[..], Expect::Allow),
-        ("odd \u{202e}\n name", &none[..], Expect::Allow),
+        ("apps/web:deploy", &none[..], Expect::Allow),
+        ("a_b.c-1:D_e.f-2", &none[..], Expect::Allow),
     ] {
         rows.push((
             format!("skill {name:?} ({} listed)", builds[0].skills_refused.len()),
@@ -987,6 +1012,44 @@ fn skill_tool_refuses_listed_skills_by_name() {
             builds,
             want,
         ));
+    }
+    // A name that is not plain is refused, whatever the list: Claude Code may tidy it into a
+    // listed one (spaces, a leading `/`), or it is no skill's name.
+    let plain = "is not a plain skill's name";
+    for builds in [&one[..], &bare[..], &none[..]] {
+        for name in [
+            " brainstorming",
+            "brainstorming ",
+            "/brainstorming",
+            "/superpowers:brainstorming",
+            "superpowers: brainstorming",
+            "\tbrainstorming",
+            "brainstorming\n",
+            "brain\nstorming",
+            "brain\u{0}storming",
+            "superpowers::brainstorming",
+            "a:b:brainstorming",
+            ":brainstorming",
+            "superpowers:",
+            "superpowers:apps/brainstorming",
+            "apps/web",
+            "apps//web:deploy",
+            "apps/:deploy",
+            "/apps/web:deploy",
+            "../brainstorming",
+            "../web:deploy",
+            "apps/./web:deploy",
+            "brainstorming\u{202e}",
+            "brainstorming\u{e9}",
+            "odd \u{202e}\n name",
+        ] {
+            rows.push((
+                format!("skill {name:?} ({} listed)", builds[0].skills_refused.len()),
+                skill(json!(name)),
+                builds,
+                Expect::Refuse(plain),
+            ));
+        }
     }
     // A `skill` that cannot be read is refused, whatever the list.
     for builds in [&one[..], &none[..]] {
@@ -1025,7 +1088,14 @@ fn skill_tool_refuses_listed_skills_by_name() {
         }
     }
     // Names that only look like the tool.
-    for tool in ["skill", "Skill ", "SkillTool", "mcp__github__Skill"] {
+    for tool in [
+        "skill",
+        "Skill ",
+        "SkillTool",
+        "mcp__github__Skill",
+        "SlashCommand",
+        "Workflow",
+    ] {
         rows.push((
             format!("tool {tool:?}"),
             event(tool, json!({"skill": "writing-plans"}), &wt),
@@ -1072,5 +1142,14 @@ fn skill_refusal_names_the_setting() {
     assert_eq!(
         decide(&parse("writing-plans"), &builds, &t.homes),
         Decision::Allow
+    );
+    // A name that is not plain, escaped in the refusal.
+    assert_eq!(
+        decide(&parse("/brain\nstorming\u{0}"), &builds, &t.homes),
+        Decision::Refuse(
+            "Skill: \"/brain\\nstorming\\0\" is not a plain skill's name (letters, digits and \
+             . _ - only, one : at most, / only between folders before it)"
+                .into()
+        )
     );
 }
