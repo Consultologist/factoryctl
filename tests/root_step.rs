@@ -985,6 +985,15 @@ fn tool_config_rows() {
             Some(&["factoryctl.toml", "symbolic link"]),
         ),
         (
+            "a secret-looking value on a bad line (R21)",
+            |w| fs::write(w.tool_config(), common::tool_toml_with_secret()).unwrap(),
+            Some(&[
+                "factoryctl.toml",
+                "line 4, column 13",
+                "a value of the wrong type",
+            ]),
+        ),
+        (
             "another format",
             |w| {
                 let text = common::TOOL_TOML.replace("format = 1", "format = 2");
@@ -1006,6 +1015,7 @@ fn tool_config_rows() {
                     && got.0.contains("sudo factoryctl init tool")
                     && got.1 == ExitCode::from(3)
                     && needles.iter().all(|n| got.0.contains(n))
+                    && !got.0.contains(common::SECRET)
                     && w.state().join("accept-config").exists()
                     && !w.baseline_dir().exists()
             }

@@ -11604,7 +11604,7 @@ fn a_log_that_cannot_be_deleted_stops_nothing() {
 /// nothing is deleted, `driver.log` says so, and the run goes on.
 #[test]
 fn no_tool_config_deletes_nothing_and_says_so() {
-    for broken in ["missing", "unknown key", "group-writable"] {
+    for broken in ["missing", "unknown key", "group-writable", "secret"] {
         let w = world(&["07"]);
         let unlisted = old_log(&w, "99", 4000, "abc");
         match broken {
@@ -11612,6 +11612,8 @@ fn no_tool_config_deletes_nothing_and_says_so() {
             "unknown key" => {
                 std::fs::write(&w.tool_config, tool_text("keep_days = 1\nkeep = 2")).unwrap()
             }
+            // Ruling R21: the bad line's value is never repeated.
+            "secret" => std::fs::write(&w.tool_config, common::tool_toml_with_secret()).unwrap(),
             _ => {
                 std::fs::write(&w.tool_config, tool_text("keep_days = 1")).unwrap();
                 std::fs::set_permissions(&w.tool_config, std::fs::Permissions::from_mode(0o664))
@@ -11640,6 +11642,8 @@ fn no_tool_config_deletes_nothing_and_says_so() {
             );
         }
         assert!(unlisted.exists(), "{broken}");
+        let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
+        assert!(!log.contains(common::SECRET), "{broken}: {log}");
     }
 }
 

@@ -2159,6 +2159,69 @@ mod tool {
         nix::unistd::getuid().as_raw()
     }
 
+    /// Ruling R21: a refusal names the file, the line (and column) and the kind of error, never a
+    /// key, a value or a line of the file.
+    #[test]
+    fn a_refusal_quotes_nothing_of_the_file() {
+        let secret = super::common::SECRET;
+        let rows: Vec<(&str, String, &str, &str)> = vec![
+            (
+                "a value of the wrong type",
+                super::common::tool_toml_with_secret(),
+                "line 4",
+                "a value of the wrong type",
+            ),
+            (
+                "an unknown key",
+                format!("format = 1\n[logs]\nkeep_days = 1\n{secret} = 2\n"),
+                "line 4",
+                "an unknown key",
+            ),
+            (
+                "an unknown key holding a string",
+                format!("format = 1\ntoken = \"{secret}\"\n[logs]\nkeep_days = 1\n"),
+                "line 2",
+                "an unknown key",
+            ),
+            (
+                "not TOML",
+                format!("format = 1\n[logs]\nkeep_days = 1 {secret}\n"),
+                "line 3",
+                "not valid TOML",
+            ),
+            (
+                "a key given twice",
+                format!("format = 1\n[logs]\nkeep_days = 1\nkeep_days = 2 # {secret}\n"),
+                "line 4",
+                "given twice",
+            ),
+            (
+                "an unclosed string",
+                format!("format = 1\n[logs]\nkeep_days = \"{secret}\n"),
+                "line 3",
+                "not valid TOML",
+            ),
+        ];
+        for (row, text, line, kind) in rows {
+            let e = parse_tool(&text, Path::new("/etc/factoryctl/factoryctl.toml")).unwrap_err();
+            let said = refusal(&e);
+            assert!(
+                !said.contains(secret) && !said.contains("MADEUP"),
+                "{row}: {said}"
+            );
+            assert!(
+                said.contains("/etc/factoryctl/factoryctl.toml")
+                    && said.contains(line)
+                    && said.contains("column")
+                    && said.contains(kind)
+                    && said.contains("sudo factoryctl init tool"),
+                "{row}: {said}"
+            );
+            // The raw error, as every caller prints it, holds nothing more.
+            assert!(!e.to_string().contains(secret), "{row}: {e}");
+        }
+    }
+
     /// `<tmp>/etc/factoryctl/factoryctl.toml` holding `text`, the folders 0755 and the file 0644.
     fn installed(text: &str) -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -2297,25 +2360,37 @@ mod tool {
         refused(&with("= false", "= \"no\""), "stop_on_write_failure");
     }
 
+    /// Refused as an unknown key, at its line, without naming it (ruling R21: a refusal repeats
+    /// nothing of the file).
     #[test]
     fn unknown_keys_and_tables_are_refused() {
-        refused(
+        let unknown = |text: &str, at: &str, name: &str| match load(text) {
+            Ok(c) => panic!("accepted {c:?} from:\n{text}"),
+            Err(e) => assert!(
+                e.contains(&format!("{at}an unknown key")) && !e.contains(name),
+                "{e:?} should say {at:?} and not {name:?}"
+            ),
+        };
+        unknown(
             &with(
                 "max_megabytes = 1024\n",
                 "max_megabytes = 1024\nkeep_files = 3\n",
             ),
+            "line 6, column 1: ",
             "keep_files",
         );
-        refused(&format!("{EXAMPLE}\n[other]\nx = 1\n"), "other");
-        refused(
+        unknown(&format!("{EXAMPLE}\n[other]\nx = 1\n"), "", "other");
+        unknown(
             &with("format = 1\n", "format = 1\nbuild = \"m39\"\n"),
+            "line 2, column 1: ",
             "build",
         );
-        refused(
+        unknown(
             &with(
                 "stop_on_write_failure = false\n",
                 "stop_on_write_failure = false\nidentifier = \"x\"\n",
             ),
+            "line 11, column 1: ",
             "identifier",
         );
     }

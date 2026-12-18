@@ -91,6 +91,53 @@ fn whole(section: &str, key: &str, v: Option<i64>) -> Result<Option<u32>, String
     }
 }
 
+/// A parse error in words that carry nothing of the file (ruling R21): the line and column, and
+/// the kind of error. toml's own text quotes the line, and its messages name the key or the value,
+/// so neither is used; where they are written (an event, `driver.log`, the root step's refusal, the
+/// journal, `doctor`, `run`) a value that should not have been there could be a secret.
+/// The keys of the tool config, which a parse error may name.
+const KEYS: [&str; 4] = [
+    "format",
+    "keep_days",
+    "max_megabytes",
+    "stop_on_write_failure",
+];
+
+fn parse_error(text: &str, e: &toml::de::Error) -> String {
+    let message = e.message();
+    let kind = if message.starts_with("invalid type") {
+        "a value of the wrong type"
+    } else if message.starts_with("invalid value") || message.starts_with("invalid length") {
+        "a value that is not allowed"
+    } else if message.starts_with("unknown field") || message.starts_with("unknown variant") {
+        "an unknown key"
+    } else if message.starts_with("missing field") {
+        "a missing key"
+    } else if message.contains("duplicate key") {
+        "a key given twice"
+    } else {
+        "not valid TOML"
+    };
+    let before = e.span().and_then(|span| text.get(..span.start));
+    let at = before
+        .map(|before| {
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!("line {line}, column {column}: ")
+        })
+        .unwrap_or_default();
+    // The key a wrong value was given to, only when it is one of this file's own keys: a word of
+    // factoryctl's, never one of the file's.
+    let key = before
+        .and_then(|b| b.rsplit('\n').next())
+        .and_then(|l| l.trim_end().strip_suffix('='))
+        .map(str::trim)
+        .filter(|k| KEYS.contains(k))
+        .map(|k| format!(" for {k}"))
+        .unwrap_or_default();
+    format!("{at}{kind}{key} (the line is not shown, so no value from the file is repeated)")
+}
+
 /// Check the text of a tool config. `shown` is the path named in errors.
 pub fn parse_tool(text: &str, shown: &Path) -> Result<ToolConfig, ConfigError> {
     let invalid = |problem: String| ConfigError::Invalid {
@@ -99,7 +146,7 @@ pub fn parse_tool(text: &str, shown: &Path) -> Result<ToolConfig, ConfigError> {
     };
     let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse {
         path: shown.to_path_buf(),
-        message: e.to_string().trim_end().to_string(),
+        message: parse_error(text, &e),
     })?;
     match raw.format {
         Some(TOOL_FORMAT) => {}

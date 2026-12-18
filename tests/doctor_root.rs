@@ -1985,6 +1985,22 @@ fn journal_settings_no_longer_the_stricter_warn() {
     }
 }
 
+/// Ruling R21: a bad line in the tool config is named by its line and kind, its value never shown.
+#[test]
+fn journal_settings_never_repeat_a_bad_line() {
+    let w = World::new();
+    fs::write(w.at(TOOL), common::tool_toml_with_secret()).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert!(
+        lines_of(&out, "journal settings")
+            .iter()
+            .any(|l| l.starts_with('✗') && l.contains("line 4, column 13")),
+        "{out}"
+    );
+    assert!(!out.contains(common::SECRET), "{out}");
+}
+
 /// Without a valid tool config the settings cannot be compared: a failure naming `init tool`.
 #[test]
 fn journal_settings_without_the_tool_config_fail() {

@@ -345,6 +345,17 @@ fn unneeded_without_the_tool_config_deletes_nothing() {
     );
     assert!(young_99.exists(), "{out}");
     assert!(fx.removed().is_empty());
+    // Ruling R21: a bad line's value is never repeated.
+    std::fs::write(&fx.tool, common::tool_toml_with_secret()).unwrap();
+    std::fs::set_permissions(&fx.tool, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (out, got) = fx.delete(&github_07_built(&fx.cfg), Which::Unneeded, Some("y\n"));
+    let e = got.unwrap_err();
+    assert!(
+        e.contains("line 4, column 13") && !e.contains(common::SECRET),
+        "{e}"
+    );
+    assert!(!out.contains(common::SECRET), "{out}");
+    assert!(young_99.exists());
 }
 
 #[test]

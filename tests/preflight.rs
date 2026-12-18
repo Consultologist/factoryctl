@@ -570,6 +570,11 @@ fn tool_config_refused() {
             },
             "sudo chmod go-w",
         ),
+        (
+            "a secret-looking value on a bad line (R21)",
+            |f| std::fs::write(f, common::tool_toml_with_secret()).unwrap(),
+            "line 4, column 13: a value of the wrong type",
+        ),
     ];
     for (row, spoil, says) in rows {
         let w = World::new();
@@ -588,6 +593,10 @@ fn tool_config_refused() {
             "{row}: {errs:#?}"
         );
         assert!(gh.calls().is_empty(), "{row}: GitHub was read");
+        assert!(
+            !errs.iter().any(|e| e.contains(common::SECRET)),
+            "{row}: {errs:#?}"
+        );
     }
 }
 

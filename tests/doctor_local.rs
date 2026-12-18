@@ -1167,6 +1167,21 @@ mod logs_row {
         );
     }
 
+    /// Ruling R21: the row names the line and the kind of error, never the line's value.
+    #[test]
+    fn a_bad_line_is_not_repeated() {
+        let w = World::new();
+        tool(&w, "keep_days = 1");
+        w.file(
+            "/etc/factoryctl/factoryctl.toml",
+            &common::tool_toml_with_secret(),
+        );
+        let (out, _) = row(&w, &never);
+        let line = line_of(&out, "!", "logs").unwrap_or_else(|| panic!("{out}"));
+        assert!(line.contains("line 4, column 13"), "{line}");
+        assert!(!out.contains(common::SECRET), "{out}");
+    }
+
     #[test]
     fn no_tool_config_warns_and_still_shows_the_space() {
         let w = World::new();

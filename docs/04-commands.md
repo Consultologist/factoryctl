@@ -352,6 +352,12 @@ apart:
 - **Before each clean-up the driver reads `/etc/factoryctl/factoryctl.toml` again.** If it is
   missing or cannot be used, nothing is deleted and `driver.log` says so in `logs_removed`'s detail;
   the run goes on (the next session is refused by the root step until the file is right).
+- **A refusal of `/etc/factoryctl/factoryctl.toml` repeats nothing of the file** (ruling R21),
+  wherever it is written (`logs_removed`, `driver.log`, the root step's refusal, `doctor`, `run`,
+  `delete logs`): it names the file, the line and column, and the kind of error (`not valid TOML`,
+  `an unknown key`, `a value of the wrong type for keep_days`, `a key given twice`), never a key or a
+  value of the file, which could be a secret written there by mistake. The key is named only when
+  it is one of the file's own (`format`, `keep_days`, `max_megabytes`, `stop_on_write_failure`).
 - Each clean-up that deleted a file, or could not, writes `logs_removed` with the number of files
   and their size. A file that cannot be deleted is named there and stops nothing.
 - `doctor`'s `logs` row shows the space the logs use; `delete logs unlisted|unneeded` deletes them by
