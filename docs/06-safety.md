@@ -1171,9 +1171,14 @@ files group-readable) and compares them with GitHub's copy:
   session, with none counted, the driver records the integration branch's newest commit in the
   area's state (`sessions.toml`, `integration_at_start`), saved before the session is counted, and
   from then on a worktree is behind only when its merge base is that commit or comes after it on the
-  first-parent line; an older one stops (`tamper`), naming both commits and saying to rebase the
-  area's branch onto the integration branch, or to delete it and its worktree. A record that is gone
-  or is not a commit id stops the run (`config`) before the worktree is looked at, never "behind".
+  first-parent line. The commit is read **before** the update request (since 0.3.0's plan 3, plan 2's
+  carried C1), so an owner's merge into the integration branch while the update runs never makes the
+  record newer than where the session starts, and with nothing recorded and none counted it bounds
+  that check too, so a `sessions.toml` the admin deleted never lets a check run without a bound (an
+  area whose worktree is then behind that commit stops once, as below). An older merge base stops
+  (`tamper`), naming both commits and saying to rebase the area's branch onto the integration
+  branch, or to delete it and its worktree. A record that is gone or is not a commit id stops the
+  run (`config`) before the worktree is looked at, never "behind".
   An area that had sessions before the record was kept (an upgrade during an area) is recorded at its
   next session, whose worktree is not bounded, with a line in that session's log. **What it costs:**
   an area whose branch the owner deliberately based on an older commit stops once, and the owner

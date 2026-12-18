@@ -5,7 +5,8 @@
 //! later session of the area on the owner's older files. So before the area's first session the
 //! driver records the integration branch's newest commit in `sessions.toml`, saved before the
 //! session is counted, and the worktree check accepts "behind" only as far back as that
-//! ([`crate::tamper::check_worktree`]).
+//! ([`crate::tamper::check_worktree`]). The commit is read before the update request, and with
+//! nothing recorded and no session counted it bounds that first check too (plan 2's carried C1).
 
 use super::{Before, Driver, GITHUB_TRIES, RETRY, stop_before};
 use crate::events::OwnerReason;
@@ -39,13 +40,11 @@ pub(super) fn bound(d: &Driver, area: &str, start: Start) -> Result<Option<Strin
     }
 }
 
-/// Reads the integration branch's newest commit and records it as the one `area` started from,
-/// saved before the session is counted. Tried as the tamper check is: three times, a minute apart,
-/// then an outage is waited out and anything else is the owner's.
-pub(super) fn record(d: &Driver, area: &str) -> Result<String, Before> {
-    let at = newest(d)?;
+/// Records `at`, the integration branch's newest commit read before the update ([`newest`]), as
+/// the one `area` started from, saved before the session is counted.
+pub(super) fn record(d: &Driver, area: &str, at: &str) -> Result<(), Before> {
     Counts::update(d.paths, |c| {
-        c.record_start(area, &at);
+        c.record_start(area, at);
         Ok::<_, StateError>(())
     })
     .map_err(|e| {
@@ -53,12 +52,15 @@ pub(super) fn record(d: &Driver, area: &str) -> Result<String, Before> {
             OwnerReason::Config,
             format!("the commit area {area} starts from cannot be saved: {e}"),
         )
-    })?;
-    Ok(at)
+    })
 }
 
-/// The integration branch's newest commit, from GitHub.
-fn newest(d: &Driver) -> Result<String, Before> {
+/// The integration branch's newest commit, from GitHub, read before the update request (plan 2's
+/// carried C1): the update fetches after it, so the commit the area's first session starts from is
+/// this one or a later one on the branch, never an earlier one, even when the owner merges into
+/// the branch during the update. Tried as the tamper check is: three times, a minute apart, then an
+/// outage is waited out and anything else is the owner's. A read that fails is never "nothing".
+pub(super) fn newest(d: &Driver) -> Result<String, Before> {
     let branch = &d.cfg.integration_branch;
     let mut tries = 0;
     loop {

@@ -8789,8 +8789,10 @@ fn area_start_bounds_later_sessions() {
     let got = run(&w, gh, &starter, &parts, None);
     assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
     assert_eq!(starter.calls().len(), 3);
+    // The first check too (plan 2's carried C1): the commit is read before the update, so the
+    // area's first worktree check is bounded by it as well.
     let head = Some(HEAD.to_string());
-    assert_eq!(bounds(&parts), [None, head.clone(), head]);
+    assert_eq!(bounds(&parts), [head.clone(), head.clone(), head]);
     let text = counts_text(&w);
     assert!(
         text.contains(&format!("integration_at_start = \"{HEAD}\"")),
@@ -8906,9 +8908,173 @@ fn area_start_not_read_stops() {
     assert_eq!(reason, OwnerReason::GithubError);
     assert!(detail.contains("forbidden"), "{detail}");
     assert!(starter.calls().is_empty());
+    // Read before the update (C1): no update request was sent.
+    assert_eq!(starter.update_count(), 0);
     assert_eq!(used(&w, "07"), 1);
     assert_eq!(w.clock.sleeps()[..2], [MINUTE, MINUTE]);
     assert!(!counts_text(&w).contains("integration_at_start"));
+}
+
+/// Plan 2's carried C1: `sessions.toml` deleted (only the admin can) reads as empty counts. The
+/// next worktree check is still bounded, by the integration branch's newest commit read before
+/// the update, and that commit is recorded: never a check without its bound.
+#[test]
+fn deleted_counts_still_bound_the_next_check() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    // The area had sessions, but the file that said so is gone.
+    let _ = std::fs::remove_file(w.paths.counts());
+    assert!(!w.paths.counts().exists());
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(bounds(&parts)[0], Some(HEAD.to_string()));
+    let text = counts_text(&w);
+    assert!(
+        text.contains(&format!("integration_at_start = \"{HEAD}\"")),
+        "{text}"
+    );
+}
+
+/// The integration branch's newest commit moves while the update runs (the owner merges into it):
+/// the commit recorded is the one read before the update, older than or equal to the one the
+/// update fetched, so where the area's first session started is never newer than its record
+/// (plan 2's carried C1). An area with sessions from before records were kept, so the check of
+/// the base branch before a first session, which reads the same branch, does not run.
+#[test]
+fn area_start_is_read_before_the_update() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 2;
+    std::fs::write(w.paths.counts(), "[areas.\"07\"]\nused = 1\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let moved = Cell::new(false);
+    let mover = MergeAtUpdate {
+        inner: &starter,
+        moved: &moved,
+    };
+    run_moving(&w, gh, &mover, &parts, &moved);
+    assert_eq!(starter.calls().len(), 1);
+    assert!(moved.get());
+    let text = counts_text(&w);
+    assert!(
+        text.contains(&format!("integration_at_start = \"{HEAD}\"")),
+        "{text}"
+    );
+    assert!(!text.contains(HEAD2), "{text}");
+}
+
+/// A starter whose `update` is when the owner merges into the integration branch: `moved` is set
+/// as it is called.
+struct MergeAtUpdate<'a> {
+    inner: &'a FakeStarter,
+    moved: &'a Cell<bool>,
+}
+
+impl SessionStarter for MergeAtUpdate<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.moved.set(true);
+        self.inner.update(build, watch, now)
+    }
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        body: &Body,
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<SessionRun, StartError> {
+        self.inner.session(build, area, body, log, watch, now)
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> DoctorRun {
+        self.inner.doctor_watched(build, watch, now)
+    }
+}
+
+/// GitHub as [`run`] answers it, but the integration branch is at [`HEAD2`] once `moved` is set.
+struct MovingBranch<'a> {
+    inner: &'a dyn Gh,
+    moved: &'a Cell<bool>,
+}
+
+impl Gh for MovingBranch<'_> {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        if self.moved.get() && method == Method::Get && path == format!("{R}/branches/m39-build") {
+            return Ok(json!({"commit": {"sha": HEAD2}}));
+        }
+        self.inner.call(method, path, fields)
+    }
+    fn comments_page(
+        &self,
+        vars: &factoryctl::github::comments::CommentsVars,
+    ) -> Result<Value, GhError> {
+        self.inner.comments_page(vars)
+    }
+}
+
+/// [`run`] with the integration branch moving at the update ([`MovingBranch`]).
+fn run_moving(
+    w: &World,
+    gh: FakeGh,
+    starter: &dyn SessionStarter,
+    parts: &Parts,
+    moved: &Cell<bool>,
+) -> RunEnd {
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let sessions = Cell::new(0);
+    let staged = Staged {
+        gh: &gh,
+        fake: &gh,
+        sessions: &sessions,
+    };
+    let moving = MovingBranch {
+        inner: &staged,
+        moved,
+    };
+    let starter = CountSessions {
+        inner: starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &moving,
+        clock: &w.clock,
+        starter: &starter,
+        notifier: &parts.notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        config_dir: &w.config_dir,
+        usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
+    };
+    run_driver(&d, None)
 }
 
 // ---- 0.3.0, plan 2, Task 7: the approved plan before every session ----

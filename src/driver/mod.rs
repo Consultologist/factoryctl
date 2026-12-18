@@ -986,12 +986,31 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         Ok(_) => return Err(Halt::End(RunEndReason::SessionsUsedUp)),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
     };
+    // Nothing recorded and no session counted: the area's first session, or a `sessions.toml`
+    // the admin deleted.
+    let not_yet = start == crate::state::Start::NotYet;
     // How far behind the worktree may be (final review, I1): never unbounded where a record must
     // be, so a record that is gone or unreadable stops before the worktree is looked at.
     let since = match area_start::bound(d, area, start) {
         Ok(since) => since,
         Err(why) => return owner(d, area, OwnerReason::Config, why),
     };
+    // Where the area starts, with nothing recorded yet: the integration branch's newest commit,
+    // read before the update (plan 2's carried C1), so an owner's merge into it during the update
+    // never makes the record newer than where the session starts. With nothing recorded and no
+    // session counted, it bounds this check too, so a deleted `sessions.toml` never lets a check
+    // run without its bound. An area with sessions from before records were kept stays unbounded
+    // once, as before.
+    let at_start = match since {
+        Some(_) => None,
+        None => match area_start::newest(d) {
+            Ok(at) => Some(at),
+            Err(why) => return not_started(d, area, why, status, rows),
+        },
+    };
+    let bound = since
+        .clone()
+        .or_else(|| at_start.clone().filter(|_| not_yet));
     // 2 and 3: the build user's side, the update, the tamper check. GitHub not reached: waited
     // out, then the loop starts again at its top.
     let spent_in = d.paths.session_log(area, d.clock.now());
@@ -999,7 +1018,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         folder_links,
         not_updated,
         worktree,
-    } = match before_session(d, area, &spent_in, since.as_deref())? {
+    } = match before_session(d, area, &spent_in, bound.as_deref())? {
         Ok(ready) => ready,
         Err(why) => return not_started(d, area, why, status, rows),
     };
@@ -1045,10 +1064,10 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     }
     // The commit the area starts from, recorded before its first session is counted (final
     // review, I1), or before the next one of an area that had sessions before records were kept.
-    let recorded_now = match since {
-        Some(_) => None,
-        None => match area_start::record(d, area) {
-            Ok(at) => (!first).then_some(at),
+    let recorded_now = match at_start {
+        None => None,
+        Some(at) => match area_start::record(d, area, &at) {
+            Ok(()) => (!first).then_some(at),
             Err(why) => return not_started(d, area, why, status, rows),
         },
     };
