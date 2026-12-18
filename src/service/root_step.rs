@@ -648,7 +648,7 @@ fn compared(
             .map(|k| format!("{} (rehashed for format 3)", shown(k)))
             .collect();
         let summary = summarise_changes(&raw_changes(baseline, now, shape), &notes);
-        if summary.entries.is_empty() {
+        if summary.entries.is_empty() && summary.more == 0 {
             vec!["no change".into()]
         } else {
             summary.lines()
@@ -788,18 +788,31 @@ const ACCEPT_ENTRIES_BUDGET: usize = 3900;
 /// One function for the log's accepted line and the journal's accepted entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeSummary {
-    /// The entries, shown (`~/…`, escaped), in the order they are read.
+    /// The entries, shown (`~/…`), in the order they are read. They are **not** escaped: the
+    /// caller that writes them (the log line through `control_line`, the journal) escapes them.
     pub entries: Vec<String>,
-    /// How many entries are not named.
+    /// How many entries are not named (those too long to show included).
     pub more: usize,
+    /// How many of those were left out because one entry alone does not fit the line.
+    pub too_long: usize,
 }
 
 impl ChangeSummary {
-    /// The entries, then `and N more entries` when some are left out.
+    /// The entries, then `N entries too long to show` and `and N more entries` when some are
+    /// left out.
     pub fn lines(&self) -> Vec<String> {
         let mut lines = self.entries.clone();
-        if self.more > 0 {
-            lines.push(format!("and {} more entries", self.more));
+        if self.too_long > 0 {
+            let what = if self.too_long == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            lines.push(format!("{} {what} too long to show", self.too_long));
+        }
+        let rest = self.more.saturating_sub(self.too_long);
+        if rest > 0 {
+            lines.push(format!("and {rest} more entries"));
         }
         lines
     }
@@ -877,11 +890,20 @@ pub fn summarise_changes(changes: &[String], notes: &[String]) -> ChangeSummary 
         .collect();
     let mut entries = Vec::new();
     let mut bytes = 0;
+    let mut too_long = 0;
     for entry in &all {
+        if entries.len() == MAX_NAMED {
+            break;
+        }
         // The line escapes its body again, so measure each entry as it will be written there.
         let mut escaped = String::new();
         escape_into(&mut escaped, entry.as_bytes(), usize::MAX);
-        if entries.len() == MAX_NAMED || bytes + escaped.len() + 2 > ACCEPT_ENTRIES_BUDGET {
+        if escaped.len() + 2 > ACCEPT_ENTRIES_BUDGET {
+            // One entry that can never fit: not named, but the entries after it still are.
+            too_long += 1;
+            continue;
+        }
+        if bytes + escaped.len() + 2 > ACCEPT_ENTRIES_BUDGET {
             break;
         }
         bytes += escaped.len() + 2;
@@ -889,6 +911,7 @@ pub fn summarise_changes(changes: &[String], notes: &[String]) -> ChangeSummary 
     }
     ChangeSummary {
         more: all.len() - entries.len(),
+        too_long,
         entries,
     }
 }

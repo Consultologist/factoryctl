@@ -3976,3 +3976,70 @@ fn accepted_summary_is_one_function() {
     assert_eq!(s.entries, vec!["a (changed)", "d (added, 1 path)"]);
     assert_eq!(s.more, 0);
 }
+
+// ---- the accepted line: an entry too long to show (#75, round 1) ----
+
+fn changed_over(keys: &[(&str, &str)], long: &str) -> Vec<String> {
+    // `long` is changed (sha aa -> bb); each (key, "aa"/"bb") is a changed file as given.
+    let mut before = vec![(format!("template/{long}"), file("aa"))];
+    let mut now = vec![(format!("template/{long}"), file("bb"))];
+    for (k, _) in keys {
+        before.push((format!("template/{k}"), file("aa")));
+        now.push((format!("template/{k}"), file("bb")));
+    }
+    accepted_paths(tree(before), tree(now))
+}
+
+#[test]
+fn accepted_one_oversized_entry_is_never_no_change() {
+    let long = format!("a{}", "x".repeat(5000));
+    let got = changed_over(&[], &long);
+    assert_eq!(got, vec!["1 entry too long to show"]);
+    assert!(!got.contains(&"no change".to_string()));
+}
+
+#[test]
+fn accepted_oversized_entry_does_not_hide_later_ones() {
+    let long = format!("a{}", "x".repeat(5000));
+    let got = changed_over(&[("z-short", "")], &long);
+    assert_eq!(got, vec!["~/z-short (changed)", "1 entry too long to show"]);
+}
+
+#[test]
+fn accepted_control_characters_expanding_past_the_budget_count() {
+    let long = format!("a{}", "\u{1}".repeat(1100));
+    let got = changed_over(&[("z", "")], &long);
+    assert_eq!(got, vec!["~/z (changed)", "1 entry too long to show"]);
+}
+
+#[test]
+fn accepted_prefix_names_and_type_changes() {
+    // `a` against `ab`: a folder `a` added does not take the file `ab`.
+    let got = accepted_paths(
+        tree(vec![]),
+        tree(vec![
+            ("template/a".into(), dir()),
+            ("template/a/f".into(), file("aa")),
+            ("template/ab".into(), file("aa")),
+        ]),
+    );
+    assert_eq!(got, vec!["~/a (added, 1 path)", "~/ab (added)"]);
+    // A file turned into a folder: changed, never folded.
+    let got = accepted_paths(
+        tree(vec![("template/a".into(), file("aa"))]),
+        tree(vec![
+            ("template/a".into(), dir()),
+            ("template/a/f".into(), file("aa")),
+        ]),
+    );
+    assert_eq!(got, vec!["~/a (changed)", "~/a/f (added)"]);
+    // A folder removed with a file added at its path: changed, its files removed.
+    let got = accepted_paths(
+        tree(vec![
+            ("template/a".into(), dir()),
+            ("template/a/f".into(), file("aa")),
+        ]),
+        tree(vec![("template/a".into(), file("aa"))]),
+    );
+    assert_eq!(got, vec!["~/a (changed)", "~/a/f (removed)"]);
+}
