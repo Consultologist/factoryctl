@@ -182,17 +182,19 @@ const OPTS_BACKWARDS: &str = r#"\s+(?:(?:(?:"[^"]*"|'[^']*'|.\\|\S)*(?:"[^"]*"|'
 /// (#97): `sort -o`, `curl -o`/`-O`, `awk -i inplace`, `prettier --write`, `eslint --fix`, `dotnet
 /// format`, `find … -delete`, `tar -x` (also `tar xf`), and `ed` and `ex`.
 const OTHER_WRITERS: &str = concat!(
-    r"\bsort\b[^;&|\n]*\s(?:-[A-Za-z0-9]*o|--output\b)",
-    r"|\bcurl\b[^;&|\n]*\s(?:-[A-Za-z0-9]*[oO]|--output\b|--remote-name)",
-    r"|\bg?awk\b[^;&|\n]*\s(?:-i\s*|--include[\s=]+)inplace\b",
+    // A long option may be written as any unambiguous prefix (GNU getopt): `--o` for `--output`.
+    r"\bsort\b[^;&|\n]*\s(?:-[A-Za-z0-9]*o|--o(?:u(?:t(?:p(?:u(?:t)?)?)?)?)?(?:$|[\s=\x01]))",
+    r"|\bcurl\b[^;&|\n]*\s(?:-[A-Za-z0-9]*[oO]|--out(?:p(?:u(?:t)?)?)?(?:$|[\s=\x01-])|--remote-name)",
+    r"|\bg?awk\b[^;&|\n]*\s(?:-i\s*|--inc(?:l(?:u(?:d(?:e)?)?)?)?[\s=]+)inplace\b",
     r"|\bprettier\b[^;&|\n]*\s(?:--write\b|-[A-Za-z]*w\b)",
     r"|\beslint\b[^;&|\n]*\s--fix(?:$|[\s=\x01])",
     r"|\bdotnet",
     opts!(),
     r"format\b",
     r"|\bfind\b[^;&|\n]*\s-delete\b",
-    r"|\btar\b[^;&|\n]*\s(?:-[A-Za-z0-9]*x|--extract\b|--get\b)|\btar\s+[A-Za-z]*x[A-Za-z]*(?:$|\s)",
-    r"|(?:^|[\n;&|(){}`\x01!]|\$\(|\b(?:then|do|else|sudo|xargs|exec|command|nohup|env)\s)\s*(?:\S*/)?(?:ed|ex)(?:$|\s)",
+    r"|\btar\b[^;&|\n]*\s(?:-[A-Za-z0-9]*x|--ext(?:r(?:a(?:c(?:t)?)?)?)?(?:$|[\s=\x01])|--get\b)|\btar\s+[A-Za-z]*x[A-Za-z]*(?:$|\s)",
+    // `ed` and `ex` as a command, also after assignments and wrappers (`timeout 5 ed …`).
+    r"|(?:^|[\n;&|(){}`\x01!]|\$\()\s*(?:(?:[A-Za-z_]\w*=\S*|then|do|else|sudo|xargs|exec|command|nohup|env|nice|timeout|time|stdbuf|setsid|-\S+|\d+(?:\.\d+)?[smhd]?)\s+)*(?:\S*/)?(?:ed|ex)(?:$|\s)",
 );
 /// The git keys that make a command do something other than it says, in three
 /// classes, each with its own reason (rule 11). Git section and key names are
@@ -857,7 +859,7 @@ impl ShellRules {
             git_config,
             run_dir: re(&format!("{}{AFTER}", regex::escape(RUN_DIR)))?,
             writes: re(&format!(
-                r"(?s)\b(?:tee|mv|cp|rm|truncate|chmod|patch|touch|ln|install|dd|rsync|unlink|mkdir|wget|shred|rmdir|sponge|unzip)\b|\bsed\b.*\s(?:-[A-Za-z0-9]*i|--in-place\b)|\b(?:perl|ruby)\b.*\s-[A-Za-z0-9]*i|{GIT}(?:add|mv|rm|checkout|restore|apply|am|reset|stash)\b|{OTHER_WRITERS}"
+                r"(?s)\b(?:tee|mv|cp|rm|truncate|chmod|patch|touch|ln|install|dd|rsync|unlink|mkdir|wget|shred|rmdir|sponge|unzip)\b|\bsed\b.*\s(?:-[A-Za-z0-9]*i|--i(?:n(?:-(?:p(?:l(?:a(?:c(?:e)?)?)?)?)?)?)?(?:$|[\s=\x01]))|\b(?:perl|ruby)\b.*\s-[A-Za-z0-9]*i|{GIT}(?:add|mv|rm|checkout|restore|apply|am|reset|stash)\b|{OTHER_WRITERS}"
             ))?,
             merge: re(&format!(
                 r"\bgh{OPTS}pr{OPTS}merge\b|pulls/(?:[^/\s\x01]|{EXPANSION})+/merge\b|repos/(?:[^\s\x01]|{EXPANSION})*/merges\b"
@@ -931,7 +933,7 @@ impl ShellRules {
     /// length. So a push's slice ends at a later push that it reaches with nothing open: from
     /// there on it reads as that one, whose own slice holds the rest. Every rule asks whether
     /// any push's arguments match, so the answer is the same. A text's are found once
-    /// ([`Text`]) (#97).
+    /// ([`Text`]) (#97). The work is linear unless a quote or an expansion is still open at the
     /// later pushes (`git push "$(` repeated); then it still grows with the square, and a long
     /// enough line fails closed at the guard's deadline.
     ///

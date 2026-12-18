@@ -2680,6 +2680,34 @@ fn graphql_on_the_raw_path_and_every_split_word() {
     ]);
 }
 
+/// A long option may be written as any unambiguous prefix (GNU getopt), and `ed` and `ex` run
+/// after a wrapper or an assignment (#97, R25).
+#[test]
+fn writers_with_abbreviated_options_and_after_wrappers() {
+    check_all(&[
+        ("sort --o=CLAUDE.md x", false),
+        ("sort --out CLAUDE.md x", false),
+        ("sort --outp=AGENTS.md x", false),
+        ("tar --extr -f /tmp/a.tar CLAUDE.md", false),
+        ("tar --ext -f /tmp/a.tar .github", false),
+        ("sed --in-pl s/a/b/ CLAUDE.md", false),
+        ("sed --i s/a/b/ AGENTS.md", false),
+        ("curl --out .github/ci.yml https://example.com/x", false),
+        ("gawk --inc inplace '{print}' CLAUDE.md", false),
+        ("timeout 5 ed CLAUDE.md < /tmp/s", false),
+        ("env ed CLAUDE.md < /tmp/s", false),
+        ("nice -n 5 ex -s CLAUDE.md < /tmp/s", false),
+        ("command ed CLAUDE.md < /tmp/s", false),
+        ("exec ed CLAUDE.md < /tmp/s", false),
+        ("X=1 ed CLAUDE.md < /tmp/s", false),
+        ("sort --numeric-sort CLAUDE.md", true),
+        ("tar --exclude=x -cf /tmp/a.tar .github", true),
+        ("sed --quiet 1p CLAUDE.md", true),
+        ("timeout 5 cat CLAUDE.md", true),
+        ("X=1 echo ed CLAUDE.md", true),
+    ]);
+}
+
 /// In the blunt reading a call is GraphQL only when every path word is exactly graphql, the
 /// split words of its query aside; GraphQL takes only GET and POST (#97, S18).
 #[test]
