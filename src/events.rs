@@ -114,6 +114,7 @@ reason_enum!(OwnerReason {
     LinkOut => "link_out",
     CommitListShort => "commit_list_short",
     Journal => "journal",
+    MergedElsewhere => "merged_elsewhere",
 });
 
 impl OwnerReason {
@@ -282,6 +283,14 @@ impl OwnerReason {
                  for it before the session (the detail says why): check `sudo factoryctl doctor \
                  <build>`'s rows `journal socket` and `journal settings`, and `journalctl \
                  --namespace=factoryctl`, put it right, then run the build again."
+            }
+            OwnerReason::MergedElsewhere => {
+                "The gate's merge went into another branch than the integration branch (the \
+                 detail names it and the merge commit): the pull request was retargeted between \
+                 the gate's last read and its merge call. Find who changed its base, revert the \
+                 merge on that branch if it is not wanted (the base branch's ruleset should have \
+                 required your review), and set the pull request's base back, or open a new one \
+                 into the integration branch. The area is not marked built; run the build again."
             }
             OwnerReason::Unknown(_) => "",
         }

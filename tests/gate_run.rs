@@ -585,6 +585,53 @@ fn retargeted_before_merge_not_yet() {
     assert!(puts(&gh).is_empty());
 }
 
+/// Retargeted after the gate's last read, before its merge call (final review I3, ruling R36):
+/// GitHub's merge pins only the head, so the merge goes into the new base. The read after it sees
+/// that: the owner, never `Merged`.
+#[test]
+fn retargeted_during_the_merge_call_needs_owner() {
+    let (_t, cfg, protected) = m39();
+    let mut moved = detail(&cfg, HEAD);
+    moved["base"]["ref"] = json!("main");
+    let mut script = Script::good(&cfg);
+    script.details = vec![
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        Ok(moved),
+    ];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::MergedElsewhere, d)
+            if d.contains("PR #12 was merged at head")
+                && d.contains(
+                    "as merge-commit into main, not into the integration branch m39-build",
+                ) => {}
+        other => panic!("want merged_elsewhere, got {other:?}"),
+    }
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+}
+
+/// The read after a merge fails: the merge is not called made into the integration branch; the
+/// owner looks (a next run marks the area built only from a pull request merged into it).
+#[test]
+fn unread_after_the_merge_needs_owner() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.details = vec![
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        http(502, "Bad Gateway"),
+    ];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    github_error(&got, "PR #12 was merged at head");
+    github_error(&got, "which branch it went into");
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+}
+
 /// The re-read just before the merge fails once: no merge is attempted, the gate reads again at
 /// the next poll and merges.
 #[test]
@@ -1469,7 +1516,9 @@ fn plan_checked_again_just_before_the_merge() {
         };
         let clock = FakeClock::new();
         let got = run_gate(&gh, &clock, &cfg, &protected, AREA, &record(), &paths);
-        assert_eq!(gh.reads.get(), 3, "{name}");
+        // A merge is read once more after it, for its base (final review I3).
+        let reads = if name == "same" { 4 } else { 3 };
+        assert_eq!(gh.reads.get(), reads, "{name}");
         let right = match name {
             "same" => matches!(got, GateOutcome::Merged { .. }),
             "another" => matches!(got, GateOutcome::NotYet(WaitReason::PlanUnread, _)),
@@ -2047,8 +2096,50 @@ fn truncated_tree_never_merges() {
         Ok(json!({"truncated": true, "tree": []})),
     );
     let got = run(&gh2, &FakeClock::new(), &cfg, &protected);
-    github_error(&got, "truncated");
+    // The links' check reads the head's tree first: a tree cut short stops for the owner at once
+    // (final review M2), never read again until the time runs out.
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::CommitListShort, d)
+            if d.contains("PR #12") && d.contains("truncated") => {}
+        other => panic!("want commit_list_short, got {other:?}"),
+    }
     assert!(puts(&gh2).is_empty());
+}
+
+/// The pins' check's tree of the merge base cut short stops for the owner too (final review M2).
+#[test]
+fn truncated_merge_base_tree_stops() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 1;
+    // With a squash the commits' check reads nothing, so the pins' check is the one that reads
+    // the merge base's tree.
+    cfg.gate.merge_method = MergeMethod::Squash;
+    let mut gh2 = Script::good(&cfg).bare(&cfg);
+    common::pins::tree(&mut gh2, &cfg, HEAD, vec![]);
+    gh2.on(
+        Method::Get,
+        &format!("{R}/compare/{}...{HEAD}?per_page=1", cfg.integration_branch),
+        Ok(json!({"merge_base_commit": {"sha": PIN_BASE}})),
+    );
+    gh2.on(
+        Method::Get,
+        &format!("{R}/git/commits/{PIN_BASE}"),
+        Ok(json!({"tree": {"sha": "t-base"}})),
+    );
+    gh2.on(
+        Method::Get,
+        &format!("{R}/git/trees/t-base?recursive=1"),
+        Ok(json!({"truncated": true, "tree": []})),
+    );
+    let clock = FakeClock::new();
+    let got = run(&gh2, &clock, &cfg, &protected);
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::CommitListShort, d)
+            if d.contains("PR #12") && d.contains(PIN_BASE) && d.contains("truncated") => {}
+        other => panic!("want commit_list_short, got {other:?}"),
+    }
+    assert!(puts(&gh2).is_empty());
+    assert!(clock.sleeps().is_empty(), "{:?}", clock.sleeps());
 }
 
 /// The pins are the last check: while anything else would not merge (checks running here), no

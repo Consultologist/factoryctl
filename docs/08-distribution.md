@@ -578,7 +578,8 @@ Then start the build.
   approved plans `plan_changed`, `plan_accepted` and `base_changed`
   ([04](04-commands.md#factoryctl-events-build)).
 - **Stop reasons.** New: `submodule_pin`, `link_out` and `commit_list_short` (the gate's last
-  checks), `journal` (with `stop_on_write_failure = true`), `issue_missing`, `plan_missing`,
+  checks), `merged_elsewhere` (a merge that went into another branch than the integration branch),
+  `journal` (with `stop_on_write_failure = true`), `issue_missing`, `plan_missing`,
   `plan_mismatch`, `plan_changed`, `base_changed` and `request_too_long` (which replaces
   `rulings_too_long`). Wider: `tamper` (also a checkout still behind after two updates that said they
   worked), `merge_refused` (also a squash GitHub refused). The root step's new refusals are

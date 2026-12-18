@@ -6,6 +6,8 @@ mod common;
 use common::links::{base_branch, link, rows};
 use common::pins::{base64, blob_reads, file, tree};
 use factoryctl::config::BuildConfig;
+use factoryctl::events::OwnerReason;
+use factoryctl::gate::commits::CommitsProblem;
 use factoryctl::gate::links::{LinkOut, links_out};
 use factoryctl::gate::run::ReadFail;
 use factoryctl::github::area::PrFile;
@@ -270,7 +272,7 @@ fn failed_reads_keep_their_kind() {
         change(&mut gh);
         let gh = with_the_rest(gh, &cfg, target);
         match links_out(&gh, &cfg, &protected, HEAD, &files(&["x"])) {
-            Err(ReadFail { text, waits: w }) => {
+            Err(CommitsProblem::Read(ReadFail { text, waits: w })) => {
                 assert_eq!(w, waits, "{name}: {text}");
                 assert!(!text.is_empty(), "{name}");
             }
@@ -322,4 +324,28 @@ fn a_link_whose_way_a_later_pr_changes() {
     let gh = script(&cfg, &[first, second], vec![link(first.0, first.1)]);
     let got = links_out(&gh, &cfg, &protected, HEAD, &files(&["p/q/a"]));
     assert_eq!(got, Ok(vec![]));
+}
+
+/// The head's tree cut short (`truncated`) stops for the owner (`commit_list_short`), as the
+/// commits' check does, rather than being read again until the gate's time runs out (final review
+/// M2).
+#[test]
+fn a_truncated_head_tree_stops() {
+    let (_t, cfg, protected) = m39();
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/git/commits/{HEAD}"),
+        Ok(serde_json::json!({"sha": HEAD, "tree": {"sha": "t-head"}})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/git/trees/t-head?recursive=1"),
+        Ok(serde_json::json!({"truncated": true, "tree": []})),
+    );
+    match links_out(&gh, &cfg, &protected, HEAD, &files(&["x"])) {
+        Err(CommitsProblem::Stop(OwnerReason::CommitListShort, text))
+            if text.contains(HEAD) && text.contains("truncated") => {}
+        other => panic!("want a commit_list_short stop, got {other:?}"),
+    }
 }

@@ -104,6 +104,26 @@ pub enum CommitsProblem {
     Read(ReadFail),
 }
 
+impl From<ReadFail> for CommitsProblem {
+    fn from(read: ReadFail) -> Self {
+        CommitsProblem::Read(read)
+    }
+}
+
+/// The stop for a tree GitHub cut short (`truncated`): the gate cannot read it whole, so it stops
+/// for the owner (`commit_list_short`) rather than read it again until its time runs out (final
+/// review M2). `what` says which tree and why the gate reads it.
+pub(crate) fn tree_cut_short(what: &str) -> CommitsProblem {
+    CommitsProblem::Stop(
+        OwnerReason::CommitListShort,
+        format!(
+            "GitHub's tree of {what} is truncated (too many files for GitHub to give in one \
+             answer), so the gate cannot read it whole; split the area's work into smaller pull \
+             requests, or read the pull request and merge it yourself"
+        ),
+    )
+}
+
 /// One commit of the pull request's own: its id and its parents' ids.
 struct Listed {
     id: String,

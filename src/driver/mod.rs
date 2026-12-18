@@ -496,6 +496,21 @@ fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
         } => {
             match area::merged_back(d.gh, d.clock, d.cfg, pr, &head_sha) {
                 Ok(area::MergedBack::NotMerged) => return Ok(Owed::NotMerged),
+                Ok(area::MergedBack::Elsewhere { base, merge_sha }) => {
+                    return owner_pr(
+                        d,
+                        area,
+                        OwnerReason::MergedElsewhere,
+                        Some(pr),
+                        crate::gate::run::merged_elsewhere(
+                            pr,
+                            &head_sha,
+                            &merge_sha,
+                            &base,
+                            &d.cfg.integration_branch,
+                        ),
+                    );
+                }
                 Ok(area::MergedBack::Another { head_sha: other }) => {
                     return owner_pr(
                         d,

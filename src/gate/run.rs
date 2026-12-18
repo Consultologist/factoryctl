@@ -263,7 +263,13 @@ fn last_checks(
     facts: &GateFacts,
     (n, sha): (u64, &str),
 ) -> Result<GateOutcome, ReadFail> {
-    let out = links_out(gh, cfg, protected, sha, &facts.files)?;
+    let out = match links_out(gh, cfg, protected, sha, &facts.files) {
+        Ok(out) => out,
+        Err(CommitsProblem::Stop(reason, text)) => {
+            return Ok(GateOutcome::NeedsOwner(reason, format!("PR #{n}: {text}")));
+        }
+        Err(CommitsProblem::Read(read)) => return Err(read),
+    };
     if !out.is_empty() {
         return Ok(GateOutcome::NeedsOwner(
             OwnerReason::LinkOut,
@@ -290,6 +296,12 @@ fn last_checks(
             ));
         }
         Err(PinProblem::Read(read)) => return Err(read),
+        Err(PinProblem::Short(text)) => {
+            return Ok(GateOutcome::NeedsOwner(
+                OwnerReason::CommitListShort,
+                format!("PR #{n}: {text}"),
+            ));
+        }
     };
     merge(
         gh,
@@ -502,12 +514,28 @@ fn merge_checked(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
-                Some(merge_sha) => GateOutcome::Merged {
-                    pr: n,
-                    merge_sha: merge_sha.to_string(),
-                    head_sha: sha.to_string(),
-                    pins,
-                    squashed,
+                Some(merge_sha) => match merged_into(gh, cfg, n) {
+                    MergedInto::Integration => GateOutcome::Merged {
+                        pr: n,
+                        merge_sha: merge_sha.to_string(),
+                        head_sha: sha.to_string(),
+                        pins,
+                        squashed,
+                    },
+                    MergedInto::Elsewhere(base) => GateOutcome::NeedsOwner(
+                        OwnerReason::MergedElsewhere,
+                        merged_elsewhere(n, sha, merge_sha, &base, &cfg.integration_branch),
+                    ),
+                    MergedInto::Unread(why) => GateOutcome::NeedsOwner(
+                        OwnerReason::GithubError,
+                        format!(
+                            "PR #{n} was merged at head {sha} as {merge_sha}, but reading it \
+                             again to see which branch it went into failed ({why}): look at the \
+                             PR on GitHub; a run marks the area built only from a pull request \
+                             merged into {}",
+                            cfg.integration_branch
+                        ),
+                    ),
                 },
                 // Merged, but not said as what: never filled with a guess. The next run finds
                 // the PR merged and marks it from its `merge_commit_sha`.
@@ -591,6 +619,43 @@ pub fn merge_failed(n: u64, sha: &str, e: &crate::github::GhError) -> GateOutcom
             detail: format!("GitHub refused to merge PR #{n} at head {sha}{status}: {said}"),
         },
     }
+}
+
+/// Where a merged pull request went, read after GitHub said it merged (final review I3, ruling
+/// R36). GitHub's merge call pins the head (`sha`), never the base: a pull request retargeted in
+/// the time between the gate's last read and its merge call is merged into its new base.
+enum MergedInto {
+    /// Its base is the integration branch, as the gate checked.
+    Integration,
+    /// Its base is this other branch.
+    Elsewhere(String),
+    /// It could not be read: why.
+    Unread(String),
+}
+
+/// Reads PR `n` once more, after its merge, for its base.
+fn merged_into(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> MergedInto {
+    match read_detail(gh, cfg, n) {
+        Ok(pr) if pr.base == cfg.integration_branch => MergedInto::Integration,
+        Ok(pr) => MergedInto::Elsewhere(pr.base),
+        Err(read) => MergedInto::Unread(read.text),
+    }
+}
+
+/// The detail of a merge that went into `base`, not `integration` (`merged_elsewhere`): the area
+/// is not marked built, and the owner looks at once.
+pub(crate) fn merged_elsewhere(
+    n: u64,
+    sha: &str,
+    merge_sha: &str,
+    base: &str,
+    integration: &str,
+) -> String {
+    format!(
+        "PR #{n} was merged at head {sha} as {merge_sha} into {}, not into the integration branch \
+         {integration}: it was retargeted after the gate's last read; the area is not marked built",
+        shown_message(base)
+    )
 }
 
 /// GitHub's message as it may be shown: every control character escaped, at most 300 bytes.

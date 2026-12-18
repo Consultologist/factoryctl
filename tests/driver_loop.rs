@@ -6671,7 +6671,7 @@ fn merge_outage() {
     ];
     let mut bad = Vec::new();
     for (name, e) in failures {
-        for back in ["ours", "another", "not merged"] {
+        for back in ["ours", "another", "not merged", "elsewhere"] {
             let row = format!("{name}, {back}");
             let w = world(&["07"]);
             let mut gh = FakeGh::new();
@@ -6685,6 +6685,12 @@ fn merge_outage() {
             let read_back = match back {
                 "ours" => pr17(&w.cfg, HEAD, Some(true)),
                 "another" => pr17(&w.cfg, HEAD2, Some(true)),
+                // Retargeted between the gate's last read and its merge call (final review I3).
+                "elsewhere" => {
+                    let mut v = pr17(&w.cfg, HEAD, Some(true));
+                    v["base"]["ref"] = json!("main");
+                    v
+                }
                 _ => pr17(&w.cfg, HEAD, Some(false)),
             };
             gh.on(Method::Get, &pr, Ok(read_back));
@@ -6742,6 +6748,24 @@ fn merge_outage() {
                         bad.push(format!("{row}: {got:?} {reason:?} {detail}"));
                     }
                 }
+                "elsewhere" => {
+                    let (reason, detail) = owner_event(&w);
+                    let labelled = calls
+                        .iter()
+                        .any(|(m, p, _)| *m == Method::Post && p.ends_with("/issues/47/labels"));
+                    let built = events(&w)
+                        .iter()
+                        .any(|e| matches!(e.event, Event::AreaBuilt { .. }));
+                    if got != end(3, RunEndReason::Owner)
+                        || reason != OwnerReason::MergedElsewhere
+                        || !detail.contains("into main, not into the integration branch m39-build")
+                        || puts.len() != 1
+                        || labelled
+                        || built
+                    {
+                        bad.push(format!("{row}: {got:?} {reason:?} {detail}"));
+                    }
+                }
                 _ => {
                     // The second merge call only after the files and the checks were read again.
                     if got != end(0, RunEndReason::Built) || puts.len() != 2 {
@@ -6759,6 +6783,51 @@ fn merge_outage() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The gate's merge went into another branch (final review I3, ruling R36): the pull request was
+/// retargeted after the gate's last read, and GitHub's merge call pins only the head. The read
+/// after the merge sees it: the run stops for the owner (`merged_elsewhere`) and the area is not
+/// marked built.
+#[test]
+fn a_merge_into_another_base_stops_and_is_not_marked() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    // The gate reads the detail three times before its merge call (gate_passes answers the
+    // first); then once after it.
+    let pr = format!("{R}/pulls/17");
+    for _ in 0..2 {
+        gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, None)));
+    }
+    let mut moved = pr17(&w.cfg, HEAD, Some(true));
+    moved["base"]["ref"] = json!("main");
+    gh.on(Method::Get, &pr, Ok(moved));
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::MergedElsewhere, "{detail}");
+    assert!(
+        detail.contains("PR #17 was merged at head")
+            && detail.contains("into main, not into the integration branch m39-build"),
+        "{detail}"
+    );
+    let calls = gh.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|(m, p, _)| *m == Method::Post && p.ends_with("/issues/47/labels")),
+        "the area was labelled built"
+    );
+    assert!(
+        !events(&w)
+            .iter()
+            .any(|e| matches!(e.event, Event::AreaBuilt { .. })),
+        "area_built was written"
+    );
+    assert!(!OwnerReason::MergedElsewhere.advice().is_empty());
 }
 
 /// Refused merges (decision 18): a 401 stops at once; a 405 twice for the same head stops
@@ -8202,6 +8271,11 @@ fn update_refused_by_the_root_step() {
         ("several_builds: two configs", OwnerReason::SeveralBuilds),
         ("user_manager: builder lingers", OwnerReason::UserManager),
         ("groups: shared", OwnerReason::Config),
+        // 0.3.0, #94: the tool's own config cannot be used (final review M-15).
+        (
+            "tool_config: /etc/factoryctl/factoryctl.toml: [logs] is missing",
+            OwnerReason::Config,
+        ),
         // 0.3.0, #94: `stop_on_write_failure = true` and the entry not written: the run stops
         // before the session is counted.
         (

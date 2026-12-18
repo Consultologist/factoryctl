@@ -237,7 +237,14 @@ factoryctl merges an area's pull request only when **all** of these hold:
   in a later one is not in the net files (the check of the pull request's own commits, below, finds
   it, #100); and links inside a submodule's own repository are
   not seen by this check, which reads only the build's repository (the pins' rules cover which of
-  its commits is used).
+  its commits is used). Each link is judged against the head's tree, while GitHub merges into the
+  integration branch, which can hold a link the head does not (the owner's, brought in after the
+  area's branch was made): a session's link through it (`y -> o/sub`, with the owner's `o -> docs`)
+  passes here and reaches only what the owner's link already reaches; the tamper check of the
+  area's worktree against the integration branch resolves it on disk and stops before the next
+  session. Paths are compared letter for letter, as on the server's file systems: on a clone whose
+  file system folds letter case (macOS, Windows), which runs no sessions, `.GIT` would be `.git`
+  and a link `A` would lead the folder `a/`, which this check takes as other names.
 - **A pull request's own commits (0.3.0, #100):** the rules above read the net change, so a session
   can change a protected file, or plant a link that leads out, in one commit and put it back in a
   later one. With a merge commit or a rebase both commits would enter the integration branch's
@@ -259,7 +266,8 @@ factoryctl merges an area's pull request only when **all** of these hold:
   answer was lost and that was found made afterwards). With `merge_method = "squash"` nothing is read.
   A list shorter than GitHub's `total_commits`, of more than 250 commits (GitHub's own limit for a
   pull request's list; the gate reads no more one by one), or a commit's tree GitHub cuts short
-  (`truncated`: too many files for one answer), stops for the owner (`commit_list_short`), whose
+  (`truncated`: too many files for one answer; also the head's tree the links' check reads, and the
+  trees the pins' check reads, final review M2), stops for the owner (`commit_list_short`), whose
   advice is to read the commits and merge the pull request by hand with a squash, or to split the
   area's work into smaller pull requests;
   an answer that cannot be used (no total, a commit listed twice, the head missing, an id that is not
@@ -293,7 +301,28 @@ factoryctl merges an area's pull request only when **all** of these hold:
   GitHub's default list (`filter=latest`) drops a failed attempt once its job is re-run, so a re-run
   that passes still merges; a workflow's `GITHUB_TOKEN` with `checks: write` can post a run under a
   required check's name, beside the real one (both *tested* 2026-11-23). So no workflow in a build's
-  repositories grants `checks: write` (a step `setup` prints).
+  repositories grants `checks: write` (a step `setup` prints). Nor should a workflow that runs a
+  session's code hold `pull-requests: write` or `contents: write`: with it, that code could change
+  a pull request's base, or merge, while the gate is not looking (final review I3).
+- **The merge pins the head, not the base (final review I3, ruling R36).** GitHub's merge call takes
+  the head the gate checked (`sha`), but nothing names the base: a pull request retargeted in the
+  time between the gate's last read of it and its merge call (one GitHub round trip) is merged into
+  its new base. A session cannot do it (none runs during the gate, and the guard refuses a base
+  change); anything else holding pull-request write could (a person, or a workflow running a
+  session's code with `pull-requests: write`). So after every merge GitHub reports, the gate reads
+  the pull request again: a base that is not the integration branch stops the run for the owner
+  at once (`merged_elsewhere`), naming the branch and the merge commit, and the area is not marked
+  built; a read that fails stops it too (`github_error`), and a later run marks the area built only
+  from a pull request merged into the integration branch. A merge whose answer was lost is read
+  back the same way. **Accepted limit:** this detects the merge; it does not prevent it, since the
+  merge API has nothing to pin a base with. The base branch's ruleset
+  ([2](#2-branch-and-tag-rulesets-github)) still holds: a merge into it must come through a pull
+  request with its required checks passed. It requires no approving review (`doctor`'s
+  `approving reviews` row warns when a rule on the base or the integration branch does), so it
+  does not stop the driver's token from merging a pull request
+  retargeted to `main` in that window; what does is that nothing but a person or such a workflow
+  can retarget it, and the stop above tells the owner at once. Undoing such a merge is the
+  owner's.
 - **Rulings:** the owner posts rulings as comments on the area issue; a session reads them only when
   it starts ([m39-run-lessons](../reference/m39-run-lessons.md#rulings-and-timing)). The gate holds the
   merge until every owner comment is the same as one a finished session read, so the next session
@@ -865,7 +894,11 @@ under every build user's home.
       inside the string (`sh -c 'g$0 …' h`); a word the guard's reading of the words places
       wrongly, after a comment or in a here-document's body holding a quote, or after a `'` inside
       double quotes (the reading skips neither comments nor here-document bodies); and shells and
-      runners outside its lists (`ksh93`, `sg -c`, `xterm -e`). The same is already true of `python -c`
+      runners outside its lists (`ksh93`, `sg -c`, `xterm -e`); and a shell reading its commands
+      from another program's output, through a pipe (`printf 'git push -%s' f | bash`, `echo
+      <base64> | base64 -d | bash`, `rev <<< … | bash`), as with a here-string or here-document
+      fed to a shell: the text the shell runs is made when the command runs, never written in it
+      (final review M3, ruling R38). The same is already true of `python -c`
       with the session's token (limit 12). The bound is the token's permissions (it cannot merge;
       no Contents write, no Actions, no Secrets), the rulesets (layer 2) and the gate;
 - commands that set a branch's upstream (`git branch -u`, `--track`, `git push -u`). They are
@@ -1873,7 +1906,14 @@ home, shares no group with the driver user, and neither lingers nor has a user m
   [07](07-build-server.md#the-root-steps-record). *To verify on the server:* what the build user
   and the driver user can do through the namespace's varlink socket `io.systemd.journal`, which
   the drop-in does not cover (root `0666` in the container on systemd 259.9; journald answers their
-  `Rotate` with `PermissionDenied`; its other methods were not tried; ruling R33).
+  `Rotate` with `PermissionDenied`; its other methods were not tried; ruling R33). Judged from
+  systemd's design (final review M1, ruling R37; each point *to verify* on 259): journald's varlink
+  methods (`Synchronize`, `Rotate`, `FlushToVar`, `RelinquishVar`) neither write nor read an entry
+  nor change a limit, and entries go only through the three sockets above; so the worst a session
+  can do there is make journald sync again and again, slowing the root step's 5-second read-back,
+  which with `stop_on_write_failure = true` ends as a refusal (failing closed), and with `false` as
+  an entry not found and the run going on. No drop-in for the varlink socket ships until its unit's
+  name on 259 is checked on the server.
 - **The baseline's folder and file.** `/var/lib/factoryctl/` must be a root-owned folder, not a
   link, mode `0700` (created so if missing, as the `.deb` creates it, [08](08-distribution.md));
   `/var/lib/factoryctl/<build>/` a root-owned folder, not a link, mode

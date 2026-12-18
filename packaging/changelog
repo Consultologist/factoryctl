@@ -32,7 +32,8 @@ factoryctl (0.3.0-1) unstable; urgency=medium
     a pull request adds must stay inside the project (link_out); a pull
     request whose own commits change and put back a protected path is merged
     with a squash (merged_squashed), and one GitHub lists short stops
-    (commit_list_short).
+    (commit_list_short). After every merge the pull request is read again: a
+    merge that went into another branch stops (merged_elsewhere).
   * Logs and records (#75, #82, #94): factoryctl's own settings in
     /etc/factoryctl/factoryctl.toml, written by sudo factoryctl init tool; old
     session logs deleted by their age and size, and by hand with delete logs
@@ -50,10 +51,11 @@ factoryctl (0.3.0-1) unstable; urgency=medium
     its gh are bounded (#89).
   * Upgrade, with no build running: apt install factoryctl (claude-code stays
     held at 2.1.330-1); convert the config, then sudo factoryctl init config
-    file <build> <file>; sudo factoryctl init tool, then the systemctl lines it
-    prints; the area branches' ruleset and squash merging on GitHub; sudo
-    factoryctl init units <build> only if [home] credentials listed the
-    credentials in another order; sudo factoryctl doctor <build>. The managed
+    file <build> <file>; sudo factoryctl init units <build> only if [home]
+    credentials listed the credentials in another order; sudo factoryctl init
+    tool, then the systemctl lines it prints; the area branches' ruleset and
+    squash merging on GitHub; the runbook; sudo factoryctl doctor <build>, in
+    the order of docs/08. The managed
     settings, the unit templates and the baseline's format do not change: no
     init settings and no accept config. With plans_by = "owner", the runbook
     must say to post the receipt line at the end of every session.

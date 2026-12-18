@@ -39,6 +39,9 @@ pub enum PinProblem {
     Stop(String),
     /// A read that failed: read again at the next poll; an outage is waited out.
     Read(ReadFail),
+    /// A tree GitHub cut short (`truncated`): the owner is needed (`commit_list_short`, final
+    /// review M2); the text says which.
+    Short(String),
 }
 
 /// The pins the pull request at `head` moves, each checked; `Err` when one may not merge. With no
@@ -146,7 +149,8 @@ pub fn merged_pins(gh: &dyn Gh, cfg: &BuildConfig, merge_sha: &str, head: &str) 
             unknown: false,
             refused: true,
         },
-        Err(PinProblem::Read(_)) => unknown,
+        // A tree cut short: which pins it moved is not known.
+        Err(PinProblem::Read(_) | PinProblem::Short(_)) => unknown,
     }
 }
 
@@ -159,10 +163,17 @@ fn read(what: String, e: &GhError) -> PinProblem {
 /// cannot be used, a truncated tree) never "nothing moved".
 fn tree(gh: &dyn Gh, repo: &str, commit: &str) -> Result<BTreeMap<String, Entry>, PinProblem> {
     commit_tree(gh, repo, commit).map_err(|(text, waits)| {
-        PinProblem::Read(ReadFail {
-            text: format!("reading the submodule pins: {text}"),
-            waits,
-        })
+        if text.contains(crate::tamper::TRUNCATED) {
+            match super::commits::tree_cut_short(&format!("{commit}, for the submodule pins")) {
+                super::commits::CommitsProblem::Stop(_, text) => PinProblem::Short(text),
+                super::commits::CommitsProblem::Read(read) => PinProblem::Read(read),
+            }
+        } else {
+            PinProblem::Read(ReadFail {
+                text: format!("reading the submodule pins: {text}"),
+                waits,
+            })
+        }
     })
 }
 

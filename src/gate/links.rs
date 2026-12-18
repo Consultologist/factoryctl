@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::commits::{CommitsProblem, tree_cut_short};
 use super::run::ReadFail;
 use crate::config::BuildConfig;
 use crate::github::area::PrFile;
@@ -37,6 +38,7 @@ use crate::github::{Gh, Method, base64_decode, enc};
 use crate::protected::Protected;
 use crate::service::root_step::named;
 use crate::service::{escape_into, shown};
+use crate::tamper::TRUNCATED;
 use crate::tamper::{
     Entry, LinkTarget, SYMLINK, above_protected, branch_tree_read, by_its_text, commit_tree,
     git_blob_sha,
@@ -88,11 +90,17 @@ pub fn links_out(
     protected: &Protected,
     head: &str,
     files: &[PrFile],
-) -> Result<Vec<LinkOut>, ReadFail> {
+) -> Result<Vec<LinkOut>, CommitsProblem> {
     let repo = &cfg.repository;
-    let tree = commit_tree(gh, repo, head).map_err(|(text, waits)| ReadFail {
-        text: format!("reading the links PR head {head} adds: {text}"),
-        waits,
+    let tree = commit_tree(gh, repo, head).map_err(|(text, waits)| {
+        if text.contains(TRUNCATED) {
+            tree_cut_short(&format!("PR head {head}, for the links it adds"))
+        } else {
+            CommitsProblem::Read(ReadFail {
+                text: format!("reading the links PR head {head} adds: {text}"),
+                waits,
+            })
+        }
     })?;
     let mut out = Vec::new();
     for path in files.iter().map(|f| f.filename.as_str()) {

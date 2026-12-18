@@ -487,6 +487,9 @@ pub enum MergedBack {
     Another { head_sha: String },
     /// It has not merged: the gate makes every check again before any new merge call.
     NotMerged,
+    /// It merged as `merge_sha`, but into `base`, not the integration branch: retargeted after
+    /// the gate's last read (final review I3, ruling R36). Never marked built.
+    Elsewhere { base: String, merge_sha: String },
 }
 
 /// Reads PR `pr` back (tried as every read is) after a merge call at `head_sha` whose result is
@@ -509,6 +512,17 @@ pub fn merged_back(
             .ok_or_else(|| GhError::other(format!("PR #{pr}'s answer has no \"merged\"")))?;
         if !merged {
             return Ok(MergedBack::NotMerged);
+        }
+        // The merge call pins the head, never the base: where it went is read, not assumed.
+        let base = v
+            .get("base")
+            .ok_or_else(|| GhError::other(format!("PR #{pr}'s answer has no base")))?;
+        let base = str_of(base, "ref", "the answer's base")?;
+        if base != cfg.integration_branch {
+            return Ok(MergedBack::Elsewhere {
+                base: base.to_string(),
+                merge_sha: str_of(&v, "merge_commit_sha", "the answer")?.to_string(),
+            });
         }
         let head = v
             .get("head")
