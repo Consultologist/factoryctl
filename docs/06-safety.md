@@ -640,7 +640,7 @@ guard; they do not replace it.
 | the session's GitHub token named (rule 13; 0.3.0, #97; Decided, the owner, 2026-12-18) | `GH_TOKEN` or `GITHUB_TOKEN` as a word anywhere in the command (`$GH_TOKEN`, `${GITHUB_TOKEN:-x}`, `printenv GH_TOKEN`, `os.environ["GH_TOKEN"]`), or `${!prefix*}`/`${!prefix@}` with a prefix of either name: GitHub is reached through `gh`, whose commands the guard reads, not with the token in another program (`curl -H "Authorization: Bearer $GH_TOKEN" …`) |
 | a program that runs another with words of its own (0.3.0, #97; Decided, the owner, 2026-12-18) | `xargs`, `parallel`, and `find … -exec`, `-execdir`, `-ok` or `-okdir`, may run only `grep`, `egrep`, `fgrep`, `cat`, `wc`, `head`, `tail`, `ls`, `stat`, `file`, `sha1sum`, `sha256sum`, `md5sum`, `du`, `basename`, `dirname`, `echo`, `printf`, `jq`, `true` and `test` (`RUNNER_ALLOWED`), which only read: what they run takes words from their input or the files found, which the guard never sees. A wrapper (`env`, `timeout`, `nice`, `nohup`, `stdbuf`, `command`, `exec`, `sudo`, `setsid`, `time`), a placeholder (`-I R`, `{}`), an expansion, any other program, an option of theirs the guard does not know, and `parallel` with no command (it runs its arguments) are refused. `rg` is not in the list: it takes `--pre` from its input or from `RIPGREP_CONFIG_PATH`, and an assignment of `RIPGREP_CONFIG_PATH` anywhere is refused. A word of the reader's that cannot be read is refused, and every action of a `find` is checked up to the `;` or `+` that ends it (R27). `xargs` with no command runs `echo` and is allowed |
 | what a command is given on its input (0.3.0, #97; Decided, the owner, 2026-12-18) | a here-string's word and a here-document's body are checked as a command, as `bash -c` is (`bash <<< 'gh issue close 7'`), unless the whole input, its line continuations joined (outside single quotes and the bodies of here-documents whose marker is quoted, as bash joins them), is one simple command whose program is a known non-shell, with nothing else: its first line holds no `;`, `&`, `\|`, `(`, `)`, `{`, `}` or backtick, escaped or not, and every later line is a body of that line's here-documents (R27). So `bash -s \;cat <<< …`, `cat <<< … \⏎\| bash`, `{⏎cat <<< …⏎} \| bash` and `exec > >(bash)⏎cat <<< …` are read. Known non-shells (`NOT_SHELLS` in `src/guard/shell.rs`): `cat`, `tee`, `grep`, `wc`, `head`, `tail`, `jq`, `sort`, `echo`, `printf`, `read`, `git`, `gh`, `python3`, `node` and the like; the program is the line's first word, quotes and backslashes removed and assignments skipped. `done`, `sed` and `awk` are not in the list, since a loop's body, sed's `e` and awk's `system` can run commands. One that holds an expansion where the shell expands it is refused, since the guard cannot read it (`bash <<< "$cmd"`, `frob <<EOF … $x … EOF`). A line's here-documents take their bodies in the operators' order, and one whose marker never comes is refused. Commands nested more than 16 deep (here-documents, `-c`, `eval`) are refused (R26) |
-| what a shell's `-c` or `eval` runs (0.3.0, #97, R26, R27) | every shell (`bash`, `sh`, `dash`, `zsh`, `ksh`, `rbash`, `ash`, `mksh`, `yash`, `fish`, `posh`, `csh`, `tcsh`) and command-string runner (`busybox` with a shell applet, other applets refused; `flock -c`, `watch` (not `gh run watch` when `gh`, `run` and `watch` are the first three words of one simple command, with only blanks or a backslash-newline between them: that is gh's own), `su -c`, `runuser -c`, `script -c`, `env -S`, each such option as a word of its own) is found twice: named anywhere in the command as written, also after a backtick, `$(`, `(`, a quote or `=`; and as any word of a simple command as the shell reads it, quotes and backslashes removed, line continuations joined, `$'…'` decoded (`bas''h`, `"bash"`, `$'\x62ash'`), and redirections left out (`bash 2>/dev/null -c …`). Each has its command string read: the shell's argv is modelled (`-o`, `+o`, `-O`, `+O`, `--rcfile`, `--init-file` take a value; `--` ends the options; `-c` alone, in a cluster or fish's `--command`), and an option it does not know, or a `-c` with no string, is refused. That string, and `eval`'s words, read from the command as written with their inner quotes, are checked as a command by every rule, the gh allow list included. One that holds a `$` or a backtick outside single quotes cannot be read and is refused (`bash -c "$cmd"`, `eval "$(frob)"`). A string given in a form not modelled here is accepted limit 13 |
+| what a shell's `-c` or `eval` runs (0.3.0, #97, R26, R27) | every shell (`bash`, `sh`, `dash`, `zsh`, `ksh`, `rbash`, `ash`, `mksh`, `yash`, `fish`, `posh`, `csh`, `tcsh`) and command-string runner (`busybox` with a shell applet, other applets refused; `flock -c`, `watch` (not `gh run watch` when `gh`, `run` and `watch` are the first three words of one simple command, with only blanks or a backslash-newline between them: that is gh's own), `su -c`, `runuser -c`, `script -c`, `env -S`, each such option as a word of its own) is found twice: named anywhere in the command as written, also after a backtick, `$(`, `(`, a quote or `=`; and as any word of a simple command in the guard's own reading of the shell's words, quotes and backslashes removed, line continuations joined, `$'…'` decoded (`bas''h`, `"bash"`, `$'\x62ash'`), and redirections left out (`bash 2>/dev/null -c …`). That reading is close to the shell's, not the same: it skips no comment and no here-document body, and a `'` inside double quotes misleads it (limit 13). Each has its command string read: the shell's argv is modelled (`-o`, `+o`, `-O`, `+O`, `--rcfile`, `--init-file` take a value; `--` ends the options; `-c` alone, in a cluster or fish's `--command`), and an option it does not know, or a `-c` with no string, is refused. That string, and `eval`'s words, read from the command as written with their inner quotes, are checked as a command by every rule, the gh allow list included. One that holds a `$` or a backtick outside single quotes cannot be read and is refused (`bash -c "$cmd"`, `eval "$(frob)"`). A string given in a form not modelled here is accepted limit 13 |
 | a `gh` command off the allow list (0.3.0, #97; Decided, the owner, 2026-12-18) | every `gh` but those listed in "The allow list for `gh`" below, and every `gh api` call but a read or a listed write |
 
 **What a shell rule reads.** Most shell rules (all but rules 1 and 12) read the command as five
@@ -860,8 +860,12 @@ under every build user's home.
       model can reach GitHub outside the list: clustered options (`su -lc`, `script -qc`, `env
       -iS`, fish's `-C`); a `<<` inside quotes, in a comment or after an escape, which the guard
       takes for a here-document, so the lines after it are not read as commands; a `$(…)` inside
-      the body of a here-document whose marker is not quoted, given to a known non-shell; and a
-      program name made by an expansion (`${SHELL} -c`). The same is already true of `python -c`
+      the body of a here-document whose marker is not quoted, given to a known non-shell; a
+      program name made by an expansion (`${SHELL} -c`), or by the shell from its own arguments
+      inside the string (`sh -c 'g$0 …' h`); a word the guard's reading of the words places
+      wrongly, after a comment or in a here-document's body holding a quote, or after a `'` inside
+      double quotes (the reading skips neither comments nor here-document bodies); and shells and
+      runners outside its lists (`ksh93`, `sg -c`, `xterm -e`). The same is already true of `python -c`
       with the session's token (limit 12). The bound is the token's permissions (it cannot merge;
       no Contents write, no Actions, no Secrets), the rulesets (layer 2) and the gate;
 - commands that set a branch's upstream (`git branch -u`, `--track`, `git push -u`). They are
@@ -1804,7 +1808,9 @@ the session's own). git, gh, ssh and gpg do not need them.
 #### The root step's decision
 
 **Decided (plan 3b build, 2026-11-23/24; plan 3c build, 2026-11-24).** It checks first that it
-runs as root, that `FACTORYCTL_BUILD` is set and the build's config loads, that whoever connected
+runs as root, that `FACTORYCTL_BUILD` is set and the build's config loads, that factoryctl's own
+settings (`/etc/factoryctl/factoryctl.toml`, root's, [05](05-configuration.md#the-tools-own-settings))
+load (0.3.0, #94: otherwise `tool_config`, before anything is acted on), that whoever connected
 is the build's driver user or root (`SO_PEERCRED`; 0.2.0, Task 16, review B4: before anything is
 acted on, a pending accept request included), that the build user has a
 home, shares no group with the driver user, and neither lingers nor has a user manager (0.2.0, Task
@@ -1856,6 +1862,18 @@ home, shares no group with the driver user, and neither lingers nor has a user m
   The line is at most 4096 bytes with its `\n`, cut between two characters or escapes and ended
   with `…`. At most 20 paths or problems are named, then `and N more`. Paths in the
   home are shown as `~/…`.
+- **The record (0.3.0, #94; Decided, the owner, 2026-12-17).** Each decision, on every request
+  (`session`, `update`, `doctor`), is also written to the journal namespace `factoryctl`, the
+  official record of what the root step decided: where it and `driver.log` disagree, the journal is
+  right. Its sockets are root's alone (`0600`, the package's drop-in), so neither the driver user
+  nor a session can add an entry or fill the journal to push others out; it holds no secret and no
+  file content. Each entry is read back before it counts as written, and `stop_on_write_failure`
+  decides what a missing one does. It is read with `sudo journalctl --namespace=factoryctl`; a
+  plain `journalctl` does not show it. How it is sent, read back and limited is in
+  [07](07-build-server.md#the-root-steps-record). *To verify on the server:* what the build user
+  and the driver user can do through the namespace's varlink socket `io.systemd.journal`, which
+  the drop-in does not cover (root `0666` in the container on systemd 259.9; journald answers their
+  `Rotate` with `PermissionDenied`; its other methods were not tried; ruling R33).
 - **The baseline's folder and file.** `/var/lib/factoryctl/` must be a root-owned folder, not a
   link, mode `0700` (created so if missing, as the `.deb` creates it, [08](08-distribution.md));
   `/var/lib/factoryctl/<build>/` a root-owned folder, not a link, mode
@@ -1929,9 +1947,9 @@ helper killed.
   before the file is replaced, root checks that the helper still runs and that the file is still the
   text it edited.
 - **What a wrong answer could do:** a plan's text that is not the base branch's would pin another
-  hash than the file's, and the owner is shown the path and the hash, not the text. When plan 2
-  is built the driver compares the checkout's file with the hash before every session, so the
-  mismatch stops the run (`plan_mismatch`); until then nothing uses a plan's hash. A wrong
+  hash than the file's, and the owner is shown the path and the hash, not the text. The driver
+  compares the checkout's file with the hash before every session (since plan 2), so the
+  mismatch stops the run (`plan_mismatch`). A wrong
   answer for `add protected` (the files that differ, or what the pattern names) changes what is shown,
   or refuses the edit because the pattern names a folder; root's own checks of the pattern stand
   whatever it says, and the owner is asked before the file is replaced.

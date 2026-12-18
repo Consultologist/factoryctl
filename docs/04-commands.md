@@ -1310,6 +1310,7 @@ usage errors (exit 2) that list the subcommands. Built in plan 4b (`src/init/`):
 | `init units <build>` | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` |
 | `init credentials <build>` | the folders `/etc/factoryctl/credentials/`, `…/<build>/` and, when the config lists an ssh key, `…/<build>/ssh/`, all root `0710`, group `factoryctl-drivers` (D10; needs the group, made by `init accounts`). An existing folder with another mode or group is changed only after one `[y/N]` naming them, and refused without a terminal. Never a token: it prints which files to put there |
 | `init settings <build>` | `/etc/factoryctl/claude-code/<build>/managed-settings.json`, the build's own managed settings, from that build's config alone (0.2.0) |
+| `init tool` | factoryctl's own settings, `/etc/factoryctl/factoryctl.toml`, and the journal namespace's, `/etc/systemd/journald@factoryctl.conf`; the same for every build, so it takes no build name (0.3.0, #94, [below](#factoryctl-init-tool)) |
 
 **Root only (Decided (plan 4b build, 2026-11-26), ruling R1).** Every subcommand runs as uid 0.
 Anyone else is refused before any question is asked or any file read, exit 1, with what the
@@ -1401,8 +1402,7 @@ parse, both texts are still shown, the old one is said to be invalid, and the qu
   credentials` or `[home] deploy_keys` (gone: the credentials are worked out, [05](05-configuration.md#home)).
   With `plans_by = "owner"` it writes `[areas.plans]` empty, since the plans are approved later with
   `add plan`; with `"session"` it writes no `stop_on_plan_change` and no `[areas.plans]`. The seven new
-  settings are asked even though the two skills settings act only from plan 3, so a config written
-  now is complete ([05](05-configuration.md#settings-that-are-read-but-do-nothing-yet)).
+  settings are asked, each with no default ([05](05-configuration.md)).
 - Two rules are checked only at the end, when the whole text is parsed back: the integration
   branch differs from the base branch, and the `claude_args` flag rules.
 - The text is written in docs/05's order and layout, every value quoted with `toml`'s own
@@ -1492,6 +1492,34 @@ account's Claude Code keeps its own
   file's first diff can reorder keys and reformat numbers (`1e3` becomes `1000.0`), and duplicate
   keys collapse ([guard-hook.md](guard-hook.md#merging-into-an-existing-file)).
 - It prints one `Next: sudo factoryctl doctor <build> checks them.` line per installed build.
+
+### `factoryctl init tool`
+
+**Decided (the owner, 2026-12-17; 0.3.0, #94).** factoryctl's own settings describe the server,
+not a build ([05](05-configuration.md#the-tools-own-settings)). Without them `run` refuses to start
+and the root step refuses every request (`tool_config`), each naming `sudo factoryctl init tool`;
+`doctor`'s `tool config` and `journal settings` rows fail. `init tool`:
+
+- runs as root, at a terminal (standard input and output both), since it asks for every value and
+  fills none in;
+- first reads the server's journal limits (`systemd-analyze --no-pager cat-config
+  systemd/journald.conf`); a value it cannot read, or a size of `0`, stops it before it asks
+  anything;
+- asks, in the file's order: the session logs' `keep_days` and `max_megabytes` (an empty answer
+  leaves a limit out, `0` keeps no log once the whole build is finished; at least one is needed),
+  the journal's `keep_days` and `max_megabytes` (empty follows the server's; `0` is refused, an age
+  of `0` being systemd's "no limit" and a size of `0` a limit of nothing; at least 4 megabytes) and
+  `stop_on_write_failure` (`yes` or `no`); each answer is checked and asked again when wrong;
+- shows `factoryctl.toml` and writes it on a yes, through the one install path (the confirm rule
+  above); then shows each pair of limits and the stricter it takes, and writes
+  `journald@factoryctl.conf` the same way ([07](07-build-server.md#the-root-steps-record)). A no
+  to the first writes neither;
+- ends with `Next: sudo systemctl daemon-reload, then sudo systemctl enable --now
+  systemd-journald@factoryctl.socket; if systemd-journald@factoryctl.service already runs, sudo
+  systemctl restart systemd-journald@factoryctl.service, so it reads its new limits. Then sudo
+  factoryctl doctor <build> checks them.`
+
+Run it again when the server's journal limits change (`doctor`'s `journal settings` row warns).
 
 **The last lines (Decided (plan 4b build), ruling R4).** Each subcommand ends by printing the next
 step; none runs `doctor` or `systemctl`. This replaces "Ends by running `factoryctl doctor

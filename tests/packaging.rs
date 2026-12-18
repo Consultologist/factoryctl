@@ -273,6 +273,33 @@ fn changelog_top_version_is_the_cargo_version() {
     );
 }
 
+/// From 0.3.0 on, every setting of format 3 acts, so docs/05 has no section of settings that
+/// are read but "do nothing yet" (0.3.0 was built in four plans, and `main` read settings plans 2
+/// and 3 had not built yet; that section said so until the release). Ruling F23.
+#[test]
+fn no_do_nothing_yet_section_from_0_3_0() {
+    let version = env!("CARGO_PKG_VERSION");
+    let parts: Vec<u32> = version
+        .split('.')
+        .map(|p| p.parse().expect("a numeric version"))
+        .collect();
+    if (parts[0], parts[1]) < (0, 3) {
+        return;
+    }
+    let docs = read("docs/05-configuration.md");
+    for heading in docs.lines().filter(|l| l.starts_with('#')) {
+        let h = heading.to_lowercase();
+        assert!(
+            !(h.contains("do nothing yet") || h.contains("read but do nothing")),
+            "docs/05 still has the section {heading:?} at version {version}"
+        );
+    }
+    assert!(
+        !docs.contains("Does nothing until"),
+        "docs/05 still lists settings that do nothing until a later plan, at version {version}"
+    );
+}
+
 /// Every `.rs` file under `dir`, recursively.
 fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {

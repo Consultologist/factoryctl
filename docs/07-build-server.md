@@ -335,6 +335,45 @@ step reaches the namespace's socket and `journalctl --sync` under the session un
 and how long the write, the save and the read back take
 ([`reference/systemd-notes.md`](../reference/systemd-notes.md#the-journal-namespace-factoryctl-facts-to-verify-on-the-server-030-94-ruling-r19)).
 
+**Where it lives, and its limits (0.3.0, #94).** The namespace is set up once per server: the
+package installs the socket's drop-in
+(`/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf`: `SocketMode=0600`,
+so only root writes to it, and `StopWhenUnneeded=no`, so it stays open), and `sudo factoryctl init
+tool` ([04](04-commands.md#factoryctl-init-tool)) writes `/etc/systemd/journald@factoryctl.conf`,
+then prints `sudo systemctl daemon-reload` and `sudo systemctl enable --now
+systemd-journald@factoryctl.socket` (and `sudo systemctl restart systemd-journald@factoryctl.service`
+when it already runs, since journald reads its settings when it starts). The journal is kept on
+disk (`Storage=persistent`, in `/var/log/journal/<machine-id>.factoryctl/`). A namespace does **not**
+follow the server's `journald.conf`, so `init tool` works its limits out:
+
+- it reads the server's own settings, drop-ins included, with `systemd-analyze --no-pager
+  cat-config systemd/journald.conf`, and takes the **stricter of each pair**: the smaller of
+  `[journal] max_megabytes` and the server's `SystemMaxUse=` as `SystemMaxUse=`, the shorter of
+  `[journal] keep_days` and the server's `MaxRetentionSec=` as `MaxRetentionSec=`. A limit set in
+  one place only counts; one set in neither is left out;
+- `SystemKeepFree=` is the server's (factoryctl has none of its own);
+- `MaxFileSec=1day`: a new file each day. **systemd deletes whole files**, so an entry goes only with
+  its file, and with one file a day an age is right to about a day;
+- `SystemMaxFiles=` is worked out so the count of files is never the limit that binds (journald
+  keeps 100 archived files by default, which with a file a day would cut a longer age short): the
+  most files that fit in the size (or the 4 GiB default cap) at the smallest file, 512 KiB (*to
+  verify*), or the age's days with today's file and nine rotated by size, whichever is more, plus
+  two, and never below 100 (ruling R16);
+- a server size of `0` (`SystemMaxUse=0`, `SystemKeepFree=0`) is not read as no limit (seen on
+  systemd 259.9: `SystemMaxUse=0` keeps nothing): `init tool` stops and names it (ruling R18). In
+  `factoryctl.toml`, `0` is refused for both `[journal]` limits: an age of `0` is systemd's "no
+  limit", a size of `0` a limit of nothing (ruling R32);
+- a line of the server's it cannot place in `[Journal]`, or a value it cannot read, stops it; it
+  never counts as unset.
+
+`init tool` shows each pair and its result before it writes. `doctor`'s `journal settings` row fails
+when the file is missing or a drop-in for the namespace exists, and warns when the file differs from
+what the server's limits and `factoryctl.toml` give now (the server's changed since): run `init tool`
+again. Its `journal socket` row checks the sockets are root's `0600`, and `journal entry` warns when a
+`doctor` request's entry was not written ([04](04-commands.md#factoryctl-doctor-build)). The facts still
+to verify on the server's systemd are in
+[`reference/systemd-notes.md`](../reference/systemd-notes.md#the-journal-namespace-factoryctl-facts-to-verify-on-the-server-030-94-ruling-r19).
+
 ### User namespaces stay restricted
 
 From 0.2.0 the session unit has `RestrictNamespaces=~user`: a session, and everything it starts,

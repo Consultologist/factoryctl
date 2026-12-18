@@ -15,25 +15,16 @@ one message that names every change; **it is converted by hand**, in the steps o
 config, `add area`, `add plan` and `add protected`, are in
 [04](04-commands.md#factoryctl-add-areaplanprotected-build).
 
-### Settings that are read but do nothing yet
-
-0.3.0 is built in four plans (1, 1b, 2 and 3) and released when all
-four are merged. The loader reads and checks every setting of format 3 since plan 1, and since plan 2
-(approved plans and the base branch) all but two act. The two skills settings are not used by the
-driver, the gate or the guard until plan 3
-([the design](superpowers/specs/2026-12-17-0.3.0-design.md#6-building-and-releasing-it)).
-**Do not trust them in a build run from `main` before the release:**
-
-| Setting | What it will do | Does nothing until |
-|---|---|---|
-| `[guard] skills_refused` | the guard refuses a `Skill` call naming one of them | plan 3 |
-| `[sessions] stop_on_skill_choice` | stop (or take the skill's recommended choice) when a skill asks for a choice | plan 3 |
-
-What acts since plan 2: `[build] stop_on_base_change`, `[areas] issues_by`, `[areas] plans_by`,
-`[areas] stop_on_plan_change` and `[areas.plans]`, each as its row below says
-([03](03-build-model.md#one-area-start-to-finish), [06](06-safety.md#approved-plans)).
+Every setting of format 3 acts from 0.3.0 on. The settings on approved plans, the owner's issues
+and the base branch (`[build] stop_on_base_change`, `[areas] issues_by`, `plans_by`,
+`stop_on_plan_change` and `[areas.plans]`) act as their rows below say
+([03](03-build-model.md#one-area-start-to-finish), [06](06-safety.md#approved-plans));
 `factoryctl runbook` prints the steps that fit `issues_by` and `plans_by`, and `doctor` has the rows
-`plans`, `area issues` and `base changes` ([04](04-commands.md#factoryctl-doctor-build)).
+`plans`, `area issues` and `base changes` ([04](04-commands.md#factoryctl-doctor-build)). The guard
+refuses a `Skill` call naming one of `[guard] skills_refused`, and the prompt's paragraph on a
+skill's choices comes from `[sessions] stop_on_skill_choice`
+([06](06-safety.md)). factoryctl's own settings, the same for every build, are in a file of their
+own ([below](#the-tools-own-settings)).
 
 **One build per server in this release (Decided, the owner, 2026-12-01, decision 2; 0.2.0's
 Task 8).** `/etc/factoryctl/builds` holds **one** config, counted as every loader counts
@@ -54,6 +45,10 @@ so the rule holds when several builds return. Several builds on one server are a
 | File | Owner and mode | Holds |
 |---|---|---|
 | `/etc/factoryctl/builds/<build>.toml` | root, `0644` | the build's config, the folder's only one (one build per server in this release); written by `factoryctl init config ask` or `init config file` (plan 4b) |
+| `/etc/factoryctl/factoryctl.toml` | root, `0644`, not writable by group or others, nor its folders | **0.3.0, #94:** factoryctl's own settings, the same for every build: the session logs' limits and the journal's ([below](#the-tools-own-settings)); written by `sudo factoryctl init tool`. Read by `run` (before each clean-up again), the root step and `doctor`, so the driver user must be able to read it |
+| `/etc/systemd/journald@factoryctl.conf` | root, `0644` | **0.3.0, #94:** the journal namespace `factoryctl`'s settings, the stricter of `[journal]` and the server's own limits, written by `init tool` ([07](07-build-server.md#the-root-steps-record)) |
+| `/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf` | root, `0644`; the package's | **0.3.0, #94:** the namespace's sockets root's alone (`SocketMode=0600`) and kept open (`StopWhenUnneeded=no`) |
+| `/var/log/journal/<machine-id>.factoryctl/` | systemd's | **0.3.0, #94:** the root step's decisions, the official record (`sudo journalctl --namespace=factoryctl`; a plain `journalctl` does not show them) |
 | `/etc/factoryctl/claude-code/` | root, `0755` | the builds' managed settings folders; made by the package (a creation-only `tmpfiles.d` line, 0.2.0) |
 | `/etc/factoryctl/claude-code/<build>/managed-settings.json` | root, `0644`, its folder root `0755` and **its folder's only entry** | the build's own Claude Code managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, the reviewed keys and this build's `[guard] plugins`. The build's session unit mounts the folder read-only over `/etc/claude-code`, so only its sessions see it ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); 0.2.0, Task 7). Written by `factoryctl init settings <build>`, which keeps the key order of a file it merges into; numbers may still be reformatted (a number is written as the JSON library prints it) |
 | `/etc/claude-code/managed-settings.json` | the server's, not factoryctl's | every other account's Claude Code reads it; factoryctl's sessions never see it. `doctor`'s `old settings` row warns while it still holds the guard's hook (0.1.0 wrote it), and nothing removes it for the admin |
@@ -413,12 +408,53 @@ in line with XDG, `init` suggests the XDG default under the driver's declared ho
 when the driver user's `XDG_STATE_HOME` is set and the configured folder is not under it
 ([04](04-commands.md#factoryctl-doctor-build)).
 
+## The tool's own settings
+
+**Decided (the owner, 2026-12-17; 0.3.0, #94).** These settings describe the server, not a build, so
+they are in a file of their own, `/etc/factoryctl/factoryctl.toml`, root's, checked as a build's
+config is: a plain file (not a link), root's and writable by neither its group nor others, nor its
+folder or that folder's parent, at most 64 KiB of UTF-8, unknown keys refused. **Required:** without
+it `run` refuses to start and the root step refuses every request, each naming `sudo factoryctl
+init tool`, which writes it ([04](04-commands.md#factoryctl-init-tool)); no value is filled in.
+`format` is this file's own number, apart from the build config's (`factoryctl version --json`
+shows it as `tool_config_format`). A limit that is not wanted is left out, since TOML has no
+`null`.
+
+```toml
+# /etc/factoryctl/factoryctl.toml
+format = 1
+
+[logs]                  # session logs
+keep_days = 90          # example values
+max_megabytes = 1024
+
+[journal]               # the root step's decisions
+keep_days = 365
+max_megabytes = 64
+stop_on_write_failure = false
+```
+
+| Key | Meaning | Default |
+|---|---|---|
+| `format` | `1` | required |
+| `[logs] keep_days` | a session log is deleted once older than this many days; `0`: none is kept once the whole build is finished (every area in `ids` built), and until then this limit deletes nothing | at least one of the two |
+| `[logs] max_megabytes` | the oldest session logs are deleted while a build's logs (`driver.log` counted, never deleted) pass this many megabytes (1024² bytes); `0` as for `keep_days` | at least one of the two |
+| `[journal] keep_days` | the journal namespace keeps entries this many days, or the server's limit if that is shorter; `0` is refused (systemd reads an age of `0` as no limit) | left out: the server's alone |
+| `[journal] max_megabytes` | the namespace uses at most this many megabytes, or the server's `SystemMaxUse=` if that is smaller; at least 4; `0` is refused (systemd reads a size of `0` as a limit of nothing) | left out: the server's alone |
+| `[journal] stop_on_write_failure` | when the journal did not keep the root step's entry: `true` refuses the request (`journal`, the run stops before the session is counted), `false` lets it go on and notifies the owner (`journal_missed`) | required |
+
+The logs' limits apply to each build apart, as [04](04-commands.md#old-session-logs) says, with
+what is never deleted. The journal's limits become `/etc/systemd/journald@factoryctl.conf`, as
+[07](07-build-server.md#the-root-steps-record) says: a namespace does not follow the server's
+`journald.conf`, so `init tool` takes the stricter of each pair, and since systemd deletes whole
+files and starts one a day, an age is right to about a day. A refusal of this file names the file,
+the line and column and the kind of error, never a value of it (ruling R21).
+
 ## The M39 build as a config
 
 In format 3, the form 0.3.0 reads. `stop_on_base_change`, `issues_by` and `plans_by` are set to what
 M39 did (nothing stops for the base branch, and the sessions file their issues and write their
-plans). The two skills settings that the table [above](#settings-that-are-read-but-do-nothing-yet)
-lists do nothing until plan 3.
+plans); no skill is refused, and a skill's choice is taken and recorded in the pull request.
 
 ```toml
 # /etc/factoryctl/builds/m39.toml
@@ -594,8 +630,7 @@ ask for the new settings; reading both formats would keep two versions of the sa
 `init config file <build> <file>` shows the difference between the installed config and the new
 file and asks before it replaces it, and `init config ask` asks the new questions from the start.
 A format 1 config also needs the two settings 0.2.0 added (`[sessions] limit_wait_hours` and `[gate]
-session_account`, [08](08-distribution.md#upgrading-from-010-to-020)). A binary built from `main`
-before the 0.3.0 release still reports version 0.2.2, but reads format 3 only.
+session_account`, [08](08-distribution.md#upgrading-from-010-to-020)).
 
 Here is a format 2 config, 0.2.2's, as `m39.toml`:
 

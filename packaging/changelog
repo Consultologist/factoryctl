@@ -1,3 +1,63 @@
+factoryctl (0.3.0-1) unstable; urgency=medium
+
+  * Breaking release, built in four plans (milestone 0.3.0): the config format
+    is 3, and the server needs factoryctl's own settings. The full upgrade is
+    in /usr/share/doc/factoryctl/docs/08-distribution.md, "Upgrading from
+    0.2.2 to 0.3.0"; these notes follow it.
+  * The config (#71, #78, #79, #87): format 3 puts each deploy key with its
+    repository; [home] credentials and deploy_keys are gone (the credentials
+    are worked out); seven settings are new: stop_on_base_change, issues_by,
+    plans_by, stop_on_plan_change, [areas.plans], skills_refused and
+    stop_on_skill_choice. A format 2 config is refused with every change to
+    make; it is converted by hand (docs/05, "Converting a format 2 config").
+    add area, add plan and add protected edit one entry of the config.
+  * The guard (#88, #97, #108 to #110): every Bash command is read five ways,
+    and a git, gh or factoryctl whose subcommand cannot be read is refused;
+    gh runs only from an allow list (closing an issue or a pull request, a
+    label's removal and a base change are refused); more ways of writing a
+    file are known; a shell's -c and eval are read as commands. The LSP tool
+    is allowed for read operations only (#76), and the skills of [guard]
+    skills_refused are refused (#77). The limits left are named in docs/06.
+  * Approved plans and the base branch (#62, #63, #64, #72, #84, #90 to #93):
+    an update of the checkout before every session; a checkout or worktree
+    only behind is not tampering; with plans_by = "owner" each session is
+    handed its approved plan and must confirm it with a receipt, and the gate
+    requires it (accept plan); with issues_by = "owner" only the owner's
+    issues count; protected changes on the base branch stop or are told
+    (stop_on_base_change); doctor's rows plans, area issues, base changes.
+  * The gate (#65, #66, #100, #101): a moved submodule pin must point into a
+    content repository's integration branch, forward (submodule_pin); a link
+    a pull request adds must stay inside the project (link_out); a pull
+    request whose own commits change and put back a protected path is merged
+    with a squash (merged_squashed), and one GitHub lists short stops
+    (commit_list_short).
+  * Logs and records (#75, #82, #94): factoryctl's own settings in
+    /etc/factoryctl/factoryctl.toml, written by sudo factoryctl init tool; old
+    session logs deleted by their age and size, and by hand with delete logs
+    unlisted|unneeded; the root step's decisions in the journal namespace
+    factoryctl (sudo journalctl --namespace=factoryctl), each read back, about
+    0.5 s more per session request; tokens and cost per session, area and run
+    in status and the events; the accepted-baseline line names at most 20
+    entries, a whole folder as one.
+  * GitHub (#68, #73, #96): a ruleset on the area branches blocks force
+    pushes (setup prints it, doctor's area branches row checks it); squash
+    merging must be allowed (squash merges row); an environment may also
+    deploy from a tag or, with the owner as its only reviewer, from the
+    integration branch; a tag or area branches ruleset that someone other
+    than the admin role or the owner may bypass fails. The helper's start and
+    its gh are bounded (#89).
+  * Upgrade, with no build running: apt install factoryctl (claude-code stays
+    held at 2.1.330-1); convert the config, then sudo factoryctl init config
+    file <build> <file>; sudo factoryctl init tool, then the systemctl lines it
+    prints; the area branches' ruleset and squash merging on GitHub; sudo
+    factoryctl init units <build> only if [home] credentials listed the
+    credentials in another order; sudo factoryctl doctor <build>. The managed
+    settings, the unit templates and the baseline's format do not change: no
+    init settings and no accept config. With plans_by = "owner", the runbook
+    must say to post the receipt line at the end of every session.
+
+ -- Consultologist <noreply@consultologist.ai>  Fri, 18 Dec 2026 00:00:00 +0000
+
 factoryctl (0.2.2-1) unstable; urgency=medium
 
   * The small fixes (milestone 0.2.2: #53 to #61 and #67). The config format

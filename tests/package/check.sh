@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs inside a fresh ubuntu:26.04 container, as root: check.sh <deb> main|rmfail, or
 # check.sh <deb> upgrade <0.1.0-deb>, or check.sh <deb> upgrade-0.2.0 <0.2.0-deb>,
-# or check.sh <deb> upgrade-0.2.1 <0.2.1-deb>
+# or check.sh <deb> upgrade-0.2.1 <0.2.1-deb>, or check.sh <deb> upgrade-0.2.2 <0.2.2-deb>
 # Prints "PASS <row>" or "FAIL <row>: <why>"; exits 1 if any row failed.
 set -u
 deb=$(readlink -f "$1")
@@ -9,6 +9,8 @@ mode=${2:-main}
 src=$(cd "$(dirname "$0")/../.." && pwd)
 export DEBIAN_FRONTEND=noninteractive
 fails=0
+# The version the upgrade rows expect the new package to be.
+newv=0.3.0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1: $2"; fails=$((fails + 1)); }
 # row <name> <why-on-failure> <command...>
@@ -75,9 +77,11 @@ if [ "$mode" = rmfail ]; then
     exit
 fi
 
-if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0.2.1 ]; then
-    # check.sh <deb> upgrade <0.1.0-deb> and check.sh <deb> upgrade-0.2.0 <0.2.0-deb> and
-    # check.sh <deb> upgrade-0.2.1 <0.2.1-deb> (all three modes run this block): the new preinst
+if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0.2.1 ] \
+    || [ "$mode" = upgrade-0.2.2 ]; then
+    # check.sh <deb> upgrade <0.1.0-deb>, check.sh <deb> upgrade-0.2.0 <0.2.0-deb>,
+    # check.sh <deb> upgrade-0.2.1 <0.2.1-deb> and check.sh <deb> upgrade-0.2.2 <0.2.2-deb> (all
+    # four modes run this block): the new preinst
     # refuses an upgrade while a factoryctl driver or session runs. The fake driver is 0.1.0's own binary, blocked reading its config
     # (a FIFO); the other fakes are a copied bash running a script named after their first
     # argument, started from a /usr/bin/factoryctl that is then put back, so their executable
@@ -155,10 +159,11 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
     }
 
     oldlabel=0.1.0; [ "$mode" = upgrade-0.2.0 ] && oldlabel=0.2.0; [ "$mode" = upgrade-0.2.1 ] && oldlabel=0.2.1
+    [ "$mode" = upgrade-0.2.2 ] && oldlabel=0.2.2
     if out=$(apt-get install -y "$old" 2>&1) && [ "$(installed)" = "$want_old" ]; then pass "installs_$oldlabel"
     else fail "installs_$oldlabel" "$out"; exit 1; fi
     if [ "$mode" = upgrade-0.2.0 ]; then
-        # The 0.2.0 driver (blocked reading its config) stops the upgrade to 0.2.2.
+        # The 0.2.0 driver (blocked reading its config) stops the upgrade to the new version.
         upgrade_case refuses_upgrade_while_driver_runs run run t run foreground t
         # upgrade_from_0_2_0: a 0.2.0 server's files come through unchanged (contents, owners,
         # modes), the baseline still format 2 (the owner accepts the config once, afterwards).
@@ -187,7 +192,7 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
             after=$(snap)
             if [ $rc -ne 0 ] || [ "$(installed)" != "$want_new" ]; then
                 fail upgrade_from_0_2_0 "the upgrade failed (status $rc, installed $(installed)): $out"
-            elif [ "${newver%%-*}" != 0.2.2 ] || ! has "$(factoryctl version 2>&1)" "factoryctl 0.2.2 "; then
+            elif [ "${newver%%-*}" != "$newv" ] || ! has "$(factoryctl version 2>&1)" "factoryctl $newv "; then
                 fail upgrade_from_0_2_0 "version $newver, '$(factoryctl version 2>&1)'"
             elif [ "$before" != "$after" ]; then
                 fail upgrade_from_0_2_0 "changed: $before / $after"
@@ -199,7 +204,7 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
         exit
     fi
     if [ "$mode" = upgrade-0.2.1 ]; then
-        # The 0.2.1 driver (blocked reading its config) stops the upgrade to 0.2.2.
+        # The 0.2.1 driver (blocked reading its config) stops the upgrade to the new version.
         upgrade_case refuses_upgrade_while_driver_runs run run t run foreground t
         # upgrade_from_0_2_1: a 0.2.1 server's files come through unchanged (contents, owners,
         # modes), the baseline format 3 (no new format, so no accept config).
@@ -228,13 +233,102 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
             after=$(snap)
             if [ $rc -ne 0 ] || [ "$(installed)" != "$want_new" ]; then
                 fail upgrade_from_0_2_1 "the upgrade failed (status $rc, installed $(installed)): $out"
-            elif [ "${newver%%-*}" != 0.2.2 ] || ! has "$(factoryctl version 2>&1)" "factoryctl 0.2.2 "; then
+            elif [ "${newver%%-*}" != "$newv" ] || ! has "$(factoryctl version 2>&1)" "factoryctl $newv "; then
                 fail upgrade_from_0_2_1 "version $newver, '$(factoryctl version 2>&1)'"
             elif [ "$before" != "$after" ]; then
                 fail upgrade_from_0_2_1 "changed: $before / $after"
             else pass upgrade_from_0_2_1; fi
         fi
         reset
+        echo "rows failed: $fails"
+        [ "$fails" -eq 0 ]
+        exit
+    fi
+    if [ "$mode" = upgrade-0.2.2 ]; then
+        # The 0.2.2 driver (blocked reading its config) stops the upgrade to the new version.
+        upgrade_case refuses_upgrade_while_driver_runs run run t run foreground t
+        # upgrade_from_0_2_2: a 0.2.2 server's files come through unchanged (contents, owners,
+        # modes): a format-2 build config, the accounts, a credentials folder, a format-3 baseline,
+        # and the build's managed settings and session units, written by 0.2.2's own init.
+        reset
+        u=/etc/systemd/system/factoryctl-session-m39
+        ms=/etc/factoryctl/claude-code/m39/managed-settings.json
+        if ! out=$(apt-get install -y "$old" 2>&1) || [ "$(installed)" != "$want_old" ]; then
+            fail upgrade_from_0_2_2 "0.2.2 did not install: $out"
+        else
+            for a in builder driver; do id "$a" >/dev/null 2>&1 || useradd -m -U "$a"; done
+            usermod -aG factoryctl-drivers driver
+            mkdir -p /etc/factoryctl/credentials/m39 /var/lib/factoryctl/m39 /etc/systemd/system
+            rm -f "$u.socket" "$u@.service"
+            install -m 0644 "$src/tests/package/m39-format-2.toml" /etc/factoryctl/builds/m39.toml
+            chown root:factoryctl-drivers /etc/factoryctl/credentials/m39 && chmod 0710 /etc/factoryctl/credentials/m39
+            printf 'not-a-real-token\n' >/etc/factoryctl/credentials/m39/claude-token
+            chmod 0600 /etc/factoryctl/credentials/m39/claude-token
+            printf '{"format":3,"fingerprint":"x","nonce":"00"}\n' >/var/lib/factoryctl/m39/baseline.json
+            # 0.2.2's own init writes the units and the managed settings (new files, so no terminal
+            # is needed).
+            iout=$(factoryctl init settings m39 </dev/null 2>&1 && factoryctl init units m39 </dev/null 2>&1); irc=$?
+            files="/etc/factoryctl/builds/m39.toml /etc/factoryctl/credentials/m39/claude-token
+                /var/lib/factoryctl/m39/baseline.json $ms $u.socket $u@.service"
+            dirs="/etc/factoryctl /etc/factoryctl/builds /etc/factoryctl/credentials
+                /etc/factoryctl/credentials/m39 /var/lib/factoryctl /var/lib/factoryctl/m39
+                /etc/factoryctl/claude-code /etc/factoryctl/claude-code/m39"
+            snap() {
+                # shellcheck disable=SC2086
+                { sha256sum $files; for f in $files $dirs; do echo "$f $(mode_of "$f")"; done
+                  getent group factoryctl-drivers; } 2>&1
+            }
+            before=$(snap)
+            out=$(apt-get install -y "$deb" 2>&1); rc=$?
+            after=$(snap)
+            if [ $irc -ne 0 ]; then
+                fail upgrade_from_0_2_2 "0.2.2's init settings or init units failed: $iout"
+            elif [ $rc -ne 0 ] || [ "$(installed)" != "$want_new" ]; then
+                fail upgrade_from_0_2_2 "the upgrade failed (status $rc, installed $(installed)): $out"
+            elif [ "${newver%%-*}" != "$newv" ] || ! has "$(factoryctl version 2>&1)" "factoryctl $newv "; then
+                fail upgrade_from_0_2_2 "version $newver, '$(factoryctl version 2>&1)'"
+            elif [ "$before" != "$after" ] || ! has "$before" ":driver"; then
+                fail upgrade_from_0_2_2 "changed: $before / $after"
+            else pass upgrade_from_0_2_2; fi
+
+            # doctor_names_the_conversion: the format-2 config is refused, with every change named
+            # and the docs' section that shows them.
+            dout=$(timeout 300 factoryctl doctor m39 2>&1); drc=$?
+            if [ $drc -ne 0 ] && has "$dout" "format = 2 is factoryctl 0.2's config" \
+                && has "$dout" "Then set format = 3." && has "$dout" "Converting a format 2 config" \
+                && has "$dout" "[build] deploy_key" && has "$dout" "Remove [home] deploy_keys and [home] credentials"; then
+                pass doctor_names_the_conversion
+            else fail doctor_names_the_conversion "status $drc: $dout"; fi
+
+            # The conversion, as the admin makes it (docs/05): the same build in format 3.
+            install -m 0644 "$src/tests/fixtures/m39.toml" /etc/factoryctl/builds/m39.toml
+
+            # doctor_names_init_tool: with the config converted, doctor names init tool for the
+            # missing /etc/factoryctl/factoryctl.toml and the journal's settings.
+            dout=$(timeout 300 factoryctl doctor m39 2>&1); drc=$?
+            if [ $drc -ne 0 ] && has "$dout" "tool config: factoryctl's own config cannot be used" \
+                && has "$dout" "Write it with sudo factoryctl init tool" \
+                && has "$dout" "journal settings: /etc/systemd/journald@factoryctl.conf is missing" \
+                && has "$dout" "Run sudo factoryctl init tool"; then
+                pass doctor_names_init_tool
+            else fail doctor_names_init_tool "status $drc: $dout"; fi
+
+            # units_unchanged and settings_unchanged: what the new version renders from the converted
+            # config is what 0.2.2 wrote, so the upgrade needs neither init units nor init settings
+            # (with the credentials listed in the order 0.3.0 works them out). Without a terminal,
+            # init refuses a changed file and shows it; an unchanged one it says so of, exit 0.
+            uout=$(factoryctl init units m39 </dev/null 2>&1); urc=$?
+            if [ $urc -eq 0 ] && has "$uout" "$u.socket is unchanged." && has "$uout" "$u@.service is unchanged."; then
+                pass units_unchanged
+            else fail units_unchanged "status $urc: $uout"; fi
+            sout=$(factoryctl init settings m39 </dev/null 2>&1); src_rc=$?
+            if [ $src_rc -eq 0 ] && has "$sout" "$ms is unchanged."; then
+                pass settings_unchanged
+            else fail settings_unchanged "status $src_rc: $sout"; fi
+        fi
+        reset
+        userdel -r builder >/dev/null 2>&1; userdel -r driver >/dev/null 2>&1
+        rm -f "$u.socket" "$u@.service"
         echo "rows failed: $fails"
         [ "$fails" -eq 0 ]
         exit
@@ -315,7 +409,7 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
         after=$(snap)
         if [ $rc -ne 0 ] || [ "$(installed)" != "$want_new" ]; then
             fail upgrade_from_0_1_0 "the upgrade failed (status $rc, installed $(installed)): $out"
-        elif [ "${newver%%-*}" != 0.2.2 ] || ! has "$(factoryctl version 2>&1)" "factoryctl 0.2.2 "; then
+        elif [ "${newver%%-*}" != "$newv" ] || ! has "$(factoryctl version 2>&1)" "factoryctl $newv "; then
             fail upgrade_from_0_1_0 "version $newver, '$(factoryctl version 2>&1)'"
         elif [ "$before" != "$after" ] || ! has "$before" tester; then
             fail upgrade_from_0_1_0 "changed: $before / $after"
