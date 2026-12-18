@@ -61,7 +61,15 @@
 //!     pushes (#97);
 //! 11. `gh` arguments made by an expansion that becomes options (`a='-X DELETE'; gh api $a/…`,
 //!     `gh pr edit 1 $flags`), and inside a quoted command an option's value with a blank before
-//!     the group (`bash -c 'gh -H "a b" frob …'`).
+//!     the group (`bash -c 'gh -H "a b" frob …'`);
+//! 12. a program that reads its own environment, and `env` or `printenv` with no name, which can
+//!     use or show the session's token without naming it;
+//! 13. a command string given to a shell or runner in a form the guard does not model: clustered
+//!     options (`su -lc`, `script -qc`, `env -iS`, fish's `-C`), a `<<` inside quotes, a comment
+//!     or after an escape, a `$(…)` inside an unquoted here-document's body, a program name made by
+//!     an expansion (`${SHELL} -c`). It can reach GitHub outside the gh allow list, as `python -c`
+//!     can; the bound is the token's permissions, the rulesets and the gate (the owner,
+//!     2026-12-18, Option C).
 //!
 //! The allow list for `gh` (#97): a session may run only the gh commands in [`GH_ALLOWED`], `gh
 //! api` reads, and the writes in [`GH_API_WRITES`]; see [`gh_api`] and docs/06-safety.md.
@@ -370,6 +378,9 @@ pub struct ShellRules {
     /// `GH_TOKEN` and `GITHUB_TOKEN` as words, and `${!prefix*}`, which lists the names.
     token: Regex,
     token_names: Regex,
+    /// What may stand before a `watch` that is gh's own: `gh` and `run` as the first two words of
+    /// one simple command, with only blanks or backslash-newlines between them (#97, round 4).
+    gh_run: Regex,
 
     /// The command and its regex.
     forbid: Vec<(String, Regex)>,
@@ -672,31 +683,115 @@ impl ShellRules {
     }
 }
 
-/// `cmd` with each backslash-newline outside single quotes removed, as the shell joins lines.
+/// The here-documents a line opens, in order, as [`ShellRules::fed_to_a_shell`] finds them: each
+/// marker, whether it is `<<-`, and whether it is quoted. Here-strings are left out.
+fn here_documents(line: &[char]) -> Vec<(String, bool, bool)> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < line.len() {
+        let operator = line.get(i) == Some(&'<')
+            && line.get(i + 1) == Some(&'<')
+            && (i == 0 || line.get(i - 1) != Some(&'<'));
+        if !operator {
+            i += 1;
+            continue;
+        }
+        let string = line.get(i + 2) == Some(&'<');
+        let mut j = i + if string { 3 } else { 2 };
+        let dash = !string && line.get(j) == Some(&'-');
+        if dash {
+            j += 1;
+        }
+        while matches!(line.get(j), Some(' ' | '\t')) {
+            j += 1;
+        }
+        let (word, end) = read_word(line, j);
+        i = end.max(i + 2);
+        if string || word.is_empty() {
+            continue;
+        }
+        let raw: String = line.get(j..end).unwrap_or_default().iter().collect();
+        found.push((word, dash, raw.contains(['\'', '"', '\\'])));
+    }
+    found
+}
+
+/// `cmd` with each backslash-newline removed where the shell joins lines: outside single quotes,
+/// and in the body of a here-document whose marker is not quoted. A quoted marker's body is kept
+/// as written (#97, S26, round 4). Bodies are placed as [`ShellRules::fed_to_a_shell`] places them.
 fn joined_continuations(cmd: &str) -> String {
-    let mut out = String::with_capacity(cmd.len());
+    let c: Vec<char> = cmd.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(c.len());
     let mut single = false;
-    let mut chars = cmd.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut line_start = 0;
+    let mut i = 0;
+    while let Some(&ch) = c.get(i) {
+        i += 1;
         match ch {
             '\'' => {
                 single = !single;
                 out.push(ch);
             }
-            '\\' if !single => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                } else {
+            '\\' if !single => match c.get(i) {
+                Some('\n') => i += 1,
+                Some(&next) => {
                     out.push(ch);
-                    if let Some(next) = chars.next() {
-                        out.push(next);
+                    out.push(next);
+                    i += 1;
+                }
+                None => out.push(ch),
+            },
+            '\n' => {
+                let opened = here_documents(out.get(line_start..).unwrap_or_default());
+                out.push(ch);
+                for (marker, dash, quoted) in opened {
+                    // One body line at a time, joined where the body is not quoted.
+                    while i < c.len() {
+                        let mut line: Vec<char> = Vec::new();
+                        let mut ended = false;
+                        while let Some(&b) = c.get(i) {
+                            i += 1;
+                            if b == '\n' {
+                                ended = true;
+                                break;
+                            }
+                            if b == '\\' && !quoted {
+                                match c.get(i) {
+                                    Some('\n') => {
+                                        i += 1;
+                                        continue;
+                                    }
+                                    Some(&next) => {
+                                        line.push(b);
+                                        line.push(next);
+                                        i += 1;
+                                        continue;
+                                    }
+                                    None => {}
+                                }
+                            }
+                            line.push(b);
+                        }
+                        let bare: String = if dash {
+                            line.iter().skip_while(|&&b| b == '\t').collect()
+                        } else {
+                            line.iter().collect()
+                        };
+                        out.extend(line);
+                        if ended {
+                            out.push('\n');
+                        }
+                        if bare == marker {
+                            break;
+                        }
                     }
                 }
+                line_start = out.len();
             }
             _ => out.push(ch),
         }
     }
-    out
+    out.into_iter().collect()
 }
 
 /// The whole input is one simple command whose first word is a known non-shell, with nothing else:
@@ -918,12 +1013,21 @@ fn command_string(name: &str, words: &[(String, String)]) -> Result<Option<Strin
 
 impl ShellRules {
     /// Every shell and command-string runner named anywhere in the command as written (also
-    /// after a backtick, `$(`, `(`, a quote or `=`) has its command string read as a command by
-    /// every rule; one that cannot be found or read is refused (#97, R27b).
+    /// after a backtick, `$(`, `(`, a quote or `=`), and every word of a simple command that is one
+    /// as the shell reads it (quotes, backslashes and line continuations removed, `$'…'` decoded,
+    /// redirections left out), has its command string read as a command by every rule; one that
+    /// cannot be found or read is refused (#97, R27b, round 4).
     fn command_strings(&self, cmd: &str, depth: usize) -> Option<String> {
+        let unreadable = |name: &str| {
+            format!(
+                "the guard cannot read the command {name} runs: write it out, as one plain \
+                 argument"
+            )
+        };
+        let mut inners: Vec<String> = Vec::new();
+        let runs = |name: &str| SHELLS.contains(&name) || STRING_RUNNERS.contains(&name);
+        // The command as written, a name at any word boundary.
         let c: Vec<char> = cmd.chars().collect();
-        // The two name tokens before this one: `gh run watch` is gh's, not the `watch` program.
-        let mut before: [String; 2] = Default::default();
         let mut i = 0;
         while i < c.len() {
             let starts = i == 0 || c.get(i - 1).is_some_and(|&p| bounds_a_name(p));
@@ -935,34 +1039,100 @@ impl ShellRules {
                 .find(|&k| c.get(k).is_some_and(|&ch| bounds_a_name(ch)))
                 .unwrap_or(c.len());
             let token: String = c.get(i..end).unwrap_or_default().iter().collect();
+            let at = i;
             i = end;
             let token = token.replace('\\', "");
-            let name = token.rsplit('/').next().unwrap_or_default().to_string();
-            let gh_run = before[0].rsplit('/').next() == Some("gh") && before[1] == "run";
-            before = [std::mem::take(&mut before[1]), name.clone()];
-            let name = name.as_str();
-            if !SHELLS.contains(&name) && !STRING_RUNNERS.contains(&name)
-                || (gh_run && name == "watch")
-            {
+            let name = token.rsplit('/').next().unwrap_or_default();
+            if !runs(name) {
                 continue;
+            }
+            if name == "watch" {
+                let before: String = c.get(..at).unwrap_or_default().iter().collect();
+                if self.gh_run.is_match(&before) {
+                    continue;
+                }
             }
             match command_string(name, &argv(&c, end)) {
                 Ok(None) => {}
-                Ok(Some(inner)) => {
-                    if let Err(reason) = self.check_at(&inner, depth + 1) {
-                        return Some(reason);
-                    }
+                Ok(Some(inner)) => push_new(&mut inners, &inner),
+                Err(()) => return Some(unreadable(name)),
+            }
+        }
+        // Each simple command's words as the shell reads them.
+        for words in simple_commands(&joined_continuations(cmd)) {
+            for (n, (word, _)) in words.iter().enumerate() {
+                let name = word.rsplit('/').next().unwrap_or_default();
+                if !runs(name) {
+                    continue;
                 }
-                Err(()) => {
-                    return Some(format!(
-                        "the guard cannot read the command {name} runs: write it out, as one \
-                         plain argument"
-                    ));
+                let first = |k: usize| words.get(k).map(|(w, _)| w.as_str());
+                let gh_run = n == 2
+                    && name == "watch"
+                    && first(0).and_then(|w| w.rsplit('/').next()) == Some("gh")
+                    && first(1) == Some("run");
+                if gh_run {
+                    continue;
+                }
+                match command_string(name, words.get(n + 1..).unwrap_or_default()) {
+                    Ok(None) => {}
+                    Ok(Some(inner)) => push_new(&mut inners, &inner),
+                    Err(()) => return Some(unreadable(name)),
                 }
             }
         }
-        None
+        inners
+            .iter()
+            .find_map(|inner| self.check_at(inner, depth + 1).err())
     }
+}
+
+/// Each simple command's words in `text`, as the shell reads them ([`read_word_as`], `$'…'`
+/// decoded) and as written. A redirection, its file descriptor and its target are left out, so
+/// they do not end a command's argv (`bash 2>/dev/null -c …`); a process substitution's `(` starts
+/// a command of its own (#97, round 4).
+fn simple_commands(text: &str) -> Vec<Vec<(String, String)>> {
+    let c: Vec<char> = text.chars().collect();
+    let mut commands: Vec<Vec<(String, String)>> = vec![Vec::new()];
+    let mut k = 0;
+    while k < c.len() {
+        match c.get(k) {
+            Some(' ' | '\t') => k += 1,
+            Some('&') if c.get(k + 1) == Some(&'>') => k += 1,
+            Some('<' | '>') => {
+                let from = k;
+                while matches!(c.get(k), Some('<' | '>' | '&' | '|')) {
+                    k += 1;
+                }
+                let operator: String = c.get(from..k).unwrap_or_default().iter().collect();
+                if operator == "<<" && c.get(k) == Some(&'-') {
+                    k += 1;
+                }
+                while matches!(c.get(k), Some(' ' | '\t')) {
+                    k += 1;
+                }
+                if c.get(k) != Some(&'(') {
+                    let (_, end) = read_word(&c, k);
+                    k = end;
+                }
+            }
+            Some(';' | '&' | '|' | '\n' | '(' | ')' | '`') => {
+                commands.push(Vec::new());
+                k += 1;
+            }
+            _ => {
+                let (word, end) = read_word_as(&c, k, true);
+                let raw: String = c.get(k..end).unwrap_or_default().iter().collect();
+                let descriptor = matches!(c.get(end), Some('<' | '>'))
+                    && (raw.chars().all(|ch| ch.is_ascii_digit())
+                        || raw.starts_with('{') && raw.ends_with('}'));
+                if !descriptor && let Some(command) = commands.last_mut() {
+                    command.push((word, raw));
+                }
+                k = end.max(k + 1);
+            }
+        }
+    }
+    commands
 }
 
 /// A here-document waiting for its body.
@@ -1256,6 +1426,9 @@ impl ShellRules {
             forbid,
             token: re(r"\b(?:GH_TOKEN|GITHUB_TOKEN)\b")?,
             token_names: re(r"\$\{!([A-Za-z_][A-Za-z0-9_]*)[*@]\}")?,
+            gh_run: re(
+                r#"(?:^|[;&|\n(`{])[ \t]*(?:[^\s;&|()`'"$<>{}=\\]*/)?gh(?:[ \t]|\\\n)+run(?:[ \t]|\\\n)+$"#,
+            )?,
         })
     }
 
@@ -1478,14 +1651,92 @@ fn targets(cmd: &str) -> Vec<String> {
     out
 }
 
+/// The text of a `$'…'` from `from`, just after its opening quote, decoded into `w` as bash
+/// decodes it; returns where the word goes on, after the closing quote.
+fn ansi_c(c: &[char], from: usize, w: &mut String) -> usize {
+    let mut i = from;
+    // Up to `most` digits of `radix` from `i`, as a character.
+    let number = |i: &mut usize, radix: u32, most: usize| -> Option<char> {
+        let mut n: u32 = 0;
+        let mut read = 0;
+        while read < most {
+            match c.get(*i).and_then(|d| d.to_digit(radix)) {
+                Some(d) => {
+                    n = n.saturating_mul(radix).saturating_add(d);
+                    *i += 1;
+                    read += 1;
+                }
+                None => break,
+            }
+        }
+        (read > 0).then(|| char::from_u32(n)).flatten()
+    };
+    while let Some(&ch) = c.get(i) {
+        i += 1;
+        if ch == '\'' {
+            return i;
+        }
+        if ch != '\\' {
+            w.push(ch);
+            continue;
+        }
+        let Some(&e) = c.get(i) else {
+            w.push(ch);
+            break;
+        };
+        i += 1;
+        let decoded = match e {
+            'a' => Some('\u{7}'),
+            'b' => Some('\u{8}'),
+            'e' | 'E' => Some('\u{1b}'),
+            'f' => Some('\u{c}'),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            'v' => Some('\u{b}'),
+            '\\' | '\'' | '"' | '?' => Some(e),
+            '0'..='7' => {
+                i -= 1;
+                number(&mut i, 8, 3)
+            }
+            'x' => number(&mut i, 16, 2),
+            'u' => number(&mut i, 16, 4),
+            'U' => number(&mut i, 16, 8),
+            'c' => {
+                let x = c.get(i).copied();
+                i += 1;
+                x.and_then(|x| char::from_u32(u32::from(x) & 0x1f))
+            }
+            _ => None,
+        };
+        match decoded {
+            Some(d) => w.push(d),
+            None => {
+                w.push(ch);
+                w.push(e);
+            }
+        }
+    }
+    i.min(c.len())
+}
+
 /// One shell word from `start`: up to unquoted whitespace or a shell operator.
 /// Quotes and backslashes are removed; `$'…'` and `$"…"` count as quotes.
 fn read_word(c: &[char], start: usize) -> (String, usize) {
+    read_word_as(c, start, false)
+}
+
+/// [`read_word`], with `$'…'`'s escapes decoded as bash does (`\x62`, `\163`, `\u0062`) when
+/// `ansi` (#97, round 4).
+fn read_word_as(c: &[char], start: usize, ansi: bool) -> (String, usize) {
     let mut w = String::new();
     let mut i = start;
     while let Some(&ch) = c.get(i) {
         match ch {
             ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | '(' | ')' => break,
+            '$' if ansi && c.get(i + 1) == Some(&'\'') => {
+                i = ansi_c(c, i + 2, &mut w);
+            }
             '\\' => {
                 if let Some(&n) = c.get(i + 1) {
                     w.push(n);

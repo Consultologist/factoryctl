@@ -3060,6 +3060,80 @@ fn beside_graphql_only_the_querys_words_are_a_value() {
     ]);
 }
 
+/// A shell or runner whose name is split by quotes or backslashes, or written as ANSI-C `$'…'`,
+/// is found on the word as the shell reads it; a redirection does not end its argv (#97, round 4).
+#[test]
+fn a_runner_named_through_quotes_is_found() {
+    let gist = "gh api -f query=a gists -f 'files[a][content]=x' -f 'c=d -i graphql'";
+    check_all(&[
+        ("bas''h -c \"$c\"", false),
+        ("ba\"s\"h -c \"$c\"", false),
+        ("$'bash' -c \"$c\"", false),
+        ("$'\\x62ash' -c \"$c\"", false),
+        ("$'ba\\163h' -c \"$c\"", false),
+        ("$'\\u0062ash' -c \"$c\"", false),
+        ("\"bash\" -c \"$c\"", false),
+        ("\"bash\" -c 'gh issue close 7'", false),
+        (&format!("bas''h -c \"{gist}\""), false),
+        ("bas\\\nh -c \"$c\"", false),
+        ("bash 2>/dev/null -c \"$c\"", false),
+        ("bash &>/dev/null -c \"$c\"", false),
+        ("bash </dev/null -c 'gh issue close 7'", false),
+        ("e''nv -S \"$c\"", false),
+        ("bash >&- -c \"$c\"", false),
+        ("bash 2>&1 -c \"$c\"", false),
+        ("bash {fd}>/dev/null -c \"$c\"", false),
+        ("bash >| /tmp/x -c \"$c\"", false),
+        ("w''atch \"$c\"", false),
+        ("echo $(\"bash\" -c \"$c\")", false),
+        ("\"bash\" ./build.sh", true),
+        ("ba''sh -c 'gh pr view 1'", true),
+        ("bash 2>/dev/null ./build.sh", true),
+    ]);
+}
+
+/// Backslash-newlines are not joined inside a quoted here-document's body, as bash does not join
+/// them (#97, round 4).
+#[test]
+fn continuations_are_not_joined_in_a_quoted_body() {
+    check_all(&[
+        (
+            "cat <<'EOF'\nx\\\nEOF\nbash <<< 'gh issue close 7'\nEOF",
+            false,
+        ),
+        ("cat <<'EOF'\nx\\\nEOF\nbash <<< \"$c\"\nEOF", false),
+        (
+            "cat <<\"EOF\"\nx\\\nEOF\nbash <<< 'gh issue close 7'\nEOF",
+            false,
+        ),
+        (
+            "cat <<\\EOF\nx\\\nEOF\nbash <<< 'gh issue close 7'\nEOF",
+            false,
+        ),
+        ("cat <<'EOF'\nx\\\nEOF", true),
+        ("cat <<EOF\na\\\nb\nEOF", true),
+        ("cat <<'EOF'\nit's\nEOF\necho a \\\n b", true),
+    ]);
+}
+
+/// `gh run watch` is gh's own only when gh, run and watch are the first three words of one simple
+/// command (#97, round 4).
+#[test]
+fn gh_run_watch_only_as_one_simple_command() {
+    check_all(&[
+        ("gh run;watch \"$c\"", false),
+        ("gh run ; watch \"$c\"", false),
+        ("gh run && watch \"$c\"", false),
+        ("gh run&watch \"$c\"", false),
+        ("gh run|watch \"$c\"", false),
+        ("gh run\nwatch \"$c\"", false),
+        ("gh run watch \"$id\"", true),
+        ("gh run watch --exit-status 123", true),
+        ("gh run \\\nwatch \"$id\"", true),
+        ("x=$(gh run watch \"$id\")", true),
+    ]);
+}
+
 /// find's `-fprint`, `-fprint0`, `-fprintf` and `-fls` write the file they name (#97, round 4).
 #[test]
 fn finds_file_writing_actions_are_writers() {
