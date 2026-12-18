@@ -1809,9 +1809,7 @@ fn gh_commands_on_the_allow_list() {
         ("gh issue -h", true),
         ("gh api --help", true),
         ("gh issue close --help", true),
-        ("gh", true),
-        ("command -v gh", true),
-        ("which gh && gh --version", true),
+        ("gh --version && gh auth status", true),
         ("gh -R o/r pr view 1", true),
         ("gh pr -R o/r view 1", true),
         ("gh pr view 1 --repo o/r", true),
@@ -2237,5 +2235,107 @@ fn more_ways_of_writing_a_file() {
         ("printf '%s\\n' w | ed -s .github/ci.yml", false),
         ("echo ed CLAUDE.md", true),
         ("git log --grep ex CLAUDE.md", true),
+    ]);
+}
+
+/// A help flag allows only as the last word; `-h` is a value's option in some subcommands.
+#[test]
+fn a_gh_help_flag_allows_only_as_the_last_word() {
+    check_all(&[
+        ("gh auth -h github.com logout", false),
+        ("gh auth -h github.com token", false),
+        ("gh repo -h x delete o/r --yes", false),
+        ("gh pr --help close 12", false),
+        ("gh --help issue close 7", false),
+        ("gh -h issue close 7", false),
+        ("gh --version issue close 7", false),
+        ("gh issue close --help 7", false),
+        ("gh issue close -h 7", false),
+        ("gh auth logout -h github.com", false),
+        ("gh auth -h", true),
+        ("gh pr --help", true),
+        ("gh issue close --help", true),
+        ("gh --help", true),
+        ("gh --version", true),
+        ("gh -h pr view 12", true),
+    ]);
+}
+
+/// `gh auth status` may run, but not print the token.
+#[test]
+fn gh_auth_status_does_not_show_the_token() {
+    check_all(&[
+        ("gh auth status -t", false),
+        ("gh auth status --show-token", false),
+        ("gh auth status --show-token=true", false),
+        ("gh auth status -ht", false),
+        ("gh auth status --hostname github.com -t", false),
+        ("gh auth status", true),
+        ("gh auth status --hostname github.com", true),
+    ]);
+}
+
+/// A `gh` with nothing after it only prints help, but after another word that program can give it
+/// arguments the guard never sees (`xargs gh`).
+#[test]
+fn a_gh_with_no_group_is_refused() {
+    check_all(&[
+        ("echo issue close 7 | xargs gh", false),
+        ("find . -name x -exec gh \\;", false),
+        ("x=1 gh", false),
+        ("echo close 7 | xargs gh issue", false),
+        ("gh issue", true),
+        ("command -v gh", false),
+        ("which gh", false),
+        // Alone, it only prints help.
+        ("gh", true),
+        ("gh --version", true),
+        ("gh status", true),
+        ("command -v git", true),
+    ]);
+}
+
+/// GraphQL is read wherever gh sends it, whatever the method; a method cannot be overridden.
+#[test]
+fn graphql_and_method_overrides_whatever_the_path_or_method() {
+    check_all(&[
+        ("gh api -X GET /graphql -f query='mutation { x }'", false),
+        (
+            "gh api https://api.github.com/graphql -X GET -f query='mutation { x }'",
+            false,
+        ),
+        ("gh api -X GET graphql -f query='mutation { x }'", false),
+        ("gh api '/graphql?query=mutation%20{x}'", false),
+        ("gh api -X GET /graphql -f query=\"$Q\"", false),
+        ("gh api \"$U\" -X GET -f query='mutation { x }'", false),
+        (
+            "gh api -X GET /graphql -f query='{ viewer { login } }'",
+            true,
+        ),
+        (
+            "gh api -X POST repos/o/r/issues/7/labels -H 'X-HTTP-Method-Override: PUT' -f 'labels[]=x'",
+            false,
+        ),
+        (
+            "gh api repos/o/r/git/refs/heads/x --header 'x-http-method-override: DELETE'",
+            false,
+        ),
+        (
+            "gh api repos/o/r/issues/7 -H\"X-Http-Method-Override: PATCH\"",
+            false,
+        ),
+        (
+            "gh api -X POST repos/o/r/issues/7/comments -f _method=DELETE",
+            false,
+        ),
+        (
+            "gh api -X POST repos/o/r/issues/7/comments -H \"$H\" -f body=x",
+            false,
+        ),
+        (
+            "gh api repos/o/r/pulls/12 -H 'Accept: application/vnd.github.v3.diff'",
+            true,
+        ),
+        ("gh api repos/o/r -H \"Authorization: token $T\"", true),
     ]);
 }

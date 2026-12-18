@@ -1279,8 +1279,9 @@ const GH_API_WRITES: [(&str, &str); 8] = [
     ("PATCH", "pulls/<n>"),
 ];
 /// The options of `gh api` that take a value, long and short (gh 2.46.0's manual page).
-/// `--repo` is not one of them: gh refuses it there (`gh -R o/r api …`), and the guard reads it as
-/// gh does before any other subcommand.
+/// `-R`/`--repo` is not an option of `gh api`: gh refuses it there with an error, and sends
+/// nothing. It is listed so that the guard skips its value as it does before any other
+/// subcommand (`gh -R o/r api …`), rather than read that value as the path.
 const GH_API_VALUED: [(&str, Option<char>); 11] = [
     ("repo", Some('R')),
     ("method", Some('X')),
@@ -1308,6 +1309,13 @@ const GH_UNREADABLE: &str =
     "the guard cannot read which gh command this is: write the subcommand out as a plain word";
 const GH_MUTATION: &str = "GraphQL mutations are refused: use the gh command (gh pr ready) or \
      a REST write on the paths /usr/share/doc/factoryctl/docs/06-safety.md lists";
+const GH_NOTHING: &str = "a gh without its subcommand only prints help, and another program \
+     could give it one the guard never sees (xargs gh): name the subcommand";
+const GH_TOKEN_SHOWN: &str = "gh auth status --show-token prints the session's token: leave it out";
+const GH_OVERRIDE: &str =
+    "a method override is refused: give the method with -X, as the guard reads it";
+const GH_QUERY_UNREAD: &str =
+    "the guard cannot read this GraphQL query: write the query out (-f query='…')";
 const GH_CLOSING: &str = "closing an issue or a pull request is the owner's";
 const GH_LABELS: &str = "removing labels is refused: add them with gh issue edit --add-label, or \
      gh api -X POST repos/<owner>/<repo>/issues/<n>/labels";
@@ -1352,8 +1360,9 @@ fn gh_allow_list(reading: &Reading, parse: Parse) -> Option<String> {
             Token::End => {
                 let refused = words.iter().enumerate().find_map(|(at, word)| {
                     let after = words.get(at + 1..).unwrap_or_default();
+                    // `at > 0`: another word stands before it, which may give it arguments.
                     GH.is_named_by(&word.text)
-                        .then(|| gh_command(after, parse).err())
+                        .then(|| gh_command(after, parse, at > 0).err())
                         .flatten()
                 });
                 if refused.is_some() {
@@ -1424,11 +1433,12 @@ fn has_expansion(text: &str) -> bool {
 }
 
 /// A gh command, from the words after `gh`.
-fn gh_command(words: &[GhWord], parse: Parse) -> Result<(), String> {
+fn gh_command(words: &[GhWord], parse: Parse, led: bool) -> Result<(), String> {
     let mut rest = words;
-    if rest
-        .first()
-        .is_some_and(|w| w.is_help(None) || w.is("--version"))
+    // A help flag, or `--version`, as the last word only prints: `-h` is a value's option in
+    // some subcommands (`gh auth -h <host> logout`), so anywhere else the command is still read.
+    if let [word] = rest
+        && (word.is_help(None) || word.is("--version"))
     {
         return Ok(());
     }
@@ -1438,7 +1448,15 @@ fn gh_command(words: &[GhWord], parse: Parse) -> Result<(), String> {
         Parse::Lenient => gh_first_of(&mut rest, &GH_GROUPS),
     };
     let Some(group) = group else {
-        return Ok(());
+        // Alone, it prints help. After another word (`xargs gh`, `which gh`), that program may
+        // give it a subcommand. The blunt reading loses a quoted word after `gh`
+        // (`"see gh <command>"`), and a redirection after it is no word
+        // (`` `gh <command>` `` in a here-document), so these are refused only when led, and
+        // only in the careful reading.
+        return match (parse, led) {
+            (Parse::Strict, true) => Err(GH_NOTHING.to_string()),
+            _ => Ok(()),
+        };
     };
     if group.unreadable {
         return Err(GH_UNREADABLE.to_string());
@@ -1451,7 +1469,9 @@ fn gh_command(words: &[GhWord], parse: Parse) -> Result<(), String> {
         return gh_api(options.iter().chain(rest).collect(), parse);
     }
     let group = group.text.as_str();
-    if rest.first().is_some_and(|w| w.is_help(None)) {
+    if let [word] = rest
+        && word.is_help(None)
+    {
         return Ok(());
     }
     let Some((_, subs)) = GH_ALLOWED.iter().find(|(g, _)| *g == group) else {
@@ -1472,17 +1492,25 @@ fn gh_command(words: &[GhWord], parse: Parse) -> Result<(), String> {
         }
     };
     let Some(sub) = sub else {
-        return Ok(());
+        return match (parse, led) {
+            (Parse::Strict, true) => Err(GH_NOTHING.to_string()),
+            _ => Ok(()),
+        };
     };
     if sub.unreadable {
         return Err(GH_UNREADABLE.to_string());
     }
     let sub = sub.text.as_str();
-    if rest.first().is_some_and(|w| w.is_help(Some(group))) {
+    if let [word] = rest
+        && word.is_help(Some(group))
+    {
         return Ok(());
     }
     if !subs.contains(&sub) {
         return Err(gh_not_allowed(group, Some(sub)));
+    }
+    if (group, sub) == ("auth", "status") && rest.iter().any(shows_the_token) {
+        return Err(GH_TOKEN_SHOWN.to_string());
     }
     if sub == "edit" {
         // The labels are only added, and a pull request's base is set when it is created.
@@ -1498,6 +1526,14 @@ fn gh_command(words: &[GhWord], parse: Parse) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `--show-token`, or a cluster of short options holding `-t` (`-t`, `-ht`).
+fn shows_the_token(word: &GhWord) -> bool {
+    let t = word.text.as_str();
+    t == "--show-token"
+        || t.starts_with("--show-token=")
+        || (t.starts_with('-') && !t.starts_with("--") && t.contains('t'))
 }
 
 /// The first word of `rest` that is one of `names`, or a word that is neither an option nor a
@@ -1644,8 +1680,21 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
                 fields.push(GhField::read(&value, unreadable, name == "field"))
             }
             "input" => input = true,
+            "header" if overrides_the_method(&value, unreadable) => {
+                return Err(GH_OVERRIDE.to_string());
+            }
             _ => {}
         }
+    }
+    if fields.iter().any(|f| f.key.as_deref() == Some("_method")) {
+        return Err(GH_OVERRIDE.to_string());
+    }
+    // A mutation in a query, wherever the call goes and whatever its method.
+    if fields.iter().any(|f| {
+        f.key.as_deref() == Some("query")
+            && f.value.as_ref().is_some_and(|q| q.contains("mutation"))
+    }) {
+        return Err(GH_MUTATION.to_string());
     }
     if methods.iter().any(Option::is_none) {
         return Err(
@@ -1662,11 +1711,23 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
         };
         methods.push(method.to_string());
     }
+    // GraphQL by its path (`graphql`, `/graphql`, its full address), whatever the method; and a
+    // query that cannot be read is refused also where the path cannot be read.
     let graphql = match parse {
-        Parse::Strict => paths.len() == 1 && paths.first().is_some_and(|p| p.is("graphql")),
-        Parse::Lenient => paths.iter().any(|p| p.is("graphql")),
+        Parse::Strict => paths.len() == 1 && paths.first().is_some_and(|p| is_graphql(p)),
+        Parse::Lenient => paths.iter().any(|p| is_graphql(p)),
     };
+    let unread_path = paths.iter().any(|p| p.unreadable);
+    let unread_query = fields
+        .iter()
+        .any(|f| f.key.as_deref() == Some("query") && f.value.is_none());
+    if unread_path && unread_query {
+        return Err(GH_QUERY_UNREAD.to_string());
+    }
     if graphql {
+        if paths.iter().any(|p| p.text.contains("mutation")) {
+            return Err(GH_MUTATION.to_string());
+        }
         if parse == Parse::Lenient && words.iter().any(|w| w.text.contains("mutation")) {
             return Err(GH_MUTATION.to_string());
         }
@@ -1787,11 +1848,24 @@ fn gh_api_shape(path: &str) -> Option<&'static str> {
     GH_API_WRITES.iter().map(|(_, s)| *s).find(|s| *s == shape)
 }
 
+/// The path goes to GraphQL: `graphql`, or a path or an address whose last part is, before
+/// any `?`.
+fn is_graphql(path: &GhWord) -> bool {
+    let p = path.text.split('?').next().unwrap_or_default();
+    !path.unreadable && (p == "graphql" || p.ends_with("/graphql"))
+}
+
+/// A header that overrides the method (`X-HTTP-Method-Override`, in any case), or one whose name
+/// cannot be read: an escape leaves digits, an expansion its `$`.
+fn overrides_the_method(header: &str, unreadable: bool) -> bool {
+    let name = header.split(':').next().unwrap_or_default();
+    let plain = name.chars().all(|c| c.is_ascii_alphabetic() || c == '-');
+    name.to_ascii_lowercase().contains("method") || (unreadable && !plain)
+}
+
 /// `gh api graphql`: a query written out, without a mutation.
 fn gh_graphql(fields: &[GhField], input: bool) -> Result<(), String> {
-    let unreadable = || {
-        "the guard cannot read this GraphQL query: write the query out (-f query='…')".to_string()
-    };
+    let unreadable = || GH_QUERY_UNREAD.to_string();
     if input {
         return Err(unreadable());
     }

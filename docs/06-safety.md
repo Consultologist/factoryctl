@@ -674,14 +674,24 @@ these `gh` commands; every other one is refused, and the refusal names the list:
 - `pr view|list|checks|diff|status|create|comment|edit|ready`, `issue
   view|list|status|create|comment|edit`, `run view|list|watch`, `workflow view|list`, `label
   list|create`, `release view|list`, `repo view`, `search` (any), `status`, `auth status`, `alias
-  list`, `version`, `help`, and gh's own `--version`, `--help` and `-h` (right after `gh`, a group
-  or a subcommand; `-h` is not help in `gh auth`, `gh config` and `gh repo`, where some
-  subcommands take it for `--hostname`: gh 2.46.0's manual pages);
+  list`, `version`, `help`, and gh's own `--version`, `--help` and `-h` as the **last word**, right
+  after `gh`, a group or a subcommand (`gh pr --help`). Anywhere else the command is read as usual:
+  `-h` is not help in `gh auth`, `gh config` and `gh repo`, where some subcommands take it for
+  `--hostname` (gh 2.46.0's manual pages), so `gh auth -h <host> logout` is `gh auth logout`;
+- `gh auth status` without `-t`/`--show-token` (in any spelling, or in a cluster of short options),
+  which prints the token;
+- a `gh` with no subcommand only as its command's first word (`gh`, `gh pr`), where it prints
+  help. After another word (`xargs gh`, `which gh`, `command -v gh`) it is refused: that program
+  could give it a subcommand the guard never sees;
 - `gh pr edit` and `gh issue edit` without `--remove-label` (a label is only added), and `gh pr
   edit` without `--base`/`-B` (a pull request's base is set when it is created);
-- `gh api` with GET, anywhere (fields with `-X GET` are a query). `graphql` only with its query
-  written out (`-f query='…'`) and without `mutation`: a query from a file (`-F query=@…`), from
-  `--input` or from a variable is refused;
+- `gh api` with GET, anywhere (fields with `-X GET` are a query). GraphQL (the path `graphql`, or a
+  path or address whose last part is `graphql`, whatever the method) only with its query written
+  out (`-f query='…'`) and without `mutation`: a query from a file (`-F query=@…`), from `--input`
+  or from a variable is refused, and so is a query field holding `mutation` on any path, and an
+  unreadable query on a path that cannot be read. A method override is refused: a header whose
+  name holds `method` (`X-HTTP-Method-Override`, any case, `-H` or `--header`), a header whose name
+  cannot be read, and a `_method` field;
 - `gh api` writes only `POST repos/<owner>/<repo>/` + `issues`, `issues/<n>/comments`,
   `issues/<n>/labels`, `issues/<n>/sub_issues` (the runbook files sub-issues), `labels` or `pulls`,
   and `PATCH …/issues/<n>` or `…/pulls/<n>`; `<owner>` and `<repo>` may be gh's own `{owner}` and
@@ -824,8 +834,10 @@ cannot tell them apart:
   `--body-file`;
 - a command that names a protected path and uses one of 0.3.0's writers on another file (`sort -o
   /tmp/x CLAUDE.md`, `curl -o /tmp/x https://…/CLAUDE.md`), as for the older writers;
-- gh's `--help` or `-h` anywhere but right after `gh`, a group or a subcommand
-  (`gh issue close 7 --help`) is read as the command it follows;
+- gh's `--help` or `-h` anywhere but as the last word (`gh issue close --help 7`) is read as the
+  command it is in;
+- `which gh`, `command -v gh` and other commands that name `gh` as their last word: a bare `gh`
+  after another word is refused (use `gh --version`);
 - a protected file named inside the expansion of another target
   (`> /tmp/$(basename CLAUDE.md).out`).
 
