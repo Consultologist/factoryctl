@@ -4282,7 +4282,8 @@ check "S3. getfacl: each checkout holds user:d4c:r-x and default:user:d4c:r-x; t
 RAN_STEPS=("Git ignores bare repositories" "The credentials: tokens and keys (the first line only)"
     "The checkouts, and the driver user's read access (the ACL lines only)" "The managed settings"
     "The session units" "SSH (the new-server branch, for m39, in S6)")
-MADE_ELSEWHERE=("The build's config" "The accounts")
+# factoryctl's own settings: init tool ran at a terminal at the journal rows (J), for the server.
+MADE_ELSEWHERE=("The build's config" "The accounts" "factoryctl's own settings, and its journal")
 NOT_RUN_STEPS=("factoryctl itself" "The admin's sudo" "Claude Code, from Anthropic's apt package" "Caches and toolchains, root-owned"
     "The template, and its first baseline" "GitHub: *" "Notifications" "The runbook"
     "The full check, then the first run")

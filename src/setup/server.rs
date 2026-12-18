@@ -215,6 +215,36 @@ pub fn factoryctl_step() -> Step {
     }
 }
 
+/// factoryctl's own settings and its journal (0.3.0, #94): the same for every build, after the
+/// session units and before the template, since the root step refuses every request, the first
+/// baseline's included, until the tool's config exists.
+pub fn tool_step() -> Step {
+    use crate::config::tool::{INIT_TOOL, TOOL_CONFIG};
+    use crate::init::journal::{NAMESPACE_CONF, SERVICE_UNIT, SOCKET_UNIT};
+    Step {
+        title: "factoryctl's own settings, and its journal".to_string(),
+        lines: vec![
+            text(&format!(
+                "factoryctl's own settings, {TOOL_CONFIG}, describe the server, not a build: how long the session logs are kept, and the limits of the journal namespace factoryctl, where the root step records each decision. Without that file run refuses to start and the root step refuses every request, so it comes before the template's first baseline."
+            )),
+            text(&format!(
+                "It asks for each value (none is filled in), reads the server's own journal limits, takes the stricter of each pair for {NAMESPACE_CONF}, and shows each file before it writes it."
+            )),
+            cmd(INIT_TOOL.to_string()),
+            text(&format!(
+                "Then, as it says: the package's drop-in for the namespace's socket is read, and the socket is started. If {SERVICE_UNIT} already runs, sudo systemctl restart {SERVICE_UNIT}, so it reads the new limits."
+            )),
+            cmd("sudo systemctl daemon-reload".to_string()),
+            cmd(format!("sudo systemctl enable --now {SOCKET_UNIT}")),
+            text(&format!(
+                "The decisions are read with sudo journalctl --namespace=factoryctl; a plain journalctl does not show them ({}, \"The root step's record\").",
+                doc("07-build-server.md")
+            )),
+        ],
+        check: Check::Rows(vec!["tool config", "journal socket", "journal settings"]),
+    }
+}
+
 pub fn steps(v: &Values) -> Vec<Step> {
     let accounts = Step {
         title: "The accounts".to_string(),
@@ -351,7 +381,7 @@ pub fn caches(v: &Values) -> Option<Step> {
             "Fill each source first (for example the Playwright browsers, copied from the laptop).",
         ),
         text(
-            "Root owns it and no one else can write to it; the template's settings point at it (step 13).",
+            "Root owns it and no one else can write to it; the template's settings point at it (step 14).",
         ),
     ];
     for src in &v.read_only_sources {
@@ -1161,5 +1191,44 @@ mod tests {
             .env("GNUPGHOME", d.join("gshow"))
             .args(["--kill", "all"])
             .status();
+    }
+
+    /// The tool's own settings and its journal (0.3.0, #94): one server-wide step, after the
+    /// session units and before the template, whose first baseline needs it (the root step
+    /// refuses every request without the tool's config).
+    #[test]
+    fn tool_step_runs_init_tool_and_names_its_rows() {
+        let s = tool_step();
+        assert_eq!(s.title, "factoryctl's own settings, and its journal");
+        assert_eq!(
+            commands(&s),
+            [
+                "sudo factoryctl init tool",
+                "sudo systemctl daemon-reload",
+                "sudo systemctl enable --now systemd-journald@factoryctl.socket",
+            ]
+        );
+        assert_eq!(
+            s.check,
+            Check::Rows(vec!["tool config", "journal socket", "journal settings"])
+        );
+        let prose: Vec<&str> = s
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        let all = prose.join(" ");
+        for needle in [
+            "/etc/factoryctl/factoryctl.toml",
+            "journalctl --namespace=factoryctl",
+            "a plain journalctl does not show",
+            "the stricter",
+            "restart systemd-journald@factoryctl.service",
+        ] {
+            assert!(all.contains(needle), "{needle}: {all}");
+        }
     }
 }

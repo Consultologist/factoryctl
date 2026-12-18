@@ -112,6 +112,8 @@ fn version_json_has_formats() {
     assert!(v["commit"].is_string() && v["date"].is_string());
     assert!(v["tested_claude_code"].is_string());
     assert_eq!(v["config_format"], 3);
+    // The tool's own config, /etc/factoryctl/factoryctl.toml, has a format of its own (0.3.0, #94).
+    assert_eq!(v["tool_config_format"], 1);
     assert_eq!(v["event_format"], 1);
 }
 

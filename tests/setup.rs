@@ -63,6 +63,7 @@ fn setup_without_build_lists_all_titles() {
         "The checkouts, and the driver user's read access",
         "The managed settings",
         "The session units",
+        "factoryctl's own settings, and its journal",
         "Caches and toolchains, root-owned",
         "The template, and its first baseline",
         "GitHub: <owner>/<repo>",

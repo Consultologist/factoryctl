@@ -44,6 +44,7 @@ pub fn json() -> serde_json::Value {
         "tested_claude_code": crate::claude_version::newest().version,
         "tested_claude_codes": TESTED_CLAUDE_CODE.iter().map(|t| t.version).collect::<Vec<_>>(),
         "config_format": CONFIG_FORMAT,
+        "tool_config_format": crate::config::tool::TOOL_FORMAT,
         "event_format": EVENT_FORMAT,
     })
 }

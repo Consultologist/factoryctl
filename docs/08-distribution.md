@@ -260,10 +260,11 @@ number; a fix raises the patch number.
 - **Before 1.0, the minor number does the major number's job:** `0.2.0` for a breaking change,
   `0.1.1` for a fix. Semantic versioning allows anything in a `0.x` minor release; factoryctl uses
   the stricter reading. **1.0** is the release the first build after M39 has run on.
-- **Three version numbers, each moving on its own:** the tool's (semantic), the config's `format`
-  and the event stream's `format`. A new config `format` always comes with a major release; most
-  releases change neither format. `factoryctl version --json` and `factoryctl info` show all three
-  ([04](04-commands.md#factoryctl-version---json)).
+- **Four version numbers, each moving on its own:** the tool's (semantic), the build config's
+  `format`, the event stream's `format` and, from 0.3.0, the `format` of the tool's own settings
+  (`/etc/factoryctl/factoryctl.toml`). A new config `format` always comes with a major release; most
+  releases change no format. `factoryctl version --json` shows all four
+  ([04](04-commands.md#factoryctl-version---json)); `factoryctl info` shows the tool's version.
 
 ### Upgrading: stop every build first
 
@@ -339,8 +340,8 @@ changelog entry (`/usr/share/doc/factoryctl/changelog.Debian.gz`) repeats them.
    writable by group or others), name it in `[home] playwright_browsers_path`, and step 9 writes it
    into the session's unit as `PLAYWRIGHT_BROWSERS_PATH`. `doctor`'s `playwright browsers` row checks
    it.
-7. **Trim the template** (setup's step "The template, and its first baseline", 12, or 13 when
-   the caches step is printed): as the driver user, `factoryctl stage config
+7. **Trim the template** (setup's step "The template, and its first baseline", 13, or 14 when
+   the caches step is printed, from 0.3.0): as the driver user, `factoryctl stage config
    <build>`, then in the staged copy leave in `.claude/settings.json` only `model` (a string), with no
    `env` and no `enabledPlugins` (the build's managed settings enable `[guard] plugins`); in
    `.claude.json` only `hasCompletedOnboarding` and `projects.<checkout>.hasTrustDialogAccepted`;

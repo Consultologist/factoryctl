@@ -1502,7 +1502,7 @@ sudo factoryctl doctor <build> checks them.`
 2026-11-26):** the template (`stage config`, empty when there is no template yet, then `accept
 config`, whose checks and first baseline plan 3c built); the admin's sudo, the driver
 user's read access; `/etc/gitconfig`; the tokens and keys;
-`daemon-reload` and enabling the socket; and the runbook (step 16, which names `factoryctl runbook`). `setup` is built
+`daemon-reload` and enabling the socket; and the runbook (step 17, which names `factoryctl runbook`). `setup` is built
 ([`factoryctl setup`](#factoryctl-setup-build)); the runbook skeleton is printed by
 [`factoryctl runbook`](#factoryctl-runbook-build) (**Decided**, [10](10-open-questions.md), question 4).
 
@@ -1845,7 +1845,7 @@ directory says `Create the accounts first: sudo factoryctl init accounts <build>
 | Form | Values | Use it |
 |---|---|---|
 | `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<area-branch>`, `<runbook>`, `<issue-title-prefix>`, `<area-label>`, `<parent-label>`, `<built-label>`, `<needs-decision-label>`, `<owner-login>`, `<check>`, `<plugin>@<marketplace>`, `<server>`, `<topic>`, `<file>` (step 2's `init config file <build> <file>`), and the ones left in the filled form too: `<admin>` (step 5) and `<name>` and `<email>` (step 8, on lines of their own; the email's brackets stay in the GPG user ID), each after a `Replace …` line | for writing the build's config (step 2): its first paragraph says so. The config's paths are absolute and its accounts are declared in it (D12), so it installs before any account exists |
-| `factoryctl setup <build>` | the build's own values, from the config; one step 14 per repository | every step filled in, once step 2 has installed the config |
+| `factoryctl setup <build>` | the build's own values, from the config; one step 15 per repository | every step filled in, once step 2 has installed the config |
 
 **The layout (P4).** The heading `factoryctl setup <build>: the one-time steps, in order. Nothing
 here is run for you.` Each step is its title, `<n>. <title>` (counted from 1), prose indented 3
@@ -1889,19 +1889,20 @@ signing key); a test pins that every such block has one.
 | 9 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `checkout branch`, `tamper` |
 | 10 | The managed settings (before the units, so the socket never opens before the build's settings exist) | `managed settings`, `settings folder`, `session settings` |
 | 11 | The session units (it starts with the read-only check `sysctl kernel.apparmor_restrict_unprivileged_userns`: `= 1` is expected, not proof; no `doctor` row checks it; it never prints a command that changes the setting; [07](07-build-server.md#user-namespaces-stay-restricted)) | `units`, `socket` |
-| 12 | Caches and toolchains, root-owned (left out in the filled form when `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |
-| 13 | The template, and its first baseline | `template`, `session service` |
-| 14 | GitHub: `<owner>/<repo>` (one per repository) | `rulesets`, `tag ruleset`, `approving reviews`, `secrets`, `environments`, `interaction limits`, `workflow permissions`, `checks: write`, `integration branch`, `labels`; for the build's repository also `area branches` (0.3.0, #96: the step prints the area branches' ruleset, `refs/heads/` and `[areas] branch` with `{area}` as `*`, force pushes only) and `squash merges` (0.3.0, #100: the step prints `gh api -X PATCH repos/<owner>/<repo> -F allow_squash_merge=true`, and says to keep squash among a ruleset's allowed merge methods on the integration branch) |
-| 15 | Notifications | not checked: `doctor` cannot see a phone |
-| 16 | The runbook | not checked: the runbook is the owner's text |
-| 17 | The full check, then the first run | this is the check |
+| 12 | factoryctl's own settings, and its journal (0.3.0, #94: prints `sudo factoryctl init tool`, then `sudo systemctl daemon-reload` and `sudo systemctl enable --now systemd-journald@factoryctl.socket`; the same for every build, and before the template, since without `/etc/factoryctl/factoryctl.toml` the root step refuses every request and `run` refuses to start) | `tool config`, `journal socket`, `journal settings` |
+| 13 | Caches and toolchains, root-owned (left out in the filled form when `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |
+| 14 | The template, and its first baseline | `template`, `session service` |
+| 15 | GitHub: `<owner>/<repo>` (one per repository) | `rulesets`, `tag ruleset`, `approving reviews`, `secrets`, `environments`, `interaction limits`, `workflow permissions`, `checks: write`, `integration branch`, `labels`; for the build's repository also `area branches` (0.3.0, #96: the step prints the area branches' ruleset, `refs/heads/` and `[areas] branch` with `{area}` as `*`, force pushes only) and `squash merges` (0.3.0, #100: the step prints `gh api -X PATCH repos/<owner>/<repo> -F allow_squash_merge=true`, and says to keep squash among a ruleset's allowed merge methods on the integration branch) |
+| 16 | Notifications | not checked: `doctor` cannot see a phone |
+| 17 | The runbook | not checked: the runbook is the owner's text |
+| 18 | The full check, then the first run | this is the check |
 
 **What the steps settle, decided with the owner (2026-11-26).**
 - **The reminder (decision 3)** that neither token may write Administration, Workflows, Secrets or
   Actions is in step 8 only, with the step that creates the tokens: a token cannot report its own
   permissions, so no `doctor` row can check it.
 - **The deploy keys (decision 5)** come from each repository's `deploy_key` (`[build]`'s and the `[content_repositories]` entries', [05](05-configuration.md#build)):
-  the aliases, the `.ssh/config` and `insteadOf` lines of step 13, the key files of step 8 and the
+  the aliases, the `.ssh/config` and `insteadOf` lines of step 14, the key files of step 8 and the
   clones of step 9 are filled in from it.
 - **The admin's sudo step's lockout guard (Decided, final review):** before it removes the cloud-init sudo rule,
   prose says to give the admin a password (`sudo passwd <admin>`) and check the admin's group
@@ -1914,7 +1915,7 @@ signing key); a test pins that every such block has one.
   `GIT_SSH_COMMAND` carries `-o StrictHostKeyChecking=yes`, and `sudo -u <builder> test -s` on the
   known-hosts file follows the `gh api meta` line, so an empty file (a failed `gh api meta`) stops
   there instead of ending in a yes/no prompt.
-- **The runbook (decision 7, step 16)**: `setup` prints the names the runbook must use (the base,
+- **The runbook (decision 7, step 17)**: `setup` prints the names the runbook must use (the base,
   integration and area branches, the issue title prefix, the four labels, and the rule that only the
   owner's comments are followed). A skeleton printed by `setup` is a later plan
   (`TODO/2026-11-26-plan-4c-carried.md`); [10](10-open-questions.md), question 4, stays **Open**.
@@ -1941,7 +1942,7 @@ signing key); a test pins that every such block has one.
 **Decided (2026-11-23).** One line, for scripts, bug reports and checking that an upgrade landed:
 
 ```text
-factoryctl 0.2.0 (<commit>, built <date>; tested with Claude Code <a>, <b>)
+factoryctl 0.3.0 (<commit>, built <date>; tested with Claude Code <a>, <b>)
 ```
 
 The tested versions are listed oldest to newest; only they run
@@ -1949,7 +1950,9 @@ The tested versions are listed oldest to newest; only they run
 `-V` print the same line. With `--json`, the same fields as an object: `tested_claude_code`
 stays the newest tested version, a string, so existing readers do not break, and
 `tested_claude_codes` lists them all (0.2.0); plus the config `format` and the event stream `format` this version reads and writes
-([08](08-distribution.md#what-counts-as-breaking)).
+([08](08-distribution.md#what-counts-as-breaking)), and from 0.3.0 `tool_config_format`, the
+`format` of the tool's own settings, `/etc/factoryctl/factoryctl.toml` (1;
+[05](05-configuration.md#the-tools-own-settings)).
 Anyone can run it; it reads nothing but the binary itself.
 
 ## `factoryctl info [<build>] [--json]`

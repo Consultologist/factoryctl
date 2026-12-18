@@ -236,6 +236,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
     let mut all = vec![server::factoryctl_step(), build::config_step(v)];
     all.extend(server::steps(v));
     all.extend(build::before_caches(v));
+    all.push(server::tool_step());
     all.extend(server::caches(v));
     all.push(build::template(v));
     all.extend(github::steps(v));
@@ -560,6 +561,7 @@ mod tests {
             "The checkouts, and the driver user's read access",
             "The managed settings",
             "The session units",
+            "factoryctl's own settings, and its journal",
             "The template, and its first baseline",
             "GitHub: Consultologist/Consultologist-Blazor",
             "GitHub: Consultologist/consultologist-agents",
