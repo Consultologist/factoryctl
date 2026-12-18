@@ -6,8 +6,9 @@
 //! each day, since systemd deletes whole files.
 //!
 //! The setting names and value forms are journald.conf(5)'s and systemd.time(7)'s, read in
-//! systemd 257's man pages on the laptop; the server runs Ubuntu 26.04's systemd (to verify there:
-//! a size or an age of `0` as no limit, and `cat-config`'s output).
+//! systemd 257's man pages on the laptop; the server runs Ubuntu 26.04's systemd 259. What is to
+//! verify there is in reference/systemd-notes.md (R19): an age of `0` as no limit (a size of `0`
+//! is refused, R18), `cat-config`'s output, the smallest file, the sockets, `SystemMaxFiles=`.
 
 use crate::config::tool::{INIT_TOOL, Limits, TOOL_CONFIG};
 use crate::doctor::sys::Runner;
@@ -68,6 +69,33 @@ pub struct JournalLimits {
     pub retention_secs: Option<u64>,
     /// `SystemKeepFree=`, in bytes: the server's, the tool having none.
     pub keep_free: Option<u64>,
+    /// `SystemMaxFiles=`: never the limit that binds ([`max_files`]).
+    pub max_files: Option<u64>,
+}
+
+/// The smallest journal file, by systemd's source as recalled, not read (to verify on the
+/// server's systemd 259; journald.conf(5) of systemd 257 names no minimum).
+pub const MIN_FILE_BYTES: u64 = 512 * KIB;
+/// The most a namespace uses when `SystemMaxUse=` is not set: journald.conf(5), systemd 257,
+/// "10% … of the size of the respective file system, … capped to 4G".
+pub const DEFAULT_MAX_USE_CAP: u64 = 4 * 1024 * MIB;
+/// `SystemMaxFiles=`'s default, journald.conf(5), systemd 257: "This setting defaults to 100."
+pub const DEFAULT_MAX_FILES: u64 = 100;
+
+/// `SystemMaxFiles=` for `limits`, worked out so the count of files never binds: the age and
+/// the size limits do (R16). journald counts the archived files (journald.conf(5), systemd 257),
+/// and with `MaxFileSec=1day` there is one file a day plus those rotated by size. Each file holds
+/// at least [`MIN_FILE_BYTES`], so no more than the size limit (or the default's 4 GiB cap)
+/// divided by that fits; with an age limit, its days, today's file and up to nine files rotated
+/// by size (a file is an eighth of `SystemMaxUse=` by default). The largest of these, plus two,
+/// and never below the default of 100.
+pub fn max_files(limits: &JournalLimits) -> u64 {
+    let size = limits.max_use.unwrap_or(DEFAULT_MAX_USE_CAP);
+    let by_size = size.div_ceil(MIN_FILE_BYTES);
+    let by_age = limits
+        .retention_secs
+        .map_or(0, |s| s.div_ceil(DAY).saturating_add(1 + 9));
+    by_size.max(by_age).saturating_add(2).max(DEFAULT_MAX_FILES)
 }
 
 /// What the namespace's file holds, as `doctor` reads it back.
@@ -91,7 +119,7 @@ fn smaller(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 /// The stricter of each pair: the smaller size and the shorter age; the room kept free is the
 /// server's alone.
 pub fn stricter(tool: &Limits, server: &ServerLimits) -> JournalLimits {
-    JournalLimits {
+    let mut limits = JournalLimits {
         max_use: smaller(
             tool.max_megabytes.map(|mb| u64::from(mb) * MIB),
             server.max_use,
@@ -101,7 +129,10 @@ pub fn stricter(tool: &Limits, server: &ServerLimits) -> JournalLimits {
             server.retention_secs,
         ),
         keep_free: server.keep_free,
-    }
+        max_files: None,
+    };
+    limits.max_files = Some(max_files(&limits));
+    limits
 }
 
 /// A number with an optional fraction at the start of `s`: (whole part, fraction digits, rest).
@@ -145,7 +176,8 @@ fn scaled(whole: &str, frac: &str, unit: u128) -> Option<u128> {
 }
 
 /// A size as journald reads it (journald.conf(5): bytes, or K, M, G, T, P, E for 1024, 1024², …).
-/// `Ok(None)` for an empty value (the setting reset) and for `0` (no limit).
+/// `Ok(None)` for an empty value (the setting reset); `0` is `Ok(Some(0))`, since what it means
+/// for a size is to verify (R18).
 pub fn parse_size(v: &str) -> Result<Option<u64>, String> {
     let v = v.trim();
     if v.is_empty() {
@@ -165,7 +197,7 @@ pub fn parse_size(v: &str) -> Result<Option<u64>, String> {
     };
     let n = scaled(whole, frac, unit).ok_or_else(bad)?;
     let n = u64::try_from(n).map_err(|_| bad())?;
-    Ok((n > 0).then_some(n))
+    Ok(Some(n))
 }
 
 /// A time span as systemd reads it (systemd.time(7)): numbers each with an optional unit, seconds
@@ -213,49 +245,107 @@ pub fn parse_timespan(v: &str) -> Result<Option<u64>, String> {
     u64::try_from(secs).map(Some).map_err(|_| bad())
 }
 
+/// Whether `line` is a file header of `systemd-analyze cat-config`: the whole line `# ` then an
+/// absolute path with no white space (the output's shape is to verify on the server). A comment
+/// such as `# /etc/ if the original file is shipped in /usr/), …` (the stock journald.conf's) is
+/// not one.
+fn file_header(line: &str) -> Option<&str> {
+    let path = line.strip_prefix("# ")?;
+    (path.starts_with('/') && !path.is_empty() && !path.chars().any(char::is_whitespace))
+        .then_some(path)
+}
+
 /// The `[Journal]` assignments of `text` (one file, or `cat-config`'s files one after another),
-/// in order: (key, value, the file named by the last `# /<path>` line before it, if any).
-fn journal_assignments(text: &str) -> Vec<(String, String, String)> {
+/// in order: (key, value, the file named by the last header before it, if any). Fails closed: an
+/// assignment whose section cannot be told (after a header, before any section line) and a line
+/// continued with `\\` are errors, never skipped, so no value can be counted as unset unread.
+fn journal_assignments(text: &str) -> Result<Vec<(String, String, String)>, String> {
+    #[derive(PartialEq)]
+    enum Section {
+        Unknown,
+        Journal,
+        Other,
+    }
     let mut file = String::new();
-    let mut in_journal = false;
+    let mut section = Section::Unknown;
     let mut found = Vec::new();
+    let from = |file: &str| {
+        if file.is_empty() {
+            String::new()
+        } else {
+            format!(" in {file}")
+        }
+    };
     for line in text.lines() {
-        let l = line.trim();
-        if let Some(path) = l.strip_prefix("# /") {
-            file = format!("/{path}");
-            in_journal = false;
+        if let Some(path) = file_header(line.trim_end()) {
+            file = path.to_string();
+            section = Section::Unknown;
             continue;
         }
+        let l = line.trim();
         if l.is_empty() || l.starts_with('#') || l.starts_with(';') {
             continue;
         }
+        if l.ends_with('\\') {
+            return Err(format!(
+                "the line \"{l}\"{} is continued on the next one, which factoryctl does not read: \
+                 write it on one line",
+                from(&file)
+            ));
+        }
         if l.starts_with('[') {
-            in_journal = l == "[Journal]";
+            section = if l == "[Journal]" {
+                Section::Journal
+            } else {
+                Section::Other
+            };
             continue;
         }
-        if in_journal && let Some((k, v)) = l.split_once('=') {
-            found.push((k.trim().to_string(), v.trim().to_string(), file.clone()));
+        let Some((k, v)) = l.split_once('=') else {
+            continue;
+        };
+        match section {
+            Section::Journal => {
+                found.push((k.trim().to_string(), v.trim().to_string(), file.clone()));
+            }
+            Section::Other => {}
+            Section::Unknown => {
+                return Err(format!(
+                    "\"{l}\"{} stands before any section line, so whether it is a [Journal] \
+                     setting cannot be told: put it under [Journal], or remove it",
+                    from(&file)
+                ));
+            }
         }
     }
-    found
+    Ok(found)
 }
 
 /// The server's limits from `systemd-analyze cat-config systemd/journald.conf`'s output: the last
-/// assignment of each wins, as for journald. A value that cannot be read is named, with its file.
+/// assignment of each wins, as for journald. A value that cannot be read is named, with its file;
+/// so is a size of `0`, whose meaning is to verify (R18): never read as no limit.
 pub fn server_limits(cat_config: &str) -> Result<ServerLimits, String> {
     let mut s = ServerLimits::default();
-    for (key, value, file) in journal_assignments(cat_config) {
+    for (key, value, file) in journal_assignments(cat_config)? {
+        let from = if file.is_empty() {
+            String::new()
+        } else {
+            format!(" in {file}")
+        };
         let named = |e: String| {
-            let from = if file.is_empty() {
-                String::new()
-            } else {
-                format!(" in {file}")
-            };
             format!("the server's journal setting {key}={value}{from} cannot be read: {e}")
         };
+        let size = |v: &str| match parse_size(v).map_err(named)? {
+            Some(0) => Err(format!(
+                "the server's journal setting {key}={value}{from} is 0, and what 0 means for a \
+                 size is to verify on this systemd (journald.conf(5) of systemd 257 says it only \
+                 for MaxRetentionSec= and MaxFileSec=): set a size, or remove the line"
+            )),
+            n => Ok(n),
+        };
         match key.as_str() {
-            "SystemMaxUse" => s.max_use = parse_size(&value).map_err(named)?,
-            "SystemKeepFree" => s.keep_free = parse_size(&value).map_err(named)?,
+            "SystemMaxUse" => s.max_use = size(&value)?,
+            "SystemKeepFree" => s.keep_free = size(&value)?,
             "MaxRetentionSec" => s.retention_secs = parse_timespan(&value).map_err(named)?,
             _ => {}
         }
@@ -266,7 +356,7 @@ pub fn server_limits(cat_config: &str) -> Result<ServerLimits, String> {
 /// The settings `journald@factoryctl.conf`'s text holds, read back.
 pub fn namespace_settings(text: &str) -> Result<NamespaceSettings, String> {
     let mut s = NamespaceSettings::default();
-    for (key, value, _) in journal_assignments(text) {
+    for (key, value, _) in journal_assignments(text)? {
         let named = |e: String| format!("{key}={value} cannot be read: {e}");
         match key.as_str() {
             "Storage" => s.storage = (!value.is_empty()).then_some(value),
@@ -274,13 +364,20 @@ pub fn namespace_settings(text: &str) -> Result<NamespaceSettings, String> {
             "SystemMaxUse" => s.limits.max_use = parse_size(&value).map_err(named)?,
             "SystemKeepFree" => s.limits.keep_free = parse_size(&value).map_err(named)?,
             "MaxRetentionSec" => s.limits.retention_secs = parse_timespan(&value).map_err(named)?,
+            "SystemMaxFiles" => {
+                s.limits.max_files = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| named(format!("\"{value}\" is not a whole number")))?,
+                );
+            }
             _ => {}
         }
     }
     Ok(s)
 }
 
-fn size_value(n: u64) -> String {
+pub(crate) fn size_value(n: u64) -> String {
     if n.is_multiple_of(MIB) {
         format!("{}M", n / MIB)
     } else if n.is_multiple_of(KIB) {
@@ -290,7 +387,7 @@ fn size_value(n: u64) -> String {
     }
 }
 
-fn time_value(secs: u64) -> String {
+pub(crate) fn time_value(secs: u64) -> String {
     if secs.is_multiple_of(DAY) {
         format!("{}day", secs / DAY)
     } else {
@@ -317,6 +414,9 @@ pub fn render(limits: &JournalLimits) -> String {
     if let Some(n) = limits.keep_free {
         s.push_str(&format!("SystemKeepFree={}\n", size_value(n)));
     }
+    if let Some(n) = limits.max_files {
+        s.push_str(&format!("SystemMaxFiles={n}\n"));
+    }
     s
 }
 
@@ -342,7 +442,8 @@ pub fn summary(tool: &Limits, server: &ServerLimits, result: &JournalLimits) -> 
         "The journal namespace {NAMESPACE} gets the stricter of each pair of limits:\n  \
          size: {} (factoryctl.toml: {}; the server: {})\n  \
          age: {} (factoryctl.toml: {}; the server: {})\n  \
-         room kept free: {} (the server's)\n",
+         room kept free: {} (the server's)\n  \
+         files: at most {} (so that the count never binds; the age and the size do)\n",
         size_shown(result.max_use),
         size_shown(tool.max_megabytes.map(|m| u64::from(m) * MIB)),
         size_shown(server.max_use),
@@ -350,6 +451,7 @@ pub fn summary(tool: &Limits, server: &ServerLimits, result: &JournalLimits) -> 
         age_shown(tool.keep_days.map(|d| u64::from(d) * DAY)),
         age_shown(server.retention_secs),
         size_shown(result.keep_free),
+        result.max_files.unwrap_or(DEFAULT_MAX_FILES),
     )
 }
 

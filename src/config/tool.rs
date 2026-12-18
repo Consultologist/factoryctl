@@ -19,10 +19,10 @@ pub const TOOL_CONFIG: &str = "/etc/factoryctl/factoryctl.toml";
 pub const TOOL_FORMAT: i64 = 1;
 /// The command that writes the file, named in every refusal.
 pub const INIT_TOOL: &str = "sudo factoryctl init tool";
-/// The smallest `[journal] max_megabytes`. systemd's man page names no minimum; its source keeps
-/// a journal file at 512 KiB at least, and makes each file an eighth of `SystemMaxUse=`, so below
-/// 4 MiB the files would be larger than an eighth and fewer of them would fit (to verify on the
-/// server's systemd; the laptop's man page is systemd 257's).
+/// The smallest `[journal] max_megabytes`. journald.conf(5) of systemd 257 names no minimum.
+/// To verify on the server's systemd 259, recalled from systemd's source and not read: a journal
+/// file is at least 512 KiB, and an eighth of `SystemMaxUse=` by default, so 4 MiB is where an
+/// eighth reaches that minimum (reference/systemd-notes.md).
 pub const MIN_JOURNAL_MEGABYTES: u32 = 4;
 /// The most the file may hold: it is a few lines.
 const MAX_BYTES: u64 = 64 * 1024;

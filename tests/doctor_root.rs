@@ -1863,6 +1863,18 @@ fn journal_settings_missing_fail() {
             "SystemMaxUse",
         ),
         (
+            "no file count",
+            |w| {
+                let text: String = healthy_namespace()
+                    .lines()
+                    .filter(|l| !l.starts_with("SystemMaxFiles="))
+                    .map(|l| format!("{l}\n"))
+                    .collect();
+                w.file(NAMESPACE, &text, 0o644);
+            },
+            "SystemMaxFiles",
+        ),
+        (
             "writable by others",
             |w| w.chmod(NAMESPACE, 0o666),
             "sudo chmod go-w",
@@ -1928,6 +1940,23 @@ fn journal_settings_no_longer_the_stricter_warn() {
                 w.file(TOOL, &text, 0o644);
             },
             "SystemMaxUse",
+        ),
+        (
+            "the file count changed by hand",
+            |w| {
+                let text: String = healthy_namespace()
+                    .lines()
+                    .map(|l| {
+                        if l.starts_with("SystemMaxFiles=") {
+                            "SystemMaxFiles=50\n".to_string()
+                        } else {
+                            format!("{l}\n")
+                        }
+                    })
+                    .collect();
+                w.file(NAMESPACE, &text, 0o644);
+            },
+            "SystemMaxFiles=50",
         ),
         (
             "the server's room kept free gone",

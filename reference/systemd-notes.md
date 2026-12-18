@@ -625,3 +625,20 @@ Ubuntu 26.04 container, `--network none`, the image's own `gh` 2.46.0 (`2.46.0-4
 
 Each matches the words `gh_kind` and `deploy_key_row` read (seen on 2026-12-01 with the same
 versions). The server's tools are *to verify* ([10](../docs/10-open-questions.md)).
+
+## The journal namespace `factoryctl`: facts to verify on the server (0.3.0, #94, ruling R19)
+
+Read on 2026-12-18 on the laptop, systemd 257 (`257.13-1~deb13u1`, Debian 13): `man journald.conf`
+and the unit files in `/usr/lib/systemd/system/`. The server runs Ubuntu 26.04, systemd 259 (the
+container test's image shows `259.9-0ubuntu0.1`). Nothing here was run against a systemd: every
+row is **to verify** there (Task 11's container rows can).
+
+| Fact | Read where | Status |
+|---|---|---|
+| The smallest journal file is 512 KiB, and a file is an eighth of `SystemMaxUse=` by default (capped at 128M), so below 4 MiB fewer than eight files fit (`MIN_JOURNAL_MEGABYTES`, `MIN_FILE_BYTES`) | the eighth and the 128M cap: journald.conf(5), 257; the 512 KiB: **recalled from systemd's source, not read** | to verify |
+| What `0` means for the size settings (`SystemMaxUse=`, `SystemKeepFree=`, `SystemMaxFileSize=`): journald.conf(5) says `0` turns a setting off only for `MaxRetentionSec=` and `MaxFileSec=`. `init tool` refuses a server size of `0` until this is known (R18) | journald.conf(5), 257 | to verify |
+| `systemd-analyze --no-pager cat-config systemd/journald.conf` prints each file after a line `# <absolute path>`, the main file first, then the drop-ins in order, and exits 0 even when `/etc/systemd/journald.conf` is absent (defaults under `/usr/lib`) | not run (the laptop's systemd is not probed) | to verify |
+| The namespace's sockets are `/run/systemd/journal.factoryctl/{socket,stdout,dev-log}` from `systemd-journald@.socket` (`SocketMode=0666`, `StopWhenUnneeded=yes` in the template), and the varlink socket `io.systemd.journal` is a separate unit already `0600`; the package's drop-in's `SocketMode=0600` covers all three | `/usr/lib/systemd/system/systemd-journald@.socket`, `systemd-journald-varlink@.socket`, 257 | to verify |
+| The commands `init tool` prints: `sudo systemctl daemon-reload` (the package's drop-in), `sudo systemctl enable --now systemd-journald@factoryctl.socket`, and `sudo systemctl restart systemd-journald@factoryctl.service` when it runs, so it reads new limits | the template's `[Install] WantedBy=sockets.target`, 257; a running journald reading its settings only at start is not documented there | to verify |
+| `SystemMaxFiles=` "defaults to 100" and counts the archived files ("only archived files are deleted … active files will stay around"); with `MaxFileSec=1day` that is about 100 days, so `init tool` writes a count that never binds (R16) | journald.conf(5), 257 | to verify |
+| A namespace reads `/etc/systemd/journald@NAMESPACE.conf` and its own drop-in folders, not the server's `journald.conf`, and its `Storage=` defaults to `persistent` | journald.conf(5), 257 | read; to verify in 259 |

@@ -8,7 +8,7 @@ use super::sys::Sys;
 use crate::config::tool::{INIT_TOOL, TOOL_CONFIG, load_tool_owned, refusal};
 use crate::init::journal::{
     DROP_IN_DIRS, JournalLimits, MAX_FILE_SEC, NAMESPACE_CONF, SERVICE_UNIT, SOCKET_DIR,
-    SOCKET_UNIT, SOCKETS, namespace_settings, read_server_limits, render, stricter,
+    SOCKET_UNIT, SOCKETS, namespace_settings, read_server_limits, size_value, stricter, time_value,
 };
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
@@ -83,33 +83,23 @@ pub fn socket_row(sys: &Sys, r: &mut Report) {
     }
 }
 
-fn limit_lines(l: &JournalLimits) -> [(&'static str, Option<u64>); 3] {
+fn limit_lines(l: &JournalLimits) -> [(&'static str, Option<u64>); 4] {
     [
         ("SystemMaxUse", l.max_use),
         ("MaxRetentionSec", l.retention_secs),
         ("SystemKeepFree", l.keep_free),
+        ("SystemMaxFiles", l.max_files),
     ]
 }
 
 /// The value as the namespace's file writes it, for a message.
 fn shown_value(key: &str, v: Option<u64>) -> String {
-    let text = render(&match key {
-        "SystemMaxUse" => JournalLimits {
-            max_use: v,
-            ..JournalLimits::default()
-        },
-        "MaxRetentionSec" => JournalLimits {
-            retention_secs: v,
-            ..JournalLimits::default()
-        },
-        _ => JournalLimits {
-            keep_free: v,
-            ..JournalLimits::default()
-        },
-    });
-    text.lines()
-        .find_map(|l| l.strip_prefix(&format!("{key}=")).map(str::to_string))
-        .unwrap_or_else(|| "none".into())
+    match (key, v) {
+        (_, None) => "none".into(),
+        ("MaxRetentionSec", Some(n)) => time_value(n),
+        ("SystemMaxFiles", Some(n)) => n.to_string(),
+        (_, Some(n)) => size_value(n),
+    }
 }
 
 /// The namespace's settings: there, root's, kept on disk with a new file each day, every limit

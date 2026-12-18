@@ -35,9 +35,10 @@ fn sizes_as_systemd_reads_them() {
     assert_eq!(parse_size("1024B"), Ok(Some(1024)));
     assert_eq!(parse_size("1.5G"), Ok(Some(1536 * MIB)));
     assert_eq!(parse_size("2T"), Ok(Some(2 * 1024 * 1024 * MIB)));
-    // Empty resets the setting; 0 sets no limit.
+    // Empty resets the setting; 0 is read as 0, never as no limit (R18).
     assert_eq!(parse_size(""), Ok(None));
-    assert_eq!(parse_size("0"), Ok(None));
+    assert_eq!(parse_size("0"), Ok(Some(0)));
+    assert_eq!(parse_size("0K"), Ok(Some(0)));
     for bad in ["10%", "abc", "-1M", "1Q", "M", "1.2.3G", "99999999999E"] {
         assert!(parse_size(bad).is_err(), "{bad}");
     }
@@ -112,7 +113,94 @@ fn a_server_value_that_cannot_be_read_is_named() {
     assert!(e.contains("SystemKeepFree=10%"), "{e}");
 }
 
+/// The stock journald.conf (systemd 257's, as Debian 13 ships it; upstream text): every setting
+/// commented out, and a comment line that begins `# /etc/ if the original file …`.
+const STOCK: &str = include_str!("fixtures/journald.conf");
+
+/// `cat-config`'s shape for the stock file alone, with `extra` appended to it.
+fn stock_cat(extra: &str) -> String {
+    format!("# /etc/systemd/journald.conf\n{STOCK}{extra}")
+}
+
+#[test]
+fn the_stock_file_sets_nothing_and_names_itself() {
+    assert!(STOCK.contains("\n# /etc/ if the original file is shipped in /usr/)"));
+    assert_eq!(server_limits(&stock_cat("")), Ok(ServerLimits::default()));
+    // A value that cannot be read is named with the real file, not the comment's text.
+    let e = server_limits(&stock_cat("SystemMaxUse=lots\n")).unwrap_err();
+    assert!(
+        e.contains("SystemMaxUse=lots in /etc/systemd/journald.conf cannot be read"),
+        "{e}"
+    );
+    assert!(!e.contains("original file"), "{e}");
+    assert_eq!(
+        server_limits(&stock_cat("SystemMaxUse=200M\n"))
+            .unwrap()
+            .max_use,
+        Some(200 * MIB)
+    );
+}
+
+/// A comment inside `[Journal]` never turns off the reading of what follows it: one that is not
+/// a header is skipped; one shaped like a header makes what follows unreadable, an error, never
+/// a limit counted as unset.
+#[test]
+fn a_comment_never_hides_a_limit() {
+    let text = "# /etc/systemd/journald.conf\n[Journal]\n# /var is small: keep the journal small\nSystemMaxUse=200M\n";
+    assert_eq!(server_limits(text).unwrap().max_use, Some(200 * MIB));
+    let text = "# /etc/systemd/journald.conf\n[Journal]\n# /var/log/journal\nSystemMaxUse=200M\n";
+    let e = server_limits(text).unwrap_err();
+    assert!(
+        e.contains("SystemMaxUse=200M") && e.contains("before any section"),
+        "{e}"
+    );
+    // Before any section line, in a drop-in or alone: an error too.
+    let e = server_limits("SystemKeepFree=1G\n").unwrap_err();
+    assert!(e.contains("before any section"), "{e}");
+    // A line continued on the next one: an error, not a value read in part.
+    let e = server_limits("[Journal]\nSystemMaxUse=2\\\nG\n").unwrap_err();
+    assert!(e.contains("continued"), "{e}");
+    // Another section's assignment is not the journal's.
+    assert_eq!(
+        server_limits("[Journal]\nSystemMaxUse=1G\n[Other]\nSystemMaxUse=9G\n")
+            .unwrap()
+            .max_use,
+        Some(1024 * MIB)
+    );
+}
+
+/// A server size of `0` is never read as no limit: it is named, with its meaning to verify (R18).
+#[test]
+fn a_server_size_of_zero_stops_it() {
+    for (line, key) in [
+        ("SystemMaxUse=0", "SystemMaxUse=0"),
+        ("SystemKeepFree=0", "SystemKeepFree=0"),
+        ("SystemMaxUse=0K", "SystemMaxUse=0K"),
+    ] {
+        let e = server_limits(&stock_cat(&format!("{line}\n"))).unwrap_err();
+        assert!(e.contains(key), "{e}");
+        assert!(e.contains("to verify"), "{e}");
+        assert!(e.contains("set a size, or remove the line"), "{e}");
+        assert!(e.contains("/etc/systemd/journald.conf"), "{e}");
+    }
+    // MaxRetentionSec=0 is "off" by journald.conf(5) itself.
+    assert_eq!(
+        server_limits("[Journal]\nMaxRetentionSec=0\n")
+            .unwrap()
+            .retention_secs,
+        None
+    );
+}
+
 // ---- the stricter of each pair ----
+
+/// The three limits alone, `SystemMaxFiles` left out (it has rows of its own).
+fn three(l: JournalLimits) -> JournalLimits {
+    JournalLimits {
+        max_files: None,
+        ..l
+    }
+}
 
 fn tool(days: Option<u32>, mb: Option<u32>) -> Limits {
     Limits {
@@ -141,6 +229,7 @@ fn the_stricter_of_each_pair_counts() {
                 max_use: Some(64 * MIB),
                 retention_secs: Some(30 * DAY),
                 keep_free: None,
+                ..JournalLimits::default()
             },
         ),
         (
@@ -150,6 +239,7 @@ fn the_stricter_of_each_pair_counts() {
                 max_use: Some(1024 * MIB),
                 retention_secs: Some(7 * DAY),
                 keep_free: None,
+                ..JournalLimits::default()
             },
         ),
         // The tool's only.
@@ -160,6 +250,7 @@ fn the_stricter_of_each_pair_counts() {
                 max_use: Some(64 * MIB),
                 retention_secs: Some(365 * DAY),
                 keep_free: None,
+                ..JournalLimits::default()
             },
         ),
         // The server's only.
@@ -170,6 +261,7 @@ fn the_stricter_of_each_pair_counts() {
                 max_use: Some(2048 * MIB),
                 retention_secs: Some(90 * DAY),
                 keep_free: Some(512 * MIB),
+                ..JournalLimits::default()
             },
         ),
         // Neither.
@@ -186,11 +278,12 @@ fn the_stricter_of_each_pair_counts() {
                 max_use: Some(100 * MIB),
                 retention_secs: Some(10 * DAY),
                 keep_free: None,
+                ..JournalLimits::default()
             },
         ),
     ];
     for (t, s, want) in cases {
-        assert_eq!(&stricter(t, s), want, "{t:?} {s:?}");
+        assert_eq!(three(stricter(t, s)), *want, "{t:?} {s:?}");
     }
 }
 
@@ -200,6 +293,7 @@ fn the_namespace_file_holds_what_is_set() {
         max_use: Some(64 * MIB),
         retention_secs: Some(365 * DAY),
         keep_free: Some(1024 * MIB),
+        ..JournalLimits::default()
     });
     for line in [
         "[Journal]",
@@ -221,6 +315,7 @@ fn the_namespace_file_holds_what_is_set() {
         max_use: Some(1_000_000),
         retention_secs: Some(2_629_800),
         keep_free: None,
+        ..JournalLimits::default()
     });
     assert!(odd.contains("SystemMaxUse=1000000\n"), "{odd}");
     assert!(odd.contains("MaxRetentionSec=2629800s\n"), "{odd}");
@@ -230,11 +325,13 @@ fn the_namespace_file_holds_what_is_set() {
             max_use: Some(64 * MIB),
             retention_secs: Some(365 * DAY),
             keep_free: Some(1024 * MIB),
+            ..JournalLimits::default()
         },
         JournalLimits {
             max_use: Some(1_000_000),
             retention_secs: Some(2_629_800),
             keep_free: None,
+            ..JournalLimits::default()
         },
         JournalLimits::default(),
     ] {
@@ -334,11 +431,12 @@ fn both_files_written_on_yes_root_0644() {
     // server having none; the server's room to keep free.
     let journal = fs::read_to_string(w.journal_file()).unwrap();
     assert_eq!(
-        namespace_settings(&journal).unwrap().limits,
+        three(namespace_settings(&journal).unwrap().limits),
         JournalLimits {
             max_use: Some(64 * MIB),
             retention_secs: Some(365 * DAY),
             keep_free: Some(1024 * MIB),
+            ..JournalLimits::default()
         }
     );
     // Each file shown before it is asked about, the result shown, the commands to run printed.
@@ -388,11 +486,12 @@ fn an_empty_answer_leaves_a_limit_out_but_not_both_logs_limits() {
     );
     let journal = fs::read_to_string(w.journal_file()).unwrap();
     assert_eq!(
-        namespace_settings(&journal).unwrap().limits,
+        three(namespace_settings(&journal).unwrap().limits),
         JournalLimits {
             max_use: Some(2048 * MIB),
             retention_secs: None,
             keep_free: Some(1024 * MIB),
+            ..JournalLimits::default()
         }
     );
 }
@@ -475,6 +574,62 @@ fn systemd_analyze_not_roots_is_not_run() {
     assert!(e.contains("was not run"), "{e}");
     assert!(w.runner.calls().is_empty());
     w.nothing_written();
+}
+
+#[test]
+fn a_server_size_of_zero_writes_nothing() {
+    for line in ["SystemMaxUse=0", "SystemKeepFree=0"] {
+        let mut w = World::new();
+        w.runner.answer(
+            ANALYZE,
+            0,
+            &format!("# /etc/systemd/journald.conf\n[Journal]\n{line}\n"),
+        );
+        let (r, out) = w.run(EXAMPLE);
+        let e = r.unwrap_err();
+        assert!(e.contains(line) && e.contains("to verify"), "{e}");
+        assert!(e.contains("nothing was asked or written"), "{e}");
+        assert!(!out.contains("Session logs"), "{out}");
+        w.nothing_written();
+    }
+}
+
+/// `SystemMaxFiles` (R16): never the limit that binds. At least as many files as fit in the size
+/// limit at the smallest file, at least the age limit's days with today's file and nine rotated by
+/// size, never below journald's default of 100.
+#[test]
+fn max_files_never_binds() {
+    use factoryctl::init::journal::{DEFAULT_MAX_USE_CAP, MIN_FILE_BYTES, max_files};
+    let rows: &[(Option<u64>, Option<u64>, u64)] = &[
+        (Some(64 * MIB), Some(365 * DAY), 365 + 10 + 2),
+        (Some(2048 * MIB), None, 4096 + 2),
+        (None, None, 8192 + 2),
+        (Some(4 * MIB), Some(7 * DAY), 100),
+        (Some(4 * MIB), None, 100),
+        (None, Some(30 * DAY), 8192 + 2),
+        (Some(1_000_000), Some(DAY + 1), 100),
+    ];
+    for &(max_use, retention, want) in rows {
+        let l = JournalLimits {
+            max_use,
+            retention_secs: retention,
+            ..JournalLimits::default()
+        };
+        let n = max_files(&l);
+        assert_eq!(n, want, "{l:?}");
+        let size = max_use.unwrap_or(DEFAULT_MAX_USE_CAP);
+        assert!(n > size / MIN_FILE_BYTES, "{l:?}");
+        if let Some(r) = retention {
+            assert!(n > r / DAY + 1, "{l:?}");
+        }
+    }
+    // stricter() and the namespace's file carry it.
+    let l = stricter(&tool(Some(365), Some(64)), &ServerLimits::default());
+    assert_eq!(l.max_files, Some(377));
+    let text = render(&l);
+    assert!(text.lines().any(|x| x == "SystemMaxFiles=377"), "{text}");
+    assert_eq!(namespace_settings(&text).unwrap().limits, l);
+    assert!(namespace_settings("[Journal]\nSystemMaxFiles=many\n").is_err());
 }
 
 /// The text sent to the commands uses this constant.
