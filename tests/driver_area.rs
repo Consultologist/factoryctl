@@ -874,6 +874,7 @@ fn merged_without_label_is_repaired(approved_plans: bool) {
             head_sha: REPAIRED_HEAD.to_string(),
             pins: vec![],
             pins_unknown: false,
+            pins_refused: false,
         }
     );
     let kv = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
@@ -1045,13 +1046,8 @@ fn a_merge_carries_its_pins() {
         vec![sub(AT, NEW), file(".gitmodules", MODULES)],
         &[MODULES],
     );
-    compare(
-        &mut gh,
-        PF,
-        NEW,
-        &cfg.integration_branch,
-        status("identical", 0),
-    );
+    common::pins::branch_at(&mut gh, PF, &cfg.integration_branch, NEW);
+    compare(&mut gh, PF, NEW, NEW, status("identical", 0));
     compare(&mut gh, PF, OLD, NEW, status("ahead", 0));
     assert_eq!(
         pass(&gh, &cfg, &protected),
@@ -1087,6 +1083,7 @@ fn a_repaired_merge_reads_its_pins() {
             head_sha: REPAIRED_HEAD.to_string(),
             pins: vec![moved_pin()],
             pins_unknown: false,
+            pins_refused: false,
         }
     );
     // Recorded, not judged: no content repository is read.
@@ -1122,9 +1119,38 @@ fn a_repaired_merge_with_pins_unread() {
                 head_sha: REPAIRED_HEAD.to_string(),
                 pins: vec![],
                 pins_unknown: true,
+                pins_refused: false,
             },
             "{answer:?}"
         );
         assert_eq!(writes(&gh).len(), 2);
     }
+}
+
+/// A merge found afterwards whose pins were read and do not pass the gate's rules (it removed a
+/// submodule): recorded as refused, not as unread.
+#[test]
+fn a_repaired_merge_with_pins_refused() {
+    let (_t, cfg, protected) = m39();
+    let mut gh = merged_pr_bare(&cfg);
+    merged(
+        &mut gh,
+        &cfg,
+        MERGE_COMMIT,
+        REPAIRED_HEAD,
+        vec![sub(AT, OLD)],
+        vec![],
+        &[],
+    );
+    assert_eq!(
+        pass(&gh, &cfg, &protected),
+        Next::Repaired {
+            pr: 22,
+            merge_sha: MERGE_COMMIT.to_string(),
+            head_sha: REPAIRED_HEAD.to_string(),
+            pins: vec![],
+            pins_unknown: false,
+            pins_refused: true,
+        }
+    );
 }

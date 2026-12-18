@@ -1453,7 +1453,7 @@ fn plan_checked_again_just_before_the_merge() {
 
 // ---- submodule pins (0.3.0, plan 3, Task 1: #65, #66) ----
 
-use common::pins::{PIN_BASE, compare, file, status, sub, trees};
+use common::pins::{BRANCH_HEAD, PIN_BASE, branch_at, compare, file, status, sub, trees};
 use factoryctl::gate::pins::Pin;
 
 /// The content repository the fixture lists first.
@@ -1493,14 +1493,21 @@ fn pinned(
     gh
 }
 
-/// `to` is on the content repository's integration branch: `identical` (its head) or behind it.
+/// `to` is on `PF`'s integration branch: `identical` (its head) or behind it.
 fn on_branch(gh: &mut FakeGh, cfg: &BuildConfig, to: &str, identical: bool) {
-    let answer = if identical {
-        status("identical", 0)
+    on_branch_of(gh, cfg, PF, to, identical);
+}
+
+/// `to` is on `content`'s integration branch, compared with the branch's newest commit's id: `identical`
+/// (the pin is that commit) or behind it ([`BRANCH_HEAD`]).
+fn on_branch_of(gh: &mut FakeGh, cfg: &BuildConfig, content: &str, to: &str, identical: bool) {
+    let (newest, answer) = if identical {
+        (to, status("identical", 0))
     } else {
-        status("ahead", 0)
+        (BRANCH_HEAD, status("ahead", 0))
     };
-    compare(gh, PF, to, &cfg.integration_branch, answer);
+    branch_at(gh, content, &cfg.integration_branch, newest);
+    compare(gh, content, to, newest, answer);
 }
 
 /// `OLD` is an ancestor of `NEW`.
@@ -1694,12 +1701,8 @@ fn pins_that_stop() {
             "a commit GitHub does not have",
             {
                 let mut gh = moved(&pf_modules());
-                compare(&mut gh, PF, NEW, &branch, not_found());
-                gh.on(
-                    Method::Get,
-                    &format!("repos/{PF}/branches/{branch}"),
-                    Ok(json!({"name": branch})),
-                );
+                branch_at(&mut gh, PF, &branch, BRANCH_HEAD);
+                compare(&mut gh, PF, NEW, BRANCH_HEAD, not_found());
                 gh.on(
                     Method::Get,
                     &format!("repos/{PF}/git/commits/{NEW}"),
@@ -1713,12 +1716,8 @@ fn pins_that_stop() {
             "a commit on another branch only",
             {
                 let mut gh = moved(&pf_modules());
-                compare(&mut gh, PF, NEW, &branch, status("diverged", 2));
-                gh.on(
-                    Method::Get,
-                    &format!("repos/{PF}/branches/{branch}"),
-                    Ok(json!({"name": branch})),
-                );
+                branch_at(&mut gh, PF, &branch, BRANCH_HEAD);
+                compare(&mut gh, PF, NEW, BRANCH_HEAD, status("diverged", 2));
                 gh.on(
                     Method::Get,
                     &format!("repos/{PF}/git/commits/{NEW}"),
@@ -1791,7 +1790,6 @@ fn pins_that_stop() {
             "a content repository without the integration branch",
             {
                 let mut gh = moved(&pf_modules());
-                compare(&mut gh, PF, NEW, &branch, not_found());
                 gh.on(
                     Method::Get,
                     &format!("repos/{PF}/branches/{branch}"),
@@ -1985,7 +1983,8 @@ fn pins_outage_is_waited_out() {
         vec![sub(AT, NEW)],
         Some(&pf_modules()),
     );
-    compare(&mut gh, PF, NEW, &cfg.integration_branch, outage());
+    branch_at(&mut gh, PF, &cfg.integration_branch, BRANCH_HEAD);
+    compare(&mut gh, PF, NEW, BRANCH_HEAD, outage());
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert!(matches!(got, GateOutcome::Unreachable(_)), "{got:?}");
     assert!(puts(&gh).is_empty());
@@ -2033,4 +2032,422 @@ fn pins_read_only_when_all_else_would_merge() {
         "{got:?}"
     );
     assert_eq!(pin_reads(&gh), 0, "{:?}", gh.calls());
+}
+
+// ---- round 1: `.gitmodules` changes (R6), the branch's commit id (R9), the reader, more rows ----
+
+use common::pins::trees_with;
+
+/// The second content repository the fixture lists.
+const AGENTS: &str = "Consultologist/consultologist-agents";
+
+/// The good script with the trees given in full, `.gitmodules` included where the caller puts it;
+/// the integration branch's newest commit holds `integration` (the head's tree when `None`).
+fn with_trees(
+    cfg: &BuildConfig,
+    base: Vec<Value>,
+    at_head: Vec<Value>,
+    integration: Option<Vec<Value>>,
+    blobs: &[&[u8]],
+) -> FakeGh {
+    let mut gh = Script::good(cfg).bare(cfg);
+    let integration = integration.unwrap_or_else(|| at_head.clone());
+    trees_with(&mut gh, cfg, HEAD, base, at_head, integration, blobs);
+    gh
+}
+
+fn modules_at(path: &str, url: &str) -> Vec<u8> {
+    format!("[submodule \"{path}\"]\n\tpath = {path}\n\turl = {url}\n").into_bytes()
+}
+
+/// R6: a `.gitmodules` change with the pin unchanged is checked as a moved pin: an address now of a
+/// repository not listed stops; one of another listed repository whose integration branch holds the
+/// pin merges and is named; a renamed section with the same address and pin merges, naming nothing;
+/// a changed path, a new section and an unreadable new `.gitmodules` are judged as well.
+#[test]
+fn gitmodules_changes_are_checked() {
+    let (_t, cfg, protected) = m39();
+    let pf = pf_modules();
+    let elsewhere = gitmodules("https://github.com/Consultologist/elsewhere");
+    let agents = gitmodules("../consultologist-agents");
+    let renamed = format!(
+        "[submodule \"renamed\"]\n\tpath = {AT}\n\turl = https://github.com/Consultologist/consultologist-package-format.git\n"
+    )
+    .into_bytes();
+    let moved_path = modules_at("external/other", "../consultologist-package-format");
+    let bad = b"[submodule \"x\"] path = y\n".to_vec();
+    let same = |m: &[u8]| {
+        (
+            vec![sub(AT, OLD), file(".gitmodules", &pf)],
+            vec![sub(AT, OLD), file(".gitmodules", m)],
+        )
+    };
+    let unchanged = |repo: &str| Pin {
+        path: AT.into(),
+        repository: repo.into(),
+        from: Some(OLD.into()),
+        to: OLD.into(),
+    };
+    let mut bad_rows = Vec::new();
+
+    // Stops.
+    for (name, (base, head), blobs, want) in [
+        (
+            "an address now of a repository not listed",
+            same(&elsewhere),
+            vec![&pf[..], &elsewhere[..]],
+            "Consultologist/elsewhere is not one of [content_repositories]",
+        ),
+        (
+            "a changed path, the same pin",
+            same(&moved_path),
+            vec![&pf[..], &moved_path[..]],
+            "names no submodule at this path",
+        ),
+        (
+            "a new .gitmodules that cannot be read",
+            same(&bad),
+            vec![&pf[..], &bad[..]],
+            ".gitmodules at",
+        ),
+    ] {
+        let gh = with_trees(&cfg, base, head, None, &blobs);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        match &got {
+            GateOutcome::NeedsOwner(OwnerReason::SubmodulePin, d) if d.contains(want) => {}
+            other => bad_rows.push(format!("{name}: {other:?}")),
+        }
+        if !puts(&gh).is_empty() {
+            bad_rows.push(format!("{name}: merged"));
+        }
+    }
+
+    // Merges.
+    let rows: Vec<(&str, FakeGh, Vec<Pin>)> = vec![
+        (
+            "an address now of another listed repository that has the pin",
+            {
+                let (base, head) = same(&agents);
+                let mut gh = with_trees(&cfg, base, head, None, &[&pf, &agents]);
+                on_branch_of(&mut gh, &cfg, AGENTS, OLD, true);
+                gh
+            },
+            vec![unchanged(AGENTS)],
+        ),
+        (
+            "a section renamed, the same address and pin",
+            {
+                let (base, head) = same(&renamed);
+                with_trees(&cfg, base, head, None, &[&pf, &renamed])
+            },
+            vec![],
+        ),
+        (
+            "a new section for a pin that had none",
+            {
+                let mut gh = with_trees(
+                    &cfg,
+                    vec![sub(AT, OLD)],
+                    vec![sub(AT, OLD), file(".gitmodules", &pf)],
+                    None,
+                    &[&pf],
+                );
+                on_branch(&mut gh, &cfg, OLD, true);
+                gh
+            },
+            vec![unchanged(PF)],
+        ),
+    ];
+    for (name, gh, pins) in rows {
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        if got != merged_with(pins.clone()) {
+            bad_rows.push(format!("{name}: {got:?}"));
+        }
+        if pins.is_empty()
+            && gh
+                .calls()
+                .iter()
+                .any(|(_, p, _)| p.contains("consultologist-"))
+        {
+            bad_rows.push(format!("{name}: a content repository was read"));
+        }
+    }
+    assert!(bad_rows.is_empty(), "{bad_rows:#?}");
+}
+
+/// R9: "on the integration branch" is told by the branch's newest commit's id, never by its name: a
+/// tag (or branch) named like it that holds the pin changes nothing.
+#[test]
+fn the_branch_is_compared_by_its_commit_id() {
+    let (_t, cfg, protected) = m39();
+    let branch = cfg.integration_branch.clone();
+    let mut gh = pinned(
+        &cfg,
+        vec![sub(AT, OLD)],
+        vec![sub(AT, NEW)],
+        Some(&pf_modules()),
+    );
+    // What a name would say, if it were asked: a tag of that name at the pin.
+    compare(&mut gh, PF, NEW, &branch, status("identical", 0));
+    branch_at(&mut gh, PF, &branch, BRANCH_HEAD);
+    compare(&mut gh, PF, NEW, BRANCH_HEAD, status("diverged", 2));
+    gh.on(
+        Method::Get,
+        &format!("repos/{PF}/git/commits/{NEW}"),
+        Ok(json!({"sha": NEW})),
+    );
+    let mut bad = Vec::new();
+    pin_stop(
+        "a tag named like the branch",
+        &gh,
+        &cfg,
+        &protected,
+        "is not on",
+        &mut bad,
+    );
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(
+        !gh.calls()
+            .iter()
+            .any(|(_, p, _)| p.contains(&format!("...{branch}"))),
+        "{:?}",
+        gh.calls()
+    );
+}
+
+/// The reader trims only what git trims: a no-break space (or any other whitespace) in a key or a
+/// value stops.
+#[test]
+fn other_whitespace_in_gitmodules_stops() {
+    let (_t, cfg, protected) = m39();
+    let url = "../consultologist-package-format";
+    let mut bad = Vec::new();
+    for (name, text) in [
+        (
+            "after a value",
+            format!("[submodule \"{AT}\"]\n\tpath = {AT}\n\turl = {url}\u{a0}\n"),
+        ),
+        (
+            "before a key",
+            format!("[submodule \"{AT}\"]\n\tpath = {AT}\n\u{a0}url = {url}\n"),
+        ),
+        (
+            "a line separator after a path",
+            format!("[submodule \"{AT}\"]\n\tpath = {AT}\u{2028}\n\turl = {url}\n"),
+        ),
+    ] {
+        let gh = pinned(
+            &cfg,
+            vec![sub(AT, OLD)],
+            vec![sub(AT, NEW)],
+            Some(text.as_bytes()),
+        );
+        pin_stop(name, &gh, &cfg, &protected, ".gitmodules", &mut bad);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A `.gitmodules` that is not a plain file stops in words about `.gitmodules`, never a plan's.
+#[test]
+fn gitmodules_not_a_plain_file() {
+    let (_t, cfg, protected) = m39();
+    let mut bad = Vec::new();
+    let link =
+        json!({"path": ".gitmodules", "mode": "120000", "type": "blob", "sha": "dd".repeat(20)});
+    let odd =
+        json!({"path": ".gitmodules", "mode": "100600", "type": "blob", "sha": "dd".repeat(20)});
+    for (name, entry) in [
+        ("a link", link),
+        ("a submodule", sub(".gitmodules", OLD)),
+        ("of an unknown mode", odd),
+        ("a folder", file(".gitmodules/x", b"x")),
+    ] {
+        let gh = with_trees(
+            &cfg,
+            vec![sub(AT, OLD)],
+            vec![sub(AT, NEW), entry],
+            None,
+            &[],
+        );
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        match &got {
+            GateOutcome::NeedsOwner(OwnerReason::SubmodulePin, d)
+                if d.contains(".gitmodules") && d.contains("plain file") && !d.contains("plan") => {
+            }
+            other => bad.push(format!("{name}: {other:?}")),
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Several submodules in one pull request: two good ones are both carried, in order; one good and
+/// one not stops, naming the bad one.
+#[test]
+fn several_submodules() {
+    let (_t, cfg, protected) = m39();
+    const AT2: &str = "external/agents";
+    let two = |second: &str| {
+        let mut m = pf_modules();
+        m.extend(modules_at(AT2, second));
+        m
+    };
+    let good = two("../consultologist-agents");
+    let mut gh = pinned(
+        &cfg,
+        vec![sub(AT, OLD), sub(AT2, OLD)],
+        vec![sub(AT, NEW), sub(AT2, NEW)],
+        Some(&good),
+    );
+    on_branch(&mut gh, &cfg, NEW, true);
+    forward(&mut gh);
+    on_branch_of(&mut gh, &cfg, AGENTS, NEW, true);
+    compare(&mut gh, AGENTS, OLD, NEW, status("ahead", 0));
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    let second = Pin {
+        path: AT2.into(),
+        repository: AGENTS.into(),
+        ..moved_pin()
+    };
+    // In path order: external/agents comes first.
+    assert_eq!(got, merged_with(vec![second, moved_pin()]));
+
+    let bad_one = two("../elsewhere");
+    let mut gh = pinned(
+        &cfg,
+        vec![sub(AT, OLD), sub(AT2, OLD)],
+        vec![sub(AT, NEW), sub(AT2, NEW)],
+        Some(&bad_one),
+    );
+    on_branch(&mut gh, &cfg, NEW, true);
+    forward(&mut gh);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::SubmodulePin, d) => {
+            assert!(d.contains(&format!("submodule {AT2}")), "{d}");
+            assert!(d.contains("Consultologist/elsewhere"), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(puts(&gh).is_empty());
+}
+
+/// A submodule moved to another path stops, as a removal of the old one.
+#[test]
+fn a_moved_submodule_stops() {
+    let (_t, cfg, protected) = m39();
+    let modules = modules_at("external/moved", "../consultologist-package-format");
+    let gh = pinned(
+        &cfg,
+        vec![sub(AT, OLD)],
+        vec![sub("external/moved", OLD)],
+        Some(&modules),
+    );
+    let mut bad = Vec::new();
+    pin_stop("moved", &gh, &cfg, &protected, "was removed", &mut bad);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A failure of the reads in a content repository keeps its kind: an outage is waited out, any other
+/// error is a GitHub error for the owner at the end of `check_minutes`; never a merge.
+#[test]
+fn content_read_failures_keep_their_kind() {
+    use factoryctl::github::GhErrorKind::{Other, Rejected, Unreachable};
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 2;
+    let branch = cfg.integration_branch.clone();
+    let branches = format!("repos/{PF}/branches/{branch}");
+    let commits = format!("repos/{PF}/git/commits/{NEW}");
+    let mut bad = Vec::new();
+    for (name, path, answer, outage) in [
+        (
+            "the branch, 403",
+            &branches,
+            kinded(Some(403), "Forbidden", Rejected),
+            false,
+        ),
+        (
+            "the branch, unreachable",
+            &branches,
+            kinded(None, "down", Unreachable),
+            true,
+        ),
+        (
+            "the commit, 422",
+            &commits,
+            kinded(Some(422), "Unprocessable", Other),
+            false,
+        ),
+        (
+            "the commit, unreachable",
+            &commits,
+            kinded(None, "down", Unreachable),
+            true,
+        ),
+    ] {
+        let mut gh = pinned(
+            &cfg,
+            vec![sub(AT, OLD)],
+            vec![sub(AT, NEW)],
+            Some(&pf_modules()),
+        );
+        if path == &commits {
+            branch_at(&mut gh, PF, &branch, BRANCH_HEAD);
+            compare(&mut gh, PF, NEW, BRANCH_HEAD, status("diverged", 1));
+        }
+        gh.on(Method::Get, path, answer);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        let ok = matches!(
+            (&got, outage),
+            (GateOutcome::Unreachable(_), true)
+                | (GateOutcome::NeedsOwner(OwnerReason::GithubError, _), false)
+        );
+        if !ok || !puts(&gh).is_empty() {
+            bad.push(format!("{name}: {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The integration branch's own `.gitmodules`: a submodule whose address there differs from the
+/// pull request's is checked with both, and each must pass.
+#[test]
+fn the_integration_branchs_address_is_checked_too() {
+    let (_t, cfg, protected) = m39();
+    let pf = pf_modules();
+    let integration = |m: &[u8]| Some(vec![sub(AT, OLD), file(".gitmodules", m)]);
+
+    let elsewhere = gitmodules("https://github.com/Consultologist/elsewhere");
+    let mut gh = with_trees(
+        &cfg,
+        vec![sub(AT, OLD)],
+        vec![sub(AT, NEW), file(".gitmodules", &pf)],
+        integration(&elsewhere),
+        &[&pf, &elsewhere],
+    );
+    on_branch(&mut gh, &cfg, NEW, true);
+    forward(&mut gh);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::SubmodulePin, d) => {
+            assert!(d.contains("Consultologist/elsewhere is not one of"), "{d}");
+            assert!(d.contains("on the integration branch"), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(puts(&gh).is_empty());
+
+    let agents = gitmodules("../consultologist-agents");
+    let mut gh = with_trees(
+        &cfg,
+        vec![sub(AT, OLD)],
+        vec![sub(AT, NEW), file(".gitmodules", &pf)],
+        integration(&agents),
+        &[&pf, &agents],
+    );
+    on_branch(&mut gh, &cfg, NEW, true);
+    forward(&mut gh);
+    on_branch_of(&mut gh, &cfg, AGENTS, NEW, true);
+    compare(&mut gh, AGENTS, OLD, NEW, status("ahead", 0));
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(got, merged_with(vec![moved_pin()]));
 }

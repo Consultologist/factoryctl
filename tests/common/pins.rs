@@ -13,6 +13,11 @@ pub const PIN_BASE: &str = "ba5e0000ba5e0000ba5e0000ba5e0000ba5e0000";
 /// The integration branch's commit before a merge found afterwards: the merge commit's first parent.
 pub const PARENT: &str = "9a4e00009a4e00009a4e00009a4e00009a4e0000";
 
+/// The build repository's integration branch's newest commit in these scripts.
+pub const INTEGRATION_HEAD: &str = "1e9a00001e9a00001e9a00001e9a00001e9a0000";
+/// A content repository's integration branch's newest commit, when it is not the pin itself.
+pub const BRANCH_HEAD: &str = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00";
+
 /// `repos/<the build's repository>`.
 fn repo(cfg: &BuildConfig) -> String {
     format!("repos/{}", cfg.repository)
@@ -61,7 +66,8 @@ pub fn tree(gh: &mut FakeGh, cfg: &BuildConfig, commit: &str, entries: Vec<Value
 }
 
 /// `head` and the integration branch meet at [`PIN_BASE`], whose tree is `base`; `head`'s tree is
-/// `at_head`, and every plain file in it whose bytes are given in `blobs` can be read.
+/// `at_head`, and so is the integration branch's newest commit's ([`INTEGRATION_HEAD`]); every
+/// plain file whose bytes are given in `blobs` can be read.
 pub fn trees(
     gh: &mut FakeGh,
     cfg: &BuildConfig,
@@ -70,7 +76,46 @@ pub fn trees(
     at_head: Vec<Value>,
     blobs: &[&[u8]],
 ) {
+    trees_with(gh, cfg, head, base, at_head.clone(), at_head, blobs);
+}
+
+/// [`trees`] without the integration branch's newest commit, which is read only when a pin is
+/// checked.
+fn trees_alone(
+    gh: &mut FakeGh,
+    cfg: &BuildConfig,
+    head: &str,
+    base: Vec<Value>,
+    at_head: Vec<Value>,
+) {
     let r = repo(cfg);
+    gh.on(
+        Method::Get,
+        &format!("{r}/compare/{}...{head}?per_page=1", cfg.integration_branch),
+        Ok(json!({"merge_base_commit": {"sha": PIN_BASE}})),
+    );
+    tree(gh, cfg, PIN_BASE, base);
+    tree(gh, cfg, head, at_head);
+}
+
+/// [`trees`], with the integration branch's newest commit holding `integration`.
+pub fn trees_with(
+    gh: &mut FakeGh,
+    cfg: &BuildConfig,
+    head: &str,
+    base: Vec<Value>,
+    at_head: Vec<Value>,
+    integration: Vec<Value>,
+    blobs: &[&[u8]],
+) {
+    let r = repo(cfg);
+    branch_at(
+        gh,
+        &cfg.repository,
+        &cfg.integration_branch,
+        INTEGRATION_HEAD,
+    );
+    tree(gh, cfg, INTEGRATION_HEAD, integration);
     gh.on(
         Method::Get,
         &format!("{r}/compare/{}...{head}?per_page=1", cfg.integration_branch),
@@ -89,7 +134,7 @@ pub fn trees(
 
 /// No submodule at `head` nor at its merge base: the pins' check passes with nothing moved.
 pub fn no_pins(gh: &mut FakeGh, cfg: &BuildConfig, head: &str) {
-    trees(gh, cfg, head, vec![], vec![], &[]);
+    trees_alone(gh, cfg, head, vec![], vec![]);
 }
 
 /// A merge found afterwards (`merge_sha`, of `head`): its first parent [`PARENT`] and `head` meet
@@ -114,7 +159,32 @@ pub fn merged(
         &format!("{r}/compare/{PARENT}...{head}?per_page=1"),
         Ok(json!({"merge_base_commit": {"sha": PIN_BASE}})),
     );
-    trees(gh, cfg, head, base, at_head, blobs);
+    trees_alone(gh, cfg, head, base, at_head);
+    blob_reads(gh, cfg, blobs);
+}
+
+/// The integration branch's newest commit ([`INTEGRATION_HEAD`]) holds `entries`: read when a pin is
+/// checked.
+pub fn integration(gh: &mut FakeGh, cfg: &BuildConfig, entries: Vec<Value>) {
+    branch_at(
+        gh,
+        &cfg.repository,
+        &cfg.integration_branch,
+        INTEGRATION_HEAD,
+    );
+    tree(gh, cfg, INTEGRATION_HEAD, entries);
+}
+
+/// Every blob in `blobs` can be read.
+pub fn blob_reads(gh: &mut FakeGh, cfg: &BuildConfig, blobs: &[&[u8]]) {
+    let r = repo(cfg);
+    for bytes in blobs {
+        gh.on(
+            Method::Get,
+            &format!("{r}/git/blobs/{}", git_blob_sha(bytes)),
+            Ok(json!({"encoding": "base64", "content": base64(bytes)})),
+        );
+    }
 }
 
 /// A merge found afterwards that moved no pin.
@@ -141,4 +211,13 @@ pub fn compare(
 /// A comparison's answer: `status`, and `behind_by`.
 pub fn status(status: &str, behind_by: u64) -> Result<Value, GhError> {
     Ok(json!({"status": status, "behind_by": behind_by, "ahead_by": 1}))
+}
+
+/// Branch `branch` of repository `repo` (`owner/name`) is at `sha`.
+pub fn branch_at(gh: &mut FakeGh, repo: &str, branch: &str, sha: &str) {
+    gh.on(
+        Method::Get,
+        &format!("repos/{repo}/branches/{branch}"),
+        Ok(json!({"name": branch, "commit": {"sha": sha}})),
+    );
 }

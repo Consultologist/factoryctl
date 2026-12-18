@@ -62,6 +62,7 @@ fn notifies_table() {
                 head_sha: "h".into(),
                 pins: vec![],
                 pins_unknown: false,
+                pins_refused: false,
             },
             true,
         ),

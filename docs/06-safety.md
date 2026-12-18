@@ -163,7 +163,7 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | the area's one issue (decision 17) has no comment of the owner's changed or removed by anyone else (**0.2.0, Task 14**) | stop: the owner is needed (`comments_changed`, `issue_ambiguous`) |
 | every comment of the owner's on the area issue is **the same**, exactly, as one a session that finished has read (**0.2.0, Task 14**, replacing B1's "no owner comment newer than the last session's start") | another session, which reads the ruling |
 | with `plans_by = "owner"`, the area's plan **approved now** is one a session that finished read and confirmed with its receipt, and no plan given since a replacement is still unread (**0.3.0, #63**, [below](#approved-plans)); read from `plans.json` again just before the merge | another session (`plan_unread`); a record that cannot be read stops (`config`) |
-| every submodule pin it moves (mode `160000`, its head against its merge base with the integration branch, from GitHub's trees) is of a repository in `[content_repositories]`, read from `.gitmodules` at the head, its new commit on that repository's branch of the integration branch's name and its old commit an ancestor of the new one; no submodule removed (**0.3.0, #65**, below); checked last, only when every rule above would merge | stop: the owner is needed (`submodule_pin`); an outage is waited out |
+| every submodule pin it moves (mode `160000`, its head against its merge base with the integration branch, from GitHub's trees) is of a repository in `[content_repositories]`, read from `.gitmodules` at the head, its new commit on that repository's branch of the integration branch's name and its old commit an ancestor of the new one; the same for a submodule whose `.gitmodules` address or path changed; no submodule removed or moved (**0.3.0, #65**, below); checked last, only when every rule above would merge | stop: the owner is needed (`submodule_pin`); an outage is waited out |
 | GitHub merges **exactly the head SHA that was checked** (`sha=` on the merge call) | another session |
 
 - **The head SHA:** a push between the check and the merge makes GitHub refuse the merge, rather
@@ -185,9 +185,15 @@ factoryctl merges an area's pull request only when **all** of these hold:
   `ssh://git@github.com/<owner>/<name>` or `../<name>` (the build's owner), with or without `.git`,
   the name compared with `[content_repositories]` whatever its letter case; any other form stops,
   and so does a `.gitmodules` the gate cannot read exactly as git does (a quoted or escaped value, a
-  continued line, two values for one key). `area_built` names each pin the merge moved, with
+  continued line, two values for one key, whitespace other than a space or a tab). A changed
+  address or path in `.gitmodules` with the pin unchanged is checked as a moved pin; a submodule
+  removed, or moved to another path, stops. "On the integration branch" is told by that branch's
+  newest commit's id, read first, never by its name, so a tag of the same name changes nothing. The
+  integration branch's own `.gitmodules` is read too: where it gives a submodule another address,
+  that repository must pass the same checks. `area_built` names each pin the merge moved, with
   GitHub's compare link; for a merge found afterwards they are read from the merge commit's first
-  parent and recorded, not checked. *To verify:* that the driver token can compare commits in every
+  parent and recorded, not checked (`pins_unknown` when they cannot be read, `pins_refused` when they
+  were read and do not pass the gate's rules). *To verify:* that the driver token can compare commits in every
   content repository.
 - **Renames** were an M39 review finding: a PR that moves a protected file elsewhere changes it as
   surely as one that edits it.

@@ -144,6 +144,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 head_sha: "def456".into(),
                 pins: vec![],
                 pins_unknown: false,
+                pins_refused: false,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456","pins":[]}"#,
             "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456)",
@@ -854,6 +855,7 @@ fn built_with(pins: Vec<Pin>, pins_unknown: bool) -> Envelope {
         head_sha: "def456".into(),
         pins,
         pins_unknown,
+        pins_refused: false,
     })
 }
 
@@ -961,4 +963,30 @@ fn submodule_pin_reason() {
     ] {
         assert!(a.contains(want), "no {want:?} in {a}");
     }
+}
+
+/// A merge found afterwards whose pins were read and do not pass the gate's rules (an owner's merge
+/// of a removal, say) says so: neither "none moved" nor "could not be read".
+#[test]
+fn area_built_pins_refused() {
+    let e = env(Event::AreaBuilt {
+        area: "07".into(),
+        pr: 12,
+        merge_sha: "abc123".into(),
+        head_sha: "def456".into(),
+        pins: vec![],
+        pins_unknown: false,
+        pins_refused: true,
+    });
+    let json = serde_json::to_string(&e).unwrap();
+    assert!(
+        json.ends_with(r#""pins":[],"pins_refused":true}"#),
+        "{json}"
+    );
+    assert_eq!(serde_json::from_str::<Envelope>(&json).unwrap(), e);
+    assert_eq!(
+        render_text(&e),
+        "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456); the \
+         submodule pins it moved were read and do not pass the gate's rules"
+    );
 }

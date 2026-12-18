@@ -762,6 +762,7 @@ fn session_then_merge() {
             head_sha: HEAD.into(),
             pins: vec![],
             pins_unknown: false,
+            pins_refused: false,
         }));
     assert!(evs.iter().any(|e| e.event
         == Event::SessionEnded {
@@ -1485,6 +1486,7 @@ fn merge_failed_retried_once() {
             head_sha: HEAD.into(),
             pins: vec![],
             pins_unknown: false,
+            pins_refused: false,
         }));
     let sent = parts.notifier.sent.lock().unwrap().clone();
     assert!(
@@ -6619,6 +6621,7 @@ fn merge_outage() {
                                 head_sha: HEAD.into(),
                                 pins: vec![],
                                 pins_unknown: false,
+                                pins_refused: false,
                             }
                     });
                     let labelled = calls
@@ -10781,13 +10784,13 @@ fn pin_moved(gh: &mut FakeGh, cfg: &BuildConfig) {
         vec![sub(PIN_AT, PIN_NEW), file(".gitmodules", PIN_MODULES)],
         &[PIN_MODULES],
     );
-    compare(
+    common::pins::integration(
         gh,
-        PIN_REPO,
-        PIN_NEW,
-        &cfg.integration_branch,
-        status("identical", 0),
+        cfg,
+        vec![sub(PIN_AT, PIN_NEW), file(".gitmodules", PIN_MODULES)],
     );
+    common::pins::branch_at(gh, PIN_REPO, &cfg.integration_branch, PIN_NEW);
+    compare(gh, PIN_REPO, PIN_NEW, PIN_NEW, status("identical", 0));
     compare(gh, PIN_REPO, PIN_OLD, PIN_NEW, status("ahead", 0));
 }
 
@@ -10819,6 +10822,7 @@ fn pin_event(pins_unknown: bool) -> Event {
             }]
         },
         pins_unknown,
+        pins_refused: false,
     }
 }
 

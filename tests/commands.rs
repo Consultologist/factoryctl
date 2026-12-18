@@ -634,6 +634,7 @@ fn built(area: &str, pr: u64) -> Event {
         head_sha: "def5678".into(),
         pins: vec![],
         pins_unknown: false,
+        pins_refused: false,
     }
 }
 

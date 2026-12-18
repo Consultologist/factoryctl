@@ -96,6 +96,7 @@ pub enum Next {
         head_sha: String,
         pins: Vec<Pin>,
         pins_unknown: bool,
+        pins_refused: bool,
     },
     /// Stop: the owner is needed; the PR concerned, when one is known.
     NeedsOwner(OwnerReason, Option<u64>, String),
@@ -439,13 +440,14 @@ fn repair(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, issue: u64, pr: u64
     match mark_built(gh, clock, cfg, issue, pr, &merge_sha, &head_sha) {
         Ok(()) => {
             // Recorded, never checked: the merge stands whatever it pinned.
-            let (pins, pins_unknown) = merged_pins(gh, cfg, &merge_sha, &head_sha);
+            let read = merged_pins(gh, cfg, &merge_sha, &head_sha);
             Next::Repaired {
                 pr,
                 merge_sha,
                 head_sha,
-                pins,
-                pins_unknown,
+                pins: read.pins,
+                pins_unknown: read.unknown,
+                pins_refused: read.refused,
             }
         }
         Err(e) => marking_failed(&e, issue, pr, merge_sha, head_sha),

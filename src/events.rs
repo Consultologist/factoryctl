@@ -379,6 +379,11 @@ pub enum Event {
         /// meaning that none moved. Omitted when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pins_unknown: bool,
+        /// A merge found afterwards whose pins were read and do not pass the gate's rules (a removed
+        /// submodule, an address of another form, a `.gitmodules` the gate does not read): `pins`
+        /// is then empty without meaning that none moved. Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pins_refused: bool,
     },
     StoppedForOwner {
         area: String,
@@ -769,11 +774,16 @@ pub fn render_text(e: &Envelope) -> String {
             head_sha,
             pins,
             pins_unknown,
+            pins_refused,
         } => {
             let built =
                 format!("area {area}: built, PR #{pr} merged as {merge_sha} (head {head_sha})");
             if *pins_unknown {
                 format!("{built}; the submodule pins it moved could not be read")
+            } else if *pins_refused {
+                format!(
+                    "{built}; the submodule pins it moved were read and do not pass the gate's rules"
+                )
             } else if pins.is_empty() {
                 built
             } else {

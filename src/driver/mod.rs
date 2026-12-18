@@ -453,7 +453,7 @@ fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
 /// done. Its submodule pins are read from the merge (0.3.0, #66), and said to be unknown when they
 /// cannot be.
 fn built(d: &Driver, area: &str, pr: u64, merge_sha: String, head_sha: String) -> Step {
-    let (pins, pins_unknown) = crate::gate::pins::merged_pins(d.gh, d.cfg, &merge_sha, &head_sha);
+    let read = crate::gate::pins::merged_pins(d.gh, d.cfg, &merge_sha, &head_sha);
     emit(
         d,
         Event::AreaBuilt {
@@ -461,8 +461,9 @@ fn built(d: &Driver, area: &str, pr: u64, merge_sha: String, head_sha: String) -
             pr,
             merge_sha,
             head_sha,
-            pins,
-            pins_unknown,
+            pins: read.pins,
+            pins_unknown: read.unknown,
+            pins_refused: read.refused,
         },
     )?;
     // The record as the look left it: what was read before the merge.
@@ -545,6 +546,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                         head_sha,
                         pins,
                         pins_unknown: false,
+                        pins_refused: false,
                     },
                 )?;
                 rulings_after_merge(d, area, &record)?;
@@ -556,6 +558,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 head_sha,
                 pins,
                 pins_unknown,
+                pins_refused,
             } => {
                 emit(
                     d,
@@ -566,6 +569,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                         head_sha,
                         pins,
                         pins_unknown,
+                        pins_refused,
                     },
                 )?;
                 rulings_after_merge(d, area, &record)?;
