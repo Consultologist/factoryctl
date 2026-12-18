@@ -22,10 +22,14 @@ throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 1 to 12, the item it
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
 `setup` rows, S1 to S6, A1 to A5, plan 4d's, X0 to X6, the 0.2.0 plan's one-build rows, O1
-and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10, and plan 2's rows, K1 to K5, PL0
-to PL4, IM and BC), and every connection prints the raw lines it received (indented, after `|`).
+and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10, plan 2's rows, K1 to K5, PL0
+to PL4, IM and BC, and plan 3's, J1 to J6, PN1 and PN2, E11 to E13, SK, US, LG and TC), and every
+connection prints the raw lines it received (indented, after `|`).
 
-**Last run: 2026-12-17, with 0.3.0 plan 2's rows (the update, K1 to K5, U4, PL0 to PL4 with PL1b,
+**Last run: 2026-12-18, with 0.3.0 plan 3's rows (J1 to J6, K3 after an update, PN1 and PN2, E11 to
+E13, SK, US, LG and TC) and GitHub's stand-in answering the gate's new reads, 519 rows pass and 1
+skipped (X5's Node; row 13 not run), in 47 minutes, on Ubuntu 26.04.1 with systemd 259.9. Before it:
+2026-12-17, with 0.3.0 plan 2's rows (the update, K1 to K5, U4, PL0 to PL4 with PL1b,
 IM and BC) and its final review's fixes, 478 rows pass and 1 skipped (X5's Node; row 13 not run), in
 38 minutes. Before it: 2026-12-17, with
 0.3.0's add rows (E1 to E10, 28 of them), 427 rows pass and 1 skipped (X5's Node; row 13 not run).
@@ -72,7 +76,7 @@ each session's own IPC and `/dev/shm`).
 
 A `SKIP` row is one that cannot be checked in this container (X5's Node); it is neither a pass
 nor a failure, and the summary line counts it apart. It exits 1 if any row fails, and removes its
-container either way. A run takes about half an hour: 15 minutes of it W2's wait (the shortest
+container either way. A run takes about 47 minutes: 15 minutes of it W2's wait (the shortest
 fallback wait a real driver makes), the R rows' reads a minute apart, half a minute the
 request-deadline row, and a minute or so making and searching a `node_modules` of 100,000 entries.
 
@@ -118,6 +122,13 @@ whole). Then `doctor`'s `claude login` and `organisation policy` must pass with 
   `/etc/factoryctl/factoryctl.toml`, the tool's own config (0.3.0, #94), root-owned, written by
   the `Dockerfile` with the design's example values (without it the root step refuses every
   session);
+- the journal namespace `factoryctl` (0.3.0, #94), set up by `run.sh` as on a server: the
+  package's drop-in for its socket (`packaging/systemd/`, under `/usr/lib/systemd/system/`), the
+  server's own journald limits in `/etc/systemd/journald.conf.d/50-server.conf` (`SystemMaxUse=32M`,
+  `MaxRetentionSec=30day`, tighter than the tool's, so the stricter of each pair shows), `init tool`
+  run at a pseudo-terminal with the Dockerfile's values, and the commands it prints (`daemon-reload`,
+  `enable --now systemd-journald@factoryctl.socket`). Without it the root step's reply would start
+  with an `unjournaled` line;
 - `/etc/systemd/system/factoryctl-session-m39.socket` and `factoryctl-session-m39@.service`, as
   `factoryctl` renders them, under the names `docs/07-build-server.md` gives, with one
   `LoadCredential=` per credential (`claude-token`, `gh-token`, `signing-key`,
@@ -459,6 +470,13 @@ there are what GitHub shows; `m39-build` is made from `main` there. m39's config
   area 01, which has none. Area 00 merges there without a session because of what PL4 left
   (`plans.json` with the third plan read, PR #12 open in the stand-in): a row moved before it that
   removes `plans.json` or changes the plan breaks it.
+- **PN1, PN2** (0.3.0 plan 3, #65, #66; after IM) PR #12's head a real commit of the bare
+  repository (`$F/rulings/pr-head`), one commit on `m39-build` adding the submodule `vendor/x` of
+  `example/Repo.x` (`../Repo.x.git` in `.gitmodules`). Area 00 merges without a session, as in IM,
+  through the gate's last checks, the stand-in reading both bare repositories (Repo.x gets an
+  `m39-build` branch and the driver's ACL). PN1: pinned at Repo.x's `m39-build`: merged, and
+  `area_built` names the pin. PN2: pinned at a commit on another branch of Repo.x only: stopped
+  (`submodule_pin`) naming the submodule, the commit and the branch, no merge.
 - **BC** `.github/workflows/test.yml` changed on `main`, not on `m39-build`, before the area's first
   session: with `stop_on_base_change = true` the run stops (`base_changed`), with `false` it says so
   and the session starts; both name the workflow and not the plan's own file.
@@ -497,4 +515,58 @@ is the config byte for byte, `root:root` `0644`, alone in its folder.
   GitHub is back, and the run refuses to start on the config from before: exit 5, recorded, no session.
   Since plan 2 `run` reads the approved plan at the commit its entry names: the stand-in answers that
   commit (`fake-gh/add/commit-<id>.json`) during this row too.
+- **E11 to E13** (0.3.0 plan 3, #89) `add plan` while every `gh` call hangs (`$F/add/slow`: the
+  stand-in sleeps): E11 the helper killed alone (`SIGKILL`, by its pid) while its `gh` runs; E12 the
+  helper stopped (`SIGSTOP`), so root's 60 s pass and it ends the helper's process group; E13 the
+  helper's own limit on one read (12 s) ends the `gh`. After each: no helper, no `gh` and none of
+  its children left, the lock free, the config as it was. A frozen spawn (the helper stopped before
+  it runs its program) cannot be made from outside the process: `tests/add_helper.rs` has it.
 - **E9** after every command above: no helper left and the lock free.
+
+## The root step's journal (0.3.0, #94: J1 to J6)
+
+- **J1** (after the setup) `init tool` at a terminal exits 0 and writes
+  `/etc/systemd/journald@factoryctl.conf` root `0644` with `Storage=persistent`, `MaxFileSec=1day`
+  and the stricter of each pair (`SystemMaxUse=32M`, the server's, over the tool's 64;
+  `MaxRetentionSec=30day`, the server's, over the tool's 365); its summary says so and it prints the
+  commands to run next, which exit 0; the namespace's sockets `socket`, `stdout` and `dev-log` are
+  root's `0600` (the package's drop-in); `doctor m39` as root shows `✓ journal socket` and `✓ journal
+  settings`; `systemd-analyze --no-pager cat-config systemd/journald.conf` exits 0 and heads each file
+  with `# <absolute path>`.
+- **J2** a session's root step writes its entry from where it runs: no `unjournaled` line, and
+  `journalctl --namespace=factoryctl` gives it, `_UID` 0, `SYSLOG_IDENTIFIER=factoryctl-root`,
+  naming the build, the request, the area and the decision. How long the read-back takes: an entry
+  sent as the root step sends it, then `--sync` and the search it runs, timed five times inside the
+  container (printed; each found).
+- **J3** the build user's and the driver user's writes to each of the three sockets are refused
+  (permission denied), and a session's too; none is in the journal. The namespace's varlink socket
+  `io.systemd.journal` is `0666` (its own unit's; the package's drop-in does not cover it): it answers
+  root's `Synchronize`, and refuses a `Rotate` from the build user and from the driver user.
+- **J4** the namespace's units stopped and its socket file removed; **J5** journald keeping only
+  emergencies (`MaxLevelStore=emerg`, a test drop-in), so the entry is never found. In each, with
+  `stop_on_write_failure = false` the reply starts with `factoryctl: unjournaled <why>`, then
+  `ready`, and the stub runs; with `true` it is `refused journal: …` naming the setting, and the stub
+  never runs. The socket started again, and the drop-in removed, a session is journaled again.
+- **J6** printed for `reference/systemd-notes.md`: what journald of the namespace says with
+  `SystemMaxUse=0`, and its files and their header; then `doctor m39` shows both journal rows `✓`
+  again.
+
+## 0.3.0 plan 3's other rows (SK, US, LG, TC)
+
+After the P rows, through the real service and driver as in the R rows (the stand-in `gh`, the ssh
+greeting, the driver lingering, a pending accept request), everything put back at the end.
+
+- **SK** (#76, #77) with `skills_refused = ["superpowers:brainstorming"]`, the stub's actions run
+  the hook command the session's own managed settings name (`/usr/bin/factoryctl guard`, through
+  `sh -c`, the event on standard input, as Claude Code runs a command hook): `Skill` with the listed
+  skill, by its full and its short name, is refused (exit 2) naming the setting; another skill of
+  the plugin and `LSP`'s `hover` are allowed; `LSP`'s `rename` is refused.
+- **US** (#82) a session whose stub prints a result line of Claude Code 2.1.330's form with
+  figures (`/etc/stub-claude-ending`; the owner's unread ruling holds PR #12, so the session runs):
+  `session_ended` carries them, and `status` (and `status --json`) show area 00's tokens and cost,
+  its earlier sessions counted as unknown.
+- **LG** (#94) the driver user can read `/etc/factoryctl/factoryctl.toml`; logs dated 2020 planted:
+  area 99's (no longer listed) is removed at the run's start, area 00's once area 00 merges, area
+  01's (listed, not built) is kept, as are area 00's newer logs: two `logs_removed` of one file each.
+- **TC** (#94) with the tool config moved away: the root step refuses a session naming the file and
+  `init tool`, `run` refuses to start, and `doctor` shows `✗ tool config`; then it is put back.

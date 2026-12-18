@@ -409,6 +409,24 @@ systemctl daemon-reload
 factoryctl init settings m39 </dev/null
 SETUP
 
+# The journal namespace factoryctl (0.3.0, #94), as on a server: the package's drop-in for its
+# socket (only root may write, the sockets kept open), the server's own journald limits (here
+# tighter than the tool's, so that the stricter of each pair shows), `init tool` at a terminal
+# answered with the Dockerfile's values, and the commands it prints. Without it the root step's
+# reply starts with an `unjournaled` line. The J rows check it.
+JD=/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d
+docker exec -i "$NAME" sh -c "install -d -m 0755 $JD && cat > $JD/factoryctl.conf && chmod 0644 $JD/factoryctl.conf" \
+    <"$REPO/packaging/systemd/systemd-journald@factoryctl.socket.d/factoryctl.conf"
+as_root 'install -d -m 0755 /etc/systemd/journald.conf.d && printf "[Journal]\nSystemMaxUse=32M\nMaxRetentionSec=30day\n" > /etc/systemd/journald.conf.d/50-server.conf'
+INIT_TOOL_RC=0
+docker exec -i -w / "$NAME" script -qec 'factoryctl init tool' /dev/null <<<$'90\n1024\n365\n64\nno\ny\ny' >"$WORK/init-tool.out" 2>&1 || INIT_TOOL_RC=$?
+say "   init tool (exit $INIT_TOOL_RC):"
+tr -d '\r' <"$WORK/init-tool.out" | sed 's/^/   | /'
+J_ENABLE_RC=0
+as_root 'systemctl daemon-reload && systemctl enable --now systemd-journald@factoryctl.socket' >"$WORK/j-enable.out" 2>&1 || J_ENABLE_RC=$?
+say "   daemon-reload, enable --now systemd-journald@factoryctl.socket (exit $J_ENABLE_RC):"
+sed 's/^/   | /' "$WORK/j-enable.out"
+
 say "   the checkout's .git/config, as git clone wrote it:"
 in_c cat /home/builder/Projects/m39/.git/config | sed 's/^/   | /'
 say "   the unit:"
@@ -499,6 +517,44 @@ setsid sleep 300 &
 EOF
 )
 set_actions <<<"$DEFAULT_ACTIONS"
+
+# ---------------------------------------------------------------------------------------------
+# J1 (0.3.0, #94): the journal namespace as the setup left it, and what systemd says of it.
+say "== the root step's journal (J1)"
+J_CONF=/etc/systemd/journald@factoryctl.conf
+J_DIR=/run/systemd/journal.factoryctl
+say "   $J_CONF:"
+in_c cat "$J_CONF" | sed 's/^/   | /' || true
+j1_file() {
+    [ "$INIT_TOOL_RC" = 0 ] && [ "$(in_c stat -c '%U:%G %a' "$J_CONF")" = "root:root 644" ] &&
+        in_c grep -qx 'Storage=persistent' "$J_CONF" && in_c grep -qx 'MaxFileSec=1day' "$J_CONF" &&
+        in_c grep -qx 'SystemMaxUse=32M' "$J_CONF" && in_c grep -qx 'MaxRetentionSec=30day' "$J_CONF"
+}
+check "J1. init tool at a terminal: exit 0; $J_CONF root:root 0644, kept on disk, a file a day, and each limit the stricter: the server's 32M over the tool's 64, the server's 30 days over the tool's 365" j1_file
+check "J1. init tool's summary says so, and prints the commands to run next" \
+    sh -c 'tr -d "\r" < "$1" | grep -qF "size: 32 MiB (factoryctl.toml: 64 MiB; the server: 32 MiB)" &&
+        tr -d "\r" < "$1" | grep -qF "sudo systemctl enable --now systemd-journald@factoryctl.socket"' _ "$WORK/init-tool.out"
+check "J1. the commands init tool prints work: daemon-reload and enable --now exit 0" [ "$J_ENABLE_RC" = 0 ]
+J_SOCKETS=$(in_c sh -c "stat -c '%n %F %U:%G %a' $J_DIR $J_DIR/* 2>&1" || true)
+say "   $J_DIR, as systemd made it:"
+printf '%s\n' "$J_SOCKETS" | sed 's/^/   | /'
+j1_sockets() {
+    local s
+    for s in socket stdout dev-log; do
+        grep -qxF "$J_DIR/$s socket root:root 600" <<<"$J_SOCKETS" || return 1
+    done
+}
+check "J1. the namespace's sockets socket, stdout and dev-log are there, root's, 0600 (the package's drop-in)" j1_sockets
+in_c factoryctl doctor m39 >"$WORK/j1-doctor.out" 2>&1 || true
+say "   doctor m39, the journal rows: $(grep -E '^. journal' "$WORK/j1-doctor.out" | tr '\n' '|')"
+check "J1. doctor m39 as root: ✓ journal socket and ✓ journal settings" \
+    sh -c 'grep -q "^✓ journal socket" "$1" && grep -q "^✓ journal settings" "$1"' _ "$WORK/j1-doctor.out"
+J_CAT_RC=0
+in_c /usr/bin/systemd-analyze --no-pager cat-config systemd/journald.conf >"$WORK/j-cat.out" 2>&1 || J_CAT_RC=$?
+say "   systemd-analyze --no-pager cat-config systemd/journald.conf (exit $J_CAT_RC; its file lines, and the lines it sets):"
+grep -E '^# /|^[A-Za-z]+=' "$WORK/j-cat.out" | sed 's/^/   | /' || true
+check "J1. systemd-analyze cat-config exits 0 and heads each file it prints with '# <absolute path>', the drop-in among them" \
+    sh -c '[ "$1" = 0 ] && grep -qx "# /etc/systemd/journald.conf.d/50-server.conf" "$2"' _ "$J_CAT_RC" "$WORK/j-cat.out"
 
 # ---------------------------------------------------------------------------------------------
 say "== rows"
@@ -1093,8 +1149,10 @@ r0=$(runs)
 connect driver - deadline
 check "12. nothing sent: the wrapper refuses" \
     grep -q '^factoryctl: refused cannot read the request: no whole request within 30 s' "$WORK/deadline.out"
-check "12. nothing sent: the connection ends 30 to 31 s after it was made (${ELAPSED} s)" \
-    awk -v e="$ELAPSED" 'BEGIN { exit !(e >= 30 && e <= 31) }'
+# The wrapper's 30 s start after the root step's, which (0.3.0, #94) waits up to a second for the
+# request line to name it in the journal, then writes and reads back its entry.
+check "12. nothing sent: the connection ends 30 to 32 s after it was made (${ELAPSED} s)" \
+    awk -v e="$ELAPSED" 'BEGIN { exit !(e >= 30 && e <= 32) }'
 check "12. nothing sent: then the exit line" [ "$(last deadline)" = "factoryctl: exit 1" ]
 check "12. nothing sent: no session" [ "$(runs)" = "$r0" ]
 
@@ -1439,6 +1497,8 @@ R=repos/example/m39
 # Where a session's receipt goes when it posts one (the P rows, 0.3.0): the persistent folder, the
 # only one both the session and the driver see.
 POSTED=/home/builder/Projects/.fake-gh-receipts
+# The E rows' slow GitHub (0.3.0 plan 3, #89): every call hangs while $F/add/slow is there.
+if [ -e $F/add/slow ]; then sleep 297; fi
 # `gh api user` (the build user's doctor's gh login, 0.2.0, Task 15): the session account, as JSON;
 # refused as GitHub refuses a cancelled token (gh 2.46.0's words) once the stub has run more times
 # than $F/refuse-after says.
@@ -1482,6 +1542,39 @@ fi
 m=$3
 p=$4
 printf '%s %s\n' "$m" "$p" >> /tmp/fake-gh.log
+# PR #12's head: a made-up commit, or one of the bare repository's ($F/rulings/pr-head, the pin rows,
+# 0.3.0 plan 3); the merge's commit is always made up.
+A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+H=$A
+if [ -s $F/rulings/pr-head ]; then H=$(cat $F/rulings/pr-head); fi
+# The integration branch's newest commit and its tree, as this stand-in answers them: the bare
+# repository's while $F/git/on is there, the checkout's commit otherwise.
+build_head() {
+    if [ -e $F/git/on ]; then
+        git -c safe.directory='*' --git-dir=/home/git/example/m39.git rev-parse -q --verify 'refs/heads/m39-build^{commit}'
+    else cat $F/head; fi
+}
+tree_of() {
+    if [ -e $F/git/on ]; then
+        git -c safe.directory='*' --git-dir=/home/git/example/m39.git rev-parse "$1^{tree}"
+    else cat $F/tree-sha; fi
+}
+# The gate's reads of the made-up commits (0.3.0 plan 3: the links, the commits of a pull request,
+# the submodule pins, and the pins of a merge found afterwards; R17): the head is one commit on the
+# integration branch, with its tree; the merge has the branch and the head as its parents.
+case "$m $p" in
+"GET $R/git/commits/$A")
+    b=$(build_head)
+    printf '{"sha":"%s","tree":{"sha":"%s"},"parents":[{"sha":"%s"}]}\n' "$A" "$(tree_of "$b")" "$b"; exit 0 ;;
+"GET $R/git/commits/$B")
+    b=$(build_head)
+    printf '{"sha":"%s","tree":{"sha":"%s"},"parents":[{"sha":"%s"},{"sha":"%s"}]}\n' "$B" "$(tree_of "$b")" "$b" "$H"; exit 0 ;;
+"GET $R/compare/"*"...$A?"*)
+    b=${p#"$R/compare/"}; b=${b%%...*}
+    if [ "$b" = m39-build ]; then b=$(build_head); fi
+    printf '{"status":"ahead","ahead_by":1,"behind_by":0,"merge_base_commit":{"sha":"%s"},"total_commits":1,"commits":[{"sha":"%s","parents":[{"sha":"%s"}]}]}\n' "$b" "$A" "$b"; exit 0 ;;
+esac
 if [ -e $F/rulings/on ]; then
     # A session's receipt (0.3.0): only a line of the receipt's own words is kept.
     if [ "$m $p" = "POST $R/issues/50/comments" ]; then
@@ -1499,11 +1592,11 @@ if [ -e $F/rulings/on ]; then
         exit 0 ;;
     "GET $R/pulls?state=open&base=m39-build&head=example%3Am39-area-00&per_page=100&page=1") echo '[{"number":12}]'; exit 0 ;;
     "GET $R/pulls?state=closed&base=m39-build&head=example%3Am39-area-00&per_page=100&page=1") echo '[]'; exit 0 ;;
-    "GET $R/pulls/12") echo '{"number":12,"draft":false,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"m39-area-00"},"base":{"ref":"m39-build"},"labels":[],"changed_files":1}'; exit 0 ;;
+    "GET $R/pulls/12") printf '{"number":12,"draft":false,"head":{"sha":"%s","ref":"m39-area-00"},"base":{"ref":"m39-build"},"labels":[],"changed_files":1}\n' "$H"; exit 0 ;;
     "GET $R/pulls/12/files?per_page=100&page=1") echo '[{"filename":"src/x.txt"}]'; exit 0 ;;
-    "GET $R/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/check-runs?per_page=100&page=1") echo '{"total_count":1,"check_runs":[{"id":1,"name":"test","status":"completed","conclusion":"success"}]}'; exit 0 ;;
-    "GET $R/git/ref/heads/m39-area-00") echo '{"object":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'; exit 0 ;;
-    "PUT $R/pulls/12/merge") echo '{"merged":true,"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'; exit 0 ;;
+    "GET $R/commits/$H/check-runs?per_page=100&page=1") echo '{"total_count":1,"check_runs":[{"id":1,"name":"test","status":"completed","conclusion":"success"}]}'; exit 0 ;;
+    "GET $R/git/ref/heads/m39-area-00") printf '{"object":{"sha":"%s"}}\n' "$H"; exit 0 ;;
+    "PUT $R/pulls/12/merge") printf '{"merged":true,"sha":"%s"}\n' "$B"; exit 0 ;;
     "POST $R/issues/50/labels") echo '[]'; exit 0 ;;
     "POST $R/issues/50/comments") echo '{"id":900}'; exit 0 ;;
     esac
@@ -1522,9 +1615,13 @@ if [ -d $F/add ]; then
 fi
 # The P rows (0.3.0 plan 2): while $F/git/on is there, the branches, trees, commits, blobs,
 # comparisons and first-parent lines are read from the bare repository itself (the driver reads it
-# through an ACL), as GitHub would answer them. Anything not there is a 404.
-if [ -e $F/git/on ]; then
-    g() { git -c safe.directory='*' --git-dir=/home/git/example/m39.git "$@"; }
+# through an ACL), as GitHub would answer them: m39's, and any other of example/ (Repo.x, the pin
+# rows, 0.3.0 plan 3). Anything not there is a 404.
+rest=${p#repos/example/}
+name=${rest%%/*}
+if [ -e $F/git/on ] && [ "$rest" != "$p" ] && [ -d "/home/git/example/$name.git" ]; then
+    RR=repos/example/$name
+    g() { git -c safe.directory='*' --git-dir="/home/git/example/$name.git" "$@"; }
     is() { [ "$(g cat-file -t "$2" 2>/dev/null)" = "$1" ]; } # is <type> <sha>
     commit_of() { g rev-parse -q --verify "$1^{commit}" 2>/dev/null; }
     branch() { g rev-parse -q --verify "refs/heads/$1^{commit}" 2>/dev/null; }
@@ -1534,37 +1631,56 @@ if [ -e $F/git/on ]; then
         echo "gh: Not Found (HTTP 404)" >&2
         exit 1
     }
+    # compare <a...b>: sets the comparison's commits, status, numbers and merge base, as GitHub
+    # gives them, and $cmp, their JSON (in this shell, so that a miss is the answer)
+    compare() {
+        a=$(commit_of "${1%%...*}") || miss
+        b=$(commit_of "${1#*...}") || miss
+        base=$(g merge-base "$a" "$b") || miss
+        ahead=$(g rev-list --count "$a..$b"); behind=$(g rev-list --count "$b..$a")
+        if [ "$a" = "$b" ]; then st=identical; elif [ "$behind" = 0 ]; then st=ahead; elif [ "$ahead" = 0 ]; then st=behind; else st=diverged; fi
+        cmp=$(printf '"status":"%s","ahead_by":%s,"behind_by":%s,"merge_base_commit":{"sha":"%s"}' "$st" "$ahead" "$behind" "$base")
+    }
     case "$m $p" in
-    "GET $R/branches/"*)
-        c=$(branch "${p#"$R/branches/"}") || miss
+    "GET $RR/branches/"*)
+        c=$(branch "${p#"$RR/branches/"}") || miss
         printf '{"commit":{"sha":"%s","commit":{"tree":{"sha":"%s"}}}}\n' "$c" "$(g rev-parse "$c^{tree}")"; exit 0 ;;
-    "GET $R/git/ref/heads/"*)
-        c=$(branch "${p#"$R/git/ref/heads/"}") || miss
+    "GET $RR/git/ref/heads/"*)
+        c=$(branch "${p#"$RR/git/ref/heads/"}") || miss
         printf '{"object":{"sha":"%s"}}\n' "$c"; exit 0 ;;
-    "GET $R/git/trees/"*"?recursive=1")
-        t=${p#"$R/git/trees/"}; t=${t%%\?*}
+    "GET $RR/git/trees/"*"?recursive=1")
+        t=${p#"$RR/git/trees/"}; t=${t%%\?*}
         is tree "$t" || miss
         printf '{"sha":"%s","truncated":false,"tree":[' "$t"
         g ls-tree -r -t "$t" | awk -F"\t" '{ split($1, a, " "); printf "%s{\"path\":\"%s\",\"mode\":\"%s\",\"type\":\"%s\",\"sha\":\"%s\"}", (NR > 1 ? "," : ""), $2, a[1], a[2], a[3] }'
         printf ']}\n'; exit 0 ;;
-    "GET $R/git/commits/"*)
-        c=${p#"$R/git/commits/"}
+    "GET $RR/git/commits/"*)
+        c=${p#"$RR/git/commits/"}
         is commit "$c" || miss
-        printf '{"sha":"%s","tree":{"sha":"%s"}}\n' "$c" "$(g rev-parse "$c^{tree}")"; exit 0 ;;
-    "GET $R/git/blobs/"*)
-        b=${p#"$R/git/blobs/"}
+        printf '{"sha":"%s","tree":{"sha":"%s"},"parents":[' "$c" "$(g rev-parse "$c^{tree}")"
+        g rev-list --parents -n1 "$c" | awk '{ for (i = 2; i <= NF; i++) printf "%s{\"sha\":\"%s\"}", (i > 2 ? "," : ""), $i }'
+        printf ']}\n'; exit 0 ;;
+    "GET $RR/git/blobs/"*)
+        b=${p#"$RR/git/blobs/"}
         is blob "$b" || miss
         printf '{"encoding":"base64","content":"%s"}\n' "$(g cat-file blob "$b" | base64 -w0)"; exit 0 ;;
-    "GET $R/compare/"*"..."*"?per_page=1")
-        ab=${p#"$R/compare/"}; ab=${ab%\?per_page=1}
-        a=$(commit_of "${ab%%...*}") || miss
-        b=$(commit_of "${ab#*...}") || miss
-        base=$(g merge-base "$a" "$b") || miss
-        ahead=$(g rev-list --count "$a..$b"); behind=$(g rev-list --count "$b..$a")
-        if [ "$a" = "$b" ]; then st=identical; elif [ "$behind" = 0 ]; then st=ahead; elif [ "$ahead" = 0 ]; then st=behind; else st=diverged; fi
-        printf '{"status":"%s","ahead_by":%s,"behind_by":%s,"merge_base_commit":{"sha":"%s"}}\n' "$st" "$ahead" "$behind" "$base"; exit 0 ;;
-    "GET $R/commits?sha="*"&per_page=100&page="*)
-        q=${p#"$R/commits?sha="}; c=$(commit_of "${q%%&*}") || miss; n=${q##*page=}
+    "GET $RR/compare/"*"..."*"?per_page=1")
+        ab=${p#"$RR/compare/"}; ab=${ab%\?per_page=1}
+        compare "$ab"
+        printf '{%s}\n' "$cmp"; exit 0 ;;
+    # The commits the head has and the base has not, a page of 100 (the gate's own commits check,
+    # 0.3.0 plan 3), oldest first, as GitHub lists them.
+    "GET $RR/compare/"*"..."*"?per_page=100&page="*)
+        ab=${p#"$RR/compare/"}; n=${ab##*page=}; ab=${ab%%\?*}
+        compare "$ab"
+        printf '{%s,"total_commits":%s,"commits":[' "$cmp" "$ahead"
+        g rev-list --reverse --parents "$a..$b" | awk -v n="$n" 'NR > (n - 1) * 100 && NR <= n * 100 {
+            printf "%s{\"sha\":\"%s\",\"parents\":[", (NR > (n - 1) * 100 + 1 ? "," : ""), $1
+            for (i = 2; i <= NF; i++) printf "%s{\"sha\":\"%s\"}", (i > 2 ? "," : ""), $i
+            printf "]}" }'
+        printf ']}\n'; exit 0 ;;
+    "GET $RR/commits?sha="*"&per_page=100&page="*)
+        q=${p#"$RR/commits?sha="}; c=$(commit_of "${q%%&*}") || miss; n=${q##*page=}
         printf '['
         g rev-list --parents "$c" | awk -v n="$n" 'NR > (n - 1) * 100 && NR <= n * 100 {
             printf "%s{\"sha\":\"%s\",\"parents\":[", (NR > (n - 1) * 100 + 1 ? "," : ""), $1
@@ -1592,6 +1708,7 @@ case "$m $p" in
 "GET $R/rulesets/9") echo '{"id":9,"target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["~ALL"],"exclude":[]}},"rules":[{"type":"creation"},{"type":"update"},{"type":"deletion"}]}' ;;
 "GET $R/branches/main" | "GET $R/branches/m39-build") printf '{"commit":{"sha":"%s","commit":{"tree":{"sha":"%s"}}}}\n' "$(cat $F/head)" "$(cat $F/tree-sha)" ;;
 "GET $R/git/trees/$(cat $F/tree-sha)?recursive=1") cat $F/tree.json ;;
+"GET $R/git/commits/$(cat $F/head)") printf '{"sha":"%s","tree":{"sha":"%s"},"parents":[]}\n' "$(cat $F/head)" "$(cat $F/tree-sha)" ;;
 "GET $R/git/ref/heads/m39-build") printf '{"object":{"sha":"%s"}}\n' "$(cat $F/head)" ;;
 "GET $R/labels?per_page=100&page=1") echo '[{"name":"m39-area"},{"name":"m39-build-parent"},{"name":"m39-built"},{"name":"needs-decision"}]' ;;
 "GET $R/issues?labels=m39-area&state=all&per_page=100&page=1") echo '[]' ;;
@@ -3060,6 +3177,51 @@ check "E8. the command killed while it asks: the helper ends, the lock is free, 
     sh -c 'exit "$1"' _ "$(if e_no_helper && e_lock_free && e_installed "$WORK/e-now.toml"; then echo 0; else echo 1; fi)"
 in_c pkill -f 'sleep 301' || true
 
+# E11 to E13 (0.3.0 plan 3, #89): `add plan` while every gh call hangs (the stand-in sleeps). The
+# helper's gh is in the helper's process group, so it ends with it: after each case no helper, no
+# gh and none of its children is left, the lock is free and the config is as it was. A frozen
+# spawn (the helper stopped before it runs its program) cannot be made from outside the process:
+# tests/add_helper.rs has it.
+e_gh() { in_c pgrep -f '/usr/local/lib/fake-gh/gh.sh|sleep 297' || true; }
+e_gh_runs() { [ -n "$(e_gh)" ]; }
+e_clean() { e_no_helper && [ -z "$(e_gh)" ] && e_lock_free && e_installed "$WORK/e-now.toml"; }
+e_running() { in_c pgrep -f "factoryctl add plan m39 01" >/dev/null; }
+# e_bg <name>: add plan in the background at a terminal, its standard input held open; output in /tmp/<name>.out
+e_bg() {
+    docker exec -d -w / "$NAME" sh -c "sleep 120 | script -qfec 'factoryctl add plan m39 01 $E_PLAN' /tmp/$1.out >/dev/null 2>&1"
+}
+e_show() { # e_show <name>: its output, once the command has ended (up to 90 s)
+    local _
+    for _ in $(seq 1 450); do e_running || break; sleep 0.2; done
+    in_c cat "/tmp/$1.out" 2>/dev/null | tr -d '\r' >"$WORK/$1.out" || true
+    say "   $1:"
+    sed 's/^/   | /' "$WORK/$1.out"
+    in_c pkill -f 'sleep 120' || true
+}
+as_root 'touch /usr/local/lib/fake-gh/add/slow; rm -f /tmp/e11.out /tmp/e12.out'
+# E11: the helper killed alone (SIGKILL, by its pid) while its gh hangs.
+e_bg e11
+e_wait e_gh_runs || e_wait e_gh_runs || fail "E11. the helper's gh never ran"
+e11_pid=$(e_helper)
+say "   E11: the helper ($e11_pid) and its gh: $(in_c ps -o pid,pgid,user,args -p "$(e_gh | tr '\n' ',' | sed 's/,$//')" 2>&1 | tr '\n' '|')"
+in_c kill -KILL "$e11_pid" || true
+e_wait e_clean || true
+e_show e11
+check "E11. the helper killed while its gh hangs: the command ends, no helper and no gh left, the lock free, the config as it was" e_clean
+# E12: the helper stopped (SIGSTOP) while its gh hangs: its 60 s pass, and root ends its group.
+e_bg e12
+e_wait e_gh_runs || e_wait e_gh_runs || fail "E12. the helper's gh never ran"
+e12_pid=$(e_helper)
+in_c kill -STOP "$e12_pid" || true
+e_show e12
+check "E12. the helper stopped: after its 60 s the command says it gave no answer, no helper and no gh left, the lock free, the config as it was" \
+    sh -c 'grep -qF "the helper gave no answer in 60 s" "$1" && exit "$2"' _ "$WORK/e12.out" "$(if e_clean; then echo 0; else echo 1; fi)"
+# E13: the helper's own limit on one gh read (12 s) ends the hanging gh; the command fails, nothing changed.
+e_tty e13 y plan m39 01 "$E_PLAN"
+check "E13. a gh read that hangs: ended at its limit, add plan exits 1 with nothing changed, no helper and no gh left" \
+    sh -c '[ "$1" = 1 ] && exit "$2"' _ "$E_RC" "$(if e_clean; then echo 0; else echo 1; fi)"
+as_root 'rm -f /usr/local/lib/fake-gh/add/slow /tmp/e11.out /tmp/e12.out'
+
 # E10: a background run waits out a GitHub failure, its lock free; `add protected` writes in that
 # wait; GitHub is back at the next try, a minute after the first, and the run must not start.
 for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
@@ -3130,8 +3292,9 @@ as_root 'set -e; loginctl enable-linger driver
     F=/usr/local/lib/fake-gh
     install -d -m 0755 $F/rulings $F/git; touch $F/rulings/on $F/git/on; rm -f /tmp/fake-gh.log
     setfacl -m u:driver:x /home/git /home/git/example
-    setfacl -R -m u:driver:rX /home/git/example/m39.git; setfacl -R -d -m u:driver:rX /home/git/example/m39.git
+    for r in m39 Repo.x; do setfacl -R -m u:driver:rX /home/git/example/$r.git; setfacl -R -d -m u:driver:rX /home/git/example/$r.git; done
     runuser -u git -- git -C /home/git/example/m39.git branch m39-build main
+    runuser -u git -- git -C /home/git/example/Repo.x.git branch m39-build main
     install -d -m 0755 /home/git/git-shell-commands'
 # The ssh server greets a deploy key as GitHub does, as in the R rows: the check of the sessions'
 # logins after each session passes.
@@ -3429,6 +3592,48 @@ check "IM. the owner's issue: area 00 merged (area_built), and the run stops onl
     sh -c '[ "$1" = 3 ] && grep -q "\"event\":\"area_built\"" "$2" && [ "$(grep -c "\"event\":\"stopped_for_owner\"" "$2")" = 1 ] && grep "\"event\":\"stopped_for_owner\"" "$2" | grep -q "\"area\":\"01\",.*\"reason\":\"issue_missing\""' _ "$R_RC" "$WORK/im-owner-log.out"
 as_root "rm -f /usr/local/lib/fake-gh/rulings/issues.json; sed -i 's/^issues_by = .*/issues_by = \"session\"/' $P_CFG"
 
+# PN (0.3.0 plan 3, #65, #66): PR #12's head a real commit of the bare repository, one commit on
+# m39-build adding the submodule vendor/x of example/Repo.x (`../Repo.x.git`, a content repository).
+# Area 00 merges without a session (as in IM: plans.json has the plan read), through the gate's
+# last checks against GitHub's stand-in, which reads both bare repositories. PN1: the pin is on
+# Repo.x's m39-build: merged, area_built names the pin. PN2: the pin is a commit on another branch
+# only: stopped (submodule_pin), no merge.
+pn_x=$(in_c runuser -u git -- git -C /home/git/example/Repo.x.git rev-parse m39-build)
+pn_y=$(in_c runuser -u git -- sh -c 'set -e; d=$(mktemp -d); git clone -q /home/git/example/Repo.x.git "$d/x"; cd "$d/x"
+    git -c user.name=Other -c user.email=other@example.invalid commit -q --allow-empty -m "On another branch only"
+    git push -q origin HEAD:refs/heads/elsewhere; git rev-parse HEAD; rm -rf "$d"')
+# pn_commit <branch> <commit of Repo.x>: m39-build and the submodule vendor/x at that commit,
+# pushed as <branch>; prints the commit's id
+pn_commit() {
+    in_c runuser -u git -- sh -c 'set -e; d=$(mktemp -d); git clone -q -b m39-build /home/git/example/m39.git "$d/m39"; cd "$d/m39"
+        printf "[submodule \"x\"]\n\tpath = vendor/x\n\turl = ../Repo.x.git\n" > .gitmodules
+        git add .gitmodules; git update-index --add --cacheinfo "160000,$2,vendor/x"
+        git -c user.name=Session -c user.email=session@example.invalid commit -q -m "vendor/x at $2"
+        git push -q origin "HEAD:refs/heads/$1"; git rev-parse HEAD; rm -rf "$d"' _ "$1" "$2"
+}
+pn_head() { printf '%s\n' "$1" | docker exec -i "$NAME" sh -c 'cat > /usr/local/lib/fake-gh/rulings/pr-head && chmod 0644 /usr/local/lib/fake-gh/rulings/pr-head'; }
+pn_good=$(pn_commit pin-good "$pn_x")
+pn_bad=$(pn_commit pin-bad "$pn_y")
+say "   PN: Repo.x's m39-build at $pn_x, another branch at $pn_y; PR heads $pn_good (good), $pn_bad (bad)"
+pn_head "$pn_good"
+p_reset
+r_run pn-good
+pn1() {
+    [ "$R_RC" = 4 ] && r_merged && p_no_miss &&
+        grep '"event":"area_built"' "$WORK/pn-good-log.out" | grep -qF "\"pins\":[{\"path\":\"vendor/x\",\"repository\":\"example/Repo.x\",\"from\":null,\"to\":\"$pn_x\"}]"
+}
+check "PN1. a pull request adding a submodule pinned on its repository's m39-build: merged (exit 4: area 01 has no session left), area_built names the pin, every read answered" pn1
+pn_head "$pn_bad"
+p_reset
+r_run pn-bad
+pn2() {
+    [ "$R_RC" = 3 ] && ! r_merged && p_no_miss &&
+        grep '"event":"stopped_for_owner"' "$WORK/pn-bad-log.out" | grep '"reason":"submodule_pin"' | grep -F vendor/x | grep -F "$pn_y" | grep -qF "is not on example/Repo.x's branch m39-build"
+}
+check "PN2. the pin a commit on another branch of Repo.x only: stopped (submodule_pin) naming the submodule, the commit and the branch, no merge, exit 3" pn2
+as_root 'rm -f /usr/local/lib/fake-gh/rulings/pr-head'
+in_c runuser -u git -- git -C /home/git/example/m39.git branch -q -D pin-good pin-bad
+
 # BC: a protected file (.github/) changed on main and not on m39-build, before the area's first
 # session (no session counted, no plan record). The plan's file changed on main too, and is left out.
 p_push "CI for the build" .github/workflows/test.yml 'name: test'
@@ -3482,11 +3687,286 @@ in_c runuser -u git -- sh -c "git -C /home/git/example/m39.git branch -q -D m39-
 as_root 'cp -p /root/m39.toml.before-p /etc/factoryctl/builds/m39.toml && rm -f /root/m39.toml.before-p
     rm -rf /usr/local/lib/fake-gh/rulings /usr/local/lib/fake-gh/git /home/git/git-shell-commands /etc/stub-claude-receipt /tmp/fake-gh.log
     rm -f /home/builder/Projects/.fake-gh-receipts
-    setfacl -R -b /home/git/example/m39.git; setfacl -b /home/git /home/git/example
+    setfacl -R -b /home/git/example/m39.git /home/git/example/Repo.x.git; setfacl -b /home/git /home/git/example
+    runuser -u git -- git -C /home/git/example/Repo.x.git branch -q -D m39-build elsewhere
     loginctl disable-linger driver'
 as_driver "rm -f $STATE/comments.json $STATE/after-session.json $STATE/stop $STATE/sessions.toml $STATE/plans.json"
 for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
 check "PL. after the rows of plan 2: no process of builder" no_builder_processes
+as_root 'rm -rf /etc/claude-code'
+set_actions <<<"$DEFAULT_ACTIONS"
+
+# ---------------------------------------------------------------------------------------------
+# 0.3.0, plan 3: a refused skill and an `LSP` call through the session's own hook (SK); a session's
+# tokens and cost in `status` (US); old session logs removed (LG); the tool's config missing (TC);
+# and the root step's journal (J2 to J6). Sessions through the real service, runs through the real
+# driver as in the R rows (the stand-in gh, the ssh greeting, the driver lingering, a pending
+# accept request), all put back at the end.
+say "== 0.3.0 plan 3: skills and LSP, usage, old logs, the tool config, the journal"
+as_root 'set -e; loginctl enable-linger driver
+    for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done
+    cp -p /etc/factoryctl/builds/m39.toml /root/m39.toml.before-3
+    install -d -m 0755 /usr/local/lib/fake-gh/rulings /home/git/git-shell-commands
+    touch /usr/local/lib/fake-gh/rulings/on; rm -f /tmp/fake-gh.log'
+# The P rows brought the owner's commits into the checkout: the stand-in's main and m39-build are
+# its commit and tree again, as for D7.
+as_root 'set -e; F=/usr/local/lib/fake-gh; C=/home/builder/Projects/m39
+    g() { git -c safe.directory="*" -C $C "$@"; }
+    g rev-parse HEAD > $F/head; g rev-parse "HEAD^{tree}" > $F/tree-sha
+    { printf "{\"sha\":\"%s\",\"truncated\":false,\"tree\":[" "$(cat $F/tree-sha)"
+      g ls-tree -r -t HEAD | awk -F"\t" "{ split(\$1, a, \" \"); printf \"%s{\\\"path\\\":\\\"%s\\\",\\\"mode\\\":\\\"%s\\\",\\\"type\\\":\\\"%s\\\",\\\"sha\\\":\\\"%s\\\"}\", (NR > 1 ? \",\" : \"\"), \$2, a[1], a[2], a[3] }"
+      printf "]}\n"; } > $F/tree.json
+    chmod 0644 $F/head $F/tree-sha $F/tree.json'
+docker exec -i "$NAME" sh -c 'cat > /home/git/git-shell-commands/no-interactive-login && chmod 0755 /home/git/git-shell-commands/no-interactive-login' <<'EOF'
+#!/bin/sh
+echo "Hi example/m39! You've successfully authenticated, but GitHub does not provide shell access." >&2
+exit 1
+EOF
+
+# SK (#76, #77): with `skills_refused = ["superpowers:brainstorming"]`, a session runs the hook its
+# managed settings name (as Claude Code runs a command hook: through sh, the event on stdin) for
+# Skill and LSP calls. Refused: the listed skill, by its full and its short name, and LSP's rename;
+# allowed: another skill and LSP's hover.
+as_root "sed -i 's/^skills_refused = \[\]/skills_refused = [\"superpowers:brainstorming\"]/' /etc/factoryctl/builds/m39.toml"
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+hook=$(grep -o '"command": *"[^"]*"' /etc/claude-code/managed-settings.json | head -n1 | sed 's/^"command": *"//; s/"$//')
+say "hook $hook"
+ev() { printf '{"session_id":"sk","hook_event_name":"PreToolUse","tool_name":"%s","tool_input":%s,"cwd":"%s"}' "$1" "$2" "$HOME/Projects/m39"; }
+try() { out=$(ev "$2" "$3" | /usr/bin/sh -c "$hook" 2>&1); say "$1 rc=$? $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"; }
+try skill-listed Skill '{"skill":"superpowers:brainstorming"}'
+try skill-short Skill '{"skill":"brainstorming"}'
+try skill-other Skill '{"skill":"superpowers:writing-plans"}'
+try lsp-hover LSP '{"operation":"hover","filePath":"src/a.rs","line":1,"character":1}'
+try lsp-rename LSP '{"operation":"rename","filePath":"src/a.rs","line":1,"character":1,"newName":"b"}'
+EOF
+session sk
+for k in hook skill-listed skill-short skill-other lsp-hover lsp-rename; do say "   SK, $k: $(act sk "$k")"; done
+check "SK. the session's hook is factoryctl's guard" [ "$(act sk hook)" = "/usr/bin/factoryctl guard" ]
+sk_refused() { case $(act sk "$1") in "rc=2 "*"skills_refused"*) return 0 ;; *) return 1 ;; esac; }
+check "SK. a Skill call to a skill in skills_refused is refused through the hook (exit 2), naming the setting" sk_refused skill-listed
+check "SK. and by its short name" sk_refused skill-short
+check "SK. another skill of the same plugin is allowed (exit 0)" starts_with "$(act sk skill-other)" "rc=0"
+check "SK. LSP's hover is allowed (exit 0)" starts_with "$(act sk lsp-hover)" "rc=0"
+check "SK. LSP's rename is refused (exit 2)" glob "$(act sk lsp-rename)" 'rc=2 *rename*'
+as_root "sed -i 's/^skills_refused = .*/skills_refused = []/' /etc/factoryctl/builds/m39.toml"
+set_actions <<<'true'
+
+# US (#82): a session whose Claude Code reports its tokens and cost (Claude Code 2.1.330's result
+# line, as in tests/claude-api/evidence/2.1.330/after-ok, its figures changed): session_ended has
+# them, and `status` shows them for area 00 beside its earlier sessions, unknown. The owner's
+# unread ruling holds PR #12 (as in R1), so the area's one session left runs.
+US_RESULT='{"type":"result","subtype":"success","is_error":false,"duration_ms":1000,"duration_api_ms":900,"num_turns":1,"result":"stub","stop_reason":"end_turn","session_id":"us","total_cost_usd":0.0123,"usage":{"input_tokens":1234,"cache_creation_input_tokens":10,"cache_read_input_tokens":89,"output_tokens":567,"service_tier":"standard"},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":1234,"outputTokens":567,"cacheReadInputTokens":89,"cacheCreationInputTokens":10,"costUSD":0.0123}},"permission_denials":[],"terminal_reason":"completed"}'
+printf '%s\n' "$US_RESULT" | docker exec -i "$NAME" sh -c 'cat > /etc/stub-claude-ending && chmod 0644 /etc/stub-claude-ending'
+r_reset 7
+r_comments 0 "[$RULING]" '[]'
+r_run us
+as_root 'rm -f /etc/stub-claude-ending'
+as_driver 'factoryctl status m39' >"$WORK/us-status.out" 2>&1 || true
+as_driver 'factoryctl status --json m39' >"$WORK/us-status-json.out" 2>&1 || true
+say "   US: status m39, its tokens and cost:"
+grep -A3 '^Tokens and cost' "$WORK/us-status.out" | sed 's/^/   | /' || true
+say "   US: status --json m39, its tokens and cost: $(tr -d ' \n' < "$WORK/us-status-json.out" | grep -oE '"usage":\{.{0,300}' || true)"
+US_FIGURES='1234 input, 567 output, 89 cache read and 10 cache written tokens, $0.01 (claude-sonnet-5-5)'
+check "US. session_ended carries the session's figures" \
+    sh -c 'grep "\"event\":\"session_ended\"" "$1" | grep -F 1234 | grep -F 567 | grep -qF 0.0123' _ "$WORK/us-log.out"
+check "US. status shows area 00's tokens and cost, its earlier sessions counted as unknown" \
+    sh -c 'grep -E "^  00  [0-9]+ sessions, [0-9]+ of them unknown: " "$1" | grep -qF "$2"' _ "$WORK/us-status.out" "$US_FIGURES"
+check "US. status --json holds the figures too" \
+    sh -c 'tr -d " \n" < "$1" | grep -qF "\"input\":1234,\"output\":567,\"cache_read\":89,\"cache_written\":10,\"cost_usd\":0.0123"' _ "$WORK/us-status-json.out"
+
+# LG (#94): old session logs, by the driver at the run's start and after a merge, read with the
+# tool config's keep_days = 90 (which the driver user must be able to read). Planted, dated 2020:
+# area 99's (no longer listed: removed at the start), area 01's (listed, not built: kept), area 00's
+# (removed once area 00 merges). Area 00's newer logs are kept.
+check "LG. the driver user can read /etc/factoryctl/factoryctl.toml" as_driver 'cat /etc/factoryctl/factoryctl.toml >/dev/null'
+lg_name() { printf 'area-%s-20200101T000000Z.jsonl' "$1"; }
+as_driver "for a in 99 01 00; do printf '{}\n' > $STATE/logs/\$(printf 'area-%s-20200101T000000Z.jsonl' \$a); done; touch -d 2020-01-01 $STATE/logs/area-*-20200101T000000Z.jsonl"
+lg_newer=$(as_driver "ls $STATE/logs | grep -c '^area-00-202[6-9]'" || true)
+r_reset 8
+r_comments 0 '[]' '[]'
+r_run lg
+lg_left=$(as_driver "ls $STATE/logs")
+say "   LG: logs_removed: $(grep '"event":"logs_removed"' "$WORK/lg-log.out" | tr '\n' '|')"
+lg() {
+    [ "$R_RC" = 4 ] && grep -q '"event":"area_built"' "$WORK/lg-log.out" &&
+        ! grep -qxF "$(lg_name 99)" <<<"$lg_left" && grep -qxF "$(lg_name 01)" <<<"$lg_left" && ! grep -qxF "$(lg_name 00)" <<<"$lg_left" &&
+        [ "$(grep -c '^area-00-202[6-9]' <<<"$lg_left")" = "$lg_newer" ] &&
+        [ "$(grep '"event":"logs_removed"' "$WORK/lg-log.out" | grep -c '"files":1,')" = 2 ] &&
+        ! grep '"event":"logs_removed"' "$WORK/lg-log.out" | grep -q 'cannot be used'
+}
+check "LG. the unlisted area's old log removed at the run's start, the built area's after its merge, the unbuilt area's kept, the newer ones kept: two logs_removed of one file each" lg
+as_driver "rm -f $STATE/logs/$(lg_name 01)"
+
+# TC (#94): with /etc/factoryctl/factoryctl.toml missing, the root step refuses a session (naming
+# init tool), `run` stops at its first check, and doctor says so; it is put back.
+as_root 'mv /etc/factoryctl/factoryctl.toml /root/factoryctl.toml.before-tc'
+r0=$(runs)
+session tc
+check "TC. no tool config: the root step refuses the session, naming the file and init tool; the stub never ran" \
+    sh -c 'grep -q "^factoryctl: refused tool_config: " "$1" && grep -qF /etc/factoryctl/factoryctl.toml "$1" && grep -qF "init tool" "$1" && [ "$2" = "$3" ]' \
+    _ "$WORK/tc.out" "$(runs)" "$r0"
+r_reset 7
+r_run tc
+check "TC. run refuses to start, naming the tool config and init tool, no session" \
+    sh -c '[ "$1" != 0 ] && grep -qF "init tool" "$2" && ! grep -q "\"event\":\"session_started\"" "$3"' _ "$R_RC" "$WORK/tc-run.out" "$WORK/tc-log.out"
+in_c factoryctl doctor m39 >"$WORK/tc-doctor.out" 2>&1 || true
+check "TC. doctor m39 as root: ✗ tool config, naming init tool" sh -c 'grep "^✗ tool config" "$1" | grep -qF "init tool"' _ "$WORK/tc-doctor.out"
+as_root 'mv /root/factoryctl.toml.before-tc /etc/factoryctl/factoryctl.toml'
+
+# J2 (#94): the root step's entries, written from where it runs, read back as root.
+j_entries() { # j_entries <since>: the root step's entries for m39 since then, one JSON object a line
+    in_c journalctl --namespace=factoryctl --no-pager -o json --since "$1" FACTORYCTL_BUILD=m39 2>&1 || true
+}
+J_SINCE=$(in_c date '+%Y-%m-%d %H:%M:%S')
+sleep 1
+session j2
+j2_entries=$(j_entries "$J_SINCE")
+say "   J2: the entries since $J_SINCE (fields of each):"
+printf '%s\n' "$j2_entries" | grep -oE '"(MESSAGE|SYSLOG_IDENTIFIER|_UID|PRIORITY|FACTORYCTL_[A-Z]+)":"[^"]*"' | sed 's/^/   | /' || true
+j2() {
+    local e
+    e=$(grep '"FACTORYCTL_REQUEST":"session"' <<<"$j2_entries") || return 1
+    [ "$(first j2)" = "factoryctl: ready" ] && grep -qF '"FACTORYCTL_AREA":"00"' <<<"$e" &&
+        grep -qF '"FACTORYCTL_DECISION":"ready"' <<<"$e" && grep -qF '"_UID":"0"' <<<"$e" &&
+        grep -qF '"SYSLOG_IDENTIFIER":"factoryctl-root"' <<<"$e" && grep -qF '"MESSAGE":"m39: session request for area 00: ready"' <<<"$e"
+}
+check "J2. a session's root step wrote its entry from where it runs (no unjournaled line): read back with journalctl --namespace=factoryctl, root's (_UID 0), naming the build, the request, the area and the decision" j2
+say "   journald of the namespace, as it started: $(in_c journalctl --no-pager -q -u systemd-journald@factoryctl.service 2>&1 | tr '\n' '|' | cut -c1-600)"
+# How long the read-back takes: an entry of root's sent as the root step sends it, then the save
+# and the search it runs, timed inside the container, five times.
+J_TIMES=$(as_root 'for i in 1 2 3 4 5; do
+    id=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d " \n")
+    t0=$(date +%s%N)
+    printf "MESSAGE=timing\nSYSLOG_IDENTIFIER=factoryctl-root\nFACTORYCTL_ENTRY=%s\n" "$id" | socat - UNIX-SENDTO:/run/systemd/journal.factoryctl/socket
+    journalctl --namespace=factoryctl --sync
+    n=$(journalctl --namespace=factoryctl --output=json --output-fields=MESSAGE,SYSLOG_IDENTIFIER,_UID,FACTORYCTL_ENTRY --all --no-pager --quiet FACTORYCTL_ENTRY=$id | wc -l)
+    t1=$(date +%s%N)
+    echo "$(( (t1 - t0) / 1000000 ))ms:$n"
+done' 2>&1 || true)
+say "   J2: send, --sync and the search, five times: $(printf '%s' "$J_TIMES" | tr '\n' ' ')"
+j2_times() { [ "$(grep -c ':1$' <<<"$J_TIMES")" = 5 ] && ! grep -vE '^[0-9]{1,4}ms:1$' <<<"$J_TIMES" | grep -q .; }
+check "J2. the read-back finds each entry, every time well within the root step's 5 s (each under 10 s by this measure, printed above)" j2_times
+
+# J3: only root writes to the namespace: the build user's and the driver user's writes refused at
+# each socket, and from a session.
+j_try() { # j_try <user>: a datagram to socket and dev-log, a stream to stdout; each line "<socket> rc=<n> <error>"
+    docker exec -u "$1" "$NAME" sh -c 'for s in socket dev-log; do
+            out=$(printf "MESSAGE=written by %s\n" "$(id -un)" | socat - UNIX-SENDTO:/run/systemd/journal.factoryctl/$s 2>&1); echo "$s rc=$? $out"
+        done
+        out=$(printf "x\nx\n6\n0\n0\n0\n0\nwritten by %s\n" "$(id -un)" | socat - UNIX-CONNECT:/run/systemd/journal.factoryctl/stdout 2>&1); echo "stdout rc=$? $out"' 2>&1 || true
+}
+j3_refused() { # j3_refused <lines>: each of the three refused, permission denied
+    [ "$(grep -cE '^(socket|dev-log|stdout) rc=[1-9][0-9]* .*Permission denied' <<<"$1")" = 3 ]
+}
+J3_SINCE=$(in_c date '+%Y-%m-%d %H:%M:%S')
+j3_builder=$(j_try builder)
+j3_driver=$(j_try driver)
+set_actions <<'EOF'
+for s in socket dev-log; do
+    out=$(printf 'MESSAGE=written by a session\n' | socat - UNIX-SENDTO:/run/systemd/journal.factoryctl/$s 2>&1); printf 'act: %s rc=%s %s\n' "$s" "$?" "$out"
+done
+EOF
+session j3
+set_actions <<<'true'
+printf '%s\n' "builder:" "$j3_builder" "driver:" "$j3_driver" | sed 's/^/   | /'
+check "J3. the build user's writes to the namespace's three sockets are refused (permission denied)" j3_refused "$j3_builder"
+check "J3. and the driver user's" j3_refused "$j3_driver"
+check "J3. and a session's (the build user under the unit)" \
+    sh -c 'grep -E "^act: (socket|dev-log) rc=[1-9]" "$1" | grep -c "Permission denied" | grep -qx 2' _ "$WORK/j3.out"
+# The namespace's varlink socket, io.systemd.journal, is 0666 (its own unit's, not the package's
+# drop-in): a Rotate call there from the build user or the driver user is refused (no reply, or an
+# error), and root's Synchronize is answered.
+j_varlink() { # j_varlink <user> <method>: the reply to a call on the namespace's varlink socket
+    docker exec -u "$1" "$NAME" sh -c "printf '{\"method\":\"io.systemd.Journal.$2\",\"parameters\":{}}\\000' |
+        timeout 5 socat -t 2 - UNIX-CONNECT:$J_DIR/io.systemd.journal 2>&1 | tr '\\000' ' '; echo \" rc=\$?\"" 2>&1 || true
+}
+j3_vl_builder=$(j_varlink builder Rotate)
+j3_vl_driver=$(j_varlink driver Rotate)
+j3_vl_root=$(j_varlink root Synchronize)
+say "   J3, varlink: builder's Rotate: $j3_vl_builder; driver's Rotate: $j3_vl_driver; root's Synchronize: $j3_vl_root"
+j3_vl_refused() { ! grep -qF '"parameters"' <<<"$1" || grep -qF '"error"' <<<"$1"; }
+check "J3. the namespace's varlink socket (0666) answers root, and refuses a Rotate from the build user and from the driver user" \
+    sh -c 'printf "%s" "$1" | grep -qF "{" && ! printf "%s" "$1" | grep -qF "\"error\"" && exit "$2"' _ "$j3_vl_root" \
+    "$(if j3_vl_refused "$j3_vl_builder" && j3_vl_refused "$j3_vl_driver"; then echo 0; else echo 1; fi)"
+check "J3. none of them is in the journal" \
+    sh -c '! docker exec "$1" journalctl --namespace=factoryctl --no-pager -q --since "$2" -o cat | grep -q "written by"' _ "$NAME" "$J3_SINCE"
+
+# J4 and J5: an entry not written, with each value of stop_on_write_failure. J4: the namespace's
+# units stopped and its socket file removed; J5: journald keeps only emergencies
+# (MaxLevelStore=emerg, a test drop-in), so the entry is never found. With false the session
+# starts after an `unjournaled` line; with true the root step refuses it.
+TOOL=/etc/factoryctl/factoryctl.toml
+j_value() { as_root "sed -i 's/^stop_on_write_failure = .*/stop_on_write_failure = $1/' $TOOL"; }
+j_case() { # j_case <name>: one session with each value; checks named <name>
+    local r0 why
+    j_value false
+    r0=$(runs)
+    session "$1-false"
+    why=$(sed -n 1p "$WORK/$1-false.out")
+    check "$1. stop_on_write_failure = false: the reply starts with factoryctl: unjournaled <why>, then ready, and the stub ran" \
+        sh -c 'case $1 in "factoryctl: unjournaled "?*) ;; *) exit 1 ;; esac; [ "$(sed -n 2p "$2")" = "factoryctl: ready" ] && [ "$3" -gt "$4" ]' \
+        _ "$why" "$WORK/$1-false.out" "$(runs)" "$r0"
+    j_value true
+    r0=$(runs)
+    session "$1-true"
+    check "$1. stop_on_write_failure = true: unjournaled, then refused journal naming the setting; the stub never ran" \
+        sh -c 'case $(sed -n 1p "$1") in "factoryctl: unjournaled "?*) ;; *) exit 1 ;; esac
+            sed -n 2p "$1" | grep "^factoryctl: refused journal: " | grep -qF "stop_on_write_failure = true" && [ "$2" = "$3" ]' \
+        _ "$WORK/$1-true.out" "$(runs)" "$r0"
+    j_value false
+}
+as_root 'systemctl stop systemd-journald@factoryctl.socket systemd-journald@factoryctl.service'
+say "   J4: after systemctl stop, $J_DIR holds: $(in_c ls -A "$J_DIR" 2>&1 | tr '\n' ' ')"
+as_root "rm -f $J_DIR/socket"
+j_case J4
+as_root 'systemctl start systemd-journald@factoryctl.socket'
+check "J4. started again, the socket is back, root's 0600" \
+    sh -c '[ "$(docker exec "$1" stat -c "%F %U %a" "$2/socket")" = "socket root 600" ]' _ "$NAME" "$J_DIR"
+as_root 'install -d -m 0755 /etc/systemd/journald@factoryctl.conf.d && printf "[Journal]\nMaxLevelStore=emerg\n" > /etc/systemd/journald@factoryctl.conf.d/zz-test.conf
+    systemctl restart systemd-journald@factoryctl.service'
+j_case J5
+as_root 'rm -rf /etc/systemd/journald@factoryctl.conf.d; systemctl restart systemd-journald@factoryctl.service'
+J5_SINCE=$(in_c date '+%Y-%m-%d %H:%M:%S')
+sleep 1
+session j5-after
+check "J5. the drop-in removed: the next session is journaled again (ready, no unjournaled line, its entry found)" \
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && docker exec "$2" journalctl --namespace=factoryctl --no-pager -q --since "$3" -o cat FACTORYCTL_REQUEST=session | grep -qF "ready"' \
+    _ "$WORK/j5-after.out" "$NAME" "$J5_SINCE"
+
+# J6: facts of systemd's journald that the design relies on, as this container's systemd shows them
+# (printed for reference/systemd-notes.md): a namespace's size limit of 0, and what its journal
+# files' header says.
+as_root 'install -d -m 0755 /etc/systemd/journald@factoryctl.conf.d && printf "[Journal]\nSystemMaxUse=0\n" > /etc/systemd/journald@factoryctl.conf.d/zz-zero.conf
+    systemctl restart systemd-journald@factoryctl.service; sleep 1
+    printf "MESSAGE=after a restart with SystemMaxUse=0\nSYSLOG_IDENTIFIER=factoryctl-root\n" | socat - UNIX-SENDTO:/run/systemd/journal.factoryctl/socket; sleep 1'
+# j_sizes: what journald says of the namespace's journal's size, in the system journal and its own
+j_sizes() {
+    { in_c journalctl --no-pager -q -u systemd-journald@factoryctl.service -o cat 2>&1
+        in_c journalctl --namespace=factoryctl --no-pager -q -t systemd-journald -o cat 2>&1; } |
+        grep -iE ' max |is [0-9.]+[KMG]?B?,' | tail -n 2 | tr '\n' '|'
+}
+say "   J6: with SystemMaxUse=0, journald of the namespace says: $(j_sizes)"
+as_root 'rm -rf /etc/systemd/journald@factoryctl.conf.d; systemctl restart systemd-journald@factoryctl.service; sleep 1
+    printf "MESSAGE=after a restart with the file of init tool\nSYSLOG_IDENTIFIER=factoryctl-root\n" | socat - UNIX-SENDTO:/run/systemd/journal.factoryctl/socket; sleep 1'
+say "   J6: with init tool's file again: $(j_sizes)"
+say "   J6: $J_DIR now: $(in_c sh -c "stat -c '%n %F %U:%G %a' $J_DIR/*" 2>&1 | tr '\n' '|')"
+say "   J6: its files: $(in_c sh -c 'ls -l /var/log/journal/*.factoryctl/ 2>&1' | tr '\n' '|')"
+say "   J6: the header of the newest: $(in_c journalctl --namespace=factoryctl --header 2>&1 | grep -iE 'file path|file size|arena|max|n_entries|state' | head -n 12 | tr '\n' '|')"
+J6_CAT=$(as_root 'mv /etc/systemd/journald.conf /root/journald.conf.before-j6
+    systemd-analyze --no-pager cat-config systemd/journald.conf; echo "exit $?"
+    mv /root/journald.conf.before-j6 /etc/systemd/journald.conf' 2>&1 || true)
+say "   J6: cat-config with no /etc/systemd/journald.conf: $(grep -E '^# /|^exit ' <<<"$J6_CAT" | tr '\n' '|')"
+in_c factoryctl doctor m39 >"$WORK/j6-doctor.out" 2>&1 || true
+check "J6. after the J rows, doctor m39 as root: ✓ journal socket and ✓ journal settings again" \
+    sh -c 'grep -q "^✓ journal socket" "$1" && grep -q "^✓ journal settings" "$1"' _ "$WORK/j6-doctor.out"
+
+as_root 'cp -p /root/m39.toml.before-3 /etc/factoryctl/builds/m39.toml && rm -f /root/m39.toml.before-3
+    rm -rf /usr/local/lib/fake-gh/rulings /home/git/git-shell-commands /tmp/fake-gh.log
+    loginctl disable-linger driver'
+as_driver "rm -f $STATE/comments.json $STATE/after-session.json $STATE/stop $STATE/sessions.toml"
+for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
+check "3. after the rows of plan 3: no process of builder" no_builder_processes
 as_root 'rm -rf /etc/claude-code'
 set_actions <<<"$DEFAULT_ACTIONS"
 
