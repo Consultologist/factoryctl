@@ -930,7 +930,7 @@ mod prune_logs {
             log("07", 24 * 29, 10),
             log("99", 24 * 2, 10),
         ];
-        let gone = to_delete(&logs, &ids, &built, false, &tool(Some(30), None), now());
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(Some(30), None), now());
         // Built 07's and unlisted 99's old logs go; unbuilt 08's never; the young ones stay.
         assert_eq!(names(&gone), ["07-960h", "99-744h"]);
     }
@@ -939,7 +939,7 @@ mod prune_logs {
     fn age_is_strictly_older_than_keep_days() {
         let (ids, built) = listed();
         let logs = [log("07", 24 * 30, 10), log("07", 24 * 30 + 1, 10)];
-        let gone = to_delete(&logs, &ids, &built, false, &tool(Some(30), None), now());
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(Some(30), None), now());
         assert_eq!(names(&gone), ["07-721h"]);
     }
 
@@ -953,13 +953,13 @@ mod prune_logs {
             log("07", 20, MIB),
         ];
         // 4 MiB over 3: only the oldest goes.
-        let gone = to_delete(&logs, &ids, &built, false, &tool(None, Some(3)), now());
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(None, Some(3)), now());
         assert_eq!(names(&gone), ["07-50h"]);
         // 4 MiB over 2: the two oldest.
-        let gone = to_delete(&logs, &ids, &built, false, &tool(None, Some(2)), now());
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(None, Some(2)), now());
         assert_eq!(names(&gone), ["07-50h", "99-40h"]);
         // Exactly at the limit fits: nothing goes.
-        let gone = to_delete(&logs, &ids, &built, false, &tool(None, Some(4)), now());
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(None, Some(4)), now());
         assert!(gone.is_empty(), "{gone:?}");
     }
 
@@ -973,11 +973,56 @@ mod prune_logs {
             log("07", 30, MIB),
         ];
         // 5 MiB over 3: 08's oldest log is kept, so 07's two oldest go.
-        let gone = to_delete(&logs, &ids, &built, false, &tool(None, Some(3)), now());
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(None, Some(3)), now());
         assert_eq!(names(&gone), ["07-50h", "07-40h"]);
         // Over 1 MiB: every 07 log goes, and 08's 2 MiB stay over the limit.
-        let gone = to_delete(&logs, &ids, &built, false, &tool(None, Some(1)), now());
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(None, Some(1)), now());
         assert_eq!(names(&gone), ["07-50h", "07-40h", "07-30h"]);
+    }
+
+    /// Ruling R20: driver.log's size counts toward the total, though it is never deleted.
+    #[test]
+    fn driver_log_counts_toward_the_size_limit() {
+        let (ids, built) = listed();
+        let logs = [log("07", 50, MIB), log("99", 40, MIB), log("07", 30, MIB)];
+        // 3 MiB of session logs fit in 3; with driver.log's 1 MiB the oldest goes.
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(None, Some(3)), now());
+        assert!(gone.is_empty(), "{gone:?}");
+        let gone = to_delete(&logs, MIB, &ids, &built, false, &tool(None, Some(3)), now());
+        assert_eq!(names(&gone), ["07-50h"]);
+        let gone = to_delete(
+            &logs,
+            2 * MIB,
+            &ids,
+            &built,
+            false,
+            &tool(None, Some(3)),
+            now(),
+        );
+        assert_eq!(names(&gone), ["07-50h", "99-40h"]);
+    }
+
+    /// driver.log alone over the limit: every log that may go goes; driver.log and the unbuilt
+    /// listed area's logs stay.
+    #[test]
+    fn driver_log_alone_over_the_limit() {
+        let (ids, built) = listed();
+        let logs = [
+            log("08", 60, MIB),
+            log("07", 50, MIB),
+            log("99", 40, MIB),
+            log("07", 1, 10),
+        ];
+        let gone = to_delete(
+            &logs,
+            5 * MIB,
+            &ids,
+            &built,
+            false,
+            &tool(None, Some(4)),
+            now(),
+        );
+        assert_eq!(names(&gone), ["07-50h", "99-40h", "07-1h"]);
     }
 
     #[test]
@@ -990,15 +1035,47 @@ mod prune_logs {
             log("07", 1, MIB),
         ];
         // The age takes the old one; the three left pass 2 MiB, so the oldest of them goes too.
-        let gone = to_delete(&logs, &ids, &built, false, &tool(Some(30), Some(2)), now());
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(30), Some(2)),
+            now(),
+        );
         assert_eq!(names(&gone), ["07-960h", "07-3h"]);
         // The age alone is reached: the size is then within the limit.
-        let gone = to_delete(&logs, &ids, &built, false, &tool(Some(30), Some(3)), now());
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(30), Some(3)),
+            now(),
+        );
         assert_eq!(names(&gone), ["07-960h"]);
         // The size alone is reached.
-        let gone = to_delete(&logs, &ids, &built, false, &tool(Some(60), Some(3)), now());
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(60), Some(3)),
+            now(),
+        );
         assert_eq!(names(&gone), ["07-960h"]);
-        let gone = to_delete(&logs, &ids, &built, false, &tool(Some(60), Some(2)), now());
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(60), Some(2)),
+            now(),
+        );
         assert_eq!(names(&gone), ["07-960h", "07-3h"]);
     }
 
@@ -1011,7 +1088,7 @@ mod prune_logs {
             tool(None, Some(0)),
             tool(Some(0), Some(0)),
         ] {
-            let gone = to_delete(&logs, &ids, &built, false, &cfg, now());
+            let gone = to_delete(&logs, 0, &ids, &built, false, &cfg, now());
             assert!(gone.is_empty(), "{cfg:?}: {gone:?}");
         }
     }
@@ -1027,7 +1104,7 @@ mod prune_logs {
             tool(Some(0), Some(1024)),
             tool(Some(365), Some(0)),
         ] {
-            let gone = to_delete(&logs, &ids, &built, true, &cfg, now());
+            let gone = to_delete(&logs, 0, &ids, &built, true, &cfg, now());
             assert_eq!(names(&gone), ["99-3h", "07-2h", "08-1h"], "{cfg:?}");
         }
     }
@@ -1041,12 +1118,36 @@ mod prune_logs {
             log("07", 1, MIB),
         ];
         // keep_days = 0: the size limit applies.
-        let gone = to_delete(&logs, &ids, &built, false, &tool(Some(0), Some(2)), now());
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(0), Some(2)),
+            now(),
+        );
         assert_eq!(names(&gone), ["07-960h"]);
-        let gone = to_delete(&logs, &ids, &built, false, &tool(Some(0), Some(1)), now());
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(0), Some(1)),
+            now(),
+        );
         assert_eq!(names(&gone), ["07-960h", "07-2h"]);
         // max_megabytes = 0: the age applies.
-        let gone = to_delete(&logs, &ids, &built, false, &tool(Some(30), Some(0)), now());
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(30), Some(0)),
+            now(),
+        );
         assert_eq!(names(&gone), ["07-960h"]);
     }
 
@@ -1055,11 +1156,12 @@ mod prune_logs {
         let ids = ids(&["07"]);
         let built = set(&[]);
         let logs = [log("07", 24 * 40, MIB), log("gone", 24 * 40, MIB)];
-        let gone = to_delete(&logs, &ids, &built, false, &tool(Some(30), None), now());
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(Some(30), None), now());
         assert_eq!(names(&gone), ["gone-960h"]);
         // A name in `built` that is not listed changes nothing.
         let gone = to_delete(
             &logs,
+            0,
             &ids,
             &set(&["gone"]),
             false,

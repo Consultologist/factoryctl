@@ -70,14 +70,28 @@ pub fn log_files(paths: &StatePaths) -> io::Result<Vec<LogFile>> {
     Ok(found)
 }
 
-/// The logs that go now, oldest first; it touches no disk. `ids` are the config's areas, `built`
+/// `driver.log`'s size, which counts toward the size limit (ruling R20): 0 when there is none, or
+/// it is not a plain file (`lstat`: a link is never followed). One that cannot be read is an error.
+pub fn driver_log_bytes(paths: &StatePaths) -> io::Result<u64> {
+    let p = paths.driver_log();
+    match std::fs::symlink_metadata(&p) {
+        Ok(m) if m.file_type().is_file() => Ok(m.len()),
+        Ok(_) => Ok(0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", p.display()))),
+    }
+}
+
+/// The logs that go now, oldest first; it touches no disk. `driver_log` is `driver.log`'s size: it
+/// counts toward the size limit's total (ruling R20), though `driver.log` is never deleted. `ids` are the config's areas, `built`
 /// those known built (a name not in `ids` changes nothing), `finished` whether every area in `ids`
 /// is built. The logs of an area in `ids` and not in `built` never go; the others go once older
 /// than `keep_days`, then, oldest first, while the logs left (all of them, those kept included)
-/// pass `max_megabytes`, stopping as soon as they fit. `0` for either: every log that may go, once
+/// and `driver.log` pass `max_megabytes`, stopping as soon as they fit. `0` for either: every log that may go, once
 /// `finished`; until then nothing by that limit.
 pub fn to_delete(
     logs: &[LogFile],
+    driver_log: u64,
     ids: &[String],
     built: &BTreeSet<String>,
     finished: bool,
@@ -110,7 +124,7 @@ pub fn to_delete(
             .iter()
             .zip(&gone)
             .filter(|(_, g)| !**g)
-            .fold(0u64, |t, (l, _)| t.saturating_add(l.bytes));
+            .fold(driver_log, |t, (l, _)| t.saturating_add(l.bytes));
         for (g, l) in gone.iter_mut().zip(&sorted) {
             if total <= limit {
                 break;

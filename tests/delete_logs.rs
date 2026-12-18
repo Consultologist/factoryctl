@@ -457,3 +457,24 @@ fn built_areas_reads_github() {
     assert_eq!(built.into_iter().collect::<Vec<_>>(), ["07"]);
     assert!(built_areas(&github_down(), &cfg).is_err());
 }
+
+/// Ruling R20: `driver.log`'s size counts toward `max_megabytes`, so a built area's log goes
+/// sooner; driver.log itself and an unbuilt listed area's log stay.
+#[test]
+fn unneeded_counts_driver_log_toward_the_size_limit() {
+    let fx = Fx::new();
+    fx.tool_logs("max_megabytes = 1");
+    let built_07 = fx.log("07", 2, "seven");
+    let unbuilt_08 = fx.log("08", 3, "eight");
+    let (out, got) = fx.delete(&github_07_built(&fx.cfg), Which::Unneeded, Some("y\n"));
+    assert_eq!(got, Ok(()), "{out}");
+    assert!(out.starts_with("Nothing to delete"), "{out}");
+    std::fs::File::create(fx.paths.driver_log())
+        .unwrap()
+        .set_len(2 * 1024 * 1024)
+        .unwrap();
+    let (out, got) = fx.delete(&github_07_built(&fx.cfg), Which::Unneeded, Some("y\n"));
+    assert_eq!(got, Ok(()), "{out}");
+    assert!(!built_07.exists(), "{out}");
+    assert!(unbuilt_08.exists() && fx.paths.driver_log().exists());
+}

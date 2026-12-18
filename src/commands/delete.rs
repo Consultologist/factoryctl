@@ -17,7 +17,9 @@ use crate::events::Event;
 use crate::gate::built::{Built, is_built};
 use crate::github::Gh;
 use crate::github::area::issues_by_area;
-use crate::state::prune::{LogFile, count_text, log_files, remove, size_text, to_delete, unlisted};
+use crate::state::prune::{
+    LogFile, count_text, driver_log_bytes, log_files, remove, size_text, to_delete, unlisted,
+};
 use crate::state::{RunLock, StateError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -125,7 +127,11 @@ pub fn logs(
             }
         };
         let finished = ids.iter().all(|id| built.contains(id));
-        gone.extend(to_delete(&found, ids, &built, finished, &limits, env.now));
+        let driver_log =
+            driver_log_bytes(env.paths).map_err(|e| format!("{e}; nothing was deleted"))?;
+        gone.extend(to_delete(
+            &found, driver_log, ids, &built, finished, &limits, env.now,
+        ));
     }
     let chosen: Vec<&LogFile> = found.iter().filter(|l| gone.contains(&l.path)).collect();
     if chosen.is_empty() {

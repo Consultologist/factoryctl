@@ -321,7 +321,7 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
 /// so. A file that cannot be deleted is named in `logs_removed`, and stops nothing; nothing deleted
 /// and nothing failed writes nothing.
 fn clean_logs(d: &Driver, merged: &[String]) -> Step {
-    use crate::state::prune::{log_files, remove, to_delete};
+    use crate::state::prune::{driver_log_bytes, log_files, remove, to_delete};
     if !matches!(after::load(d.paths), Ok(None)) {
         return Ok(());
     }
@@ -358,9 +358,21 @@ fn clean_logs(d: &Driver, merged: &[String]) -> Step {
             );
         }
     };
+    let driver_log = match driver_log_bytes(d.paths) {
+        Ok(b) => b,
+        Err(e) => return emit(d, said(format!("no session log was deleted: {e}"))),
+    };
     let ids = &d.cfg.areas.ids;
     let finished = ids.iter().all(|id| built.contains(id));
-    let gone = to_delete(&logs, ids, &built, finished, &tool, d.clock.now());
+    let gone = to_delete(
+        &logs,
+        driver_log,
+        ids,
+        &built,
+        finished,
+        &tool,
+        d.clock.now(),
+    );
     if gone.is_empty() {
         return Ok(());
     }

@@ -335,8 +335,10 @@ limits of `[logs]` in `/etc/factoryctl/factoryctl.toml` ([05](05-configuration.m
 apart:
 
 - **Age or size, whichever is reached first:** a log goes once it is older than `keep_days`, then,
-  oldest first, while the build's session logs pass `max_megabytes` (a megabyte is 1024² bytes),
-  stopping as soon as they fit. `0` for either deletes every session log once the whole build is
+  oldest first, while the build's logs pass `max_megabytes` (a megabyte is 1024² bytes), stopping as
+  soon as they fit. The build's logs are its session logs and `driver.log` (ruling R20): `driver.log`
+  counts toward the total though it is never deleted, so a large one makes session logs go sooner,
+  and one over the limit by itself lets every session log go that may (`doctor` then warns). `0` for either deletes every session log once the whole build is
   finished (every area in `ids` built), and nothing by that limit until then; the other limit, if
   set, applies as usual.
 - **Never deleted:** the logs of an area in `ids` that is not built, and `driver.log`. An area no
