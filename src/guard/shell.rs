@@ -2054,10 +2054,18 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
         return Err(GH_MUTATION.to_string());
     }
     let mut paths: Vec<&GhWord> = Vec::new();
+    // The blunt reading splits a quoted value into words: those after an option's value (but the
+    // method's), up to the next option, may be its value. They stay paths, but are no leftovers
+    // (S23).
+    let mut leftovers: Vec<&GhWord> = Vec::new();
+    let mut in_value = false;
     let mut rest = words.as_slice();
     while let Some((word, more)) = rest.split_first() {
         rest = more;
         let text = word.text.as_str();
+        if text.starts_with('-') && text != "-" {
+            in_value = false;
+        }
         // The option's name, and its value if joined to it.
         let (name, joined): (&str, Option<&str>) = if let Some(long) = text.strip_prefix("--") {
             if long.is_empty() {
@@ -2115,6 +2123,9 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
             }
         } else {
             paths.push(word);
+            if !in_value {
+                leftovers.push(word);
+            }
             continue;
         };
         if GH_API_FLAGS.iter().any(|(n, _)| *n == name) {
@@ -2131,6 +2142,8 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
                 None => (String::new(), true),
             },
         };
+        // Every value but the method's (one word) may have been split.
+        in_value = parse == Parse::Lenient && name != "method";
         match name {
             "method" => methods.push((!unreadable).then(|| value.to_ascii_uppercase())),
             "field" | "raw-field" => {
@@ -2192,15 +2205,20 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
     // beside graphql, none may be a path a POST could write to (one with a `/`, `user`, `gists`,
     // `markdown`) or one the guard cannot read.
     let named = paths.iter().any(|p| graphql_kind(p) == Some(true));
-    let other_path = |p: &&GhWord| {
-        let bare = p.text.trim_matches('/').to_ascii_lowercase();
-        graphql_kind(p).is_none()
-            && (p.unreadable
-                || parse == Parse::Strict
-                || bare.contains('/')
-                || ["user", "gists", "markdown"].contains(&bare.as_str()))
+    // In the strict reading no other path may stand beside it. In the blunt one, every word
+    // that is no field's split value must be plainly graphql: cut at `?` or `#`, trimmed of `/`,
+    // in any case, and holding none of `?`, `#`, `.` or `%` (S23).
+    let plainly_graphql = |p: &&GhWord| {
+        let bare = p.text.split(['?', '#']).next().unwrap_or_default();
+        !p.unreadable
+            && !p.text.contains(['?', '#', '.', '%'])
+            && bare.trim_matches('/').eq_ignore_ascii_case("graphql")
     };
-    if named && paths.iter().any(other_path) {
+    let ambiguous_beside = match parse {
+        Parse::Strict => paths.iter().any(|p| graphql_kind(p) != Some(true)),
+        Parse::Lenient => leftovers.is_empty() || !leftovers.iter().all(plainly_graphql),
+    };
+    if named && ambiguous_beside {
         return Err(ambiguous());
     }
     let graphql = named;

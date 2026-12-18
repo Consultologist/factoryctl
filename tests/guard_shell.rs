@@ -2508,12 +2508,14 @@ fn a_graphql_path_is_read_as_github_reads_it() {
         ("gh api /Graph%51L/ --input /tmp/q.json", false),
         ("gh api graphql -f query='{ viewer { login } }'", true),
         ("gh api /graphql -f query='{ viewer { login } }'", true),
+        // The blunt reading takes only a plain graphql word as a path beside a query (S23).
         (
             "gh api https://api.github.com/graphql -f query='{ viewer { login } }'",
-            true,
+            false,
         ),
         ("gh api GraphQL/ -f query='{ viewer { login } }'", true),
-        ("gh api 'graphql?x' -f query='{ viewer { login } }'", true),
+        // The blunt reading takes only a plain graphql word as a path beside a query (S23).
+        ("gh api 'graphql?x' -f query='{ viewer { login } }'", false),
         // Dot segments are not resolved: a path naming graphql that is not exactly it is
         // refused (S16).
         ("gh api x/../graphql -f query='{ viewer { login } }'", false),
@@ -2660,7 +2662,8 @@ fn graphql_on_the_raw_path_and_every_split_word() {
         ),
         ("gh api './graphql'", false),
         ("gh api 'graphql;p' -f query='{ a }'", false),
-        ("gh api 'graphql?x' -f query='{ viewer { login } }'", true),
+        // The blunt reading takes only a plain graphql word as a path beside a query (S23).
+        ("gh api 'graphql?x' -f query='{ viewer { login } }'", false),
         ("gh api //graphql// -f query='{ viewer { login } }'", true),
         ("gh api -X GET 'repos/o/r/issues?q=a%20b'", true),
         // The blunt reading: whatever word comes first.
@@ -2672,10 +2675,10 @@ fn graphql_on_the_raw_path_and_every_split_word() {
             "bash -c \"gh api -X PATCH -f body='a b' repos/o/r/issues/7 graphql -f state=closed\"",
             false,
         ),
-        // A split value's words beside graphql are no path a POST could write to: a read (S19).
+        // Since S23 `graphql` after a field's value may be that value: refused, fail closed.
         (
             "bash -c \"gh api -f x='a b' graphql -f query='{ y }'\"",
-            true,
+            false,
         ),
     ]);
 }
@@ -2752,17 +2755,19 @@ fn every_word_counts_and_mutation_anywhere_refuses() {
             false,
         ),
         ("gh api \"$U\" -f x=mUtAtIoN", false),
+        // The words after a value may be that value (S23); the real calls only read, or gh
+        // refuses a second path.
         (
             "bash -c \"gh api graphql -f query='{ x } repos/o/r/issues/7' -X POST -f state=closed\"",
-            false,
+            true,
         ),
         (
             "bash -c \"gh api graphql -f query='{ a }' gists -f x=y\"",
-            false,
+            true,
         ),
         (
             "bash -c \"gh api -X POST graphql -f query='{ a b }' /markdown\"",
-            false,
+            true,
         ),
         (
             "bash -c \"gh api graphql -f query='{ viewer { login } }'\"",
@@ -2799,5 +2804,60 @@ fn writer_options_end_anywhere_and_ed_anywhere() {
         ("eslint .claude/x.js --fix-dry-run", true),
         ("ed /tmp/notes.txt < /tmp/s", true),
         ("cat CLAUDE.md", true),
+    ]);
+}
+
+/// In the blunt reading a GraphQL call's words, its fields' split values aside, must each be
+/// exactly graphql (#97, S23).
+#[test]
+fn graphql_leftover_words_are_an_allow_list() {
+    check_all(&[
+        // `repos` may be the split query; gh would refuse a second path anyway.
+        ("bash -c \"gh api graphql -f query='{ a }' repos\"", true),
+        (
+            "bash -c \"gh api graphql -f query='{ a }' -X POST orgs\"",
+            false,
+        ),
+        ("bash -c \"gh api graphql x.y -f query='{ a }'\"", false),
+        ("bash -c \"gh api graphql 'a?b' -f query='{ a }'\"", false),
+        (
+            // Its extra word may be the value of -F n, split; gh would refuse a second path.
+            "bash -c \"gh api graphql -F n=1 'issues' -f query='{ a }'\"",
+            true,
+        ),
+        ("gh api 'graphql?x' -f query='{ viewer { login } }'", false),
+        (
+            "gh api https://api.github.com/graphql -f query='{ viewer { login } }'",
+            false,
+        ),
+        (
+            "bash -c \"gh api graphql -f query='{ viewer { login } }' -F n=1 -f x='a b'\"",
+            true,
+        ),
+        ("gh api /graphql/ -f query='{ viewer { login } }'", true),
+    ]);
+}
+
+/// A word after an option's value may be that value, split by the blunt reading, so a `graphql`
+/// there does not make a REST call GraphQL (#97, S23).
+#[test]
+fn a_graphql_word_inside_a_value_does_not_make_graphql() {
+    check_all(&[
+        (
+            "bash -c \"gh api -X POST -H 'x graphql' -f x=y repos/o/r/merges\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api -X POST -f x=y repos/o/r/merges -f body='a graphql'\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api -X POST --jq 'a graphql' repos/o/r/milestones -f x=y\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api graphql -H 'Accept: x' -f query='{ a b }'\"",
+            true,
+        ),
     ]);
 }
