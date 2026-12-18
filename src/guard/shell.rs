@@ -297,6 +297,10 @@ pub struct ShellRules {
     /// `GH_TOKEN` and `GITHUB_TOKEN` as words, and `${!prefix*}`, which lists the names.
     token: Regex,
     token_names: Regex,
+    /// `xargs`, `parallel` or `find -exec` running `git`, `gh` or `factoryctl`.
+    runner: Regex,
+    /// A shell's name as a word.
+    shell: Regex,
     /// The command and its regex.
     forbid: Vec<(String, Regex)>,
 }
@@ -391,7 +395,7 @@ impl ShellRules {
                 pushes: self.push_args(cmd),
             })
             .collect();
-        let rules: [fn(&ShellRules, &Text) -> Option<String>; 11] = [
+        let rules: [fn(&ShellRules, &Text) -> Option<String>; 12] = [
             writing_commands,
             merging,
             tags_and_releases,
@@ -403,10 +407,15 @@ impl ShellRules {
             forbidden_commands,
             git_aliases_and_push_settings,
             the_tokens_names,
+            runners,
         ];
-        match apart
-            .into_iter()
-            .find_map(|text| redirect_targets(self, text))
+        match self
+            .fed_to_a_shell(command)
+            .or_else(|| {
+                apart
+                    .into_iter()
+                    .find_map(|text| redirect_targets(self, text))
+            })
             .or_else(|| {
                 careful
                     .targets()
@@ -434,6 +443,109 @@ impl ShellRules {
 struct Text<'a> {
     cmd: &'a str,
     pushes: Vec<&'a str>,
+}
+
+/// The command's separators, as [`ShellRules::fed_to_a_shell`] cuts it into commands.
+fn separates(c: char) -> bool {
+    matches!(c, ';' | '&' | '|' | '\n' | '(' | '`')
+}
+
+impl ShellRules {
+    /// What a shell (`bash`, `sh`, `dash`, `zsh`, `ksh`) is given on its input, read as a command,
+    /// as `bash -c` is (#97): a here-string's word is checked as a command; a here-string or a
+    /// here-document whose marker is not quoted, and which holds an expansion, cannot be read and
+    /// is refused. A quoted here-document's body is read already, by both readings.
+    fn fed_to_a_shell(&self, cmd: &str) -> Option<String> {
+        let c: Vec<char> = cmd.chars().collect();
+        let text = |from: usize, to: usize| -> String {
+            c.get(from..to).unwrap_or_default().iter().collect()
+        };
+        let unreadable = || {
+            "the guard cannot read what this shell is given: write the command out, or give it a \
+             here-document whose marker is quoted"
+                .to_string()
+        };
+        let mut i = 0;
+        while i + 1 < c.len() {
+            if c.get(i) != Some(&'<')
+                || c.get(i + 1) != Some(&'<')
+                || (i > 0 && c.get(i - 1) == Some(&'<'))
+            {
+                i += 1;
+                continue;
+            }
+            let string = c.get(i + 2) == Some(&'<');
+            let mut j = i + if string { 3 } else { 2 };
+            let dash = !string && c.get(j) == Some(&'-');
+            if dash {
+                j += 1;
+            }
+            while matches!(c.get(j), Some(' ' | '\t')) {
+                j += 1;
+            }
+            let (word, end) = read_word(&c, j);
+            let raw = text(j, end);
+            // The command it belongs to, before it and after it on its line.
+            let start = c
+                .get(..i)
+                .unwrap_or_default()
+                .iter()
+                .rposition(|&ch| separates(ch))
+                .map_or(0, |k| k + 1);
+            let stop = c
+                .get(end..)
+                .unwrap_or_default()
+                .iter()
+                .position(|&ch| separates(ch))
+                .map_or(c.len(), |k| end + k);
+            let around = format!("{} {}", text(start, i), text(end, stop));
+            i = end.max(i + 2);
+            if !self.shell.is_match(&around) {
+                continue;
+            }
+            if string {
+                if raw.contains(['$', '`']) {
+                    return Some(unreadable());
+                }
+                if let Err(reason) = self.check(&word) {
+                    return Some(reason);
+                }
+                continue;
+            }
+            if raw.contains(['\'', '"', '\\']) || word.is_empty() {
+                continue;
+            }
+            // The body: the lines after this one, up to the marker, and no further.
+            let line_end = |from: usize| {
+                c.get(from..)
+                    .unwrap_or_default()
+                    .iter()
+                    .position(|&ch| ch == '\n')
+                    .map_or(c.len(), |p| from + p)
+            };
+            let mut body = String::new();
+            let mut k = line_end(end) + 1;
+            while k < c.len() {
+                let to = line_end(k);
+                let line = text(k, to);
+                let bare = if dash {
+                    line.trim_start_matches('\t')
+                } else {
+                    line.as_str()
+                };
+                if bare == word {
+                    break;
+                }
+                body.push_str(&line);
+                body.push('\n');
+                k = to + 1;
+            }
+            if body.contains(['$', '`']) {
+                return Some(unreadable());
+            }
+        }
+        None
+    }
 }
 
 /// A git key of `keys` given with `-c`, `--config-env` or `git config`.
@@ -588,6 +700,11 @@ impl ShellRules {
             forbid,
             token: re(r"\b(?:GH_TOKEN|GITHUB_TOKEN)\b")?,
             token_names: re(r"\$\{!([A-Za-z_][A-Za-z0-9_]*)[*@]\}")?,
+            runner: re(concat!(
+                r"(?:^|[\s/;&|(`\x01])(?:xargs|parallel)\b[^;&|\n]*?[\s/\x01](?:git|gh|factoryctl)(?:$|[\s;&|)`\x01])",
+                r"|\bfind\b[^;&|\n]*\s-(?:exec|execdir|ok|okdir)\s+(?:\S*/)?(?:git|gh|factoryctl)(?:$|[\s;&|)`\x01])",
+            ))?,
+            shell: re(r"(?:^|[\s/])(?:ba|da|z|k)?sh(?:$|\s)")?,
         })
     }
 
@@ -974,6 +1091,16 @@ fn git_aliases_and_push_settings(re: &ShellRules, text: &Text) -> Option<String>
     .iter()
     .find(|(r, _)| r.is_match(cmd))
     .map(|(_, reason)| reason.to_string())
+}
+
+/// Rule 14 (0.3.0, #97): `xargs`, `parallel` or `find -exec`, `-execdir`, `-ok` or `-okdir`
+/// running `git`, `gh` or `factoryctl`, which gives it words the guard never sees.
+fn runners(re: &ShellRules, text: &Text) -> Option<String> {
+    re.runner.is_match(text.cmd).then(|| {
+        "the guard cannot see what xargs, parallel or find -exec gives git, gh or factoryctl: run \
+         it directly, with its subcommand written out"
+            .to_string()
+    })
 }
 
 /// Rule 13 (0.3.0, #97): the session's GitHub token named, as a word (`$GH_TOKEN`,

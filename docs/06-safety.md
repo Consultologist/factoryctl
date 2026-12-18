@@ -617,6 +617,8 @@ guard; they do not replace it.
 | merging or moving refs through GraphQL | `gh api … graphql` with `mergePullRequest`, `enablePullRequestAutoMerge`, `mergeBranch`, `updateRef`, `updateRefs`, `createRef` or `deleteRef` |
 | a subcommand the guard cannot read (rule 12) | `git`, `gh` or `factoryctl` (also `gh pr`, `gh alias`, `git remote` and `git subtree`) whose subcommand is an expansion or a brace list, after any options. Reasoning and option lists: below |
 | the session's GitHub token named (rule 13; 0.3.0, #97; Decided, the owner, 2026-12-18) | `GH_TOKEN` or `GITHUB_TOKEN` as a word anywhere in the command (`$GH_TOKEN`, `${GITHUB_TOKEN:-x}`, `printenv GH_TOKEN`, `os.environ["GH_TOKEN"]`), or `${!prefix*}`/`${!prefix@}` with a prefix of either name: GitHub is reached through `gh`, whose commands the guard reads, not with the token in another program (`curl -H "Authorization: Bearer $GH_TOKEN" …`) |
+| a program that runs `git`, `gh` or `factoryctl` with words of its own (rule 14; 0.3.0, #97; Decided, the owner, 2026-12-18) | `xargs` or `parallel` followed by one of them in the same command, or `find … -exec`, `-execdir`, `-ok` or `-okdir` running one (`echo push --force \| xargs git`, `find . -exec git add {} +`): the subcommand is not in the text |
+| what a shell is given on its input (0.3.0, #97; Decided, the owner, 2026-12-18) | a here-string given to `bash`, `sh`, `dash`, `zsh` or `ksh` (with or without `-s`) is checked as a command, as `bash -c` is (`bash <<< 'gh issue close 7'`); a here-string, or a here-document whose marker is not quoted, that holds an expansion is refused, since the guard cannot read it (`bash <<< "$cmd"`). A quoted here-document's body is read as commands by both readings already |
 | a `gh` command off the allow list (0.3.0, #97; Decided, the owner, 2026-12-18) | every `gh` but those listed in "The allow list for `gh`" below, and every `gh api` call but a read or a listed write |
 
 **What a shell rule reads.** Most shell rules (all but rules 1 and 12) read the command as five
@@ -847,6 +849,11 @@ cannot tell them apart:
 - a command that names `gh` after its first word, in the careful reading: `which gh`, `command -v
   gh`, `timeout 60 gh run watch 1`, `GH_PAGER=cat gh pr view 1` and prose in a here-document
   (`we use gh to …`). Run `gh` as the command itself (`gh --version`, `gh run watch 1`);
+- `git ls-files | xargs git add`, `find … -exec git …`, and `xargs` or `parallel` with `git`, `gh`
+  or `factoryctl` anywhere after it on the command (`xargs grep -n git`): rule 14. Run the command
+  directly, or pass the files another way;
+- a shell given a here-document whose marker is not quoted and whose body holds `$` or a backtick
+  (`bash <<EOF … $HOME … EOF`): quote the marker (`<<'EOF'`);
 - a command that names `GH_TOKEN` or `GITHUB_TOKEN` in text (`grep -r GH_TOKEN src/`) is refused
   by rule 13;
 - a protected file named inside the expansion of another target

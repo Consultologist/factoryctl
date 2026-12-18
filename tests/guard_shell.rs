@@ -2424,3 +2424,44 @@ fn a_graphql_path_however_written() {
         ),
     ]);
 }
+
+/// What a shell is given on its input is read as a command, as `bash -c` is (#97, R24).
+#[test]
+fn a_shell_fed_text_reads_it_as_a_command() {
+    check_all(&[
+        ("bash <<< 'gh issue close 7'", false),
+        ("sh <<< \"gh pr close 12\"", false),
+        ("dash -s <<<'gh issue close 7'", false),
+        ("/bin/zsh <<< 'gh repo delete o/r'", false),
+        ("bash <<< \"$cmd\"", false),
+        ("bash <<< `cat /tmp/c`", false),
+        ("bash <<EOF\n$cmd\nEOF", false),
+        ("sh <<-EOF\n\techo $(date)\n\tEOF", false),
+        ("bash <<'EOF'\ngh issue close 7\nEOF", false),
+        ("bash <<< 'echo hi'", true),
+        ("bash <<< 'gh pr view 1'", true),
+        ("grep -c x <<< \"$var\"", true),
+        ("bash <<'EOF'\necho $HOME\nEOF", true),
+        ("cat <<EOF\n$x\nEOF", true),
+        ("python3 <<EOF\nprint($x)\nEOF", true),
+    ]);
+}
+
+/// A program that runs git, gh or factoryctl with words of its own hides the subcommand (#97, R24).
+#[test]
+fn runners_of_git_gh_and_factoryctl_are_refused() {
+    check_all(&[
+        ("git ls-files -m | xargs git add", false),
+        ("echo push --force | xargs git", false),
+        ("xargs -n1 factoryctl status < /tmp/b", false),
+        ("parallel git push origin ::: a b", false),
+        ("find . -name '*.rs' -exec git add {} +", false),
+        ("find . -execdir gh pr view \\;", false),
+        ("find . -name x -okdir git rm {} \\;", false),
+        ("find . -name x -ok /usr/bin/git rm {} \\;", false),
+        ("git ls-files | xargs grep -n foo", true),
+        ("find . -name '*.rs' -exec grep -l x {} +", true),
+        ("xargs -n1 echo < /tmp/b", true),
+        ("find . -name '*.git'", true),
+    ]);
+}
