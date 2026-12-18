@@ -2485,3 +2485,70 @@ fn any_path_holding_graphql_is_graphql() {
         ("gh api repos/o/r/issues --input /tmp/q.json -X GET", true),
     ]);
 }
+
+/// A here-string or here-document is read as a command unless its command is a known non-shell,
+/// however the command is written (#97, S8).
+#[test]
+fn what_a_command_is_fed_is_read_unless_it_is_a_known_non_shell() {
+    check_all(&[
+        ("\"ba\"sh <<< 'gh issue close 7'", false),
+        ("b\\ash <<< 'gh issue close 7'", false),
+        ("{ bash; } <<< 'gh issue close 7'", false),
+        ("( bash ) <<< 'gh issue close 7'", false),
+        ("X=1 bash <<< 'gh issue close 7'", false),
+        ("frob <<< 'gh issue close 7'", false),
+        ("frob <<< \"$x\"", false),
+        ("frob <<EOF\n$x\nEOF", false),
+        ("cat <<< 'gh issue close 7'", true),
+        ("grep -c x <<< \"$var\"", true),
+        ("while read -r l; do echo \"$l\"; done <<< \"$list\"", true),
+        ("jq . <<< \"$json\"", true),
+        ("cat > /tmp/a.md <<EOF\n$x\nEOF", true),
+        ("python3 <<EOF\nprint($x)\nEOF", true),
+    ]);
+}
+
+/// Several here-documents on one line: the bodies follow in the operators' order (#97, S9).
+#[test]
+fn here_documents_are_read_in_their_queue() {
+    check_all(&[
+        ("cat <<A; bash <<B\nx\nA\n$cmd\nB", false),
+        ("cat <<'A'; bash <<B\n$x\nA\n$cmd\nB", false),
+        ("cat <<A; bash <<'B'\n$x\nA\ngh issue close 7\nB", false),
+        ("bash <<A\necho hi\n", false),
+        ("cat <<A; bash <<B\n$x\nA\necho hi\nB", true),
+        ("cat <<A; cat <<B\n$x\nA\n$y\nB", true),
+    ]);
+}
+
+/// `find -exec` with words before the program (#97, S10).
+#[test]
+fn find_exec_with_words_before_the_program() {
+    check_all(&[
+        ("find . -exec env gh pr view {} \\;", false),
+        ("find . -exec timeout 5 git push origin {} \\;", false),
+        ("find . -execdir nice -n 5 factoryctl status {} +", false),
+        ("find . -exec grep -l x {} \\; -print", true),
+        ("find . -exec grep x {} + ; git status", true),
+    ]);
+}
+
+/// xargs or parallel whose command is its placeholder or an expansion (#97, S11).
+#[test]
+fn a_runners_command_from_a_placeholder_or_an_expansion() {
+    check_all(&[
+        ("cat /tmp/cmds | xargs -I{} sh -c {}", false),
+        ("cat /tmp/cmds | xargs bash -c", false),
+        ("parallel sh -c ::: 'a b'", false),
+        ("echo x | xargs -I CMD CMD arg", false),
+        ("echo x | xargs -i {} arg", false),
+        ("echo x | xargs --replace=R R arg", false),
+        ("echo x | xargs $cmd", false),
+        ("parallel {} ::: 'a b'", false),
+        ("parallel -j 4 \"$c\" ::: a", false),
+        ("echo x | xargs", true),
+        ("echo x | xargs -n1", true),
+        ("echo x | xargs -I{} echo {}", true),
+        ("parallel -j 4 echo {} ::: a", true),
+    ]);
+}

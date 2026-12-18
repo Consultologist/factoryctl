@@ -617,8 +617,8 @@ guard; they do not replace it.
 | merging or moving refs through GraphQL | `gh api … graphql` with `mergePullRequest`, `enablePullRequestAutoMerge`, `mergeBranch`, `updateRef`, `updateRefs`, `createRef` or `deleteRef` |
 | a subcommand the guard cannot read (rule 12) | `git`, `gh` or `factoryctl` (also `gh pr`, `gh alias`, `git remote` and `git subtree`) whose subcommand is an expansion or a brace list, after any options. Reasoning and option lists: below |
 | the session's GitHub token named (rule 13; 0.3.0, #97; Decided, the owner, 2026-12-18) | `GH_TOKEN` or `GITHUB_TOKEN` as a word anywhere in the command (`$GH_TOKEN`, `${GITHUB_TOKEN:-x}`, `printenv GH_TOKEN`, `os.environ["GH_TOKEN"]`), or `${!prefix*}`/`${!prefix@}` with a prefix of either name: GitHub is reached through `gh`, whose commands the guard reads, not with the token in another program (`curl -H "Authorization: Bearer $GH_TOKEN" …`) |
-| a program that runs `git`, `gh` or `factoryctl` with words of its own (rule 14; 0.3.0, #97; Decided, the owner, 2026-12-18) | `xargs` or `parallel` followed by one of them in the same command, or `find … -exec`, `-execdir`, `-ok` or `-okdir` running one (`echo push --force \| xargs git`, `find . -exec git add {} +`): the subcommand is not in the text |
-| what a shell is given on its input (0.3.0, #97; Decided, the owner, 2026-12-18) | a here-string given to `bash`, `sh`, `dash`, `zsh` or `ksh` (with or without `-s`) is checked as a command, as `bash -c` is (`bash <<< 'gh issue close 7'`); a here-string, or a here-document whose marker is not quoted, that holds an expansion is refused, since the guard cannot read it (`bash <<< "$cmd"`). A quoted here-document's body is read as commands by both readings already |
+| a program that runs `git`, `gh` or `factoryctl` with words of its own (rule 14; 0.3.0, #97; Decided, the owner, 2026-12-18) | `xargs` or `parallel` followed by one of them in the same command, or `find … -exec`, `-execdir`, `-ok` or `-okdir` with one anywhere before the `;` or `+` that ends it (`echo push --force \| xargs git`, `find . -exec env gh …`): the subcommand is not in the text. Also `xargs` or `parallel` whose command is its placeholder (`-I R`, `-i`, `--replace`, `{}`), an expansion, or a shell (`xargs -I{} sh -c {}`); with no command, `xargs` runs `echo` and is allowed |
+| what a command is given on its input (0.3.0, #97; Decided, the owner, 2026-12-18) | a here-string's word and a here-document's body are checked as a command, as `bash -c` is (`bash <<< 'gh issue close 7'`), unless the command is a known non-shell (`NOT_SHELLS` in `src/guard/shell.rs`: `cat`, `tee`, `grep`, `wc`, `head`, `tail`, `jq`, `sort`, `sed`, `awk`, `echo`, `printf`, `read`, `done`, `git`, `gh`, `python3`, `node` and the like). The command is its first word, quotes and backslashes removed and assignments skipped; a `{ … }` group, a subshell or anything else counts as a shell, so `"ba"sh`, `b\ash` and `{ bash; }` are read. One that holds an expansion where the shell expands it is refused, since the guard cannot read it (`bash <<< "$cmd"`, `frob <<EOF … $x … EOF`). A line's here-documents take their bodies in the operators' order; one whose marker never comes is refused |
 | a `gh` command off the allow list (0.3.0, #97; Decided, the owner, 2026-12-18) | every `gh` but those listed in "The allow list for `gh`" below, and every `gh api` call but a read or a listed write |
 
 **What a shell rule reads.** Most shell rules (all but rules 1 and 12) read the command as five
@@ -851,8 +851,9 @@ cannot tell them apart:
 - `git ls-files | xargs git add`, `find … -exec git …`, and `xargs` or `parallel` with `git`, `gh`
   or `factoryctl` anywhere after it on the command (`xargs grep -n git`): rule 14. Run the command
   directly, or pass the files another way;
-- a shell given a here-document whose marker is not quoted and whose body holds `$` or a backtick
-  (`bash <<EOF … $HOME … EOF`): quote the marker (`<<'EOF'`);
+- a here-document whose marker is not quoted and whose body holds `$` or a backtick, given to a
+  command not in `NOT_SHELLS` (`bash <<EOF … $HOME … EOF`): quote the marker (`<<'EOF'`); and a
+  here-string or here-document given to such a command whose text reads as a refused command;
 - a command that names `GH_TOKEN` or `GITHUB_TOKEN` in text (`grep -r GH_TOKEN src/`) is refused
   by rule 13;
 - a protected file named inside the expansion of another target

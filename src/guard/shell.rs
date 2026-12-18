@@ -79,6 +79,37 @@ use crate::protected::Protected;
 use regex::Regex;
 use std::path::PathBuf;
 
+/// The options of `xargs` (GNU findutils) and `parallel` (GNU parallel) whose value is the next
+/// word when it is not joined.
+const RUNNER_VALUED: [&str; 24] = [
+    "-I",
+    "-n",
+    "-L",
+    "-P",
+    "-s",
+    "-d",
+    "-E",
+    "-a",
+    "--arg-file",
+    "--delimiter",
+    "--max-args",
+    "--max-lines",
+    "--max-procs",
+    "--max-chars",
+    "--eof",
+    "-j",
+    "--jobs",
+    "-S",
+    "--sshlogin",
+    "-N",
+    "--colsep",
+    "-C",
+    "--joblog",
+    "--tmpdir",
+];
+/// The shells, as the program `xargs` or `parallel` runs.
+const SHELLS: [&str; 5] = ["bash", "sh", "dash", "zsh", "ksh"];
+
 /// What may stand before a path named in shell text: start, `/`, whitespace, a
 /// quote, `=`, `:`, the end of a `$` expansion (`}`, `)`), or a shell
 /// separator, a redirection or a brace expansion. Here and in [`AFTER`], `\x01` is a
@@ -299,8 +330,7 @@ pub struct ShellRules {
     token_names: Regex,
     /// `xargs`, `parallel` or `find -exec` running `git`, `gh` or `factoryctl`.
     runner: Regex,
-    /// A shell's name as a word.
-    shell: Regex,
+
     /// The command and its regex.
     forbid: Vec<(String, Regex)>,
 }
@@ -429,6 +459,8 @@ impl ShellRules {
             })
             .or_else(|| unreadable_subcommand(&careful))
             .or_else(|| unreadable_subcommand(&blunt))
+            .or_else(|| runners_command(&careful))
+            .or_else(|| runners_command(&blunt))
             .or_else(|| gh_allow_list(&careful, Parse::Strict))
             .or_else(|| gh_allow_list(&blunt, Parse::Lenient))
         {
@@ -450,27 +482,169 @@ fn separates(c: char) -> bool {
     matches!(c, ';' | '&' | '|' | '\n' | '(' | '`')
 }
 
+/// Programs known not to run what their input holds as shell commands. A here-string or a
+/// here-document given to any other program, or to a `{ … }` group or a subshell, is read as
+/// a command (#97). Python, Node, Ruby and Perl run their own code, a named limit.
+const NOT_SHELLS: [&str; 44] = [
+    "cat",
+    "tee",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "wc",
+    "head",
+    "tail",
+    "jq",
+    "yq",
+    "sort",
+    "uniq",
+    "tr",
+    "sed",
+    "awk",
+    "gawk",
+    "cut",
+    "base64",
+    "xxd",
+    "od",
+    "diff",
+    "cmp",
+    "less",
+    "more",
+    "read",
+    "mapfile",
+    "readarray",
+    "done",
+    "echo",
+    "printf",
+    "python",
+    "python3",
+    "node",
+    "ruby",
+    "perl",
+    "git",
+    "gh",
+    "column",
+    "nl",
+    "tac",
+    "sha256sum",
+    "md5sum",
+    "patch",
+];
+
+/// The program of the command around a here-string or here-document: the first word, quotes
+/// and backslashes removed, that is not an assignment, from `before` then `after`. A `{`, `(` or
+/// a redirection comes back as itself, which is no known program.
+fn program_of(before: &[char], after: &[char]) -> String {
+    for part in [before, after] {
+        let mut k = 0;
+        while k < part.len() {
+            let (word, end) = read_word(part, k);
+            k = end.max(k + 1);
+            let assignment = word.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    && !name.starts_with(|ch: char| ch.is_ascii_digit())
+            });
+            if word.is_empty() || assignment {
+                continue;
+            }
+            return word.rsplit('/').next().unwrap_or_default().to_string();
+        }
+    }
+    String::new()
+}
+
+/// A here-document waiting for its body.
+struct Waiting {
+    marker: String,
+    /// `<<-`: the body's lines and the marker's may start with tabs.
+    dash: bool,
+    /// Its marker is quoted, so its body is not expanded.
+    quoted: bool,
+    /// Its command is not a known non-shell.
+    read: bool,
+}
+
 impl ShellRules {
-    /// What a shell (`bash`, `sh`, `dash`, `zsh`, `ksh`) is given on its input, read as a command,
-    /// as `bash -c` is (#97): a here-string's word is checked as a command; a here-string or a
-    /// here-document whose marker is not quoted, and which holds an expansion, cannot be read and
-    /// is refused. A quoted here-document's body is read already, by both readings.
+    /// What a command is given on its input, read as a command, as `bash -c` is (#97), unless the
+    /// command is in [`NOT_SHELLS`]: a here-string's word, and a here-document's body. One that
+    /// holds an expansion where the shell expands it cannot be read and is refused, and so is a
+    /// line whose here-documents cannot be followed (a marker that never comes). The bodies of a
+    /// line's here-documents follow it in the operators' order.
     fn fed_to_a_shell(&self, cmd: &str) -> Option<String> {
         let c: Vec<char> = cmd.chars().collect();
         let text = |from: usize, to: usize| -> String {
             c.get(from..to).unwrap_or_default().iter().collect()
         };
         let unreadable = || {
-            "the guard cannot read what this shell is given: write the command out, or give it a \
+            "the guard cannot read what this command is given: write it out, or give it a \
              here-document whose marker is quoted"
                 .to_string()
         };
+        let unfollowed = || {
+            "the guard cannot follow this command's here-documents: end each with its marker"
+                .to_string()
+        };
+        let line_end = |from: usize| {
+            c.get(from..)
+                .unwrap_or_default()
+                .iter()
+                .position(|&ch| ch == '\n')
+                .map_or(c.len(), |p| from + p)
+        };
+        let mut waiting: Vec<Waiting> = Vec::new();
         let mut i = 0;
-        while i + 1 < c.len() {
-            if c.get(i) != Some(&'<')
-                || c.get(i + 1) != Some(&'<')
-                || (i > 0 && c.get(i - 1) == Some(&'<'))
-            {
+        while i < c.len() {
+            if c.get(i) == Some(&'\n') {
+                // The bodies, in order, after this line.
+                let mut k = i + 1;
+                for here in waiting.drain(..) {
+                    let mut body = String::new();
+                    let mut at = k;
+                    let mut found = false;
+                    while at < c.len() {
+                        let to = line_end(at);
+                        let line = text(at, to);
+                        let bare = if here.dash {
+                            line.trim_start_matches('\t')
+                        } else {
+                            line.as_str()
+                        };
+                        at = to + 1;
+                        if bare == here.marker {
+                            found = true;
+                            break;
+                        }
+                        body.push_str(&line);
+                        body.push('\n');
+                    }
+                    if !found {
+                        if here.read {
+                            return Some(unfollowed());
+                        }
+                        continue;
+                    }
+                    k = at;
+                    if !here.read {
+                        continue;
+                    }
+                    if !here.quoted && body.contains(['$', '`']) {
+                        return Some(unreadable());
+                    }
+                    if let Err(reason) = self.check(&body) {
+                        return Some(reason);
+                    }
+                }
+                i = k.max(i + 1);
+                continue;
+            }
+            let operator = c.get(i) == Some(&'<')
+                && c.get(i + 1) == Some(&'<')
+                && (i == 0 || c.get(i - 1) != Some(&'<'));
+            if !operator {
                 i += 1;
                 continue;
             }
@@ -498,12 +672,16 @@ impl ShellRules {
                 .iter()
                 .position(|&ch| separates(ch))
                 .map_or(c.len(), |k| end + k);
-            let around = format!("{} {}", text(start, i), text(end, stop));
+            let program = program_of(
+                c.get(start..i).unwrap_or_default(),
+                c.get(end..stop).unwrap_or_default(),
+            );
+            let read = !NOT_SHELLS.contains(&program.as_str());
             i = end.max(i + 2);
-            if !self.shell.is_match(&around) {
-                continue;
-            }
             if string {
+                if !read {
+                    continue;
+                }
                 if raw.contains(['$', '`']) {
                     return Some(unreadable());
                 }
@@ -512,39 +690,21 @@ impl ShellRules {
                 }
                 continue;
             }
-            if raw.contains(['\'', '"', '\\']) || word.is_empty() {
+            if word.is_empty() {
+                if read {
+                    return Some(unfollowed());
+                }
                 continue;
             }
-            // The body: the lines after this one, up to the marker, and no further.
-            let line_end = |from: usize| {
-                c.get(from..)
-                    .unwrap_or_default()
-                    .iter()
-                    .position(|&ch| ch == '\n')
-                    .map_or(c.len(), |p| from + p)
-            };
-            let mut body = String::new();
-            let mut k = line_end(end) + 1;
-            while k < c.len() {
-                let to = line_end(k);
-                let line = text(k, to);
-                let bare = if dash {
-                    line.trim_start_matches('\t')
-                } else {
-                    line.as_str()
-                };
-                if bare == word {
-                    break;
-                }
-                body.push_str(&line);
-                body.push('\n');
-                k = to + 1;
-            }
-            if body.contains(['$', '`']) {
-                return Some(unreadable());
-            }
+            waiting.push(Waiting {
+                marker: word,
+                dash,
+                quoted: raw.contains(['\'', '"', '\\']),
+                read,
+            });
         }
-        None
+        // A here-document whose line is the last: its body never comes.
+        waiting.iter().any(|h| h.read).then(unfollowed)
     }
 }
 
@@ -702,9 +862,9 @@ impl ShellRules {
             token_names: re(r"\$\{!([A-Za-z_][A-Za-z0-9_]*)[*@]\}")?,
             runner: re(concat!(
                 r"(?:^|[\s/;&|(`\x01])(?:xargs|parallel)\b[^;&|\n]*?[\s/\x01](?:git|gh|factoryctl)(?:$|[\s;&|)`\x01])",
-                r"|\bfind\b[^;&|\n]*\s-(?:exec|execdir|ok|okdir)\s+(?:\S*/)?(?:git|gh|factoryctl)(?:$|[\s;&|)`\x01])",
+                // Any words up to the `;` or `+` that ends the command (`-exec env gh …`).
+                r"|\bfind\b[^;&|\n]*\s-(?:exec|execdir|ok|okdir)\s+(?:[^;+\n]*?[\s/\x01])?(?:git|gh|factoryctl)(?:$|[\s;&|)`\x01])",
             ))?,
-            shell: re(r"(?:^|[\s/])(?:ba|da|z|k)?sh(?:$|\s)")?,
         })
     }
 
@@ -1121,6 +1281,77 @@ fn the_tokens_names(re: &ShellRules, text: &Text) -> Option<String> {
          commands the guard reads"
             .to_string()
     })
+}
+
+/// `xargs` or `parallel` whose command is its placeholder (`-I R`, `-i`, `--replace`, and
+/// `{…}` for parallel), an expansion, or a shell: what runs is in its input, which the guard
+/// never sees (#97). With no command, `xargs` runs `echo`.
+fn runners_command(reading: &Reading) -> Option<String> {
+    let refuse = || {
+        "the guard cannot read the command xargs or parallel runs: write it out, not as a \
+         placeholder, a variable or a shell"
+            .to_string()
+    };
+    let mut words = reading.words().peekable();
+    while let Some(token) = words.next() {
+        let Token::Word { text, .. } = &token else {
+            continue;
+        };
+        let name = text.rsplit('/').next().unwrap_or_default();
+        let parallel = name == "parallel";
+        if name != "xargs" && !parallel {
+            continue;
+        }
+        let mut replace: Vec<String> = Vec::new();
+        if parallel {
+            replace.push("{}".to_string());
+        }
+        // The next word may be a value (`-I R`), or an unknown option's value or the command.
+        let mut value_of: Option<String> = None;
+        let mut either = false;
+        while let Some(Token::Word {
+            text, unreadable, ..
+        }) = words.peek()
+        {
+            let (text, unreadable) = (text.clone(), *unreadable);
+            words.next();
+            if let Some(option) = value_of.take() {
+                if option == "-I" {
+                    replace.push(text);
+                }
+                continue;
+            }
+            if text.starts_with('-') && text != "-" {
+                if let Some(r) = text.strip_prefix("--replace=") {
+                    replace.push(r.to_string());
+                } else if text == "--replace" || text == "-i" {
+                    replace.push("{}".to_string());
+                } else if let Some(r) = text.strip_prefix("-i") {
+                    replace.push(r.to_string());
+                } else if let Some(r) = text.strip_prefix("-I").filter(|r| !r.is_empty()) {
+                    replace.push(r.to_string());
+                } else if RUNNER_VALUED.contains(&text.as_str()) {
+                    value_of = Some(text);
+                } else if !text.contains('=') && !RUNNER_VALUED.iter().any(|o| text.starts_with(o))
+                {
+                    either = true;
+                }
+                continue;
+            }
+            let program = text.rsplit('/').next().unwrap_or_default();
+            let placeholder = replace
+                .iter()
+                .any(|r| !r.is_empty() && text.contains(r.as_str()))
+                || (parallel && text.contains('{'));
+            if unreadable || placeholder || SHELLS.contains(&program) {
+                return Some(refuse());
+            }
+            if !std::mem::replace(&mut either, false) {
+                break;
+            }
+        }
+    }
+    None
 }
 
 /// Rule 12: a `git`, `gh` or `factoryctl` whose subcommand, or that of `gh pr`,
