@@ -306,6 +306,8 @@ fn stop_on_base_change_decides_whether_the_run_stops() {
         if stop {
             stopped_before_the_session(&w, got, &starter, OwnerReason::BaseChanged);
             assert!(stopped(&w).unwrap().1.contains(CI));
+            // The stop itself says it: no base_changed event beside it (final review M-44).
+            assert!(!told, "{:?}", events(&w));
         } else {
             ran_the_session(&w, got, &starter);
             assert!(told, "{:?}", events(&w));

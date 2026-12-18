@@ -371,7 +371,7 @@ fn claude_step() -> Step {
     }
 }
 
-/// Step 12: `None` when the build has no read-only source to own.
+/// Step 13: `None` when the build has no read-only source to own.
 pub fn caches(v: &Values) -> Option<Step> {
     if v.read_only_sources.is_empty() {
         return None;

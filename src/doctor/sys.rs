@@ -429,9 +429,10 @@ enum ChildEnv {
     KeepInGroup,
 }
 
-/// Runs `prog` (an absolute path) with `args`: stdin `/dev/null`, its own process group, at
-/// most `timeout`, keeping `keep` bytes of each output. On the deadline the whole group is
-/// killed and the error is `<label> did not finish in <n> s`.
+/// Runs `prog` (an absolute path) with `args`: stdin `/dev/null`, its own process group (except
+/// with [`ChildEnv::KeepInGroup`], where it stays in its parent's), at most `timeout`, keeping
+/// `keep` bytes of each output. On the deadline the child is killed (with its group when it
+/// leads one) and the error is `<label> did not finish in <n> s`.
 fn run_bounded(
     prog: &Path,
     args: &[String],
@@ -581,8 +582,9 @@ const GH_KEEP: usize = 16 * 1024 * 1024;
 
 /// The `Gh` trait over `gh api`, as `GhCli` runs it (the same arguments, the driver user's own
 /// environment for its login, failures parsed the same way), but with stdin `/dev/null`, in
-/// its own process group and bounded: a `gh` that hangs is killed at `timeout` and the call is
-/// an error, `gh did not finish in <n> s`. `doctor`, `run`, `status` and `rulings` use it.
+/// its own process group unless `own_group` is false (the helper of `add`), and bounded: a `gh`
+/// that hangs is killed at `timeout` and the call is an error, `gh did not finish in <n> s`.
+/// `doctor`, `run`, `status` and `rulings` use it.
 pub struct BoundedGh {
     /// `/usr/bin/gh`; a test's stand-in in tests.
     pub program: PathBuf,

@@ -3873,8 +3873,9 @@ J_TIMES=$(as_root 'for i in 1 2 3 4 5; do
     echo "$(( (t1 - t0) / 1000000 ))ms:$n"
 done' 2>&1 || true)
 say "   J2: send, --sync and the search, five times: $(printf '%s' "$J_TIMES" | tr '\n' ' ')"
-j2_times() { [ "$(grep -c ':1$' <<<"$J_TIMES")" = 5 ] && ! grep -vE '^[0-9]{1,4}ms:1$' <<<"$J_TIMES" | grep -q .; }
-check "J2. the read-back finds each entry, every time well within the root step's 5 s (each under 10 s by this measure, printed above)" j2_times
+# Each under 5000 ms: 0 to 999, or four digits starting 1 to 4 (final review M-41).
+j2_times() { [ "$(grep -c ':1$' <<<"$J_TIMES")" = 5 ] && ! grep -vE '^([0-9]{1,3}|[1-4][0-9]{3})ms:1$' <<<"$J_TIMES" | grep -q .; }
+check "J2. the read-back finds each entry, every time within the root step's 5 s (each under 5000 ms by this measure, printed above)" j2_times
 
 # J3: only root writes to the namespace: the build user's and the driver user's writes refused at
 # each socket, and from a session.
@@ -3903,8 +3904,9 @@ check "J3. and the driver user's" j3_refused "$j3_driver"
 check "J3. and a session's (the build user under the unit)" \
     sh -c 'grep -E "^act: (socket|dev-log) rc=[1-9]" "$1" | grep -c "Permission denied" | grep -qx 2' _ "$WORK/j3.out"
 # The namespace's varlink socket, io.systemd.journal, is 0666 (its own unit's, not the package's
-# drop-in): a Rotate call there from the build user or the driver user is refused (no reply, or an
-# error), and root's Synchronize is answered.
+# drop-in): a Rotate call there from the build user or the driver user is refused with
+# org.varlink.service.PermissionDenied (an empty reply does not pass: final review M-42), and
+# root's Synchronize is answered.
 j_varlink() { # j_varlink <user> <method>: the reply to a call on the namespace's varlink socket
     docker exec -u "$1" "$NAME" sh -c "printf '{\"method\":\"io.systemd.Journal.$2\",\"parameters\":{}}\\000' |
         timeout 5 socat -t 2 - UNIX-CONNECT:$J_DIR/io.systemd.journal 2>&1 | tr '\\000' ' '; echo \" rc=\$?\"" 2>&1 || true
@@ -3913,7 +3915,7 @@ j3_vl_builder=$(j_varlink builder Rotate)
 j3_vl_driver=$(j_varlink driver Rotate)
 j3_vl_root=$(j_varlink root Synchronize)
 say "   J3, varlink: builder's Rotate: $j3_vl_builder; driver's Rotate: $j3_vl_driver; root's Synchronize: $j3_vl_root"
-j3_vl_refused() { ! grep -qF '"parameters"' <<<"$1" || grep -qF '"error"' <<<"$1"; }
+j3_vl_refused() { grep -qE '"error" *: *"org\.varlink\.service\.PermissionDenied"' <<<"$1"; }
 check "J3. the namespace's varlink socket (0666) answers root, and refuses a Rotate from the build user and from the driver user" \
     sh -c 'printf "%s" "$1" | grep -qF "{" && ! printf "%s" "$1" | grep -qF "\"error\"" && exit "$2"' _ "$j3_vl_root" \
     "$(if j3_vl_refused "$j3_vl_builder" && j3_vl_refused "$j3_vl_driver"; then echo 0; else echo 1; fi)"

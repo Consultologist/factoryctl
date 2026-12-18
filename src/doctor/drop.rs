@@ -34,7 +34,10 @@ pub enum ChildEnd {
     /// It exited; `true` when it wrote a `✗ ` line (an exit 1 without one ended before its
     /// checks).
     Exited(ExitStatus, bool),
-    /// Killed, with its process group, at this deadline.
+    /// Not finished at this deadline: killed, with its process group; or, when its spawn had not
+    /// returned by then (a child held before it started its program), left to the thread that
+    /// spawns it, which ends its group and reaps it if and when the spawn returns
+    /// ([`super::sys::spawn_within`]).
     TimedOut(Duration),
     NotStarted(io::Error),
     /// Started, but waiting for it failed; its process group was killed.

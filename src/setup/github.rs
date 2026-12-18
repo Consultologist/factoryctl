@@ -10,7 +10,7 @@ fn cmd(c: String) -> Line {
     Line::Command(c)
 }
 
-/// Step 14 for repository number `i` of `n`.
+/// Step 15 (14 without the caches step) for repository number `i` of `n`.
 fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
     let limits = v.q(&format!("repos/{repo}/interaction-limits"));
     let perms = v.q(&format!("repos/{repo}/actions/permissions/workflow"));
