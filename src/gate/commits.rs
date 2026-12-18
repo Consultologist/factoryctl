@@ -10,17 +10,23 @@
 //! name), and compares each one's tree on GitHub with its parents' trees. A path whose entry differs
 //! from every parent's is the commit's own change: a merge commit counts for what it changes against
 //! all its parents, so what a session merged in from the integration branch, the owner's, is
-//! nothing. Such a change to a protected path, or a symbolic link it adds or changes that leads
-//! outside the project, judged as the links of the net change are ([`leads_out`]), is returned; the
-//! gate then merges the pull request with a squash, so those commits never reach the branch.
+//! nothing. Such a change to a protected path, a submodule entry it adds, removes or moves to
+//! something the head does not hold (R12: a pin the session chose and moved back, which the net
+//! change's pin check never sees), or a symbolic link it adds or changes that leads outside the
+//! project, judged as the links of the net change are ([`leads_out`]), is returned; the gate then
+//! merges the pull request with a squash, so those commits never reach the branch.
 //!
-//! A list GitHub cuts short, or of more than [`MAX_COMMITS`] commits, stops for the owner
-//! (`commit_list_short`). A read that fails is read again, and an outage waited out, as every read
+//! Each tree is read once (two reads: the commit, then its tree) and held only while a commit not
+//! yet looked at still needs it, as itself or as a parent; the head's is held throughout.
+//!
+//! A list GitHub cuts short, of more than [`MAX_COMMITS`] commits, or a commit's tree GitHub cuts
+//! short (`truncated`), stops for the owner (`commit_list_short`). A read that fails is read again, and an outage waited out, as every read
 //! of the gate is; an answer that cannot be used is a failed read. Never "nothing found".
 
 #![deny(clippy::indexing_slicing)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use serde_json::Value;
 
@@ -35,11 +41,50 @@ use crate::protected::Protected;
 use crate::service::root_step::named;
 use crate::service::shown;
 use crate::tamper::{
-    Entry, SYMLINK, branch_head, branch_tree_read, commit_tree, head_commit, is_commit,
+    Entry, SUBMODULE, SYMLINK, TRUNCATED, branch_head, branch_tree_read, commit_tree, head_commit,
+    is_commit,
 };
 
 /// The most commits the gate reads one by one: GitHub's own limit for a pull request's list.
 pub const MAX_COMMITS: u64 = 250;
+
+/// A commit's files, as GitHub's tree gives them.
+type Tree = BTreeMap<String, Entry>;
+
+/// The tree of `commit`, one of the commits of the PR head `head` or a parent of one, from `trees` when it is held there, else read and held. A tree GitHub cuts
+/// short stops for the owner (`commit_list_short`): the gate cannot read that commit's own change.
+fn tree_once(
+    gh: &dyn Gh,
+    (repo, head): (&str, &str),
+    commit: &str,
+    trees: &mut HashMap<String, Rc<Tree>>,
+) -> Result<Rc<Tree>, CommitsProblem> {
+    if let Some(t) = trees.get(commit) {
+        return Ok(Rc::clone(t));
+    }
+    let tree = match commit_tree(gh, repo, commit) {
+        Ok(t) => Rc::new(t),
+        Err((text, _)) if text.contains(TRUNCATED) => {
+            return Err(CommitsProblem::Stop(
+                OwnerReason::CommitListShort,
+                format!(
+                    "GitHub's tree of {commit} is truncated (too many files for GitHub to give in \
+                     one answer), so the gate cannot read that commit's own change; split the \
+                     area's work into smaller pull requests, or read its commits and merge it \
+                     yourself"
+                ),
+            ));
+        }
+        Err((text, waits)) => {
+            return Err(CommitsProblem::Read(ReadFail {
+                text: format!("reading the commits of PR head {head}: {text}"),
+                waits,
+            }));
+        }
+    };
+    trees.insert(commit.to_string(), Rc::clone(&tree));
+    Ok(tree)
+}
 
 /// Commits on one page of the comparison.
 const PAGE: usize = 100;
@@ -62,8 +107,9 @@ struct Listed {
     parents: Vec<String>,
 }
 
-/// Every change of a pull request's own commits, at its head `head`, to a protected path, and every
-/// symbolic link one adds or changes that leads outside the project, in the order GitHub lists the
+/// Every change of a pull request's own commits, at its head `head`, to a protected path, to a
+/// submodule entry that the head does not hold (R12), and every symbolic link one adds or changes
+/// that leads outside the project, in the order GitHub lists the
 /// commits, then by path; empty when there is none.
 pub fn protected_commits(
     gh: &dyn Gh,
@@ -85,77 +131,81 @@ pub fn protected_commits(
     }
     let commits = listed(gh, repo, &newest, head)?;
 
-    // Every tree needed, each read once.
-    let mut trees: HashMap<String, BTreeMap<String, Entry>> = HashMap::new();
-    for id in commits
-        .iter()
-        .flat_map(|c| std::iter::once(&c.id).chain(c.parents.iter()))
-    {
-        if trees.contains_key(id) {
-            continue;
+    // Each tree is read once, and held only while a commit not yet looked at still needs it: as a
+    // listed commit, or as a parent of one. The head's is held throughout: what a submodule entry
+    // is at the head decides whether a commit's change to it stayed (R12).
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for c in &commits {
+        for id in std::iter::once(&c.id).chain(c.parents.iter()) {
+            *uses.entry(id.as_str()).or_default() += 1;
         }
-        let tree = commit_tree(gh, repo, id).map_err(|(text, waits)| {
-            CommitsProblem::Read(ReadFail {
-                text: format!("reading the commits of PR head {head}: {text}"),
-                waits,
-            })
-        })?;
-        trees.insert(id.clone(), tree);
     }
-    let unread = |id: &str| {
-        CommitsProblem::Read(ReadFail::other(format!(
-            "reading the commits of PR head {head}: the tree of {id} was not read"
-        )))
-    };
+    let mut trees: HashMap<String, Rc<Tree>> = HashMap::new();
+    let at_head = tree_once(gh, (repo, head), head, &mut trees)?;
 
-    let empty = BTreeMap::new();
+    let empty = Rc::new(Tree::new());
     let mut found: Vec<(usize, Squashed)> = Vec::new();
-    // Links each commit adds or changes: the commit's place, its id, the path and the entry.
-    let mut links: Vec<(usize, &str, String, &Entry)> = Vec::new();
+    // Links that lead out: the commit's place, the path, the link's blob and the commit.
+    let mut out_links: Vec<(usize, String, String, &str)> = Vec::new();
+    let mut targets: HashMap<String, Vec<u8>> = HashMap::new();
     for (at, commit) in commits.iter().enumerate() {
-        let tree = trees.get(&commit.id).ok_or_else(|| unread(&commit.id))?;
+        let tree = tree_once(gh, (repo, head), &commit.id, &mut trees)?;
         let parents = if commit.parents.is_empty() {
-            vec![&empty]
+            vec![Rc::clone(&empty)]
         } else {
             commit
                 .parents
                 .iter()
-                .map(|p| trees.get(p).ok_or_else(|| unread(p)))
+                .map(|p| tree_once(gh, (repo, head), p, &mut trees))
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let paths: BTreeSet<&String> = std::iter::once(tree)
-            .chain(parents.iter().copied())
-            .flat_map(BTreeMap::keys)
+        let paths: BTreeSet<&String> = std::iter::once(&tree)
+            .chain(parents.iter())
+            .flat_map(|t| t.keys())
             .collect();
         for path in paths {
             let now = tree.get(path);
             if parents.iter().any(|p| p.get(path) == now) {
                 continue;
             }
+            let submodule = now
+                .into_iter()
+                .chain(parents.iter().filter_map(|p| p.get(path)))
+                .any(|e| e.mode == SUBMODULE);
             if protected.matches(path).is_some() {
                 found.push((at, squashed(&commit.id, path)));
+            } else if submodule {
+                // A submodule entry the commit added, removed or moved: only one the head does not
+                // hold leaves a pin in the history that the net change's check never sees (R12).
+                if now != at_head.get(path) {
+                    found.push((at, squashed(&commit.id, path)));
+                }
             } else if let Some(entry) = now.filter(|e| e.mode == SYMLINK) {
-                links.push((at, &commit.id, path.clone(), entry));
+                let target = match targets.get(&entry.sha) {
+                    Some(t) => t.clone(),
+                    None => {
+                        let t = target_of(gh, repo, path, entry, &commit.id)
+                            .map_err(CommitsProblem::Read)?;
+                        targets.insert(entry.sha.clone(), t.clone());
+                        t
+                    }
+                };
+                if leads_out(path, &target, &tree, protected).is_some() {
+                    out_links.push((at, path.clone(), entry.sha.clone(), &commit.id));
+                }
+            }
+        }
+        // Done with this commit: a tree no later commit needs is let go.
+        for id in std::iter::once(&commit.id).chain(commit.parents.iter()) {
+            if let Some(n) = uses.get_mut(id.as_str()) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    trees.remove(id);
+                }
             }
         }
     }
 
-    let mut out_links: Vec<(usize, String, &Entry, &str)> = Vec::new();
-    let mut targets: HashMap<&str, Vec<u8>> = HashMap::new();
-    for (at, id, path, entry) in links {
-        let target = match targets.get(entry.sha.as_str()) {
-            Some(t) => t.clone(),
-            None => {
-                let t = target_of(gh, repo, &path, entry, id).map_err(CommitsProblem::Read)?;
-                targets.insert(&entry.sha, t.clone());
-                t
-            }
-        };
-        let tree = trees.get(id).ok_or_else(|| unread(id))?;
-        if leads_out(&path, &target, tree, protected).is_some() {
-            out_links.push((at, path, entry, id));
-        }
-    }
     if !out_links.is_empty() {
         // A link the base branch holds at the same path with the same target is the owner's.
         let base = &cfg.base_branch;
@@ -167,10 +217,10 @@ pub fn protected_commits(
                 waits,
             })
         })?;
-        for (at, path, entry, id) in out_links {
+        for (at, path, sha, id) in out_links {
             let owners_own = owners
                 .get(&path)
-                .is_some_and(|e| e.mode == SYMLINK && e.sha == entry.sha);
+                .is_some_and(|e| e.mode == SYMLINK && e.sha == sha);
             if !owners_own {
                 found.push((at, squashed(id, &path)));
             }

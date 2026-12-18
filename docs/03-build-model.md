@@ -107,8 +107,8 @@ the integration branch into `main`.
    (`link_out`) on a pull request that adds a symbolic link leading outside the project, by the
    rules of the worktree's tamper check and stricter, since it sees only the link's text
    ([06](06-safety.md#3-the-gate-factoryctl)). **Since 0.3.0 (#100)** it reads the pull request's
-   own commits too, and when one of them changed a protected path or added a link leading outside
-   the project that a later one put back, so that the net change does not show it, it merges the
+   own commits too, and when one of them changed a protected path, moved a submodule's pin, or added
+   a link leading outside the project, that a later one put back, so that the net change does not show it, it merges the
    pull request with a squash, whatever `merge_method` says, so those commits never reach the
    branch's history (`merged_squashed` names them); a squash GitHub refuses stops the run at once
    (`merge_refused`). With no open PR, a merged PR from the area's branch without the

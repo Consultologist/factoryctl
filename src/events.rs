@@ -267,11 +267,13 @@ impl OwnerReason {
                  base branch holds, at the same path with the same target, as yours."
             }
             OwnerReason::CommitListShort => {
-                "GitHub did not list every commit of the pull request, or it has more than the gate \
-                 reads one by one (250), so the gate cannot tell whether one of them changes a \
-                 protected path or adds a link that leads outside the project (the detail gives the \
-                 numbers): look at its commits, and if they are right merge the pull request \
-                 yourself with a squash; the next run marks the area built."
+                "GitHub did not list every commit of the pull request, it has more than the gate \
+                 reads one by one (250), or GitHub cut a commit's tree short, so the gate cannot \
+                 tell whether one of them changes a protected path, a submodule's pin or adds a \
+                 link that leads outside the project (the detail says which): look at its \
+                 commits, and if they are right merge the pull request yourself with a squash \
+                 (the next run marks the area built); or have the area's work split into smaller \
+                 pull requests."
             }
             OwnerReason::Unknown(_) => "",
         }

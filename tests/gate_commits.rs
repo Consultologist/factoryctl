@@ -8,7 +8,7 @@ mod common;
 
 use common::commits::{commit_list_reads, commits, compare_path, listed, page};
 use common::links::{base_branch, link};
-use common::pins::{INTEGRATION_HEAD, PIN_BASE, blob_reads, branch_at, file, tree};
+use common::pins::{INTEGRATION_HEAD, PIN_BASE, blob_reads, branch_at, file, sub, tree};
 use factoryctl::config::BuildConfig;
 use factoryctl::events::{OwnerReason, Squashed};
 use factoryctl::gate::commits::{CommitsProblem, MAX_COMMITS, protected_commits};
@@ -452,11 +452,19 @@ fn a_read_that_fails_keeps_its_kind() {
         Ok(json!({"truncated": true, "tree": []})),
     );
     changed_and_restored(&mut gh, &cfg);
-    read_failed(
-        protected_commits(&gh, &cfg, &protected, HEAD),
-        false,
-        "truncated",
-    );
+    // A commit's tree GitHub cuts short: a stop that says what it means and what to do, not a
+    // GitHub error (round 1, Minor 3).
+    match protected_commits(&gh, &cfg, &protected, HEAD) {
+        Err(CommitsProblem::Stop(OwnerReason::CommitListShort, text)) => {
+            assert!(
+                text.contains(&format!("GitHub's tree of {C1} is truncated")),
+                "{text}"
+            );
+            assert!(text.contains("smaller pull requests"), "{text}");
+            assert!(text.contains("merge it yourself"), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -525,4 +533,247 @@ fn the_integration_branch_is_compared_by_its_commit_id() {
         .filter(|p| p.contains("/compare/"))
         .collect();
     assert_eq!(compares, [compare_path(&cfg, HEAD, 1)]);
+}
+
+// ---- round 1: submodule pins (R12), and rows that lock in what the rule already covers ----
+
+const C2: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const NEW: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+/// The submodule's pin at the merge base, `C1`, `C2` and `HEAD`.
+type Pins<'a> = [Option<&'a str>; 4];
+
+/// Three commits `C1`, `C2`, `HEAD` in a line on the merge base, each tree with the submodule
+/// `external/pf` at the given pin (`None`: no submodule there).
+fn pinned_line(cfg: &BuildConfig, pins: Pins) -> FakeGh {
+    let mut gh = FakeGh::new();
+    let at = |p: Option<&str>| files(p.map(|p| vec![sub("external/pf", p)]).unwrap_or_default());
+    tree(&mut gh, cfg, PIN_BASE, at(pins[0]));
+    tree(&mut gh, cfg, C1, at(pins[1]));
+    tree(&mut gh, cfg, C2, at(pins[2]));
+    tree(&mut gh, cfg, HEAD, at(pins[3]));
+    commits(
+        &mut gh,
+        cfg,
+        HEAD,
+        vec![
+            listed(C1, &[PIN_BASE]),
+            listed(C2, &[C1]),
+            listed(HEAD, &[C2]),
+        ],
+    );
+    gh
+}
+
+/// R12: a commit whose own change leaves a submodule entry the head does not have (a pin moved and
+/// moved back, moved twice, added and removed, removed and put back) is squashed; a pin moved once
+/// and left is the net change's, Task 1's check, and nothing here.
+#[test]
+fn submodule_pins_inside_the_commits() {
+    let (_t, cfg, protected) = m39();
+    let pf = |c: &str| squashed(c, "external/pf");
+    let rows: Vec<(&str, Pins, Vec<Squashed>)> = vec![
+        (
+            "moved and moved back",
+            [Some(OLD), Some(NEW), Some(NEW), Some(OLD)],
+            vec![pf(C1)],
+        ),
+        (
+            "moved twice",
+            [Some(OLD), Some(MID), Some(NEW), Some(NEW)],
+            vec![pf(C1)],
+        ),
+        (
+            "added and removed",
+            [None, Some(NEW), None, None],
+            vec![pf(C1)],
+        ),
+        (
+            "removed and put back",
+            [Some(OLD), None, Some(OLD), Some(OLD)],
+            vec![pf(C1)],
+        ),
+        (
+            "moved once and left",
+            [Some(OLD), Some(NEW), Some(NEW), Some(NEW)],
+            vec![],
+        ),
+        (
+            "moved in the head only",
+            [Some(OLD), Some(OLD), Some(OLD), Some(NEW)],
+            vec![],
+        ),
+        (
+            "untouched",
+            [Some(OLD), Some(OLD), Some(OLD), Some(OLD)],
+            vec![],
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, pins, want) in rows {
+        let gh = pinned_line(&cfg, pins);
+        let got = protected_commits(&gh, &cfg, &protected, HEAD);
+        if got != Ok(want.clone()) {
+            bad.push(format!("{name}: want {want:?}, got {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn a_mode_only_change_at_a_protected_path() {
+    let (_t, cfg, protected) = m39();
+    let mut gh = FakeGh::new();
+    let claude = file("CLAUDE.md", b"the owner's\n");
+    let mut exec = claude.clone();
+    exec["mode"] = json!("100755");
+    tree(&mut gh, &cfg, PIN_BASE, files(vec![claude.clone()]));
+    tree(&mut gh, &cfg, C1, files(vec![exec]));
+    tree(&mut gh, &cfg, HEAD, files(vec![claude]));
+    commits(
+        &mut gh,
+        &cfg,
+        HEAD,
+        vec![listed(C1, &[PIN_BASE]), listed(HEAD, &[C1])],
+    );
+    assert_eq!(
+        protected_commits(&gh, &cfg, &protected, HEAD),
+        Ok(vec![squashed(C1, "CLAUDE.md"), squashed(HEAD, "CLAUDE.md")])
+    );
+}
+
+/// An octopus merge (three parents): a change equal to one parent's is taken from it; one unlike
+/// every parent's is the merge's own.
+#[test]
+fn an_octopus_merge() {
+    let (_t, cfg, protected) = m39();
+    for (merged, want) in [
+        (&b"the owner's change\n"[..], vec![]),
+        (b"no parent's\n", vec![squashed(HEAD, "CLAUDE.md")]),
+    ] {
+        let mut gh = FakeGh::new();
+        tree(
+            &mut gh,
+            &cfg,
+            PIN_BASE,
+            files(vec![file("CLAUDE.md", b"before\n")]),
+        );
+        tree(
+            &mut gh,
+            &cfg,
+            C1,
+            files(vec![file("CLAUDE.md", b"before\n")]),
+        );
+        tree(
+            &mut gh,
+            &cfg,
+            C2,
+            files(vec![file("CLAUDE.md", b"before\n")]),
+        );
+        tree(
+            &mut gh,
+            &cfg,
+            OWNERS,
+            files(vec![file("CLAUDE.md", b"the owner's change\n")]),
+        );
+        tree(&mut gh, &cfg, HEAD, files(vec![file("CLAUDE.md", merged)]));
+        commits(
+            &mut gh,
+            &cfg,
+            HEAD,
+            vec![
+                listed(C1, &[PIN_BASE]),
+                listed(C2, &[PIN_BASE]),
+                listed(HEAD, &[C1, OWNERS, C2]),
+            ],
+        );
+        assert_eq!(protected_commits(&gh, &cfg, &protected, HEAD), Ok(want));
+    }
+}
+
+/// A merge commit in the middle of the list, not the head: its own change counts the same, and what it
+/// takes from the owner's parent is nothing.
+#[test]
+fn a_merge_commit_that_is_not_the_head() {
+    let (_t, cfg, protected) = m39();
+    let owners: &[u8] = b"the owner's change\n";
+    // `C2` merges the owner's commit in, its `CLAUDE.md` as given; the head keeps the owner's text.
+    for (at_merge, want) in [
+        (
+            &b"neither\n"[..],
+            vec![squashed(C2, "CLAUDE.md"), squashed(HEAD, "CLAUDE.md")],
+        ),
+        (owners, vec![]),
+    ] {
+        let mut gh = FakeGh::new();
+        tree(
+            &mut gh,
+            &cfg,
+            PIN_BASE,
+            files(vec![file("CLAUDE.md", b"before\n")]),
+        );
+        tree(
+            &mut gh,
+            &cfg,
+            C1,
+            files(vec![file("CLAUDE.md", b"before\n")]),
+        );
+        tree(
+            &mut gh,
+            &cfg,
+            OWNERS,
+            files(vec![file("CLAUDE.md", owners)]),
+        );
+        tree(&mut gh, &cfg, C2, files(vec![file("CLAUDE.md", at_merge)]));
+        tree(
+            &mut gh,
+            &cfg,
+            HEAD,
+            files(vec![file("CLAUDE.md", owners), file("src/a.rs", b"x\n")]),
+        );
+        commits(
+            &mut gh,
+            &cfg,
+            HEAD,
+            vec![
+                listed(C1, &[PIN_BASE]),
+                listed(C2, &[C1, OWNERS]),
+                listed(HEAD, &[C2]),
+            ],
+        );
+        assert_eq!(protected_commits(&gh, &cfg, &protected, HEAD), Ok(want));
+    }
+}
+
+/// Each tree is read once, however many listed commits need it (round 1, Minor 1: a tree is dropped
+/// only once no later commit needs it).
+#[test]
+fn each_tree_is_read_once() {
+    let (_t, cfg, protected) = m39();
+    let mut gh = FakeGh::new();
+    tree(&mut gh, &cfg, PIN_BASE, files(vec![]));
+    let ids: Vec<String> = (1..=20).map(|n| format!("{n:040x}")).collect();
+    let mut list = Vec::new();
+    // Every commit's parent is the merge base, and the head merges them all: the merge base is
+    // needed by every one, each commit by itself and by the head.
+    for id in &ids {
+        tree(&mut gh, &cfg, id, files(vec![]));
+        list.push(listed(id, &[PIN_BASE]));
+    }
+    tree(&mut gh, &cfg, HEAD, files(vec![]));
+    let parents: Vec<&str> = ids.iter().map(String::as_str).collect();
+    // The head listed first: its parents come later in GitHub's list.
+    list.insert(0, listed(HEAD, &parents));
+    commits(&mut gh, &cfg, HEAD, list);
+    assert_eq!(protected_commits(&gh, &cfg, &protected, HEAD), Ok(vec![]));
+    let mut reads: std::collections::BTreeMap<String, usize> = Default::default();
+    for (_, path, _) in gh.calls() {
+        if path.contains("/git/commits/") {
+            *reads.entry(path).or_default() += 1;
+        }
+    }
+    assert_eq!(reads.len(), 22, "{reads:?}");
+    assert!(reads.values().all(|n| *n == 1), "{reads:?}");
 }

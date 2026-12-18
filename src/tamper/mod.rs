@@ -21,7 +21,7 @@ pub use disk::{Disk, LinkTarget, by_its_text, disk_entries, git_blob_sha};
 pub use head::head_hint;
 pub use tree::{Entry, branch_tree};
 pub(crate) use tree::{
-    NotRead, branch_head, branch_tree_read, file_in, head_commit, head_tree, is_commit,
+    NotRead, TRUNCATED, branch_head, branch_tree_read, file_in, head_commit, head_tree, is_commit,
 };
 pub use tree::{commit_tree, tree_of};
 pub use worktree::{Worktree, check_worktree};

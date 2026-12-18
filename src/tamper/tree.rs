@@ -63,6 +63,9 @@ pub(crate) fn head_commit(branch: &str, head: &Value) -> Result<String, String> 
         .ok_or_else(|| format!("GitHub's answer for branch {branch} has no commit sha"))
 }
 
+/// The words of an error for a tree GitHub cut short (`truncated`), which a caller may tell apart.
+pub(crate) const TRUNCATED: &str = "is truncated";
+
 /// Whether `s` is a commit's SHA-1 as git writes it: 40 lower-case hex digits.
 pub(crate) fn is_commit(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -108,7 +111,7 @@ pub fn tree_of(
             )
         })?;
     if tree.get("truncated") != Some(&Value::Bool(false)) {
-        return Err(shape(format!("GitHub's tree of {what} is truncated")));
+        return Err(shape(format!("GitHub's tree of {what} {TRUNCATED}")));
     }
     let items = tree
         .get("tree")
