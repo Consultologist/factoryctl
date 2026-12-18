@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod links;
 pub mod pins;
 
 use factoryctl::config::{BuildConfig, HomeLookup, load_build};

@@ -3070,6 +3070,35 @@ mod worktree {
         }
     }
 
+    /// The table of links shared with the gate (#101, R2), each a link to nothing, judged by its
+    /// text: the worktree stops on the same rows, for the same reason, and lets through the rows
+    /// where the gate is stricter.
+    #[test]
+    fn the_gates_table_of_links() {
+        let mut bad = Vec::new();
+        for row in common::links::rows() {
+            let w = wt();
+            for (path, target) in row.also {
+                w.link(path, target);
+            }
+            w.link(row.path, row.target);
+            let got = w.check();
+            let ok = match row.worktree() {
+                Some(why) => {
+                    got == Err(TamperFailure::Problems(vec![format!(
+                        "{} is a symbolic link, and {why}",
+                        row.path
+                    )]))
+                }
+                None => got == Ok(Worktree::Current),
+            };
+            if !ok {
+                bad.push(format!("{}: {got:?}", row.name));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
     /// A folder of packages is passed over only where its own path is not protected, and no
     /// protected path the owner names lies under it: on disk, and for what GitHub has there.
     #[test]

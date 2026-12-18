@@ -111,6 +111,7 @@ reason_enum!(OwnerReason {
     SessionLogin => "session_login",
     MergeRefused => "merge_refused",
     SubmodulePin => "submodule_pin",
+    LinkOut => "link_out",
 });
 
 impl OwnerReason {
@@ -256,6 +257,13 @@ impl OwnerReason {
                  to the content repository's integration branch, or have the pull request pin one \
                  that is there, then run the build again. If the move is meant, merge the pull \
                  request yourself; the next run marks the area built."
+            }
+            OwnerReason::LinkOut => {
+                "The pull request adds a symbolic link that leads outside the project (the detail \
+                 names each path, its target and why): have a session remove it or point it \
+                 inside the project, then run the build again. If the link is meant, put the same \
+                 link on the base branch yourself; the gate and the tamper check take a link the \
+                 base branch holds, at the same path with the same target, as yours."
             }
             OwnerReason::Unknown(_) => "",
         }

@@ -500,6 +500,7 @@ fn reason_words() {
         (OwnerReason::ClaudeAccount, "claude_account"),
         (OwnerReason::SessionFailing, "session_failing"),
         (OwnerReason::SubmodulePin, "submodule_pin"),
+        (OwnerReason::LinkOut, "link_out"),
     ];
     for (r, w) in owner {
         assert_eq!(
@@ -1012,4 +1013,28 @@ fn area_built_pins_refused() {
         "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456); the \
          submodule pins it moved were read and do not pass the gate's rules"
     );
+}
+
+/// `link_out` (0.3.0, #101): the word, and what the owner does.
+#[test]
+fn link_out_reason() {
+    let line = r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"stopped_for_owner","area":"07","pr":12,"reason":"link_out","detail":"why"}"#;
+    let read: Envelope = serde_json::from_str(line).unwrap();
+    assert!(matches!(
+        &read.event,
+        Event::StoppedForOwner {
+            reason: OwnerReason::LinkOut,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_string(&read).unwrap(), line);
+    let a = OwnerReason::LinkOut.advice();
+    for want in [
+        "symbolic link",
+        "path, its target and why",
+        "on the base branch yourself",
+        "run the build again",
+    ] {
+        assert!(a.contains(want), "no {want:?} in {a}");
+    }
 }

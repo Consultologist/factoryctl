@@ -17,10 +17,12 @@ use crate::github::{Gh, GhError};
 use crate::protected::{Pattern, Protected};
 
 use disk::Root;
-pub use disk::{Disk, LinkTarget, disk_entries, git_blob_sha};
+pub use disk::{Disk, LinkTarget, by_its_text, disk_entries, git_blob_sha};
 pub use head::head_hint;
 pub use tree::{Entry, branch_tree};
-pub(crate) use tree::{NotRead, branch_head, file_in, head_commit, head_tree, is_commit};
+pub(crate) use tree::{
+    NotRead, branch_head, branch_tree_read, file_in, head_commit, head_tree, is_commit,
+};
 pub use tree::{commit_tree, tree_of};
 pub use worktree::{Worktree, check_worktree};
 
@@ -162,7 +164,7 @@ fn submodules_of(github: &BTreeMap<String, Entry>) -> BTreeSet<String> {
 
 /// Why a link to a folder at `link` is refused wherever it leads: a protected path would lead
 /// through it ([`anchored_under`], [`any_depth_under`]).
-fn above_protected(protected: &Protected, link: &str) -> Option<String> {
+pub(crate) fn above_protected(protected: &Protected, link: &str) -> Option<String> {
     if let Some(p) = anchored_under(protected, link) {
         return Some(format!("the protected pattern {} lies under it", p.text));
     }

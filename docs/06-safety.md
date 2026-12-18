@@ -163,6 +163,7 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | the area's one issue (decision 17) has no comment of the owner's changed or removed by anyone else (**0.2.0, Task 14**) | stop: the owner is needed (`comments_changed`, `issue_ambiguous`) |
 | every comment of the owner's on the area issue is **the same**, exactly, as one a session that finished has read (**0.2.0, Task 14**, replacing B1's "no owner comment newer than the last session's start") | another session, which reads the ruling |
 | with `plans_by = "owner"`, the area's plan **approved now** is one a session that finished read and confirmed with its receipt, and no plan given since a replacement is still unread (**0.3.0, #63**, [below](#approved-plans)); read from `plans.json` again just before the merge | another session (`plan_unread`); a record that cannot be read stops (`config`) |
+| no symbolic link it adds or changes (mode `120000`, its net files, read from GitHub's tree of its head, each target the blob's text) leads outside the project: an absolute target, one above the repository's root counted from the link's own folder, one into a `.git` or a packages folder, to a protected path or a folder that is the root, protected or holding one, one through another link of the head's tree, or a link with a protected path under it; a link the base branch's newest commit holds at the same path with the same target passes (**0.3.0, #101**, below); checked only when every rule above would merge, before the pins | stop: the owner is needed (`link_out`); an outage is waited out |
 | every submodule pin it moves (mode `160000`, its head against its merge base with the integration branch, from GitHub's trees) is of a repository in `[content_repositories]`, read from `.gitmodules` at the head, its new commit on that repository's branch of the integration branch's name and its old commit an ancestor of the new one; the same for a submodule whose `.gitmodules` address or path changed; no submodule removed or moved (**0.3.0, #65**, below); checked last, only when every rule above would merge | stop: the owner is needed (`submodule_pin`); an outage is waited out |
 | GitHub merges **exactly the head SHA that was checked** (`sha=` on the merge call) | another session |
 
@@ -195,6 +196,19 @@ factoryctl merges an area's pull request only when **all** of these hold:
   parent and recorded, not checked (`pins_unknown` when they cannot be read, `pins_refused` when they
   were read and do not pass the gate's rules). *To verify:* that the driver token can compare commits in every
   content repository.
+- **Links a pull request adds (0.3.0, #101):** the tamper check stops before a session on a link in
+  the area's worktree that leads out of it, unless the base branch holds that same link; but a link
+  the gate merged is in the integration branch's history for good, and in the base branch's after
+  the final merge, where the tamper check takes it as the owner's. So the gate judges each link the
+  pull request adds or changes by its target's text, with the worktree's rules for a link to
+  nothing, from one function (`tamper::by_its_text`), so the two cannot disagree. Seeing only the
+  text, never the disk where sessions run, the gate is stricter on purpose: every absolute target
+  stops (`/usr` and `/opt` too, which the worktree accepts), so does a target above the root (the
+  worktree passes a link to nothing outside it), a way through another link of the head's tree,
+  which the gate cannot follow, a target that is not UTF-8, empty or holds a NUL byte, and a link
+  with a protected path under it wherever it leads. The detail names each path, its target and why,
+  escaped, at most 300 bytes each and 20 links. A link added in one commit and removed in a later
+  one is not in the net files: #100.
 - **Renames** were an M39 review finding: a PR that moves a protected file elsewhere changes it as
   surely as one that edits it.
 - **The file list's limit:** GitHub's PR files endpoint returns at most 3000 files (*confirmed*). A
@@ -940,7 +954,7 @@ files group-readable) and compares them with GitHub's copy:
   leads still passes when the commit compared holds the same link, mode and target, and either it
   leads to a path compared where it lies (`GEMINI.md -> CLAUDE.md`) or the **base branch's** newest
   commit holds it too: the integration branch alone is no proof that a link is the owner's, since it
-  also holds what areas merged, and the gate does not look at links. A worktree that is behind stops
+  also holds what areas merged, and the gate judges a link only by its text (since 0.3.0, #101, [above](#3-the-gate-factoryctl)). A worktree that is behind stops
   when it still holds such a link after the owner changed or removed it on the base branch. **What the
   owner accepts by committing such a link to the base branch** (a link out of the worktree, or into a
   packages folder): what is there now is never compared, and a folder link above a protected path

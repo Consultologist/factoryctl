@@ -33,7 +33,7 @@ pub fn branch_tree(
 /// [`branch_tree`] with the [`branch_head`] answer it was read from, each error with whether it
 /// is waited out (a GitHub call that failed as unreachable or busy, 0.2.0, Task 15); an answer
 /// that cannot be used never is.
-pub(super) fn branch_tree_read(
+pub(crate) fn branch_tree_read(
     gh: &dyn Gh,
     repo: &str,
     branch: &str,

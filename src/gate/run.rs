@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
+use super::links::{link_out_detail, links_out};
 use super::pins::{Pin, PinProblem, moved_pins};
 use super::{GateFacts, GateStep, PlanRead, Rulings, decide, plan_read, rulings_of};
 use crate::config::BuildConfig;
@@ -193,24 +194,14 @@ pub fn run_gate(
                 ),
             ),
             Ok(Pass::Read(facts)) => match decide(&facts, &cfg.gate, &cfg.labels, protected) {
-                // The last checks, each made only when every check before it would merge, so no
-                // pass that waits reads the trees (0.3.0, plan 3): the links a PR adds (Task 1c)
-                // and its own commits (Task 1b) are to go here, before the pins.
-                GateStep::Merge { pr, sha } => match moved_pins(gh, cfg, &sha) {
-                    Err(PinProblem::Stop(text)) => {
-                        return GateOutcome::NeedsOwner(
-                            OwnerReason::SubmodulePin,
-                            format!("PR #{pr}: {text}"),
-                        );
-                    }
-                    // Read again at the next poll; an outage is waited out.
-                    Err(PinProblem::Read(read)) => Waiting::Read(read),
-                    Ok(pins) => match merge(gh, cfg, area, paths, &facts, (pr, &sha), pins) {
+                GateStep::Merge { pr, sha } => {
+                    match last_checks(gh, cfg, protected, area, paths, &facts, (pr, &sha)) {
                         Ok(outcome) => return outcome,
-                        // The re-read before the merge failed: nothing was merged, read again.
+                        // A read that failed, the re-read before the merge too: nothing was
+                        // merged, read again at the next poll; an outage is waited out.
                         Err(read) => Waiting::Read(read),
-                    },
-                },
+                    }
+                }
                 GateStep::NotYet(r, s) => return GateOutcome::NotYet(r, s),
                 // A change GitHub may only be late to show: everything is gathered afresh at the
                 // next poll, twice, before it stops.
@@ -251,6 +242,39 @@ pub fn run_gate(
             return waiting.outcome();
         }
     }
+}
+
+/// The last checks of PR `n` at `sha`, each made only when every check before it would merge, so no
+/// pass that waits reads the trees (0.3.0, plan 3): the links it adds (#101), then the submodule
+/// pins it moves (#65, #66), then the merge. Its own commits (Task 1b) are to go between the links
+/// and the pins. `Err` is a read that failed: nothing was merged.
+fn last_checks(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    protected: &Protected,
+    area: &str,
+    paths: &StatePaths,
+    facts: &GateFacts,
+    (n, sha): (u64, &str),
+) -> Result<GateOutcome, ReadFail> {
+    let out = links_out(gh, cfg, protected, sha, &facts.files)?;
+    if !out.is_empty() {
+        return Ok(GateOutcome::NeedsOwner(
+            OwnerReason::LinkOut,
+            link_out_detail(n, &out),
+        ));
+    }
+    let pins = match moved_pins(gh, cfg, sha) {
+        Ok(pins) => pins,
+        Err(PinProblem::Stop(text)) => {
+            return Ok(GateOutcome::NeedsOwner(
+                OwnerReason::SubmodulePin,
+                format!("PR #{n}: {text}"),
+            ));
+        }
+        Err(PinProblem::Read(read)) => return Err(read),
+    };
+    merge(gh, cfg, area, paths, facts, (n, sha), pins)
 }
 
 /// Why the gate is still waiting when a poll ends.

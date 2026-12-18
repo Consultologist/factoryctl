@@ -1969,6 +1969,8 @@ fn pins_outage_is_waited_out() {
     cfg.gate.check_minutes = 2;
     let mut gh = Script::good(&cfg).bare(&cfg);
     gh.on(Method::Get, &path, outage());
+    // The head's tree, which the links' check reads first (#101).
+    common::pins::tree(&mut gh, &cfg, HEAD, vec![]);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     match &got {
         GateOutcome::Unreachable(t) => assert!(t.contains("merge base"), "{t}"),
@@ -2450,4 +2452,294 @@ fn the_integration_branchs_address_is_checked_too() {
     compare(&mut gh, AGENTS, OLD, NEW, status("ahead", 0));
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(got, merged_with(vec![moved_pin()]));
+}
+
+// Links a pull request adds (0.3.0, #101).
+
+use common::links::{base_branch, link};
+
+/// The good script, with the PR listing `listed` (and `src/a.rs`), the head's tree holding `links`
+/// (each can be read) beside `src/a.rs`, and the base branch holding `base`; no submodule anywhere.
+fn linked(cfg: &BuildConfig, listed: &[&str], links: &[(&str, &[u8])], base: Vec<Value>) -> FakeGh {
+    linked_after(cfg, listed, links, base, &|_| {})
+}
+
+/// [`linked`], with the answers `first` scripts served before the usual ones for the same paths.
+fn linked_after(
+    cfg: &BuildConfig,
+    listed: &[&str],
+    links: &[(&str, &[u8])],
+    base: Vec<Value>,
+    first: &dyn Fn(&mut FakeGh),
+) -> FakeGh {
+    let mut s = Script::good(cfg);
+    let mut names: Vec<Value> = listed.iter().map(|p| json!({"filename": p})).collect();
+    names.push(json!({"filename": "src/a.rs"}));
+    let mut d = detail(cfg, HEAD);
+    d["changed_files"] = json!(names.len());
+    s.details = vec![Ok(d)];
+    s.files = Ok(Value::Array(names));
+    let mut gh = s.bare(cfg);
+    first(&mut gh);
+    let mut at_head = vec![file("src/a.rs", b"a")];
+    at_head.extend(links.iter().map(|(p, t)| link(p, t)));
+    let targets: Vec<&[u8]> = links.iter().map(|(_, t)| *t).collect();
+    trees(&mut gh, cfg, HEAD, vec![], at_head, &targets);
+    base_branch(&mut gh, cfg, base);
+    gh
+}
+
+/// Every call that reads the pins (the merge base, a content repository).
+fn pins_read(gh: &FakeGh) -> bool {
+    gh.calls().iter().any(|(_, p, _)| p.contains("/compare/"))
+}
+
+/// Each kind of target #101 names stops for the owner (`link_out`), naming the path, the target and
+/// why; nothing is merged and the pins are not read.
+#[test]
+fn links_out_stop() {
+    let (_t, cfg, protected) = m39();
+    let mut bad = Vec::new();
+    for (path, target, why) in [
+        ("docs/notes", "/home/builder", "its target is absolute"),
+        (
+            "tools/cfg",
+            "../../.git/config",
+            "it leads above the repository's root",
+        ),
+        ("x", ".git/config", "it leads into a .git directory"),
+        (
+            "x",
+            "web/node_modules/a",
+            "it leads into web/node_modules/a, among installed packages",
+        ),
+        (
+            "docs/x",
+            "../CLAUDE.md",
+            "it leads to the protected path CLAUDE.md",
+        ),
+    ] {
+        let gh = linked(&cfg, &[path], &[(path, target.as_bytes())], vec![]);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        let named = format!(
+            "PR #12 adds a symbolic link that leads outside the project: {path} -> {target} ({why}"
+        );
+        match &got {
+            GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) if d.starts_with(&named) => {}
+            other => bad.push(format!("{path} -> {target}: {other:?}")),
+        }
+        if !puts(&gh).is_empty() || pins_read(&gh) {
+            bad.push(format!("{path} -> {target}: merged, or the pins were read"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Several links that lead out are all named, in path order; one inside is not.
+#[test]
+fn links_out_are_all_named() {
+    let (_t, cfg, protected) = m39();
+    let gh = linked(
+        &cfg,
+        &["b", "a", "c"],
+        &[("a", b"/etc"), ("b", b"../up"), ("c", b"src/a.rs")],
+        vec![],
+    );
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NeedsOwner(
+            OwnerReason::LinkOut,
+            "PR #12 adds symbolic links that lead outside the project: a -> /etc (its target is \
+             absolute); b -> ../up (it leads above the repository's root)"
+                .to_string()
+        )
+    );
+}
+
+/// A relative link inside the project merges, and so does a link the base branch holds at the same
+/// path with the same target; the same path with another target stops.
+#[test]
+fn links_inside_or_the_owners_merge() {
+    let (_t, cfg, protected) = m39();
+    let gh = linked(&cfg, &["lib/x"], &[("lib/x", b"../src/a.rs")], vec![]);
+    assert_eq!(
+        run(&gh, &FakeClock::new(), &cfg, &protected),
+        merged_with(vec![])
+    );
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+
+    let python: &[u8] = b"/usr/bin/python3";
+    let gh = linked(
+        &cfg,
+        &["venv/python"],
+        &[("venv/python", python)],
+        vec![link("venv/python", python)],
+    );
+    assert_eq!(
+        run(&gh, &FakeClock::new(), &cfg, &protected),
+        merged_with(vec![])
+    );
+
+    let gh = linked(
+        &cfg,
+        &["venv/python"],
+        &[("venv/python", python)],
+        vec![link("venv/python", b"/usr/bin/python3.12")],
+    );
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
+            assert!(
+                d.contains("venv/python -> /usr/bin/python3 (its target is absolute)"),
+                "{d}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(puts(&gh).is_empty());
+}
+
+/// A target with odd bytes is shown escaped, a backslash too: no raw control character reaches the
+/// owner, and a long one is cut.
+#[test]
+fn odd_targets_are_shown_escaped() {
+    let (_t, cfg, protected) = m39();
+    let target: &[u8] = b"/a\nb\x1b[2J\\x0a\xff";
+    let gh = linked(&cfg, &["x\ty"], &[("x\ty", target)], vec![]);
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
+            assert!(
+                d.contains("x\\x09y -> /a\\x0ab\\x1b[2J\\x5cx0a\\xff ("),
+                "{d}"
+            );
+            assert!(!d.chars().any(|c| c.is_control()), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let long = format!("/{}", "a".repeat(400));
+    let gh = linked(&cfg, &["x"], &[("x", long.as_bytes())], vec![]);
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
+            assert!(d.contains(&format!("x -> /{}… (", "a".repeat(299))), "{d}");
+            assert!(!d.contains(&"a".repeat(301)), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A read of the link's blob, the head's tree or the base branch that fails keeps its kind: an
+/// outage is waited out (merged once GitHub answers; the driver's wait at the last poll), anything
+/// else ends in `github_error`; never "no link leads out".
+#[test]
+fn link_reads_that_fail() {
+    use factoryctl::github::GhErrorKind::{Other, Unreachable};
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 1;
+    let target: &[u8] = b"../out";
+    let blob = format!("{R}/git/blobs/{}", factoryctl::tamper::git_blob_sha(target));
+    let base = format!("{R}/branches/{}", cfg.base_branch);
+    let outage = || kinded(None, "error connecting to api.github.com", Unreachable);
+    let mut bad = Vec::new();
+    for (name, path, answer, waits) in [
+        ("blob, outage", blob.clone(), outage(), true),
+        (
+            "blob, not found",
+            blob.clone(),
+            kinded(Some(404), "Not Found", Other),
+            false,
+        ),
+        (
+            "blob, no content",
+            blob.clone(),
+            Ok(json!({"encoding": "none"})),
+            false,
+        ),
+        ("base branch, outage", base.clone(), outage(), true),
+        (
+            "base branch, refused",
+            base.clone(),
+            kinded(Some(403), "no", Other),
+            false,
+        ),
+    ] {
+        // At both polls of the minute.
+        let gh = linked_after(&cfg, &["x"], &[("x", target)], vec![], &|gh| {
+            gh.on(Method::Get, &path, answer.clone());
+            gh.on(Method::Get, &path, answer.clone());
+        });
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        let ok = matches!(
+            (&got, waits),
+            (GateOutcome::Unreachable(_), true)
+                | (GateOutcome::NeedsOwner(OwnerReason::GithubError, _), false)
+        );
+        if !ok || !puts(&gh).is_empty() {
+            bad.push(format!("{name}: {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+
+    // An outage that ends within check_minutes: the link is judged then.
+    cfg.gate.check_minutes = 5;
+    let gh = linked_after(&cfg, &["x"], &[("x", target)], vec![], &|gh| {
+        gh.on(Method::Get, &blob, outage());
+    });
+    let clock = FakeClock::new();
+    match run(&gh, &clock, &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
+            assert!(d.contains("x -> ../out"), "{d}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
+}
+
+/// A file list cut short stops (`short_file_list`) before any link is read (F10).
+#[test]
+fn short_file_list_stops_before_the_links() {
+    let (_t, cfg, protected) = m39();
+    let mut s = Script::good(&cfg);
+    s.files = Ok(json!([{"filename": "x"}]));
+    let mut gh = s.bare(&cfg);
+    trees(
+        &mut gh,
+        &cfg,
+        HEAD,
+        vec![],
+        vec![link("x", b"/etc")],
+        &[b"/etc"],
+    );
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::ShortFileList, d) => {
+            assert!(d.contains("lists 1 of 2 files"), "{d}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!gh.calls().iter().any(|(_, p, _)| p.contains("/git/")));
+}
+
+/// The links are checked before the pins (F2): a PR with a link out and a pin the gate cannot accept
+/// stops on the link.
+#[test]
+fn links_before_pins() {
+    let (_t, cfg, protected) = m39();
+    let mut s = Script::good(&cfg);
+    s.files = Ok(json!([{"filename": "x"}, {"filename": AT}]));
+    let mut gh = s.bare(&cfg);
+    trees(
+        &mut gh,
+        &cfg,
+        HEAD,
+        vec![sub(AT, OLD)],
+        vec![sub(AT, NEW), link("x", b"/etc")],
+        &[b"/etc"],
+    );
+    base_branch(&mut gh, &cfg, vec![]);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(
+        matches!(&got, GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) if d.contains("x -> /etc")),
+        "{got:?}"
+    );
+    assert!(!pins_read(&gh));
 }

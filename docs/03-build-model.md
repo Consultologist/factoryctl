@@ -103,7 +103,10 @@ the integration branch into `main`.
    session](#after-a-session)). A change to the owner's comments by anyone else stops the run
    (`comments_changed`, [06](06-safety.md#rulings)). **With approved plans (0.3.0, #63)** the gate
    also holds the merge (`plan_unread`) until a session that finished confirmed the plan approved now
-   with its receipt ([below](#after-a-session)). With no open PR, a merged PR from the area's branch without the
+   with its receipt ([below](#after-a-session)). **Since 0.3.0 (#101)** it stops for the owner
+   (`link_out`) on a pull request that adds a symbolic link leading outside the project, by the
+   rules of the worktree's tamper check and stricter, since it sees only the link's text
+   ([06](06-safety.md#3-the-gate-factoryctl)). With no open PR, a merged PR from the area's branch without the
    `built` label (a run that merged but did not mark it, or a merge call that timed out after
    merging) is labelled built then, and the area is done; with none, another session. **No session
    starts because a merge failed (0.2.0, Task 15):** a merge GitHub refused gets one fresh pass (the

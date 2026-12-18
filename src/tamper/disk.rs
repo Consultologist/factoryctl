@@ -314,28 +314,28 @@ fn folder_target(full: &Path, ctx: &Walk) -> LinkTarget {
     let Some(rel) = rel.to_str() else {
         return refused("its target has a name that is not UTF-8".to_string());
     };
-    match protected_folder(rel, ctx) {
+    match protected_folder(rel, ctx.protected, ctx.kind.name()) {
         Some(why) => refused(why),
         None => LinkTarget::Folder,
     }
 }
 
-/// Why the folder `rel`, by its path from the root, is one that no unprotected link may lead to:
-/// the root itself, protected, or holding a protected path.
-fn protected_folder(rel: &str, ctx: &Walk) -> Option<String> {
+/// Why the folder `rel`, by its path from the root (`root` in messages), is one that no unprotected
+/// link may lead to: the root itself, protected, or holding a protected path.
+fn protected_folder(rel: &str, protected: &Protected, root: &str) -> Option<String> {
     if rel.is_empty() {
-        return Some(format!("it leads to the {} itself", ctx.kind.name()));
+        return Some(format!("it leads to the {root} itself"));
     }
-    if ctx.protected.matches(rel).is_some() {
+    if protected.matches(rel).is_some() {
         return Some(format!("it leads to the protected folder {rel}"));
     }
-    if let Some(p) = any_depth_under(ctx.protected, rel) {
+    if let Some(p) = any_depth_under(protected, rel) {
         return Some(format!(
             "a protected pattern lies under its target: {}",
             p.text
         ));
     }
-    let held = ctx.protected.patterns.iter().find(|p| {
+    let held = protected.patterns.iter().find(|p| {
         !p.anywhere
             && p.body
                 .strip_prefix(rel)
@@ -395,7 +395,8 @@ fn worktree_link(full: &Path, ctx: &Walk) -> LinkTarget {
         return into_packages(folder);
     }
     if meta.is_dir() {
-        return protected_folder(rel, ctx).map_or(LinkTarget::Folder, LinkTarget::Compared);
+        return protected_folder(rel, ctx.protected, ctx.kind.name())
+            .map_or(LinkTarget::Folder, LinkTarget::Compared);
     }
     if ctx.protected.matches(rel).is_some() {
         return LinkTarget::Compared(format!("it leads to the protected file {rel}"));
@@ -403,24 +404,47 @@ fn worktree_link(full: &Path, ctx: &Walk) -> LinkTarget {
     LinkTarget::Harmless
 }
 
-/// [`worktree_link`] of a link to nothing, whose way ends at `end` by its text.
+/// [`worktree_link`] of a link to nothing, whose way ends at `end` by its text: [`by_its_text`]
+/// when that is in the worktree.
 fn nothing_there(end: &Path, ctx: &Walk) -> LinkTarget {
     let Ok(rel) = end.strip_prefix(ctx.real_root) else {
         return LinkTarget::Harmless;
     };
-    if rel.components().any(|c| c.as_os_str() == ".git") {
-        return LinkTarget::Refused("it leads into a .git directory".to_string());
+    if rel.components().any(|c| c.as_os_str() == GIT) {
+        return into_git();
     }
     let Some(rel) = rel.to_str() else {
         return LinkTarget::Refused("its target has a name that is not UTF-8".to_string());
     };
-    if passed_over(ctx.protected, rel) {
+    by_its_text(rel, ctx.protected, ctx.kind.name())
+}
+
+/// Where a link leads when its way, by its text, ends at `rel`, a path from the root (`root` in
+/// messages) with no `.` or `..` part, empty for the root itself (0.3.0, #101, R2). Refused: into a
+/// `.git`, or into a folder [`passed_over`]. Compared: a protected path, or a folder that is the root,
+/// protected or holding a protected path. Anything else is [`LinkTarget::Harmless`].
+///
+/// The one judgement made from a link's text: the worktree's tamper check makes it of a link to
+/// nothing, and the gate of every link a pull request adds, so the two cannot disagree. The gate is
+/// stricter where it cannot see the disk: see `gate::links`.
+pub fn by_its_text(rel: &str, protected: &Protected, root: &str) -> LinkTarget {
+    if rel.split('/').any(|part| part == GIT) {
+        return into_git();
+    }
+    if passed_over(protected, rel) {
         return into_packages(rel);
     }
-    if !rel.is_empty() && ctx.protected.matches(rel).is_some() {
+    if !rel.is_empty() && protected.matches(rel).is_some() {
         return LinkTarget::Compared(format!("it leads to the protected path {rel}"));
     }
-    protected_folder(rel, ctx).map_or(LinkTarget::Harmless, LinkTarget::Compared)
+    protected_folder(rel, protected, root).map_or(LinkTarget::Harmless, LinkTarget::Compared)
+}
+
+/// A folder's name that holds git's own files.
+const GIT: &str = ".git";
+
+fn into_git() -> LinkTarget {
+    LinkTarget::Refused("it leads into a .git directory".to_string())
 }
 
 fn into_packages(folder: &str) -> LinkTarget {
