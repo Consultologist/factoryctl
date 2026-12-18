@@ -13,7 +13,7 @@ use nix::unistd::{Gid, Uid};
 
 use super::report::Report;
 use super::root::root_rows;
-use super::sys::{GroupEnd, Sys, UserInfo, Users, wait_group};
+use super::sys::{GroupEnd, SpawnFail, Sys, UserInfo, Users, spawn_within, wait_group};
 use crate::commands::Style;
 use crate::config::{BuildConfig, DRIVERS_GROUP};
 use crate::service::escape_controls;
@@ -180,11 +180,13 @@ pub fn run_child(
     timeout: Duration,
 ) -> ChildEnd {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return ChildEnd::NotStarted(e),
-    };
+    // The start counts in the limit: a child stopped before it runs its program holds the spawn.
     let start = Instant::now();
+    let mut child = match spawn_within(cmd, timeout) {
+        Ok(c) => c,
+        Err(SpawnFail::Failed(e)) => return ChildEnd::NotStarted(e),
+        Err(SpawnFail::TimedOut) => return ChildEnd::TimedOut(timeout),
+    };
     let copied: Vec<_> = [
         child.stdout.take().map(|r| copy_lines(r, out, Some(style))),
         child.stderr.take().map(|r| copy_lines(r, err, None)),

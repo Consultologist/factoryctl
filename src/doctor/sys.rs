@@ -191,6 +191,55 @@ fn kill_group(pid: u32) {
     }
 }
 
+/// Why [`spawn_within`] gave no child.
+#[derive(Debug)]
+pub(crate) enum SpawnFail {
+    /// The spawn had not returned within the limit: the child had not yet changed user and started
+    /// its program (a process able to stop it there holds it). It is ended, and reaped, by the
+    /// thread that spawns it, if and when the spawn returns.
+    TimedOut,
+    Failed(std::io::Error),
+}
+
+/// `cmd.spawn()`, in at most `limit`. A spawn waits until the child has run its `pre_exec` and
+/// started its program, so a child stopped before that would hold the caller without end. The
+/// spawn runs on a thread of its own; if it returns after the limit, that thread ends the
+/// child's group (the child must lead it) and reaps it, so none is left behind.
+pub(crate) fn spawn_within(mut cmd: Command, limit: Duration) -> Result<Child, SpawnFail> {
+    let (tx, rx) = mpsc::channel();
+    let abandoned = std::sync::Arc::new(std::sync::Mutex::new(false));
+    let theirs = std::sync::Arc::clone(&abandoned);
+    std::thread::spawn(move || {
+        let spawned = cmd.spawn();
+        // The result is sent while the flag is held, so it is either seen by the caller after
+        // the limit, or seen as unwanted here: never both, never neither.
+        let guard = theirs.lock();
+        let wanted = guard.as_ref().is_ok_and(|gone| !**gone);
+        if wanted {
+            let _ = tx.send(spawned);
+        } else if let Ok(mut late) = spawned {
+            drop(guard);
+            kill_group(late.id());
+            let _ = late.kill();
+            let _ = reap(&mut late, REAP_WAIT);
+        }
+    });
+    let outcome = match rx.recv_timeout(limit) {
+        Ok(spawned) => Some(spawned),
+        Err(_) => {
+            if let Ok(mut gone) = abandoned.lock() {
+                *gone = true;
+            }
+            rx.try_recv().ok()
+        }
+    };
+    match outcome {
+        Some(Ok(child)) => Ok(child),
+        Some(Err(e)) => Err(SpawnFail::Failed(e)),
+        None => Err(SpawnFail::TimedOut),
+    }
+}
+
 /// How long a killed child gets to be reaped.
 const REAP_WAIT: Duration = Duration::from_secs(2);
 
@@ -347,6 +396,27 @@ fn end_group_with(
     reap(child, reap_limit)
 }
 
+/// Has the kernel kill `cmd`'s child with `SIGKILL` when the process that starts it ends (#89),
+/// so a child whose parent is killed from outside is not left running with no limit of ours. The
+/// parent counts as the thread that spawns, which here waits for the child to its end.
+fn end_with_parent(cmd: &mut Command) {
+    let parent = nix::unistd::getpid();
+    // SAFETY: the closure runs in the forked child before exec and calls only async-signal-safe
+    // functions (`prctl`, `getppid`, `_exit`), allocating nothing.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(move || {
+            nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL)
+                .map_err(std::io::Error::from)?;
+            // A parent that ended before the call above is not signalled by it.
+            if nix::unistd::getppid() != parent {
+                nix::libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
 /// The environment a bounded child gets.
 #[derive(Clone, Copy)]
 enum ChildEnv {
@@ -354,6 +424,9 @@ enum ChildEnv {
     Clean,
     /// This process's own, unchanged (`gh`'s login is the driver user's).
     Keep,
+    /// [`ChildEnv::Keep`], and the child stays in its parent's process group, not a group of its
+    /// own (the helper of `add`, which root kills as a group).
+    KeepInGroup,
 }
 
 /// Runs `prog` (an absolute path) with `args`: stdin `/dev/null`, its own process group, at
@@ -443,12 +516,15 @@ fn run_bounded_apart(
     } else {
         None
     };
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !matches!(child_env, ChildEnv::KeepInGroup) {
         // Its own process group, so a timeout kills grandchildren too.
-        .process_group(0)
+        cmd.process_group(0);
+    }
+    end_with_parent(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| Unfinished::Failed(format!("{label}: {e}")))?;
     let readers: Vec<_> = [
@@ -514,6 +590,10 @@ pub struct BoundedGh {
     pub timeout: Duration,
     /// The limit of a write (0.2.0, Task 15): a write that passes it has an unknown result.
     pub write_timeout: Duration,
+    /// Whether each `gh` leads a process group of its own. The helper of `add` says no: its `gh`
+    /// stays in the helper's group, which root kills as a whole. Either way the kernel ends a
+    /// `gh` with the process that started it (#89).
+    pub own_group: bool,
 }
 
 impl BoundedGh {
@@ -523,6 +603,7 @@ impl BoundedGh {
             program: PathBuf::from("/usr/bin/gh"),
             timeout: CHILD_TIMEOUT,
             write_timeout: CHILD_TIMEOUT,
+            own_group: true,
         }
     }
 
@@ -533,6 +614,7 @@ impl BoundedGh {
             program: PathBuf::from("/usr/bin/gh"),
             timeout: READ_LIMIT,
             write_timeout: WRITE_LIMIT,
+            own_group: true,
         }
     }
 }
@@ -571,11 +653,16 @@ impl BoundedGh {
         } else {
             self.write_timeout
         };
+        let env = if self.own_group {
+            ChildEnv::Keep
+        } else {
+            ChildEnv::KeepInGroup
+        };
         let ran = match run_bounded_apart(
             &self.program,
             args,
             "gh",
-            ChildEnv::Keep,
+            env,
             limit,
             GH_KEEP,
             Path::new("/"),

@@ -10,13 +10,15 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{BuildConfig, load_build};
 use crate::doctor::drop::{clean_command, driver_account, drop_to, own_exe};
-use crate::doctor::sys::{BoundedGh, SystemUsers, UserInfo, Users, drain, end_group, still_runs};
+use crate::doctor::sys::{
+    BoundedGh, SpawnFail, SystemUsers, UserInfo, Users, drain, end_group, spawn_within, still_runs,
+};
 use crate::github::Gh;
 use crate::guard::CONFIG_DIR;
 use crate::protected::Pattern;
@@ -351,8 +353,10 @@ pub fn helper_main(build: &str, ask: &Ask) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Its `gh` stays in this process's group, so root's kill of the group ends it too.
     let gh = BoundedGh {
         timeout: GH_LIMIT,
+        own_group: false,
         ..BoundedGh::new()
     };
     let dir = lock::dir_for(uid);
@@ -506,9 +510,19 @@ pub fn hold(mut cmd: Command, ask: &Ask, limit: Duration) -> Result<Held, String
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("the helper could not be started as the driver user: {e}"))?;
+    // The start counts in the limit: a child stopped before it runs its program holds the spawn.
+    let begun = Instant::now();
+    let child = spawn_within(cmd, limit).map_err(|why| match why {
+        SpawnFail::TimedOut => format!(
+            "the helper could not be started as the driver user in {} s. Nothing was changed. \
+             Try again",
+            limit.as_secs()
+        ),
+        SpawnFail::Failed(e) => {
+            format!("the helper could not be started as the driver user: {e}")
+        }
+    })?;
+    let left = limit.saturating_sub(begun.elapsed());
     let mut helper = Helper(Some(child));
     let pipes = helper
         .0
@@ -518,7 +532,7 @@ pub fn hold(mut cmd: Command, ask: &Ask, limit: Duration) -> Result<Held, String
         return Err("the helper was started without its pipes".to_string());
     };
     let stderr = drain(stderr, STDERR_KEEP);
-    let line = match read_answer(stdout).recv_timeout(limit) {
+    let line = match read_answer(stdout).recv_timeout(left) {
         Ok(Said::Line(line)) => line,
         Ok(Said::Nothing) => {
             let ended =

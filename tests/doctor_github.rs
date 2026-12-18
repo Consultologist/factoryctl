@@ -776,6 +776,7 @@ fn bounded(name: &str) -> BoundedGh {
         program: scripts().join(name),
         timeout: Duration::from_secs(1),
         write_timeout: Duration::from_secs(1),
+        own_group: true,
     }
 }
 
@@ -832,6 +833,7 @@ fn gh_forms_time_limits() {
         program: PathBuf::from("/nonexistent/gh"),
         timeout: Duration::from_secs(1),
         write_timeout: Duration::from_secs(1),
+        own_group: true,
     }
     .call(Method::Get, "repos/a/b", &[])
     .unwrap_err();
@@ -1012,6 +1014,7 @@ fn unverified_gh_is_not_run() {
             program: PathBuf::from("/usr/bin/gh"),
             timeout: Duration::from_secs(1),
             write_timeout: Duration::from_secs(1),
+            own_group: true,
         },
     );
     let DoctorGh::NotRun(why) = &gh else {
@@ -1118,4 +1121,130 @@ fn squash_merges_unreadable_fails() {
     let (out, failed) = report(&gh);
     assert!(failed, "{out}");
     assert_line(&out, "✗", "squash merges", &[&format!("GET {R} failed")]);
+}
+
+// ---- the gh of a killed process (#89) ----
+
+/// The entry of the process `gh_ends_with_the_process_that_ran_it` starts: this test binary again,
+/// told by the environment to read through a `gh` that hangs, as the helper or the driver does.
+/// Run by itself it does nothing.
+#[test]
+fn gh_reader_child() {
+    let (Some(dir), Some(group)) = (
+        std::env::var_os("FACTORYCTL_TEST_GH_DIR"),
+        std::env::var_os("FACTORYCTL_TEST_GH_OWN_GROUP"),
+    ) else {
+        return;
+    };
+    let gh = BoundedGh {
+        program: PathBuf::from(dir).join("hang-pid"),
+        timeout: Duration::from_secs(60),
+        write_timeout: Duration::from_secs(60),
+        own_group: group == "yes",
+    };
+    let _ = gh.call(Method::Get, "repos/a/b", &[]);
+}
+
+/// The process group of `pid` (field 5 of its stat), `None` once it is gone.
+fn pgrp_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    // After the name: state, ppid, pgrp.
+    rest.split_whitespace().nth(2)?.parse().ok()
+}
+
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+        s.rsplit_once(')')
+            .is_some_and(|(_, r)| !r.trim_start().starts_with('Z'))
+    })
+}
+
+/// Runs a reader process whose `gh` hangs, kills the reader alone (SIGKILL, its pid, not its
+/// group), and gives the `gh`'s pgrp as it ran and whether it was ended by itself.
+fn kill_reader_alone(own_group: bool) -> (u32, u32, bool) {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("hang-pid");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/sh\necho $$ > '{}/pid'\nexec /usr/bin/sleep 30\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut reader = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "gh_reader_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FACTORYCTL_TEST_GH_DIR", dir.path())
+        .env(
+            "FACTORYCTL_TEST_GH_OWN_GROUP",
+            if own_group { "yes" } else { "no" },
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let reader_pid = reader.id();
+    let start = Instant::now();
+    let gh_pid = loop {
+        if let Some(pid) = std::fs::read_to_string(dir.path().join("pid"))
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+        {
+            break pid;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the gh did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let pgrp = pgrp_of(gh_pid).unwrap();
+    reader.kill().unwrap();
+    reader.wait().unwrap();
+    let start = Instant::now();
+    while alive(gh_pid) && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ended = !alive(gh_pid);
+    // Only what this test started: the reader's group, which the gh may share, and the gh.
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(i32::try_from(reader_pid).unwrap()),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    if !ended {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(i32::try_from(gh_pid).unwrap()),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    (reader_pid, pgrp, ended)
+}
+
+#[test]
+fn gh_ends_with_the_process_that_ran_it_in_the_readers_group() {
+    let (reader, gh_group, ended) = kill_reader_alone(false);
+    assert_eq!(
+        gh_group, reader,
+        "the gh stays in its reader's process group"
+    );
+    assert!(ended, "the gh outlived its reader");
+}
+
+#[test]
+fn gh_ends_with_the_process_that_ran_it_in_its_own_group() {
+    let (reader, gh_group, ended) = kill_reader_alone(true);
+    assert_ne!(gh_group, reader, "the driver's gh leads a group of its own");
+    assert!(ended, "the gh outlived its reader");
 }
