@@ -125,11 +125,10 @@ const RUNNER_FLAGS: [&str; 14] = [
     "--bar",
 ];
 /// The programs `xargs`, `parallel` and `find -exec` may run (#97): they only read.
-const RUNNER_ALLOWED: [&str; 22] = [
+const RUNNER_ALLOWED: [&str; 21] = [
     "grep",
     "egrep",
     "fgrep",
-    "rg",
     "cat",
     "wc",
     "head",
@@ -601,9 +600,6 @@ fn program_of(before: &[char], after: &[char]) -> String {
     String::new()
 }
 
-/// The shells whose `-c` argument is read as a command.
-const SHELLS: [&str; 5] = ["bash", "sh", "dash", "zsh", "ksh"];
-
 /// A word as written holds a `$` or a backtick outside single quotes, so the shell expands it.
 fn expands(raw: &str) -> bool {
     let mut single = false;
@@ -669,33 +665,298 @@ impl ShellRules {
                     }
                     break;
                 }
-                if !SHELLS.contains(&name) {
+            }
+        }
+        self.command_strings(cmd, depth)
+    }
+}
+
+/// `cmd` with each backslash-newline outside single quotes removed, as the shell joins lines.
+fn joined_continuations(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let mut single = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                single = !single;
+                out.push(ch);
+            }
+            '\\' if !single => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                } else {
+                    out.push(ch);
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// The whole input is one simple command whose first word is a known non-shell, with nothing else:
+/// no separator, pipe, group, block, subshell, process substitution, backtick or `$(`, escaped
+/// or not, on its first line, and after that line only the bodies of that line's here-documents,
+/// each ended by its marker (#97, R27a). Anything else reads what a here-string or a
+/// here-document holds.
+fn whole_is_plain(joined: &str) -> bool {
+    let (first, rest) = joined.split_once('\n').unwrap_or((joined, ""));
+    if first.contains([';', '&', '|', '(', ')', '`', '{', '}']) {
+        return false;
+    }
+    let chars: Vec<char> = first.chars().collect();
+    if !NOT_SHELLS.contains(&program_of(&chars, &[]).as_str()) {
+        return false;
+    }
+    // The markers of the first line's here-documents, in order.
+    let mut markers: Vec<(String, bool)> = Vec::new();
+    let mut i = 0;
+    while i + 1 < chars.len() {
+        let here = chars.get(i) == Some(&'<')
+            && chars.get(i + 1) == Some(&'<')
+            && chars.get(i + 2) != Some(&'<')
+            && (i == 0 || chars.get(i - 1) != Some(&'<'));
+        if !here {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 2;
+        let dash = chars.get(j) == Some(&'-');
+        if dash {
+            j += 1;
+        }
+        while matches!(chars.get(j), Some(' ' | '\t')) {
+            j += 1;
+        }
+        let (word, end) = read_word(&chars, j);
+        if word.is_empty() {
+            return false;
+        }
+        markers.push((word, dash));
+        i = end.max(i + 2);
+    }
+    let mut lines = rest.split('\n');
+    for (marker, dash) in &markers {
+        let ended = lines.by_ref().any(|line| {
+            let line = if *dash {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            line == marker
+        });
+        if !ended {
+            return false;
+        }
+    }
+    lines.all(|line| line.trim().is_empty())
+}
+
+/// Shells, whose `-c` argument is a command string (R27b).
+const SHELLS: [&str; 13] = [
+    "bash", "sh", "dash", "zsh", "ksh", "rbash", "ash", "mksh", "yash", "fish", "posh", "csh",
+    "tcsh",
+];
+/// Programs that run a command string of theirs: the shells, and these (R27b).
+const STRING_RUNNERS: [&str; 7] = [
+    "busybox", "flock", "watch", "su", "runuser", "script", "env",
+];
+
+/// What stands between words for [`ShellRules::command_strings`]: blanks, quotes, `=`, and the
+/// shell's operators, brackets and backticks.
+fn bounds_a_name(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '`' | '$' | '(' | ')' | '\'' | '"' | '=' | ';' | '&' | '|' | '<' | '>' | '{' | '}'
+        )
+}
+
+/// The words after `from`, without quotes and as written, up to the end of the command.
+fn argv(c: &[char], mut k: usize) -> Vec<(String, String)> {
+    let mut words = Vec::new();
+    loop {
+        while matches!(c.get(k), Some(' ' | '\t')) {
+            k += 1;
+        }
+        if matches!(c.get(k), None | Some(';' | '&' | '|' | '\n' | ')' | '`')) {
+            return words;
+        }
+        let (word, end) = read_word(c, k);
+        if end <= k {
+            return words;
+        }
+        words.push((word, c.get(k..end).unwrap_or_default().iter().collect()));
+        k = end;
+    }
+}
+
+/// The command string `name` runs with `words`: `Ok(None)` when it runs none, `Err` when one
+/// cannot be found or read. A shell's argv is modelled as bash reads it: `-o`, `+o`, `-O`, `+O`,
+/// `--rcfile` and `--init-file` take a value, `--` ends the options, and with `-c` (alone or in a
+/// cluster, or fish's `--command`) the first word after the options is the command string. An
+/// option it does not know is refused.
+fn command_string(name: &str, words: &[(String, String)]) -> Result<Option<String>, ()> {
+    let value = |raw: &str, text: &str| {
+        if expands(raw) {
+            Err(())
+        } else {
+            Ok(Some(text.to_string()))
+        }
+    };
+    if SHELLS.contains(&name) {
+        let mut command = false;
+        let mut done = false;
+        let mut skip = 0;
+        for (text, raw) in words {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let option = !done && (text.starts_with('-') || text.starts_with('+')) && text != "-";
+            if !option {
+                return if command { value(raw, text) } else { Ok(None) };
+            }
+            if expands(raw) {
+                return Err(());
+            }
+            if text == "--" {
+                done = true;
+                continue;
+            }
+            if let Some(long) = text.strip_prefix("--") {
+                let (long, joined) = match long.split_once('=') {
+                    Some((long, joined)) => (long, Some(joined)),
+                    None => (long, None),
+                };
+                match long {
+                    "rcfile" | "init-file" if joined.is_none() => skip += 1,
+                    "rcfile" | "init-file" => {}
+                    "command" => match joined {
+                        Some(joined) => return value(raw, joined),
+                        None => command = true,
+                    },
+                    "norc" | "noprofile" | "login" | "posix" | "restricted" | "verbose"
+                    | "debugger" | "noediting" | "help" | "version" | "no-config" | "private"
+                    | "interactive" | "no-execute" => {}
+                    _ => return Err(()),
+                }
+                continue;
+            }
+            for ch in text.chars().skip(1) {
+                match ch {
+                    'c' => command = true,
+                    'o' | 'O' => skip += 1,
+                    ch if ch.is_ascii_alphabetic() => {}
+                    _ => return Err(()),
+                }
+            }
+        }
+        return if command { Err(()) } else { Ok(None) };
+    }
+    match name {
+        "busybox" => match words.split_first() {
+            Some(((applet, _), rest)) => {
+                let applet = applet.rsplit('/').next().unwrap_or_default();
+                if SHELLS.contains(&applet) {
+                    command_string(applet, rest)
+                } else {
+                    Err(())
+                }
+            }
+            None => Ok(None),
+        },
+        "watch" => {
+            let mut skip = false;
+            let mut rest = Vec::new();
+            for (text, raw) in words {
+                if std::mem::replace(&mut skip, false) {
                     continue;
                 }
-                // Its options: `-c` alone or in a cluster (`-ec`); `-o` and `+o` take a value.
-                let mut command_next = false;
-                let mut value_next = false;
-                for (text, raw) in rest.by_ref() {
-                    if std::mem::replace(&mut value_next, false) {
-                        continue;
+                if rest.is_empty() && text.starts_with('-') {
+                    skip = matches!(text.as_str(), "-n" | "--interval" | "-q" | "--equexit");
+                    continue;
+                }
+                if expands(raw) {
+                    return Err(());
+                }
+                rest.push(text.as_str());
+            }
+            Ok((!rest.is_empty()).then(|| rest.join(" ")))
+        }
+        _ => {
+            // flock, su, runuser and script take `-c`/`--command`; env takes `-S`.
+            let (short, long) = if name == "env" {
+                ("-S", "--split-string")
+            } else {
+                ("-c", "--command")
+            };
+            let mut it = words.iter();
+            while let Some((text, raw)) = it.next() {
+                if text == short || text == long {
+                    return match it.next() {
+                        Some((text, raw)) => value(raw, text),
+                        None => Err(()),
+                    };
+                }
+                if let Some(joined) = text.strip_prefix(&format!("{long}=")) {
+                    return value(raw, joined);
+                }
+                if name == "env" && text.len() > 2 && text.starts_with(short) {
+                    return value(raw, text.get(2..).unwrap_or_default());
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+impl ShellRules {
+    /// Every shell and command-string runner named anywhere in the command as written (also
+    /// after a backtick, `$(`, `(`, a quote or `=`) has its command string read as a command by
+    /// every rule; one that cannot be found or read is refused (#97, R27b).
+    fn command_strings(&self, cmd: &str, depth: usize) -> Option<String> {
+        let c: Vec<char> = cmd.chars().collect();
+        // The two name tokens before this one: `gh run watch` is gh's, not the `watch` program.
+        let mut before: [String; 2] = Default::default();
+        let mut i = 0;
+        while i < c.len() {
+            let starts = i == 0 || c.get(i - 1).is_some_and(|&p| bounds_a_name(p));
+            if !starts || c.get(i).is_some_and(|&ch| bounds_a_name(ch)) {
+                i += 1;
+                continue;
+            }
+            let end = (i..c.len())
+                .find(|&k| c.get(k).is_some_and(|&ch| bounds_a_name(ch)))
+                .unwrap_or(c.len());
+            let token: String = c.get(i..end).unwrap_or_default().iter().collect();
+            i = end;
+            let token = token.replace('\\', "");
+            let name = token.rsplit('/').next().unwrap_or_default().to_string();
+            let gh_run = before[0].rsplit('/').next() == Some("gh") && before[1] == "run";
+            before = [std::mem::take(&mut before[1]), name.clone()];
+            let name = name.as_str();
+            if !SHELLS.contains(&name) && !STRING_RUNNERS.contains(&name)
+                || (gh_run && name == "watch")
+            {
+                continue;
+            }
+            match command_string(name, &argv(&c, end)) {
+                Ok(None) => {}
+                Ok(Some(inner)) => {
+                    if let Err(reason) = self.check_at(&inner, depth + 1) {
+                        return Some(reason);
                     }
-                    if command_next {
-                        if expands(raw) {
-                            return Some(unreadable());
-                        }
-                        if let Err(reason) = self.check_at(text, depth + 1) {
-                            return Some(reason);
-                        }
-                        break;
-                    }
-                    if !(text.starts_with('-') || text.starts_with('+')) {
-                        break;
-                    }
-                    if text == "-o" || text == "+o" {
-                        value_next = true;
-                    } else if !text.starts_with("--") && text.contains('c') {
-                        command_next = true;
-                    }
+                }
+                Err(()) => {
+                    return Some(format!(
+                        "the guard cannot read the command {name} runs: write it out, as one \
+                         plain argument"
+                    ));
                 }
             }
         }
@@ -721,7 +982,11 @@ impl ShellRules {
     /// line whose here-documents cannot be followed (a marker that never comes). The bodies of a
     /// line's here-documents follow it in the operators' order.
     fn fed_to_a_shell(&self, cmd: &str, depth: usize) -> Option<String> {
-        let c: Vec<char> = cmd.chars().collect();
+        // Line continuations joined first, as the shell does, before lines are judged or bodies
+        // placed (#97, S26).
+        let joined = joined_continuations(cmd);
+        let plain = whole_is_plain(&joined);
+        let c: Vec<char> = joined.chars().collect();
         let text = |from: usize, to: usize| -> String {
             c.get(from..to).unwrap_or_default().iter().collect()
         };
@@ -805,26 +1070,8 @@ impl ShellRules {
             }
             let (word, end) = read_word(&c, j);
             let raw = text(j, end);
-            // Its line. It is read unless the line is one plain command (no separator, pipe,
-            // group, process substitution or expansion, escaped or not) whose program is a known
-            // non-shell (#97, R26b).
-            let start = c
-                .get(..i)
-                .unwrap_or_default()
-                .iter()
-                .rposition(|&ch| ch == '\n')
-                .map_or(0, |k| k + 1);
-            let stop = line_end(end);
-            let plain = !c
-                .get(start..stop)
-                .unwrap_or_default()
-                .iter()
-                .any(|ch| matches!(ch, ';' | '&' | '|' | '(' | ')' | '`'));
-            let program = program_of(
-                c.get(start..i).unwrap_or_default(),
-                c.get(end..stop).unwrap_or_default(),
-            );
-            let read = !plain || !NOT_SHELLS.contains(&program.as_str());
+            // Read unless the whole input is one plain command led by a known non-shell (R27a).
+            let read = !plain;
             i = end.max(i + 2);
             if string {
                 if !read {
@@ -1411,6 +1658,13 @@ fn the_tokens_names(re: &ShellRules, text: &Text) -> Option<String> {
                 .any(|name| name.starts_with(prefix.as_str()))
         })
     });
+    if cmd.contains("RIPGREP_CONFIG_PATH") {
+        return Some(
+            "RIPGREP_CONFIG_PATH is refused: rg would read options from a file the guard never \
+             sees"
+                .to_string(),
+        );
+    }
     (re.token.is_match(cmd) || lists).then(|| {
         "the session's GitHub token is not for commands to name: reach GitHub through gh, whose \
          commands the guard reads"
@@ -1441,8 +1695,10 @@ fn runners_command(reading: &Reading) -> Option<String> {
         };
         let name = text.rsplit('/').next().unwrap_or_default();
         if name == "find" {
-            // Each -exec's program, up to its `;` or `+`.
+            // Each action's program, and every word of the action up to its `;` or `+`, which
+            // ends it: every action of the find is checked (#97, R27d).
             let mut program_next = false;
+            let mut in_action = false;
             while let Some(Token::Word {
                 text, unreadable, ..
             }) = words.peek()
@@ -1454,10 +1710,14 @@ fn runners_command(reading: &Reading) -> Option<String> {
                         return Some(refuse("find -exec"));
                     }
                     program_next = false;
-                    if text.rsplit('/').next() == Some("rg")
-                        && let Some(reason) = runs_a_program(&mut words, "find -exec")
-                    {
-                        return Some(reason);
+                    in_action = true;
+                    continue;
+                }
+                if in_action {
+                    if text == ";" || text == "+" {
+                        in_action = false;
+                    } else if unreadable {
+                        return Some(refuse("find -exec"));
                     }
                     continue;
                 }
@@ -1511,31 +1771,21 @@ fn runners_command(reading: &Reading) -> Option<String> {
         match command {
             Some((text, unreadable)) if !allowed(&text, unreadable) => return Some(refuse(what)),
             None if parallel => return Some(refuse(what)),
-            Some((text, _)) if text.rsplit('/').next() == Some("rg") => {
-                if let Some(reason) = runs_a_program(&mut words, what) {
-                    return Some(reason);
-                }
-            }
             _ => {}
         }
-    }
-    None
-}
-
-/// A reader's option that runs a program, among the words up to the end of its command: rg's
-/// `--pre` and `--pre-glob` (#97, R26e). The others in [`RUNNER_ALLOWED`] run none.
-fn runs_a_program(
-    words: &mut std::iter::Peekable<impl Iterator<Item = Token>>,
-    what: &str,
-) -> Option<String> {
-    while let Some(Token::Word { text, .. }) = words.peek() {
-        if text.starts_with("--pre") {
-            return Some(format!(
-                "{what} may not run rg with --pre or --pre-glob: it runs a program the guard \
-                 never sees"
-            ));
+        // A word of its reader's that cannot be read may be an option that runs a program (R27e).
+        while let Some(Token::Word {
+            text, unreadable, ..
+        }) = words.peek()
+        {
+            if parallel && text.starts_with(":::") {
+                break;
+            }
+            if *unreadable {
+                return Some(refuse(what));
+            }
+            words.next();
         }
-        words.next();
     }
     None
 }
@@ -2180,17 +2430,20 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
         return Err(GH_MUTATION.to_string());
     }
     let mut paths: Vec<&GhWord> = Vec::new();
-    // The blunt reading splits a quoted value into words: those after an option's value (but the
-    // method's), up to the next option, may be its value. They stay paths, but are no leftovers
-    // (S23).
+    // The blunt reading splits a quoted value into words. Only the `query` field's later words,
+    // up to the next option, are taken as its value: they stay paths, but are no leftovers. Any
+    // other field whose value splits into more than one word is marked (R27c).
     let mut leftovers: Vec<&GhWord> = Vec::new();
     let mut in_value = false;
+    let mut after_field = false;
+    let mut other_split = false;
     let mut rest = words.as_slice();
     while let Some((word, more)) = rest.split_first() {
         rest = more;
         let text = word.text.as_str();
         if text.starts_with('-') && text != "-" {
             in_value = false;
+            after_field = false;
         }
         // The option's name, and its value if joined to it.
         let (name, joined): (&str, Option<&str>) = if let Some(long) = text.strip_prefix("--") {
@@ -2249,7 +2502,9 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
             }
         } else {
             paths.push(word);
-            if !in_value {
+            if after_field {
+                other_split = true;
+            } else if !in_value {
                 leftovers.push(word);
             }
             continue;
@@ -2268,12 +2523,16 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
                 None => (String::new(), true),
             },
         };
-        // Every value but the method's (one word) may have been split.
-        in_value = parse == Parse::Lenient && name != "method";
+        in_value = false;
+        after_field = false;
         match name {
             "method" => methods.push((!unreadable).then(|| value.to_ascii_uppercase())),
             "field" | "raw-field" => {
-                fields.push(GhField::read(&value, unreadable, name == "field"));
+                let field = GhField::read(&value, unreadable, name == "field");
+                let query = field.key.as_deref() == Some("query");
+                in_value = parse == Parse::Lenient && query;
+                after_field = parse == Parse::Lenient && !query;
+                fields.push(field);
             }
             "input" => input = true,
             "header" if overrides_the_method(&value, unreadable) => {
@@ -2327,9 +2586,9 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
         return Err(ambiguous());
     }
     // GraphQL only when its path is exactly graphql; beside another path it is ambiguous (S18).
-    // The blunt reading splits a quoted query into words, which are all kept and judged (S19):
-    // beside graphql, none may be a path a POST could write to (one with a `/`, `user`, `gists`,
-    // `markdown`) or one the guard cannot read.
+    // In the blunt reading every path word is judged (S19), and beside graphql only the query's
+    // split words are exempt; every other word must be plainly graphql (bare `gists`, `user`,
+    // `markdown` and all else are refused), and no other field's value may split (R27c).
     let named = paths.iter().any(|p| graphql_kind(p) == Some(true));
     // In the strict reading no other path may stand beside it. In the blunt one, every word
     // that is no field's split value must be plainly graphql: cut at `?` or `#`, trimmed of `/`,
@@ -2342,7 +2601,9 @@ fn gh_api(words: Vec<&GhWord>, parse: Parse) -> Result<(), String> {
     };
     let ambiguous_beside = match parse {
         Parse::Strict => paths.iter().any(|p| graphql_kind(p) != Some(true)),
-        Parse::Lenient => leftovers.is_empty() || !leftovers.iter().all(plainly_graphql),
+        Parse::Lenient => {
+            other_split || leftovers.is_empty() || !leftovers.iter().all(plainly_graphql)
+        }
     };
     if named && ambiguous_beside {
         return Err(ambiguous());

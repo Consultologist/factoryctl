@@ -2839,9 +2839,10 @@ fn graphql_leftover_words_are_an_allow_list() {
             "gh api https://api.github.com/graphql -f query='{ viewer { login } }'",
             false,
         ),
+        // R27c: only the query's words are a value's beside graphql in the blunt reading.
         (
             "bash -c \"gh api graphql -f query='{ viewer { login } }' -F n=1 -f x='a b'\"",
-            true,
+            false,
         ),
         ("gh api /graphql/ -f query='{ viewer { login } }'", true),
     ]);
@@ -2864,9 +2865,10 @@ fn a_graphql_word_inside_a_value_does_not_make_graphql() {
             "bash -c \"gh api -X POST --jq 'a graphql' repos/o/r/milestones -f x=y\"",
             false,
         ),
+        // R27c: only the query's words are a value's beside graphql in the blunt reading.
         (
             "bash -c \"gh api graphql -H 'Accept: x' -f query='{ a b }'\"",
-            true,
+            false,
         ),
     ]);
 }
@@ -2937,7 +2939,8 @@ fn a_runners_reader_may_not_run_a_program() {
         ("echo x | xargs rg --pre=git y", false),
         ("find . -exec rg --pre-glob '*' --pre sh x {} +", false),
         ("parallel rg --pre gh x ::: a", false),
-        ("echo x | xargs rg -n y", true),
+        // rg leaves the readers' list (R27e).
+        ("echo x | xargs rg -n y", false),
     ]);
 }
 
@@ -2957,6 +2960,101 @@ fn beside_graphql_no_rest_path_in_any_word() {
         ("ssh h \"gh api graphql -f query='{ a }' $p\"", false),
         (
             "ssh h \"gh api graphql -f query='{ viewer { login } }'\"",
+            true,
+        ),
+    ]);
+}
+
+/// Every action of a find is checked, and rg is no runner's reader (#97, R27d, R27e).
+#[test]
+fn every_find_action_is_checked() {
+    check_all(&[
+        ("find . -exec rg -q x {} \\; -exec rm {} \\;", false),
+        ("find . -exec rg -q x {} + -exec sed -i s/a/b/ {} +", false),
+        (
+            "find . -exec /usr/bin/rg -q x {} \\; -execdir bash {} \\;",
+            false,
+        ),
+        ("find . -exec grep -q x {} \\; -exec rm {} \\;", false),
+        ("echo x | xargs rg y", false),
+        ("RIPGREP_CONFIG_PATH=/tmp/c rg x", false),
+        ("export RIPGREP_CONFIG_PATH=/tmp/c", false),
+        ("echo x | xargs grep \"$p\"", false),
+        ("find . -exec grep -l \"$p\" {} +", false),
+        ("find . -exec grep -q x {} \\; -exec wc -l {} \\;", true),
+        ("rg -n x src/", true),
+        ("echo x | xargs grep -n y", true),
+    ]);
+}
+
+/// What a here-string or here-document holds is read unless the whole input is one simple command
+/// led by a known non-shell (#97, R27a).
+#[test]
+fn input_is_read_unless_the_whole_command_is_one_plain_non_shell() {
+    check_all(&[
+        ("bash -s \\\ncat <<< 'gh issue close 7'", false),
+        ("cat <<< 'gh issue close 7' \\\n| bash", false),
+        ("cat <<< 'gh issue close 7' >\\\n >(bash)", false),
+        ("{\ncat <<< 'gh issue close 7'\n} | bash", false),
+        ("(\ncat <<< 'gh issue close 7'\n) | bash", false),
+        ("if true; then\ncat <<< 'gh issue close 7'\nfi | sh", false),
+        ("exec > >(bash)\ncat <<< 'gh issue close 7'", false),
+        ("cat <<< 'gh issue close 7'", true),
+        ("cat > /tmp/a.md <<'EOF'\nplain notes\nEOF", true),
+        ("cat \\\n<<< \"$x\"", true),
+    ]);
+}
+
+/// A shell or a command-string runner anywhere has its command string read, its argv modelled
+/// (#97, R27b).
+#[test]
+fn every_shell_and_runner_has_its_command_read() {
+    let gist = "gh api -f 'files[a][content]=x' gists -f 'c=d -i graphql' -f query='{ a }'";
+    check_all(&[
+        (&format!("bash -O extglob -c \"{gist}\""), false),
+        (&format!("bash +O extglob -c \"{gist}\""), false),
+        (&format!("bash --rcfile /dev/null -c \"{gist}\""), false),
+        (&format!("bash --init-file /dev/null -c \"{gist}\""), false),
+        (&format!("echo x`bash -c \"{gist}\"`"), false),
+        // After `--`, -c is a script's name; the blunt reading still refuses the text.
+        ("bash -- -c 'gh issue close 7'", false),
+        ("bash -c -- 'gh issue close 7'", false),
+        ("rbash -c 'gh issue close 7'", false),
+        ("busybox ash -c 'gh issue close 7'", false),
+        ("busybox sed -i s/a/b/ x", false),
+        ("flock /tmp/l -c 'gh issue close 7'", false),
+        ("watch 'gh issue close 7'", false),
+        ("su -c 'gh issue close 7' x", false),
+        ("runuser -u x -c 'gh issue close 7'", false),
+        ("script -q -c 'gh issue close 7' /dev/null", false),
+        ("env -S 'gh issue close 7'", false),
+        ("fish -c 'gh issue close 7'", false),
+        ("x=$(mksh -c 'gh issue close 7')", false),
+        ("bash --frob -c 'gh issue close 7'", false),
+        ("bash -c", false),
+        ("bash -O extglob -c 'gh pr view 1'", true),
+        ("watch -n 5 'gh pr view 1'", true),
+        ("bash ./build.sh", true),
+        ("gh run watch 99", true),
+        ("gh run watch \"$id\"", true),
+        ("x run watch \"$c\"", false),
+    ]);
+}
+
+/// Beside graphql in the blunt reading, only `query`'s words are a value's; another field's
+/// value split into words, or any other leftover, is refused (#97, R27c).
+#[test]
+fn beside_graphql_only_the_querys_words_are_a_value() {
+    let gist = "gh api -f 'files[a][content]=x' gists -f 'c=d -i graphql' -f query='{ a }'";
+    check_all(&[
+        (&format!("ssh h \"{gist}\""), false),
+        (
+            "ssh h \"gh api graphql -f 'x=a b' -f query='{ a }'\"",
+            false,
+        ),
+        ("ssh h \"gh api graphql gists -f query='{ a }'\"", false),
+        (
+            "ssh h \"gh api graphql -f query='{ viewer { login } }' -F n=1\"",
             true,
         ),
     ]);
