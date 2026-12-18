@@ -20,7 +20,6 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "TodoWrite",
     "Task",
     "Agent",
-    "Skill",
 ];
 
 /// The `LSP` tool's operations that only read (code navigation). Checked on Claude Code 2.1.352;
@@ -232,6 +231,29 @@ fn check_lsp(event: &HookEvent) -> Result<(), String> {
     }
 }
 
+/// A `Skill` call is refused when its `skill` is named in any loaded build's `[guard]
+/// skills_refused`, or is the `<skill>` alone of a listed `<plugin>:<skill>` (or
+/// `<folder>/<folder>:<skill>`), in case Claude Code accepts the short form (#77). Matched exactly,
+/// letter case too. A `skill` that cannot be read is refused, whatever the lists hold.
+fn check_skill(event: &HookEvent, builds: &[BuildConfig]) -> Result<(), String> {
+    let name = string_input(event, "skill")?;
+    for b in builds {
+        let hit = b.skills_refused.iter().find(|listed| {
+            listed.as_str() == name
+                || listed
+                    .split_once(':')
+                    .is_some_and(|(_, skill)| skill == name)
+        });
+        if let Some(listed) = hit {
+            return Err(format!(
+                "Skill: {name:?} is in [guard] skills_refused of build {} ({listed})",
+                b.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The guard's decision on one event. With no builds at all, everything is refused.
 pub fn decide(event: &HookEvent, builds: &[BuildConfig], homes: &dyn HomeLookup) -> Decision {
     let tool = event.tool_name.as_str();
@@ -246,6 +268,8 @@ pub fn decide(event: &HookEvent, builds: &[BuildConfig], homes: &dyn HomeLookup)
         check_edit(event, key, builds, homes)
     } else if tool == "LSP" {
         check_lsp(event)
+    } else if tool == "Skill" {
+        check_skill(event, builds)
     } else if tool == "Bash" {
         check_bash(event, builds, homes)
     } else {

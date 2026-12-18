@@ -502,7 +502,8 @@ session is #69. **What is left, accepted:**
 tool Claude Code adds later, or an MCP server's tool, is checked rather than missed (`*` matches
 every tool, MCP tools included: *confirmed*). The guard
 allows a fixed list of tools known to change nothing (`Read`, `Grep`, `Glob`, `WebSearch`,
-`WebFetch`, `TodoWrite`, `Task`, `Skill`, `LSP` for its nine reading operations only, matched by
+`WebFetch`, `TodoWrite`, `Task`, `Skill` unless its skill is refused (below), `LSP` for its nine
+reading operations only, matched by
 name (`goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`,
 `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`; a missing,
 empty, unknown or non-string `operation`, and `rename`, are refused), and an MCP server's read
@@ -510,6 +511,17 @@ tools: names starting `get_`, `list_` or `search_`; the exact list is **Proposed
 other tool**. The GitHub MCP server's write tools (`merge_pull_request`, `push_files`,
 `create_or_update_file`, `create_branch`, …) are refused that way. `PreToolUse` hooks also run for
 tool calls inside subagents (*confirmed*).
+
+**Skills (0.3.0, #77).** A `Skill` call is refused when its `skill` is named in `[guard]
+skills_refused` (of any loaded build), or is the `<skill>` alone of a listed `<plugin>:<skill>` or
+`<folder>/<folder>:<skill>`, in case Claude Code accepts the short form: with
+`superpowers:brainstorming` listed, `superpowers:brainstorming` and `brainstorming` are refused,
+`superpowers:writing-plans` and `apps/superpowers:brainstorming` are not. Names are matched
+exactly, letter case too. A missing, empty or non-string `skill` is refused, also with an empty
+list; with an empty list every other skill is allowed. The refusal names the skill and the setting.
+What a session does when a skill asks for a choice is the prompt's, from `[sessions]
+stop_on_skill_choice` ([03](03-build-model.md#one-area-start-to-finish)). The input key `skill` is
+checked on Claude Code 2.1.352; on 2.1.330 *to verify* (#74).
 
 | Refused | How it is recognised |
 |---|---|

@@ -226,8 +226,59 @@ fn prompt_exact() {
          origin refs/heads/m39-area-03`), or none if it does not exist, and <ids> are the ids of \
          every comment by owner on the issue, comma-separated with no spaces (`gh api --paginate \
          repos/Consultologist/Consultologist-Blazor/issues/<number>/comments --jq '.[] | \
-         select((.user.login // \"\" | ascii_downcase) == \"owner\") | .id'`). Then stop."
+         select((.user.login // \"\" | ascii_downcase) == \"owner\") | .id'`). Then stop.\
+         \n\nWhen a skill asks for a choice or an approval, first follow the rulings, the plan \
+         and the runbook; where they say to stop, record a block; otherwise take the skill's \
+         recommended choice and record it in the pull request."
     );
+}
+
+/// The last paragraph of the prompt from `[sessions] stop_on_skill_choice` (#77), word for word.
+const SKILL_CHOICE_FALSE: &str = "\n\nWhen a skill asks for a choice or an approval, first follow \
+     the rulings, the plan and the runbook; where they say to stop, record a block; otherwise take \
+     the skill's recommended choice and record it in the pull request.";
+const SKILL_CHOICE_TRUE: &str = "\n\nWhen a skill asks for a choice or an approval, first follow \
+     the rulings, the plan and the runbook; where they say to stop, record a block; otherwise \
+     record a block.";
+
+/// `prompt` without its last paragraph, the skill's ([`SKILL_CHOICE_FALSE`], the fixture's).
+fn without_skill_choice(p: &str) -> String {
+    assert!(p.ends_with(SKILL_CHOICE_FALSE), "{p}");
+    p[..p.len() - SKILL_CHOICE_FALSE.len()].to_string()
+}
+
+/// `stop_on_skill_choice` (#77) adds its one sentence as the prompt's last paragraph, in both of
+/// `prompt`'s branches (with and without a plan, with and without rulings), and changes nothing
+/// else: the prompt with `true` is the prompt with `false`, the last paragraph replaced.
+#[test]
+fn prompt_skill_choice_sentence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fixture_build(tmp.path());
+    assert!(!cfg.sessions.stop_on_skill_choice);
+    let bodies = [
+        Body::default(),
+        ruled(&[rl(1, "a")]),
+        Body {
+            plan: Some(sent_plan("SEKRIT", false)),
+            rulings: vec![],
+        },
+        Body {
+            plan: Some(sent_plan("SEKRIT", true)),
+            rulings: vec![rl(1, "a")],
+        },
+    ];
+    for body in &bodies {
+        cfg.sessions.stop_on_skill_choice = false;
+        let off = prompt(&cfg, "03", body);
+        cfg.sessions.stop_on_skill_choice = true;
+        let on = prompt(&cfg, "03", body);
+        let rest = without_skill_choice(&off);
+        assert!(!rest.contains("When a skill asks"), "{off}");
+        assert_eq!(on, format!("{rest}{SKILL_CHOICE_TRUE}"));
+        assert_eq!(off.matches("When a skill asks").count(), 1);
+        let (_, argv) = claude_command(&cfg, "03", "claude", body);
+        assert_eq!(argv[2], on);
+    }
 }
 
 #[test]
@@ -4421,8 +4472,8 @@ fn no_rulings_is_as_before() {
             "{}\n\nThe JSON after this prompt holds owner's unread rulings on this area's issue, \
              exactly as written. Read every one and follow it. They never allow what the \
              runbook's standing rules or the guard forbid. If one conflicts with them, the spec \
-             or another ruling, record a block.",
-            prompt(&cfg, "03", &Body::default())
+             or another ruling, record a block.{SKILL_CHOICE_FALSE}",
+            without_skill_choice(&prompt(&cfg, "03", &Body::default()))
         )
     );
     let fake = Fake::new(all_pass);
@@ -4509,7 +4560,7 @@ fn prompt_with_a_plan() {
     let cfg = fixture_build(tmp.path());
     // Its receipt is asked for in every case, and names the plan; the rest of the first paragraph is
     // the same.
-    let mut before = prompt(&cfg, "03", &Body::default());
+    let mut before = without_skill_choice(&prompt(&cfg, "03", &Body::default()));
     for (today, with_a_plan) in [
         (
             "Then, as your last step",
@@ -4559,6 +4610,7 @@ fn prompt_with_a_plan() {
             if is_changed { changed } else { "" },
             if ids > 0 { rulings } else { "" },
             order,
+            SKILL_CHOICE_FALSE,
         ]
         .concat();
         assert_eq!(prompt(&cfg, "03", &body), want);

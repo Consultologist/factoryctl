@@ -452,3 +452,17 @@ downloaded), by reading strings in the installed binary: the tool is `LSP`; its 
 `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`; no `rename` or other
 editing operation appears among them. The guard allows exactly these, by name. **On 2.1.330 (the
 server's tested version) to verify at the server test (#74).**
+
+## The `Skill` tool, 2026-12-18 (0.3.0 plan 3, Task 3, #77)
+
+**Checked on Claude Code 2.1.352** (the laptop's install; no session was run and nothing was
+downloaded). The tool is `Skill` (it is in the `tools` list of the recorded 2.1.330 `init` lines in
+`tests/claude-api/evidence/2.1.330/`). Its input has `skill`, "The name of a skill from the
+available-skills list. Do not guess names.", and `args`, "Optional arguments for the skill": both
+descriptions are strings in the installed binary, and the key names are those of the `Skill` tool's
+schema that the same install presents to its model. A plugin's skill is named `<plugin>:<skill>`, a
+skill of a folder `<folder>/<folder>:<skill>`. The binary also holds the message "Several skills
+match that name", so a name can stand for more than one skill: the guard refuses a listed
+`<plugin>:<skill>`'s `<skill>` alone too. Whether Claude Code accepts a name in other letters, with a
+leading `/` or with spaces around it is not known: the guard matches exactly. **On 2.1.330 (the
+server's tested version) to verify at the server test (#74).**

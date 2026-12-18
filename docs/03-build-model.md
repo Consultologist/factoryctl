@@ -93,7 +93,11 @@ the integration branch into `main`.
    [04](04-commands.md#factoryctl-run-backgroundforeground-build---from-area) gives the whole order.
 2. **A session** runs `claude -p` as the build user, with a fixed prompt: run area NN of build B,
    unattended; read the runbook in full and follow it until its last step's done line holds or a
-   block is recorded; follow only the owner's comments; then stop. The session resumes wherever the
+   block is recorded; follow only the owner's comments; then stop. Its last paragraph (0.3.0, #77)
+   says what to do when a skill asks for a choice or an approval: first follow the rulings, the plan
+   and the runbook; where they say to stop, record a block; otherwise take the skill's recommended
+   choice and record it in the pull request (`[sessions] stop_on_skill_choice = false`), or record
+   a block (`true`). The session resumes wherever the
    area stands (the runbook's first step is to orient).
 3. **The gate** runs whenever an area issue exists ([06](06-safety.md) lists its rules). It merges,
    or says why not. **Decided (0.2.0):** every comment of the owner's on the area issue must be the
