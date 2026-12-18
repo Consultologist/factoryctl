@@ -371,10 +371,13 @@ reads.
 3. The integration branch's ruleset needs nothing new. Its rules (a pull request, the required checks,
    no force push, no deletion) apply to this pull request as to any: the required checks must pass on
    it, and the ruleset's allowed merge methods must include merge (the test build's allowed all three,
-   with the required checks not required to be up to date). With "Automatically delete head branches"
-   on, whether GitHub keeps the base branch, this pull request's head, is the same open question as for
-   the integration branch ([07](07-build-server.md#github-access)): *to verify*. A pull request from a
-   helper branch sidesteps it: the helper branch is the head, and deleting it loses nothing.
+   with the required checks not required to be up to date). "Automatically delete head branches" may
+   be on: the base branch's ruleset's `deletion` rule keeps it when it is this pull request's head, as
+   the integration branch's keeps it when the owner merges it into the base branch
+   ([07](07-build-server.md#github-access); **Decided (owner, 2026-12-17, 0.3.0)**, issue #73). No
+   caution is needed about merging either way in the middle of a build. Milestone 39 opened this pull
+   request from a helper branch made from the base branch, before the rule was verified; that still
+   works, and deleting the helper branch loses nothing.
 4. Nothing to do for the checkout (0.3.0): the update before the next session fast-forwards it. Until
    0.2.2 a protected change on the base branch stopped the next session (`tamper`) until the checkout
    was fast-forwarded by hand; there is no such step now, and no `update checkout` command.

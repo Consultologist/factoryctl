@@ -158,7 +158,7 @@ pub fn check_tag_ruleset(gh: &dyn Gh, cfg: &BuildConfig) -> Result<(), Vec<Strin
     )])
 }
 
-fn covers_all_tags(detail: &Value) -> bool {
+pub(crate) fn covers_all_tags(detail: &Value) -> bool {
     if text(detail, "target") != Some("tag") || text(detail, "enforcement") != Some("active") {
         return false;
     }

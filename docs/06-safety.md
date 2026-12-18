@@ -1933,8 +1933,17 @@ So the route that remains is the project's own CI: a workflow that runs the sess
 test`, a build script) while a repository secret is in its environment hands the secret to that
 code. The gate would refuse the PR later, but the workflow has already run. So:
 - each repository a build pushes to (the repository and every content repository) keeps its secrets
-  only in **environments limited to `main`** (deployment branch rules), never as repository-level
-  or organisation-level secrets available to every branch;
+  only in **environments whose deployment rules keep sessions' code out** (deployment branch and
+  tag rules), never as repository-level or organisation-level secrets available to every branch.
+  Each rule is one of (**Decided (owner, 2026-12-17, 0.3.0)**, issue #68): the base branch (`main`);
+  a tag pattern, when that repository has the active tag ruleset on all tags (layer 2), so no
+  session can make the tag; or the integration branch, when the environment's only required
+  reviewer is `[gate] owner`: sessions' work reaches it, through the gate or, in a content
+  repository, by a direct push, so a deployment from it waits for the owner's approval. GitHub lets
+  any one listed reviewer approve, so another person or a team beside the owner fails. Any other
+  rule fails `doctor`'s `environments` row, naming the environment, the rule found and the rule
+  wanted. *To verify* on the server: that the driver token's answer for an environment lists its
+  required reviewers (`protection_rules`); a row that cannot read them fails;
 - an environment's secrets reach only jobs that name the environment, and deployment branch rules
   keep other branches from deploying to it (*confirmed*, available for public repositories on the
   Free plan). **Tested:** a job naming an environment limited to `main` was rejected on another

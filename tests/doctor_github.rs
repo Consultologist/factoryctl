@@ -423,26 +423,302 @@ fn environment_policy_naming_another_branch_fails() {
     );
 }
 
-#[test]
-fn environment_tag_policy_fails() {
-    let mut gh = FakeGh::new();
-    env(
-        &mut gh,
-        R,
-        "production",
-        json!({"protected_branches": false, "custom_branch_policies": true}),
-        1,
+// ---- environments: deployments from a tag or the integration branch (0.3.0, #68) ----
+
+/// What every failing deployment rule's line says is wanted.
+const WANTED: &str = "Wanted: main, a tag pattern with an active tag ruleset on all tags, or \
+                      m39-build with owner as the only required reviewer";
+
+/// One environment `name` of `repo` with 1 secret, selected deployment rules `rules`, and the
+/// environment's `protection_rules` (`Value::Null`: the key left out).
+fn deploys(gh: &mut FakeGh, repo: &str, name: &str, rules: Value, protection: Value) {
+    let mut e = json!({"name": name,
+        "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}});
+    if !protection.is_null() {
+        e["protection_rules"] = protection;
+    }
+    gh.on(
+        Method::Get,
+        &format!("{repo}/environments?{PAGE}"),
+        Ok(json!({"total_count": 1, "environments": [e]})),
     );
-    policies(
+    gh.on(
+        Method::Get,
+        &format!("{repo}/environments/{name}/secrets"),
+        Ok(json!({"total_count": 1, "secrets": []})),
+    );
+    policies(gh, repo, name, rules);
+}
+
+/// The environment's required reviewers, as GitHub's environment answer gives them.
+fn reviewers(list: Value) -> Value {
+    json!([{"id": 1, "type": "required_reviewers", "prevent_self_review": false,
+            "reviewers": list}])
+}
+
+fn user(login: &str) -> Value {
+    json!({"type": "User", "reviewer": {"login": login, "id": 7}})
+}
+
+/// `repo`'s rulesets: `tag` an active tag ruleset (id 9) covering all tags, with creation, update
+/// and deletion, `enforcement` as given; `None`, no tag ruleset at all.
+fn tag_ruleset(gh: &mut FakeGh, repo: &str, enforcement: Option<&str>, include: &str) {
+    let Some(enforcement) = enforcement else {
+        gh.on(
+            Method::Get,
+            &format!("{repo}/rulesets?includes_parents=true&{PAGE}"),
+            Ok(json!([{"id": 3, "target": "branch", "enforcement": "active"}])),
+        );
+        return;
+    };
+    gh.on(
+        Method::Get,
+        &format!("{repo}/rulesets?includes_parents=true&{PAGE}"),
+        Ok(json!([{"id": 9, "target": "tag", "enforcement": enforcement}])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{repo}/rulesets/9"),
+        Ok(json!({"id": 9, "target": "tag", "enforcement": enforcement,
+                  "conditions": {"ref_name": {"include": [include], "exclude": []}},
+                  "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}]})),
+    );
+}
+
+#[test]
+fn environment_from_a_tag_with_the_tag_ruleset_passes() {
+    let mut gh = FakeGh::new();
+    deploys(
         &mut gh,
         R,
         "production",
-        json!([{"name": "main", "type": "tag"}]),
+        json!([{"name": "v*", "type": "tag"}]),
+        json!([]),
+    );
+    tag_ruleset(&mut gh, R, Some("active"), "~ALL");
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert!(line(&out, "✓", "environments").is_some(), "{out}");
+}
+
+#[test]
+fn environment_from_the_integration_branch_with_the_owner_alone_passes() {
+    let mut gh = FakeGh::new();
+    deploys(
+        &mut gh,
+        R,
+        "development",
+        json!([{"name": "m39-build", "type": "branch"}]),
+        reviewers(json!([user("owner")])),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert!(line(&out, "✓", "environments").is_some(), "{out}");
+}
+
+#[test]
+fn environment_from_the_base_a_tag_and_the_integration_branch_together_passes() {
+    let mut gh = FakeGh::new();
+    deploys(
+        &mut gh,
+        CONTENT[2],
+        "production",
+        json!([
+            {"name": "main", "type": "branch"},
+            {"name": "release-*", "type": "tag"},
+            {"name": "m39-build", "type": "branch"}
+        ]),
+        reviewers(json!([user("owner")])),
+    );
+    // The content repository's own tag ruleset counts, not the build's.
+    tag_ruleset(&mut gh, CONTENT[2], Some("active"), "~ALL");
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert!(line(&out, "✓", "environments").is_some(), "{out}");
+}
+
+/// Any other branch, a pattern among them, fails naming the environment, the rule found and the
+/// rule wanted.
+#[test]
+fn environment_from_another_branch_fails_naming_the_rule_wanted() {
+    for rule in ["m39-area-03", "m39-*", "develop"] {
+        let mut gh = FakeGh::new();
+        deploys(
+            &mut gh,
+            R,
+            "staging",
+            json!([{"name": "main", "type": "branch"}, {"name": rule, "type": "branch"}]),
+            reviewers(json!([user("owner")])),
+        );
+        defaults(&mut gh);
+        let (out, failed) = report(&gh);
+        assert!(failed, "{out}");
+        assert_line(
+            &out,
+            "✗",
+            "environments",
+            &["staging", &format!("branch {rule}"), "is neither", WANTED],
+        );
+    }
+}
+
+/// A tag pattern without an active tag ruleset on all tags: no tag ruleset, one only evaluated,
+/// one on some tags only.
+#[test]
+fn environment_from_a_tag_without_the_tag_ruleset_fails() {
+    for (enforcement, include) in [
+        (None, "~ALL"),
+        (Some("evaluate"), "~ALL"),
+        (Some("active"), "refs/tags/v*"),
+    ] {
+        let mut gh = FakeGh::new();
+        deploys(
+            &mut gh,
+            R,
+            "production",
+            json!([{"name": "v*", "type": "tag"}]),
+            json!([]),
+        );
+        tag_ruleset(&mut gh, R, enforcement, include);
+        defaults(&mut gh);
+        let (out, failed) = report(&gh);
+        assert!(failed, "{enforcement:?} {include}: {out}");
+        assert_line(
+            &out,
+            "✗",
+            "environments",
+            &[
+                "production",
+                "tag v*",
+                "Consultologist/Consultologist-Blazor has no active tag ruleset on all tags",
+                WANTED,
+            ],
+        );
+    }
+}
+
+/// The tag rulesets cannot be read: a failure naming the call, never a pass.
+#[test]
+fn environment_from_a_tag_with_rulesets_unread_fails() {
+    let mut gh = FakeGh::new();
+    deploys(
+        &mut gh,
+        R,
+        "production",
+        json!([{"name": "v*", "type": "tag"}]),
+        json!([]),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/rulesets?includes_parents=true&{PAGE}"),
+        Err(status(502)),
     );
     defaults(&mut gh);
     let (out, failed) = report(&gh);
     assert!(failed, "{out}");
-    assert!(line(&out, "✗", "environments").is_some(), "{out}");
+    assert_line(
+        &out,
+        "✗",
+        "environments",
+        &["rulesets?includes_parents=true", "HTTP 502"],
+    );
+}
+
+/// The integration branch without the owner as the only required reviewer: none, another person,
+/// a team, the owner and another person (GitHub lets any one listed reviewer approve).
+#[test]
+fn environment_from_the_integration_branch_without_the_owner_alone_fails() {
+    for (protection, found) in [
+        (json!([]), "no required reviewer"),
+        (
+            json!([{"id": 2, "type": "wait_timer", "wait_timer": 5}]),
+            "no required reviewer",
+        ),
+        (reviewers(json!([])), "no required reviewer"),
+        (reviewers(json!([user("someone")])), "user someone"),
+        (
+            reviewers(json!([{"type": "Team", "reviewer": {"slug": "admins", "name": "Admins"}}])),
+            "team admins",
+        ),
+        (
+            reviewers(json!([user("owner"), user("someone")])),
+            "user owner, user someone",
+        ),
+    ] {
+        let mut gh = FakeGh::new();
+        deploys(
+            &mut gh,
+            R,
+            "development",
+            json!([{"name": "m39-build", "type": "branch"}]),
+            protection.clone(),
+        );
+        defaults(&mut gh);
+        let (out, failed) = report(&gh);
+        assert!(failed, "{protection}: {out}");
+        assert_line(
+            &out,
+            "✗",
+            "environments",
+            &["development", "branch m39-build", found, WANTED],
+        );
+    }
+}
+
+/// Reviewers that cannot be read fail and say so: no `protection_rules`, a required reviewers rule
+/// without its list, a reviewer without a type or a login.
+#[test]
+fn environment_reviewers_that_cannot_be_read_fail() {
+    for protection in [
+        Value::Null,
+        json!("none"),
+        json!([{"id": 1, "type": "required_reviewers"}]),
+        reviewers(json!([{"reviewer": {"login": "owner"}}])),
+        reviewers(json!([{"type": "User", "reviewer": {}}])),
+    ] {
+        let mut gh = FakeGh::new();
+        deploys(
+            &mut gh,
+            R,
+            "development",
+            json!([{"name": "m39-build", "type": "branch"}]),
+            protection.clone(),
+        );
+        defaults(&mut gh);
+        let (out, failed) = report(&gh);
+        assert!(failed, "{protection}: {out}");
+        assert_line(
+            &out,
+            "✗",
+            "environments",
+            &["development", "required reviewers cannot be read"],
+        );
+    }
+}
+
+/// A rule GitHub types as neither branch nor tag is not taken for either.
+#[test]
+fn environment_rule_of_an_unknown_type_fails() {
+    let mut gh = FakeGh::new();
+    deploys(
+        &mut gh,
+        R,
+        "production",
+        json!([{"name": "main", "type": "ref"}]),
+        json!([]),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(
+        &out,
+        "✗",
+        "environments",
+        &["production", "ref main", WANTED],
+    );
 }
 
 #[test]

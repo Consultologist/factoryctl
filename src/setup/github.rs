@@ -39,19 +39,20 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
         )),
         text("- a tag ruleset blocking creation, update and deletion for all but the owner;"),
         text(&format!(
-            "- secrets only in environments whose deployment branches are {};",
-            v.base
+            "- secrets only in environments whose deployment rules are each {}, a tag pattern (the tag ruleset above keeps sessions from making tags), or {} with {} as the environment's only required reviewer;",
+            v.base, v.integration, v.owner
         )),
         text(&format!(
             "- no workflow on {} granting checks: write or write-all.",
             v.base
         )),
-        text(&format!(
-            "\"Automatically delete head branches\" may be on: area branches are not needed after their merge. Whether the deletion rule keeps {} when it is merged into {} is to verify, so until then don't merge {} into {} in the middle of a build with it on.",
-            v.integration, v.base, v.integration, v.base
-        )),
     ]);
     if i == 0 {
+        lines.push(text(&format!(
+            "\"Automatically delete head branches\" may be on: GitHub deletes each area branch after the gate merges it, and nothing needs it afterwards; the deletion rule of the ruleset on {i} keeps {i} when it is merged into {}.",
+            v.base,
+            i = v.integration
+        )));
         lines.push(text(&format!(
             "The gate merges with a squash a pull request whose own commits change and put back a protected path or a link that leads outside the project, whatever merge_method says, and stops the run when GitHub refuses. So allow squash merging, and keep squash among the allowed merge methods of any ruleset on {}:",
             v.integration
@@ -208,17 +209,45 @@ mod tests {
         ));
     }
 
+    /// #73: the setting may be on, verified; the integration branch is kept by its ruleset's
+    /// deletion rule. Said for the build's own repository only: content repositories have no area
+    /// pull requests.
     #[test]
     fn github_step_names_automatic_branch_deletion() {
-        let v = fixture_values();
-        for s in steps(&v).iter().take(4) {
+        for v in [fixture_values(), Values::placeholders()] {
+            let all = steps(&v);
+            let s = &all[0];
             assert!(has(s, "\"Automatically delete head branches\" may be on"));
             assert!(has(
                 s,
                 &format!(
-                    "don't merge {} into {} in the middle of a build",
-                    v.integration, v.base
+                    "the deletion rule of the ruleset on {i} keeps {i} when it is merged into {}",
+                    v.base,
+                    i = v.integration
                 )
+            ));
+            for s in &all {
+                assert!(!has(s, "is to verify"), "{}", s.title);
+                assert!(!has(s, "don't merge"), "{}", s.title);
+            }
+        }
+        let v = fixture_values();
+        for s in &steps(&v)[1..4] {
+            assert!(!has(s, "Automatically delete head branches"), "{}", s.title);
+        }
+    }
+
+    /// #68: an environment's secrets may be deployed from the base branch, a tag pattern under the
+    /// tag ruleset, or the integration branch with the owner as its only required reviewer.
+    #[test]
+    fn github_step_names_the_deployments_allowed() {
+        let v = fixture_values();
+        for s in steps(&v).iter().take(4) {
+            assert!(has(
+                s,
+                "- secrets only in environments whose deployment rules are each main, a tag pattern \
+                 (the tag ruleset above keeps sessions from making tags), or m39-build with owner \
+                 as the environment's only required reviewer;"
             ));
         }
     }

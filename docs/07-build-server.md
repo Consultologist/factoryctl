@@ -646,7 +646,7 @@ To show running areas as herdr agents, a herdr adapter reads `factoryctl events`
 | **Neither token** | **write** on Administration, Workflows, Secrets or Actions, or any organisation permission | a token that can change rulesets or secrets would undo the rest. A token cannot report its own permissions (*confirmed*), so this is a setup step to follow, not something `doctor` can prove |
 | **Organisation approval** | an organisation can require its owners to approve a fine-grained token, by default (*confirmed*); until then the token reads public resources only | approve both tokens before the first run |
 | **`gh` uses SSH for git** | `git_protocol: ssh` in the template's gh configuration | git operations go through the deploy keys, never the token |
-| **Secrets in environments only** | in every repository the build pushes to, secrets live in environments whose deployment branches are limited to `main`; no repository-level secrets | a workflow file pushed to an area branch runs without reaching them ([06](06-safety.md#8-secrets-stay-out-of-the-sessions-reach)) |
+| **Secrets in environments only** | in every repository the build pushes to, secrets live in environments whose selected deployment rules are each one of: the base branch (`main`); a tag pattern, when that repository has the active tag ruleset on all tags; the integration branch, when the environment's only required reviewer is `[gate] owner` (**Decided (owner, 2026-12-17, 0.3.0)**, issue #68). No repository-level secrets. `doctor`'s `environments` row checks it, naming the environment, the rule found and the rule wanted | a workflow file pushed to an area branch runs without reaching them ([06](06-safety.md#8-secrets-stay-out-of-the-sessions-reach)) |
 | **Rulesets** | `main` and the integration branch: pull request, required checks, block force pushes, **block deletion**; a **tag ruleset** blocking tag creation, update and deletion except for the owner | the deploy keys can push anything a ruleset does not stop |
 | **Interaction limits** | the repository's interactions limited to collaborators while a build runs, for six months (the longest; limits expire, *confirmed*), renewed before they end (`doctor` warns a month ahead) | sessions read issue comments ([06](06-safety.md#9-comments-from-strangers)) |
 
@@ -669,22 +669,26 @@ row reads `<checkout>/.git/HEAD` as data and fails when the checkout is on anoth
 `git -C <checkout> switch <base_branch>`.
 
 **"Automatically delete head branches" may be on** (Settings, General, Pull Requests;
-`delete_branch_on_merge`) (**Decided (owner, 2026-12-16, 0.2.2)**, issue #61). Area branches are then
-deleted after the gate merges them, and nothing needs them afterwards: every read of an area's branch
-comes before its merge, and the "built" check finds the merged pull request by its head's name
-(`merged_area_pr` in `github::area`: `pulls?state=closed&head=<owner>:<branch>`), which still finds it when the branch is
+`delete_branch_on_merge`) (**Decided (owner, 2026-12-16, 0.2.2)**, issue #61; the integration branch
+**Decided (owner, 2026-12-17, 0.3.0)**, issue #73). Area branches are then deleted after the gate
+merges them, and nothing needs them afterwards: every read of an area's branch comes before its
+merge, and the "built" check finds the merged pull request by its head's name (`merged_area_pr` in
+`github::area`: `pulls?state=closed&head=<owner>:<branch>`), which still finds it when the branch is
 gone (checked on GitHub on 2026-12-15: a merged pull request found by the name of its deleted
-branch, whose ref answers 404). `status` already shows a built area without a branch as normal. **The
-integration branch is the open question:** when the owner merges it into the base branch, the
-setting would delete it too, and whether the ruleset's `deletion` rule keeps it is *to verify*. If it
-does not, the integration branch is deleted, an open area pull request into it is closed with it
-(GitHub's handling of that is *to verify* too), and the owner has to reopen the work (`run` recreates the branch from the base branch, check 7, but not the
-pull request). **Until it is verified, don't merge the integration branch into the base branch in the
-middle of a build with the setting on**; at the end of a build it does not matter. The owner's pull
-request the other way, bringing the base branch into the integration branch, has the base branch as
-its head, the same open question; opening it from a helper branch made from the base branch, as
-Milestone 39 did (Consultologist-Blazor #1517, #1528), sidesteps it
-([03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)).
+branch, whose ref answers 404). `status` already shows a built area without a branch as normal.
+**The integration branch is kept** when the owner merges it into the base branch, **because** the
+branch ruleset's `deletion` rule covers it, which `run`'s check 9 and `doctor`'s `rulesets` row
+already require. Verified on 2026-12-16 on the test build (factoryctl 0.2.2, recorded on #61): with
+the setting on, the gate merged an area's pull request and GitHub deleted the area's branch, the
+"built" check still found the area and the run ended `built`; then the integration branch's pull
+request into the base branch merged, and the integration branch was kept. The base branch's own
+`deletion` rule keeps it in the same way when it is the head of the owner's pull request into the
+integration branch ([03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch);
+the same rule, though that merge was not the one run on the test build). That is why the rule
+matters: without it GitHub would delete the integration branch on that merge, an open area pull
+request into it would be closed or moved to another base (which one is *to verify*), and `run` would
+recreate the branch from the base branch (check 7) but not the pull request. No `deletion` rule may
+cover the area branches, or GitHub could not delete a merged area's branch.
 
 ### The two tokens' permissions
 

@@ -236,3 +236,17 @@ every page, and in which order; that a squash refused by the repository's settin
 `allowed_merge_methods`, answers 405 (factoryctl stops on any refusal that is not a moved head or a
 refused login); that `allow_squash_merge` is in the driver token's answer; and that
 `rules/branches/<branch>` carries `allowed_merge_methods` in a `pull_request` rule's `parameters`.
+
+## Environments' deployment rules and reviewers, 2026-12-18 (0.3.0, #68)
+
+Not read in GitHub's documentation for this change and not run: the network was not used. What
+`doctor`'s `environments` row relies on, each *to verify on GitHub* (the owner's server test) unless
+a row above already holds it:
+
+| Fact relied on | Where it would be | State |
+|---|---|---|
+| `GET repos/<repo>/environments` lists each environment with `name`, `deployment_branch_policy` (`null`, or `protected_branches` and `custom_branch_policies`) | REST, "Deployment environments" | used since 0.1.0; an empty answer seen 2026-11-24 (above) |
+| `GET …/environments/<env>/deployment-branch-policies` gives `branch_policies`, each with `name` and `type` `branch` or `tag` | REST, "Deployment branch policies" | *to verify* (a rule without a `type` is read as a branch, as before) |
+| each environment in the list carries `protection_rules`, and a `required_reviewers` rule lists `reviewers`, each a `type` (`User` or `Team`) and a `reviewer` (a user's `login`, a team's `slug`) | REST, "Get an environment" | *to verify*, and that the driver token (Actions: read) gets them; a row that cannot read them fails |
+| a deployment waits for **one** of the listed required reviewers, any of them | Actions, "Deployments and environments", required reviewers | *to verify*; it is why the owner must be the only one |
+| the tag ruleset check reads `rulesets?includes_parents=true` and each ruleset, as `run`'s `tag ruleset` check does | REST, "Rules", "Rulesets" | as above (2026-11-21) |

@@ -10,6 +10,7 @@ use crate::config::BuildConfig;
 use crate::doctor::report::Report;
 use crate::doctor::sys::DoctorGh;
 use crate::github::{Gh, GhError, Method, base64_decode, enc, get_all, parse_time};
+use crate::repo_checks::covers_all_tags;
 
 /// An interaction limit ending sooner than this is a warning.
 const LIMIT_WARN_DAYS: i64 = 30;
@@ -172,8 +173,19 @@ fn secrets(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mut Rep
     found.write("secrets", "", r);
 }
 
+/// `environments` (0.3.0, #68): each environment that holds secrets may be deployed from selected
+/// rules only, each one of: the base branch; a tag pattern, when that repository has an active tag
+/// ruleset on all tags (sessions cannot make a tag); the integration branch, when the environment's
+/// only required reviewer is `[gate] owner` (GitHub lets any one listed reviewer approve). Anything
+/// else is a `✗` naming the environment, the rule found and the rule wanted.
 fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mut Report) {
     let base = &cfg.base_branch;
+    let integration = &cfg.integration_branch;
+    let owner = &cfg.gate.owner;
+    let wanted = format!(
+        "Wanted: {base}, a tag pattern with an active tag ruleset on all tags, or {integration} \
+         with {owner} as the only required reviewer"
+    );
     let mut found = Found::default();
     for (name, repo) in repos {
         let path = format!("{repo}/environments");
@@ -184,6 +196,8 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
                 continue;
             }
         };
+        // Read once per repository, and only when a tag rule needs it.
+        let mut tags: Option<Result<bool, String>> = None;
         for env in &envs {
             let Some(e) = env.get("name").and_then(Value::as_str) else {
                 found.fails.push(misread(&path, "an environment's name"));
@@ -200,15 +214,13 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
             if n == 0 {
                 continue;
             }
-            let fix = format!(
-                "limit its deployment branches to {base} alone (Settings, Environments, {e}, \
-                 Deployment branches: selected branches, one rule {base})."
-            );
+            let fix =
+                format!("{wanted} (Settings, Environments, {e}, Deployment branches and tags).");
             let policy = env.get("deployment_branch_policy").unwrap_or(&Value::Null);
             if policy.is_null() {
                 found.fails.push(format!(
                     "environment {e} of {name} holds {n} secret(s) and can be deployed from any \
-                     branch: {fix}"
+                     branch. {fix}"
                 ));
                 continue;
             }
@@ -219,7 +231,7 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
             {
                 found.fails.push(format!(
                     "environment {e} of {name} holds {n} secret(s) and can be deployed from \
-                     every protected branch, the integration branch among them: {fix}"
+                     every protected branch, the integration branch among them. {fix}"
                 ));
                 continue;
             }
@@ -231,36 +243,119 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
                     continue;
                 }
             };
-            let only_base = rules.len() == 1
-                && rules[0].get("name").and_then(Value::as_str) == Some(base.as_str())
-                && matches!(
-                    rules[0].get("type").and_then(Value::as_str),
-                    None | Some("branch")
-                );
-            if !only_base {
-                let shown: Vec<String> = rules
-                    .iter()
-                    .map(|p| {
-                        let n = p.get("name").and_then(Value::as_str).unwrap_or("?");
-                        match p.get("type").and_then(Value::as_str) {
-                            Some("tag") => format!("tag {n}"),
-                            _ => n.to_string(),
-                        }
-                    })
-                    .collect();
-                let shown = if shown.is_empty() {
-                    "no rule".to_string()
-                } else {
-                    shown.join(", ")
-                };
+            if rules.is_empty() {
                 found.fails.push(format!(
-                    "environment {e} of {name} holds {n} secret(s) and can be deployed from \
-                     {shown}: {fix}"
+                    "environment {e} of {name} holds {n} secret(s) and has no deployment rule. \
+                     {fix}"
                 ));
+                continue;
+            }
+            let held = |why: String| {
+                format!(
+                    "environment {e} of {name} holds {n} secret(s) and can be deployed from {why}. {fix}"
+                )
+            };
+            for rule in &rules {
+                let Some(rname) = rule.get("name").and_then(Value::as_str) else {
+                    found
+                        .fails
+                        .push(misread(&ppath, "a deployment rule's name"));
+                    continue;
+                };
+                match rule.get("type").and_then(Value::as_str) {
+                    None | Some("branch") if rname == base.as_str() => {}
+                    None | Some("branch") if rname == integration.as_str() => {
+                        if let Err(why) = owner_alone(env, owner) {
+                            found.fails.push(held(format!("branch {rname}, {why}")));
+                        }
+                    }
+                    None | Some("branch") => found.fails.push(held(format!(
+                        "branch {rname}, which is neither {base} nor {integration}"
+                    ))),
+                    Some("tag") => {
+                        let has = tags.get_or_insert_with(|| tag_ruleset_on(gh, repo)).clone();
+                        match has {
+                            Ok(true) => {}
+                            Ok(false) => found.fails.push(held(format!(
+                                "tag {rname}, but {name} has no active tag ruleset on all tags \
+                                 (creation, update and deletion), so a tag a session made could \
+                                 deploy"
+                            ))),
+                            Err(err) => found.fails.push(err),
+                        }
+                    }
+                    Some(other) => found.fails.push(held(format!(
+                        "{other} {rname}, a rule neither of a branch nor of a tag"
+                    ))),
+                }
             }
         }
     }
     found.write("environments", "", r);
+}
+
+/// Whether the environment's only required reviewer is `owner`, a person (GitHub's environment
+/// answer: `protection_rules`, a `required_reviewers` rule's `reviewers`, each a `type` `User` or
+/// `Team` and its `reviewer`). `Err` says what was found instead, or that it cannot be read.
+fn owner_alone(env: &Value, owner: &str) -> Result<(), String> {
+    let unread = "whose required reviewers cannot be read (the environment's protection_rules \
+                  give no list of reviewers with a type and a login or a team's name), so \
+                  doctor cannot tell who approves a deployment"
+        .to_string();
+    let Some(rules) = env.get("protection_rules").and_then(Value::as_array) else {
+        return Err(unread);
+    };
+    let mut seen = Vec::new();
+    for rule in rules {
+        if rule.get("type").and_then(Value::as_str) != Some("required_reviewers") {
+            continue;
+        }
+        let Some(list) = rule.get("reviewers").and_then(Value::as_array) else {
+            return Err(unread);
+        };
+        for who in list {
+            let text = |key: &str| who.pointer(key).and_then(Value::as_str);
+            match (
+                text("/type"),
+                text("/reviewer/login"),
+                text("/reviewer/slug"),
+            ) {
+                (Some("User"), Some(login), _) => seen.push((true, format!("user {login}"), login)),
+                (Some("Team"), _, Some(slug)) => seen.push((false, format!("team {slug}"), slug)),
+                _ => return Err(unread),
+            }
+        }
+    }
+    match seen.as_slice() {
+        [(true, _, login)] if login.eq_ignore_ascii_case(owner) => Ok(()),
+        [] => Err("with no required reviewer".to_string()),
+        _ => Err(format!(
+            "with required reviewers {}: GitHub lets any one of them approve",
+            seen.iter()
+                .map(|(_, shown, _)| shown.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// Whether `repo` has an active tag ruleset on all tags with creation, update and deletion (as
+/// `run`'s `tag ruleset` check asks of the build's repository). A read that fails is an `Err`.
+fn tag_ruleset_on(gh: &dyn Gh, repo: &str) -> Result<bool, String> {
+    let lpath = format!("{repo}/rulesets?includes_parents=true");
+    for rs in list(gh, &lpath, None)? {
+        let text = |key: &str| rs.get(key).and_then(Value::as_str);
+        if text("target") != Some("tag") || text("enforcement") != Some("active") {
+            continue;
+        }
+        let Some(id) = rs.get("id").and_then(Value::as_u64) else {
+            return Err(misread(&lpath, "a tag ruleset's id"));
+        };
+        if covers_all_tags(&get(gh, &format!("{repo}/rulesets/{id}"))?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn interaction_limits(
