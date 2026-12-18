@@ -106,11 +106,16 @@ the integration branch into `main`.
    with its receipt ([below](#after-a-session)). **Since 0.3.0 (#101)** it stops for the owner
    (`link_out`) on a pull request that adds a symbolic link leading outside the project, by the
    rules of the worktree's tamper check and stricter, since it sees only the link's text
-   ([06](06-safety.md#3-the-gate-factoryctl)). With no open PR, a merged PR from the area's branch without the
+   ([06](06-safety.md#3-the-gate-factoryctl)). **Since 0.3.0 (#100)** it reads the pull request's
+   own commits too, and when one of them changed a protected path or added a link leading outside
+   the project that a later one put back, so that the net change does not show it, it merges the
+   pull request with a squash, whatever `merge_method` says, so those commits never reach the
+   branch's history (`merged_squashed` names them); a squash GitHub refuses stops the run at once
+   (`merge_refused`). With no open PR, a merged PR from the area's branch without the
    `built` label (a run that merged but did not mark it, or a merge call that timed out after
    merging) is labelled built then, and the area is done; with none, another session. **No session
    starts because a merge failed (0.2.0, Task 15):** a merge GitHub refused gets one fresh pass (the
-   same head refused again stops the run, `merge_refused`); a merge call whose result is unknown (an
+   same head refused again stops the run, `merge_refused`; a squash the gate needed, at once); a merge call whose result is unknown (an
    outage, its time limit) is waited out, then the PR is read back before anything else, and the
    gate makes every check again before any new merge call
    ([06](06-safety.md#3-the-gate-factoryctl)). **A GitHub outage** (unreachable or busy, past a

@@ -170,9 +170,25 @@ impl Script {
         gh
     }
 
-    /// The script, without the pins' check's answers.
+    /// The script, without the pins' check's answers; each head's commits are one, the head
+    /// itself, on the pins' merge base.
     fn bare(self, cfg: &BuildConfig) -> FakeGh {
-        let mut gh = FakeGh::new();
+        let mut gh = self.bare_after(cfg, FakeGh::new());
+        common::commits::one_commit(&mut gh, cfg, HEAD);
+        common::commits::one_commit(&mut gh, cfg, HEAD2);
+        gh
+    }
+
+    /// The script, added to `gh` after what it holds, without the pins' check's answers nor a list
+    /// of commits: only the integration branch's newest commit, which the commits' check reads.
+    fn bare_after(self, cfg: &BuildConfig, gh: FakeGh) -> FakeGh {
+        let mut gh = gh;
+        branch_at(
+            &mut gh,
+            &cfg.repository,
+            &cfg.integration_branch,
+            common::pins::INTEGRATION_HEAD,
+        );
         gh.on(Method::Get, &pulls_path(cfg), self.prs);
         for d in self.details {
             gh.on(Method::Get, DETAIL, d);
@@ -254,6 +270,7 @@ fn merges_with_sha() {
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
             pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(puts(&gh), [fields("merge", HEAD)]);
@@ -288,6 +305,7 @@ fn waits_then_merges() {
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
             pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -336,6 +354,7 @@ fn runs_not_all_listed_waits() {
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
             pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -383,6 +402,7 @@ fn head_moved_restarts() {
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD2.to_string(),
             pins: vec![],
+            squashed: vec![],
         }
     );
     let read_new = gh
@@ -587,6 +607,7 @@ fn reread_error_before_merge_retried() {
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
             pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -609,6 +630,7 @@ fn gate_read_error_then_success_merges() {
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
             pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -813,6 +835,7 @@ fn head_moved_during_gather_regathers() {
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD2.to_string(),
             pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(count(&gh, FILES), 2, "the files were not read again");
@@ -1269,9 +1292,15 @@ fn merge_call_rows() {
                     pr,
                     head_sha,
                     detail,
+                    squashed,
                 },
                 "unknown",
-            ) => *pr == 12 && head_sha == HEAD && detail.contains("whether it merged is not known"),
+            ) => {
+                *pr == 12
+                    && head_sha == HEAD
+                    && detail.contains("whether it merged is not known")
+                    && squashed.is_empty()
+            }
             (GateOutcome::NeedsOwner(OwnerReason::GithubError, d), "owner") => {
                 d.contains("was refused")
             }
@@ -1530,6 +1559,7 @@ fn merged_with(pins: Vec<Pin>) -> GateOutcome {
         merge_sha: "merge-commit".to_string(),
         head_sha: HEAD.to_string(),
         pins,
+        squashed: vec![],
     }
 }
 
@@ -1969,8 +1999,10 @@ fn pins_outage_is_waited_out() {
     cfg.gate.check_minutes = 2;
     let mut gh = Script::good(&cfg).bare(&cfg);
     gh.on(Method::Get, &path, outage());
-    // The head's tree, which the links' check reads first (#101).
+    // The head's tree, which the links' check reads first (#101), and its parent's, which the check
+    // of its own commits reads (#100).
     common::pins::tree(&mut gh, &cfg, HEAD, vec![]);
+    common::pins::tree(&mut gh, &cfg, PIN_BASE, vec![]);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     match &got {
         GateOutcome::Unreachable(t) => assert!(t.contains("merge base"), "{t}"),
@@ -2254,8 +2286,9 @@ fn other_whitespace_in_gitmodules_stops() {
 fn gitmodules_not_a_plain_file() {
     let (_t, cfg, protected) = m39();
     let mut bad = Vec::new();
-    let link =
-        json!({"path": ".gitmodules", "mode": "120000", "type": "blob", "sha": "dd".repeat(20)});
+    // A link to a file inside the project, which the check of the head's own commits reads (#100).
+    let link = json!({"path": ".gitmodules", "mode": "120000", "type": "blob",
+                      "sha": factoryctl::tamper::git_blob_sha(b"x")});
     let odd =
         json!({"path": ".gitmodules", "mode": "100600", "type": "blob", "sha": "dd".repeat(20)});
     for (name, entry) in [
@@ -2269,7 +2302,7 @@ fn gitmodules_not_a_plain_file() {
             vec![sub(AT, OLD)],
             vec![sub(AT, NEW), entry],
             None,
-            &[],
+            &[b"x"],
         );
         let got = run(&gh, &FakeClock::new(), &cfg, &protected);
         match &got {
@@ -2767,4 +2800,237 @@ fn a_file_turned_into_a_link_stops() {
         other => panic!("{other:?}"),
     }
     assert!(puts(&gh).is_empty());
+}
+
+// ---- 0.3.0, #100: a pull request's own commits ----
+
+use common::commits::{commit_list_reads, commits, compare_path, listed, page};
+use factoryctl::events::Squashed;
+
+/// A commit of the pull request's that changes `CLAUDE.md`, which its head puts back.
+const C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+
+fn squashed(commit: &str, path: &str) -> Squashed {
+    Squashed {
+        commit: commit.to_string(),
+        path: path.to_string(),
+    }
+}
+
+/// The good script, whose commits are `C1`, which changes the owner's `CLAUDE.md`, and the head,
+/// which puts it back: the net change holds nothing protected.
+fn restored(cfg: &BuildConfig, merge: Vec<Answer>) -> FakeGh {
+    let mut script = Script::good(cfg);
+    script.merge = merge;
+    let mut gh = FakeGh::new();
+    let claude = file("CLAUDE.md", b"the owner's\n");
+    // The commits' answers first: FakeGh serves a path's answers in the order scripted.
+    common::pins::tree(&mut gh, cfg, C1, vec![file("CLAUDE.md", b"a session's\n")]);
+    commits(
+        &mut gh,
+        cfg,
+        HEAD,
+        vec![listed(C1, &[PIN_BASE]), listed(HEAD, &[C1])],
+    );
+    let rest = script.bare_after(cfg, gh);
+    let mut gh = rest;
+    trees(
+        &mut gh,
+        cfg,
+        HEAD,
+        vec![claude.clone()],
+        vec![claude, file("src/a.rs", b"a change\n")],
+        &[],
+    );
+    gh
+}
+
+fn merged_squashed(squashed: Vec<Squashed>) -> GateOutcome {
+    GateOutcome::Merged {
+        pr: 12,
+        merge_sha: "merge-commit".to_string(),
+        head_sha: HEAD.to_string(),
+        pins: vec![],
+        squashed,
+    }
+}
+
+/// A protected file changed in one commit and put back in a later one: merged with a squash at the
+/// approved head, whatever `merge_method` says, the commits and the path carried for the event.
+#[test]
+fn a_change_put_back_is_merged_with_a_squash() {
+    let (_t, mut cfg, protected) = m39();
+    for method in [MergeMethod::Merge, MergeMethod::Rebase] {
+        cfg.gate.merge_method = method;
+        let gh = restored(&cfg, vec![Ok(merged())]);
+        assert_eq!(
+            run(&gh, &FakeClock::new(), &cfg, &protected),
+            merged_squashed(vec![squashed(C1, "CLAUDE.md"), squashed(HEAD, "CLAUDE.md")])
+        );
+        assert_eq!(puts(&gh), [fields("squash", HEAD)]);
+    }
+}
+
+/// An ordinary pull request uses `merge_method`, and carries no squashed commit.
+#[test]
+fn an_ordinary_pull_request_uses_merge_method() {
+    let (_t, mut cfg, protected) = m39();
+    for (method, word) in [
+        (MergeMethod::Merge, "merge"),
+        (MergeMethod::Rebase, "rebase"),
+    ] {
+        cfg.gate.merge_method = method;
+        let gh = good(&cfg);
+        assert_eq!(
+            run(&gh, &FakeClock::new(), &cfg, &protected),
+            merged_squashed(vec![])
+        );
+        assert_eq!(puts(&gh), [fields(word, HEAD)]);
+        assert_eq!(commit_list_reads(&gh, &cfg), 1);
+    }
+}
+
+/// With `merge_method = "squash"` the check is not needed and not made.
+#[test]
+fn no_commit_is_read_with_squash() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.merge_method = MergeMethod::Squash;
+    let gh = restored(&cfg, vec![Ok(merged())]);
+    assert_eq!(
+        run(&gh, &FakeClock::new(), &cfg, &protected),
+        merged_squashed(vec![])
+    );
+    assert_eq!(puts(&gh), [fields("squash", HEAD)]);
+    assert_eq!(commit_list_reads(&gh, &cfg), 0);
+}
+
+/// GitHub refuses the squash the gate needs (squash merges not allowed on the repository, or by a
+/// ruleset): the run stops at once, naming the commits, and nothing is merged another way.
+#[test]
+fn a_refused_squash_stops_at_once() {
+    let (_t, cfg, protected) = m39();
+    for refusal in [
+        http(405, "Squash merges are not allowed on this repository."),
+        http(
+            405,
+            "Repository rule violations found\n\nThis branch must use an allowed merge method",
+        ),
+    ] {
+        let gh = restored(&cfg, vec![refusal]);
+        match run(&gh, &FakeClock::new(), &cfg, &protected) {
+            GateOutcome::NeedsOwner(OwnerReason::MergeRefused, d) => {
+                assert!(d.contains(&format!("CLAUDE.md in {C1}")), "{d}");
+                assert!(d.contains(&format!("CLAUDE.md in {HEAD}")), "{d}");
+                assert!(d.contains("squash"), "{d}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(puts(&gh), [fields("squash", HEAD)]);
+    }
+}
+
+/// A squash whose result is unknown keeps the commits, so the merge found afterwards still names them.
+#[test]
+fn a_squash_whose_result_is_unknown_keeps_the_commits() {
+    use factoryctl::github::GhErrorKind::Unreachable;
+    let (_t, cfg, protected) = m39();
+    let gh = restored(&cfg, vec![kinded(None, "connection reset", Unreachable)]);
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::MergeUnknown {
+            pr: 12,
+            head_sha,
+            squashed: s,
+            ..
+        } => {
+            assert_eq!(head_sha, HEAD);
+            assert_eq!(s, [squashed(C1, "CLAUDE.md"), squashed(HEAD, "CLAUDE.md")]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A list GitHub cuts short stops for the owner, and nothing is merged.
+#[test]
+fn a_commit_list_cut_short_stops() {
+    let (_t, cfg, protected) = m39();
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &compare_path(&cfg, HEAD, 1),
+        page(3, vec![listed(C1, &[PIN_BASE]), listed(HEAD, &[C1])]),
+    );
+    let mut gh = Script::good(&cfg).bare_after(&cfg, gh);
+    common::pins::no_pins(&mut gh, &cfg, HEAD);
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::CommitListShort, d) => {
+            assert!(d.starts_with("PR #12: "), "{d}");
+            assert!(d.contains("2 of its 3 commits"), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(puts(&gh).is_empty());
+}
+
+/// The commits are read only when everything else would merge, after the links and before the pins:
+/// a stop on them reads no pin.
+#[test]
+fn commits_come_after_the_links_and_before_the_pins() {
+    let (_t, mut cfg, protected) = m39();
+    // Checks still running: nothing of the commits is read.
+    cfg.gate.check_minutes = 2;
+    let mut script = Script::good(&cfg);
+    script.runs = vec![(runs_path(HEAD), Ok(pending()))];
+    let gh = script.fake(&cfg);
+    run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(commit_list_reads(&gh, &cfg), 0);
+    // A stop on the commits: no merge base of the pins is read.
+    let (_t, cfg, protected) = m39();
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &compare_path(&cfg, HEAD, 1),
+        page(MAX + 1, vec![]),
+    );
+    let mut gh = Script::good(&cfg).bare_after(&cfg, gh);
+    common::pins::no_pins(&mut gh, &cfg, HEAD);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(
+        matches!(
+            got,
+            GateOutcome::NeedsOwner(OwnerReason::CommitListShort, _)
+        ),
+        "{got:?}"
+    );
+    let pins_base = format!("{R}/compare/{}...{HEAD}?per_page=1", cfg.integration_branch);
+    assert_eq!(count(&gh, &pins_base), 0, "{:?}", gh.calls());
+}
+
+const MAX: u64 = factoryctl::gate::commits::MAX_COMMITS;
+
+/// The commits' read failing on an outage at the last poll is waited out by the driver; failing
+/// otherwise is the owner's, and nothing is merged either way.
+#[test]
+fn a_commit_read_that_fails_never_merges() {
+    use factoryctl::github::GhErrorKind::{Other, Unreachable};
+    for (kind, waits) in [(Unreachable, true), (Other, false)] {
+        let (_t, mut cfg, protected) = m39();
+        cfg.gate.check_minutes = 2;
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &compare_path(&cfg, HEAD, 1),
+            kinded(Some(502), "scripted", kind),
+        );
+        let mut gh = Script::good(&cfg).bare_after(&cfg, gh);
+        common::pins::no_pins(&mut gh, &cfg, HEAD);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        match (&got, waits) {
+            (GateOutcome::Unreachable(t), true)
+            | (GateOutcome::NeedsOwner(OwnerReason::GithubError, t), false) => {
+                assert!(t.contains("the commits of PR head"), "{t}")
+            }
+            _ => panic!("{got:?}"),
+        }
+        assert!(puts(&gh).is_empty());
+    }
 }

@@ -174,6 +174,8 @@ impl Script {
     /// The script, without the pins' answers.
     fn bare(self, cfg: &BuildConfig) -> FakeGh {
         let mut gh = FakeGh::new();
+        // The head's own commits: one, the head itself, on the pins' merge base (0.3.0, #100).
+        common::commits::one_commit(&mut gh, cfg, HEAD);
         gh.on(Method::Get, &issues_path(cfg), self.issues);
         gh.on(Method::Get, &pulls_path(cfg, "closed"), self.closed);
         gh.on(Method::Get, &pulls_path(cfg, "open"), self.open);
@@ -318,6 +320,7 @@ fn gate_merges_then_marks_built() {
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
             pins: vec![],
+            squashed: vec![],
         }
     );
     let kv = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
@@ -362,7 +365,8 @@ fn mark_built_failure_needs_owner() {
         Next::MergedNotMarked {
             pr: 12,
             detail: "PR #12 merged as merge-commit, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
-                .to_string()
+                .to_string(),
+            squashed: vec![],
         }
     );
     let puts = writes(&gh)
@@ -908,7 +912,8 @@ fn repair_label_failure_needs_owner() {
             pr: 22,
             detail: format!(
                 "PR #22 merged as {MERGE_COMMIT}, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
-            )
+            ),
+            squashed: vec![],
         }
     );
 }
@@ -974,6 +979,7 @@ fn area_lookup_retried_then_ok() {
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
             pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -1056,6 +1062,7 @@ fn a_merge_carries_its_pins() {
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
             pins: vec![moved_pin()],
+            squashed: vec![],
         }
     );
 }

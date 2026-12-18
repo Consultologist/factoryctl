@@ -483,6 +483,19 @@ fn gate_bare(
     second: &str,
     conclusion: &str,
 ) {
+    // The heads' own commits (0.3.0, #100): with the integration branch at `HEAD`, as the scripts
+    // have it unless told otherwise, `HEAD2` is one commit on it; with it at the pins' newest
+    // commit, `HEAD` is one commit on the pins' merge base.
+    use common::commits::{listed, listing};
+    use common::pins::{INTEGRATION_HEAD, PIN_BASE};
+    listing(gh, cfg, HEAD, HEAD2, vec![listed(HEAD2, &[HEAD])]);
+    listing(
+        gh,
+        cfg,
+        INTEGRATION_HEAD,
+        HEAD,
+        vec![listed(HEAD, &[PIN_BASE])],
+    );
     let (n, pr) = (issue_no(area), pr_no(area));
     gh.on(
         Method::Get,
@@ -10919,4 +10932,134 @@ fn area_built_names_the_pins_of_an_owed_merge() {
     assert_eq!(got, end(0, RunEndReason::Built));
     let (event, _) = the_area_built(&w);
     assert_eq!(event, pin_event(false));
+}
+
+// ---- 0.3.0, #100: a merge with a squash for the pull request's own commits ----
+
+/// A commit of the pull request's that changes `CLAUDE.md`, which `HEAD` puts back.
+const SQUASH_C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+
+/// The integration branch at the pins' newest commit, and the head's own commits: `SQUASH_C1`,
+/// which changes the owner's `CLAUDE.md`, and `HEAD`, which puts it back. Scripted before the gate,
+/// so these answers come first.
+fn put_back(gh: &mut FakeGh, cfg: &BuildConfig) {
+    use common::commits::{listed, listing};
+    use common::pins::{INTEGRATION_HEAD, PIN_BASE, file, merged, tree};
+    let claude = file("CLAUDE.md", b"the owner's\n");
+    let at_head = vec![claude.clone(), file("src/a.rs", b"a change\n")];
+    common::pins::integration(gh, cfg, at_head.clone());
+    merged(gh, cfg, MERGE_SHA, HEAD, vec![claude], at_head, &[]);
+    tree(
+        gh,
+        cfg,
+        SQUASH_C1,
+        vec![file("CLAUDE.md", b"a session's\n")],
+    );
+    listing(
+        gh,
+        cfg,
+        INTEGRATION_HEAD,
+        HEAD,
+        vec![listed(SQUASH_C1, &[PIN_BASE]), listed(HEAD, &[SQUASH_C1])],
+    );
+}
+
+fn squash_event() -> Event {
+    let at = |commit: &str| factoryctl::events::Squashed {
+        commit: commit.into(),
+        path: "CLAUDE.md".into(),
+    };
+    Event::MergedSquashed {
+        area: "07".into(),
+        pr: 17,
+        commits: vec![at(SQUASH_C1), at(HEAD)],
+    }
+}
+
+/// The merge methods the gate's merge calls used.
+fn methods(gh: &FakeGh) -> Vec<String> {
+    gh.calls()
+        .into_iter()
+        .filter(|(m, p, _)| *m == Method::Put && p.ends_with("/merge"))
+        .flat_map(|(_, _, f)| f)
+        .filter(|(k, _)| k == "merge_method")
+        .map(|(_, v)| v)
+        .collect()
+}
+
+/// The gate squashes the pull request: `merged_squashed` names each commit and path, then
+/// `area_built` follows.
+#[test]
+fn merged_squashed_comes_before_area_built() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    put_back(&mut gh, &w.cfg);
+    gate_bare(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![merged_ok()],
+        "src/b.rs",
+        "success",
+    );
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(methods(&gh), ["squash"]);
+    let all = events(&w);
+    let at = all
+        .iter()
+        .position(|e| e.event == squash_event())
+        .unwrap_or_else(|| panic!("{all:?}"));
+    assert!(
+        matches!(all[at + 1].event, Event::AreaBuilt { .. }),
+        "{all:?}"
+    );
+    let text = factoryctl::events::render_text(&all[at]);
+    assert!(
+        text.contains(&format!(
+            "PR #17 merged with a squash, since its own commits changed and put back what it may \
+             not change (2 changes):\n  CLAUDE.md in {SQUASH_C1}\n  CLAUDE.md in {HEAD}"
+        )),
+        "{text}"
+    );
+}
+
+/// A squash whose answer was lost, read back as the gate's: `merged_squashed` is written once, when
+/// the merge is found made.
+#[test]
+fn merged_squashed_for_an_owed_merge() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    put_back(&mut gh, &w.cfg);
+    gate_bare(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![Err(down_err(GhErrorKind::Unreachable)), merged_ok()],
+        "src/b.rs",
+        "success",
+    );
+    let pr = format!("{R}/pulls/17");
+    for _ in 0..2 {
+        gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, None)));
+    }
+    gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, Some(true))));
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(methods(&gh), ["squash"]);
+    let all = events(&w);
+    let squashes: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e.event, Event::MergedSquashed { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(squashes.len(), 1, "{all:?}");
+    assert_eq!(all[squashes[0]].event, squash_event());
+    assert!(
+        matches!(all[squashes[0] + 1].event, Event::AreaBuilt { .. }),
+        "{all:?}"
+    );
 }

@@ -1,6 +1,6 @@
 //! The driver half's GitHub rows beyond `run`'s checks: approving reviews, repository and
 //! environment secrets, interaction limits, workflow permissions, `checks: write`, the
-//! integration branch and the labels. Every call is a `GET`; a call that fails is a `✗` naming
+//! integration branch, the labels and squash merges. Every call is a `GET`; a call that fails is a `✗` naming
 //! the call and its status, never a pass.
 
 use serde_json::Value;
@@ -42,6 +42,7 @@ pub fn driver_rows(gh: &dyn Gh, cfg: &BuildConfig, now: OffsetDateTime, r: &mut 
     checks_write(gh, cfg, &main, r);
     integration_branch(gh, cfg, &main, r);
     labels(gh, cfg, &main, r);
+    squash_merges(gh, cfg, &main, r);
 }
 
 /// What a row found: failures (`✗`) and warnings (`!`); neither is a pass.
@@ -520,6 +521,66 @@ fn labels(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
     } else {
         r.warn(name, &format!("run will create {}.", missing.join(", ")));
     }
+}
+
+/// Whether GitHub lets the gate merge with a squash (0.3.0, #100): the gate squashes a pull request
+/// whose own commits change, and put back, a protected path or a link that leads outside the
+/// project, whatever `merge_method` says, and stops the run when GitHub refuses. A warning when the
+/// repository does not allow it, does not say, or a ruleset on the integration branch leaves it out
+/// of its allowed merge methods.
+fn squash_merges(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
+    let name = "squash merges";
+    let why = "the gate merges with a squash a pull request whose own commits change and put back a \
+               protected path or a link that leads outside the project, and stops the run when \
+               GitHub refuses";
+    let mut found = Found::default();
+    match get(gh, repo) {
+        Ok(v) => match v.get("allow_squash_merge").and_then(Value::as_bool) {
+            Some(true) => {}
+            Some(false) => found.warns.push(format!(
+                "squash merging is off for {}: {why}. Turn on \"Allow squash merging\" in the \
+                 repository's settings (gh api -X PATCH {repo} -F allow_squash_merge=true).",
+                cfg.repository
+            )),
+            None => found.warns.push(format!(
+                "GET {repo} does not say whether squash merging is allowed (the driver's token may \
+                 lack contents: write): {why}. Check \"Allow squash merging\" in the repository's \
+                 settings."
+            )),
+        },
+        Err(e) => found.fails.push(e),
+    }
+    let branch = &cfg.integration_branch;
+    let path = format!("{repo}/rules/branches/{}", enc(branch));
+    match list(gh, &path, None) {
+        Ok(rules) => {
+            for rule in rules
+                .iter()
+                .filter(|rule| rule.get("type").and_then(Value::as_str) == Some("pull_request"))
+            {
+                let Some(allowed) = rule.pointer("/parameters/allowed_merge_methods") else {
+                    continue;
+                };
+                let methods: Option<Vec<&str>> = allowed
+                    .as_array()
+                    .and_then(|a| a.iter().map(Value::as_str).collect());
+                match methods {
+                    Some(m) if m.contains(&"squash") => {}
+                    Some(m) => found.warns.push(format!(
+                        "a ruleset on {branch} leaves squash out of its allowed merge methods ({}): \
+                         {why}. Add squash to the pull_request rule's allowed merge methods.",
+                        m.join(", ")
+                    )),
+                    None => found.fails.push(misread(
+                        &path,
+                        "a pull_request rule's parameters.allowed_merge_methods as a list of words",
+                    )),
+                }
+            }
+        }
+        Err(e) => found.fails.push(e),
+    }
+    found.write(name, "", r);
 }
 
 #[cfg(test)]

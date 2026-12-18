@@ -12,6 +12,7 @@
 #![deny(clippy::indexing_slicing)]
 
 pub mod built;
+pub mod commits;
 pub mod links;
 pub mod pins;
 pub mod receipt;

@@ -121,6 +121,7 @@ fn defaults(gh: &mut FakeGh) {
             {"type": "file", "name": "README.md", "path": ".github/workflows/README.md"}
         ])),
     );
+    repository(gh, json!(true));
     workflow(
         gh,
         "ci.yml",
@@ -139,6 +140,15 @@ fn defaults(gh: &mut FakeGh) {
             {"name": "m39-built"}, {"name": "needs-decision"}, {"name": "bug"}
         ])),
     );
+}
+
+/// The repository's own answer: squash merges allowed.
+fn repository(gh: &mut FakeGh, allow_squash: Value) {
+    let mut answer = json!({"full_name": "Consultologist/Consultologist-Blazor"});
+    if !allow_squash.is_null() {
+        answer["allow_squash_merge"] = allow_squash;
+    }
+    gh.on(Method::Get, R, Ok(answer));
 }
 
 fn workflow(gh: &mut FakeGh, name: &str, text: &str) {
@@ -213,10 +223,11 @@ fn all_pass() {
         "checks: write",
         "integration branch",
         "labels",
+        "squash merges",
     ] {
         assert!(line(&out, "✓", name).is_some(), "no ✓ {name} in:\n{out}");
     }
-    assert_eq!(out.lines().count(), 8, "{out}");
+    assert_eq!(out.lines().count(), 9, "{out}");
 }
 
 #[test]
@@ -1021,4 +1032,90 @@ fn unverified_gh_is_not_run() {
     let out = String::from_utf8(buf).unwrap();
     assert!(failed);
     assert_eq!(out, format!("✗ github: {why}\n"));
+}
+
+// ---- squash merges (0.3.0, #100) ----
+
+/// Squash merges not allowed, or not told: a warning naming the setting; the gate needs a squash
+/// for a pull request whose own commits change what its net change does not show.
+#[test]
+fn squash_merges_not_allowed_warns() {
+    for (answer, words) in [
+        (
+            json!(false),
+            &["squash merging is off", "Allow squash merging"][..],
+        ),
+        (
+            Value::Null,
+            &["does not say whether squash merging is allowed"][..],
+        ),
+    ] {
+        let mut gh = FakeGh::new();
+        repository(&mut gh, answer.clone());
+        defaults(&mut gh);
+        let (out, failed) = report(&gh);
+        assert!(!failed, "{out}");
+        assert_line(&out, "!", "squash merges", words);
+    }
+}
+
+/// The integration branch's rules are `rules`, for each row that reads them.
+fn ruled(gh: &mut FakeGh, rules: Value) {
+    for _ in 0..2 {
+        gh.on(
+            Method::Get,
+            &format!("{R}/rules/branches/m39-build?{PAGE}"),
+            Ok(rules.clone()),
+        );
+    }
+}
+
+/// A ruleset on the integration branch whose allowed merge methods leave squash out: a warning
+/// naming the branch.
+#[test]
+fn squash_left_out_by_a_ruleset_warns() {
+    let mut gh = FakeGh::new();
+    // Read twice: by the approving reviews' row, then by this one.
+    ruled(
+        &mut gh,
+        json!([
+                {"type": "pull_request", "ruleset_id": 1,
+                 "parameters": {"required_approving_review_count": 0,
+                                "allowed_merge_methods": ["merge", "rebase"]}}
+        ]),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(
+        &out,
+        "!",
+        "squash merges",
+        &["m39-build", "allowed merge methods", "merge, rebase"],
+    );
+    // With squash among them: a pass.
+    let mut gh = FakeGh::new();
+    // Read twice: by the approving reviews' row, then by this one.
+    ruled(
+        &mut gh,
+        json!([
+                {"type": "pull_request", "ruleset_id": 1,
+                 "parameters": {"required_approving_review_count": 0,
+                                "allowed_merge_methods": ["merge", "squash"]}}
+        ]),
+    );
+    defaults(&mut gh);
+    let (out, _) = report(&gh);
+    assert!(line(&out, "✓", "squash merges").is_some(), "{out}");
+}
+
+/// The repository or the rules cannot be read: a failure naming the call, never a pass.
+#[test]
+fn squash_merges_unreadable_fails() {
+    let mut gh = FakeGh::new();
+    gh.on(Method::Get, R, Err(status(502)));
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "squash merges", &[&format!("GET {R} failed")]);
 }

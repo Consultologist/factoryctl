@@ -211,3 +211,28 @@ message inside GitHub's JSON is never taken for one.
 Seen again in the container test on 2026-12-03 (rows G1, [systemd-notes](systemd-notes.md#the-login-checks-rows-2026-12-03-020-task-15)): the
 no-DNS and closed-port lines, word for word. *To verify:* the server's `gh` gives the same lines; a real secondary rate limit (its status and
 message); and that every failure of a GraphQL call reaches stdout as JSON.
+
+## A pull request's own commits, 2026-12-18 (0.3.0, #100)
+
+Read in GitHub's REST documentation on 2026-12-18, not run (no call against a real repository):
+
+| Endpoint | What the docs say |
+|---|---|
+| `GET pulls/<n>/commits` | "Lists a maximum of 250 commits for a pull request. To receive a complete commit list for pull requests with more than 250 commits, use the List commits endpoint." |
+| `GET compare/<base>...<head>` | Without `per_page` or `page`, "the returned list is limited to 250 commits"; "To process a response with a large number of commits, use a query parameter (per_page or page) to paginate the results" (`per_page` at most 100); `total_commits` is a required number; "The list of changed files is only shown on the first page of results", up to 300 files for the whole comparison |
+| `GET commits/<ref>` | a commit's `files`: over 300, pagination link headers "up to a limit of 3000 files"; nothing said about a merge commit's list or which parent it is against |
+| `GET repos/<owner>/<repo>` | `allow_squash_merge`; "To view merge-related settings, you must have the contents:read and contents:write permissions" |
+| a ruleset's `pull_request` rule | `allowed_merge_methods`: "Array of allowed merge methods. Allowed values include `merge`, `squash`, and `rebase`. At least one option must be enabled." (documented under creating a ruleset; `rules/branches/<branch>` gives the rule without a schema) |
+| `PUT pulls/<n>/merge` | `merge_method` `merge`, `squash` or `rebase`; 405 "if merge cannot be performed", 409 "if sha was provided and pull request head did not match" |
+
+So factoryctl does not use a commit's file list, whose merge-commit meaning the docs do not give:
+it lists the commits with `compare/<integration branch's newest commit id>...<head>`, 100 a page,
+checks the count against `total_commits`, and compares each commit's tree (`git/trees`, which
+says when it is `truncated` and gives modes, so links too) with each parent's. It reads at most 250
+commits, GitHub's own limit for a pull request's list, and stops for the owner above that.
+
+*To verify on the server:* that `compare` pages 100 commits a page past 250, with `total_commits` on
+every page, and in which order; that a squash refused by the repository's setting, and by a ruleset's
+`allowed_merge_methods`, answers 405 (factoryctl stops on any refusal that is not a moved head or a
+refused login); that `allow_squash_merge` is in the driver token's answer; and that
+`rules/branches/<branch>` carries `allowed_merge_methods` in a `pull_request` rule's `parameters`.

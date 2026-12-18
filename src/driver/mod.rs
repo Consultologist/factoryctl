@@ -40,6 +40,7 @@ use crate::events::{
     WaitWhy, render_text, rfc3339,
 };
 use crate::fingerprint::{collect_tree, content_hash, normalised};
+use crate::gate::commits::Squashed;
 use crate::gate::run::Clock;
 use crate::github::Gh;
 use crate::github::area::area_branch;
@@ -302,8 +303,13 @@ fn look_record(d: &Driver, area: &str) -> Step<Result<crate::state::comments::Ar
 /// 15): the first thing done when the loop comes round again, after the stop file and the look.
 #[derive(Debug, Clone)]
 enum Pending {
-    /// The merge call of PR `pr` at the head the gate approved: read back first.
-    Merge { pr: u64, head_sha: String },
+    /// The merge call of PR `pr` at the head the gate approved: read back first. `squashed`: what
+    /// the merge, if it was made, squashed; written as `merged_squashed` once it is found made.
+    Merge {
+        pr: u64,
+        head_sha: String,
+        squashed: Vec<Squashed>,
+    },
     /// PR `pr` merged (head `head_sha`, as `merge_sha`); the marking of `issue` is unfinished.
     Marking {
         issue: u64,
@@ -334,7 +340,11 @@ enum Owed {
 fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
     use crate::github::writes::{mark_built, mark_missing};
     let (issue, pr, merge_sha, head_sha, fresh) = match p {
-        Pending::Merge { pr, head_sha } => {
+        Pending::Merge {
+            pr,
+            head_sha,
+            squashed,
+        } => {
             match area::merged_back(d.gh, d.clock, d.cfg, pr, &head_sha) {
                 Ok(area::MergedBack::NotMerged) => return Ok(Owed::NotMerged),
                 Ok(area::MergedBack::Another { head_sha: other }) => {
@@ -351,6 +361,8 @@ fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
                     );
                 }
                 Ok(area::MergedBack::Ours { merge_sha }) => {
+                    // The merge is made: what it squashed is said now, once.
+                    squashed_event(d, area, pr, squashed)?;
                     let issue = match tried(d.clock, || {
                         crate::github::area::area_issues(d.gh, d.cfg, area)
                     }) {
@@ -370,7 +382,11 @@ fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
                         }
                         Err(e) if e.kind.waits() => {
                             return Ok(Owed::Outage(
-                                Pending::Merge { pr, head_sha },
+                                Pending::Merge {
+                                    pr,
+                                    head_sha,
+                                    squashed: Vec::new(),
+                                },
                                 format!("finding the issue of area {area}: {e}"),
                             ));
                         }
@@ -393,6 +409,7 @@ fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
                         Pending::Merge {
                             pr,
                             head_sha: head_sha.clone(),
+                            squashed,
                         },
                         format!("reading PR #{pr} back after its merge call: {e}"),
                     ));
@@ -447,6 +464,22 @@ fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
             format!("PR #{pr} merged as {merge_sha}, but marking issue #{issue} built failed: {e}"),
         ),
     }
+}
+
+/// Writes `merged_squashed` (0.3.0, #100) for PR `pr`, merged with a squash for the changes
+/// `squashed` of its own commits; nothing when there are none.
+fn squashed_event(d: &Driver, area: &str, pr: u64, squashed: Vec<Squashed>) -> Step {
+    if squashed.is_empty() {
+        return Ok(());
+    }
+    emit(
+        d,
+        Event::MergedSquashed {
+            area: area.to_string(),
+            pr,
+            commits: squashed,
+        },
+    )
 }
 
 /// Writes `area_built` for a merge settled after a wait, then the rulings left unread: the area is
@@ -536,7 +569,9 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 merge_sha,
                 head_sha,
                 pins,
+                squashed,
             } => {
+                squashed_event(d, area, pr, squashed)?;
                 emit(
                     d,
                     Event::AreaBuilt {
@@ -576,7 +611,12 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 return Ok(());
             }
             Next::NeedsOwner(r, pr, text) => return owner_pr(d, area, r, pr, text),
-            Next::MergedNotMarked { pr, detail } => {
+            Next::MergedNotMarked {
+                pr,
+                detail,
+                squashed,
+            } => {
+                squashed_event(d, area, pr, squashed)?;
                 return owner_pr(d, area, OwnerReason::GithubError, Some(pr), detail);
             }
             // GitHub could not be reached: no session, no merge; every read again after the wait.
@@ -590,6 +630,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 pr,
                 head_sha,
                 detail,
+                squashed,
             } => {
                 emit(
                     d,
@@ -600,7 +641,11 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                         detail: detail.clone(),
                     },
                 )?;
-                pending = Some(Pending::Merge { pr, head_sha });
+                pending = Some(Pending::Merge {
+                    pr,
+                    head_sha,
+                    squashed,
+                });
                 refused = None;
                 github_wait(d, area, &mut rows.last_why, status, detail)?;
                 continue;
@@ -611,7 +656,10 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 merge_sha,
                 head_sha,
                 detail,
+                squashed,
             } => {
+                // The merge is made: what it squashed is said now; only the marking is owed.
+                squashed_event(d, area, pr, squashed)?;
                 pending = Some(Pending::Marking {
                     issue,
                     pr,

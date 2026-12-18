@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
+use super::commits::{CommitsProblem, Squashed, protected_commits, squashed_names};
 use super::links::{link_out_detail, links_out};
 use super::pins::{Pin, PinProblem, moved_pins};
 use super::{GateFacts, GateStep, PlanRead, Rulings, decide, plan_read, rulings_of};
-use crate::config::BuildConfig;
+use crate::config::{BuildConfig, MergeMethod};
 use crate::events::{OwnerReason, WaitReason};
 use crate::github::area::{
     PrDetail, area_branch, area_issues, area_pr, check_runs, pr_detail, pr_files,
@@ -107,12 +108,15 @@ impl Clock for SystemClock {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateOutcome {
     /// PR `pr` was merged at head `head_sha` (the head that was checked), as merge commit
-    /// `merge_sha` (GitHub's answer), moving the submodule pins `pins` (0.3.0, #66).
+    /// `merge_sha` (GitHub's answer), moving the submodule pins `pins` (0.3.0, #66). `squashed`
+    /// (0.3.0, #100): the changes of its own commits that put back what they changed, for which it
+    /// was merged with a squash; empty for a merge with `merge_method`.
     Merged {
         pr: u64,
         merge_sha: String,
         head_sha: String,
         pins: Vec<Pin>,
+        squashed: Vec<Squashed>,
     },
     /// Not merged now: another session.
     NotYet(WaitReason, String),
@@ -124,11 +128,12 @@ pub enum GateOutcome {
     /// The merge call of PR `pr` at `head_sha` failed as unreachable or busy, or timed out: its
     /// result is unknown (the gate_waiting reason `merge_unknown`). Never sent again as it is:
     /// the driver waits, reads the PR, and the gate makes every check again before any new
-    /// merge call.
+    /// merge call. `squashed` as in [`GateOutcome::Merged`]: what a merge found afterwards squashed.
     MergeUnknown {
         pr: u64,
         head_sha: String,
         detail: String,
+        squashed: Vec<Squashed>,
     },
     /// The merge call was refused because the head moved (a 409, `Head branch was modified`):
     /// the gate's `changed`, and one fresh pass, not a session.
@@ -245,9 +250,10 @@ pub fn run_gate(
 }
 
 /// The last checks of PR `n` at `sha`, each made only when every check before it would merge, so no
-/// pass that waits reads the trees (0.3.0, plan 3): the links it adds (#101), then the submodule
-/// pins it moves (#65, #66), then the merge. Its own commits (Task 1b) are to go between the links
-/// and the pins. `Err` is a read that failed: nothing was merged.
+/// pass that waits reads the trees (0.3.0, plan 3): the links it adds (#101), then its own commits
+/// (#100, not with `merge_method = "squash"`), then the submodule pins it moves (#65, #66), then the
+/// merge, with a squash when one of its commits changed what the net change does not show. `Err` is
+/// a read that failed: nothing was merged.
 fn last_checks(
     gh: &dyn Gh,
     cfg: &BuildConfig,
@@ -264,6 +270,17 @@ fn last_checks(
             link_out_detail(n, &out),
         ));
     }
+    let squashed = if cfg.gate.merge_method == MergeMethod::Squash {
+        Vec::new()
+    } else {
+        match protected_commits(gh, cfg, protected, sha) {
+            Ok(squashed) => squashed,
+            Err(CommitsProblem::Stop(reason, text)) => {
+                return Ok(GateOutcome::NeedsOwner(reason, format!("PR #{n}: {text}")));
+            }
+            Err(CommitsProblem::Read(read)) => return Err(read),
+        }
+    };
     let pins = match moved_pins(gh, cfg, sha) {
         Ok(pins) => pins,
         Err(PinProblem::Stop(text)) => {
@@ -274,7 +291,22 @@ fn last_checks(
         }
         Err(PinProblem::Read(read)) => return Err(read),
     };
-    merge(gh, cfg, area, paths, facts, (n, sha), pins)
+    merge(
+        gh,
+        cfg,
+        area,
+        paths,
+        facts,
+        (n, sha),
+        Carried { pins, squashed },
+    )
+}
+
+/// What a merge carries to its outcome: the submodule pins it moves, and the changes of its own
+/// commits for which it is a squash.
+struct Carried {
+    pins: Vec<Pin>,
+    squashed: Vec<Squashed>,
 }
 
 /// Why the gate is still waiting when a poll ends.
@@ -386,7 +418,8 @@ pub fn read_rulings(
     Ok(rulings_of(record, &issues, &now, &cfg.gate.owner))
 }
 
-/// Merges PR `n` at `sha`, once, with `[gate] merge_method`; `pins` are the submodule pins it moves. The PR is
+/// Merges PR `n` at `sha`, once, with `[gate] merge_method`, or with a squash when `carried` holds
+/// changes of its own commits; `carried` goes to the outcome. The PR is
 /// read again first: if its head or branches moved since the facts were read, or it became a draft
 /// or was labelled needs-decision, nothing is merged. The plan read is looked at again too, in the
 /// state files as they are then. If GitHub's read fails, nothing is merged either and the error is
@@ -398,7 +431,7 @@ fn merge(
     paths: &StatePaths,
     facts: &GateFacts,
     (n, sha): (u64, &str),
-    pins: Vec<Pin>,
+    carried: Carried,
 ) -> Result<GateOutcome, ReadFail> {
     // Unreachable: `decide` returns `Merge` only with a PR read. Never merged; the owner looks.
     let Some(approved) = &facts.pr else {
@@ -409,19 +442,26 @@ fn merge(
     };
     let now = read_detail(gh, cfg, n)?;
     let plan = plan_read(cfg, paths, area);
+    let method = if carried.squashed.is_empty() {
+        cfg.gate.merge_method.as_str()
+    } else {
+        MergeMethod::Squash.as_str()
+    };
     Ok(merge_checked(
         gh,
         cfg,
         (approved, &now),
         plan,
         (n, sha),
-        cfg.gate.merge_method.as_str(),
-        pins,
+        method,
+        carried,
     ))
 }
 
 /// The merge with `method`, after the re-read `now` of PR `n`, approved as `approved` at `sha`,
-/// and of whether the area's plan was read; `pins` go to the outcome of a merge.
+/// and of whether the area's plan was read; `carried` goes to the outcome of a merge. A squash the
+/// gate needed for `carried.squashed` that GitHub refuses stops at once, naming them: another pass
+/// would only squash again, and nothing is merged another way.
 fn merge_checked(
     gh: &dyn Gh,
     cfg: &BuildConfig,
@@ -429,8 +469,9 @@ fn merge_checked(
     plan: PlanRead,
     (n, sha): (u64, &str),
     method: &str,
-    pins: Vec<Pin>,
+    carried: Carried,
 ) -> GateOutcome {
+    let Carried { pins, squashed } = carried;
     if !unchanged(approved, now, sha) {
         return GateOutcome::NotYet(
             WaitReason::Changed,
@@ -466,6 +507,7 @@ fn merge_checked(
                     merge_sha: merge_sha.to_string(),
                     head_sha: sha.to_string(),
                     pins,
+                    squashed,
                 },
                 // Merged, but not said as what: never filled with a guess. The next run finds
                 // the PR merged and marks it from its `merge_commit_sha`.
@@ -487,7 +529,30 @@ fn merge_checked(
                  whether it merged is not known; look at the PR, then run again"
             ),
         ),
-        Err(e) => merge_failed(n, sha, &e),
+        Err(e) => match merge_failed(n, sha, &e) {
+            GateOutcome::MergeRefused { detail, .. } if !squashed.is_empty() => {
+                GateOutcome::NeedsOwner(
+                    OwnerReason::MergeRefused,
+                    format!(
+                        "{detail}; the gate merges PR #{n} only with a squash, since its own \
+                         commits change what its net change does not show: {}",
+                        squashed_names(&squashed)
+                    ),
+                )
+            }
+            GateOutcome::MergeUnknown {
+                pr,
+                head_sha,
+                detail,
+                ..
+            } => GateOutcome::MergeUnknown {
+                pr,
+                head_sha,
+                detail,
+                squashed,
+            },
+            other => other,
+        },
     }
 }
 
@@ -507,6 +572,7 @@ pub fn merge_failed(n: u64, sha: &str, e: &crate::github::GhError) -> GateOutcom
                 "merging PR #{n} at head {sha} failed on GitHub's side, so whether it merged is \
                  not known{status}: {said}"
             ),
+            squashed: Vec::new(),
         },
         GhErrorKind::Rejected => GateOutcome::NeedsOwner(
             OwnerReason::GithubError,

@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::config::{Author, BuildConfig};
 use crate::events::{OwnerReason, WaitReason};
 use crate::gate::built::{Built, is_built};
+use crate::gate::commits::Squashed;
 use crate::gate::pins::{Pin, merged_pins};
 use crate::gate::run::{Clock, GateOutcome, run_gate};
 use crate::github::area::{
@@ -79,12 +80,14 @@ pub enum Next {
     /// The area was already built: PR `pr` is merged. Move on.
     Built { pr: u64 },
     /// The gate merged PR `pr` (head `head_sha`, as merge commit `merge_sha`), moving the
-    /// submodule pins `pins`, and the area's issue is marked built. Move on.
+    /// submodule pins `pins`, and the area's issue is marked built. Move on. `squashed` (0.3.0,
+    /// #100): the changes of its own commits for which it was merged with a squash.
     Merged {
         pr: u64,
         merge_sha: String,
         head_sha: String,
         pins: Vec<Pin>,
+        squashed: Vec<Squashed>,
     },
     /// PR `pr` was found merged (head `head_sha`, as merge commit `merge_sha`) without the built
     /// label, and is now marked built: a merge whose answer was lost, in this run or an earlier
@@ -103,7 +106,11 @@ pub enum Next {
     /// Stop: PR `pr` is merged (by the gate in this pass, or found merged without its label),
     /// but marking the area's issue built failed (`detail` names the merge). A `github_error`
     /// for the owner, kept apart so that no interrupt ever hides a merge.
-    MergedNotMarked { pr: u64, detail: String },
+    MergedNotMarked {
+        pr: u64,
+        detail: String,
+        squashed: Vec<Squashed>,
+    },
     /// Another session; `Some` with the gate's reason and the PR it read (when there is one)
     /// when it said "not yet" (the `gate_waiting` event), `None` when there is no area issue yet and
     /// the session files it (`issues_by = "session"`).
@@ -112,11 +119,13 @@ pub enum Next {
     /// no merge; the driver waits it out within the area's cap, then starts again at the top.
     Outage(String),
     /// The merge call of PR `pr` at `head_sha` has an unknown result (an outage, or its time
-    /// limit): the driver waits, then reads the PR before anything else.
+    /// limit): the driver waits, then reads the PR before anything else. `squashed`: what the
+    /// merge, if it was made, squashed.
     MergeUnknown {
         pr: u64,
         head_sha: String,
         detail: String,
+        squashed: Vec<Squashed>,
     },
     /// The head of PR `pr` moved as it was merged (a 409): `changed`, then one fresh pass, no
     /// session.
@@ -135,6 +144,7 @@ pub enum Next {
         merge_sha: String,
         head_sha: String,
         detail: String,
+        squashed: Vec<Squashed>,
     },
 }
 
@@ -150,7 +160,12 @@ fn read_failed(e: &GhError, pr: Option<u64>, what: String) -> Next {
 
 /// The marking of a merged PR that failed with `e`: an outage is waited out and finished later;
 /// anything else is the owner's (`MergedNotMarked`).
-fn marking_failed(e: &GhError, issue: u64, pr: u64, merge_sha: String, head_sha: String) -> Next {
+fn marking_failed(
+    e: &GhError,
+    issue: u64,
+    (pr, merge_sha, head_sha): (u64, String, String),
+    squashed: Vec<Squashed>,
+) -> Next {
     let detail =
         format!("PR #{pr} merged as {merge_sha}, but marking issue #{issue} built failed: {e}");
     if e.kind.waits() {
@@ -160,9 +175,14 @@ fn marking_failed(e: &GhError, issue: u64, pr: u64, merge_sha: String, head_sha:
             merge_sha,
             head_sha,
             detail,
+            squashed,
         }
     } else {
-        Next::MergedNotMarked { pr, detail }
+        Next::MergedNotMarked {
+            pr,
+            detail,
+            squashed,
+        }
     }
 }
 
@@ -245,15 +265,17 @@ pub fn area_pass(
             merge_sha,
             head_sha,
             pins,
+            squashed,
         } => match mark_built(gh, clock, cfg, n, pr, &merge_sha, &head_sha) {
             Ok(()) => Next::Merged {
                 pr,
                 merge_sha,
                 head_sha,
                 pins,
+                squashed,
             },
             // The merge stands; only the marking is left: waited out, or the owner's.
-            Err(e) => marking_failed(&e, n, pr, merge_sha, head_sha),
+            Err(e) => marking_failed(&e, n, (pr, merge_sha, head_sha), squashed),
         },
         // The gate reads the open PR again: a "no PR" from it names none.
         GateOutcome::NotYet(WaitReason::NoPr, text) => {
@@ -267,10 +289,12 @@ pub fn area_pass(
             pr,
             head_sha,
             detail,
+            squashed,
         } => Next::MergeUnknown {
             pr,
             head_sha,
             detail,
+            squashed,
         },
         GateOutcome::MergeRefused {
             pr,
@@ -450,7 +474,7 @@ fn repair(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, issue: u64, pr: u64
                 pins_refused: read.refused,
             }
         }
-        Err(e) => marking_failed(&e, issue, pr, merge_sha, head_sha),
+        Err(e) => marking_failed(&e, issue, (pr, merge_sha, head_sha), Vec::new()),
     }
 }
 

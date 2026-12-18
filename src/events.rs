@@ -112,6 +112,7 @@ reason_enum!(OwnerReason {
     MergeRefused => "merge_refused",
     SubmodulePin => "submodule_pin",
     LinkOut => "link_out",
+    CommitListShort => "commit_list_short",
 });
 
 impl OwnerReason {
@@ -265,6 +266,13 @@ impl OwnerReason {
                  link on the base branch yourself; the gate and the tamper check take a link the \
                  base branch holds, at the same path with the same target, as yours."
             }
+            OwnerReason::CommitListShort => {
+                "GitHub did not list every commit of the pull request, or it has more than the gate \
+                 reads one by one (250), so the gate cannot tell whether one of them changes a \
+                 protected path or adds a link that leads outside the project (the detail gives the \
+                 numbers): look at its commits, and if they are right merge the pull request \
+                 yourself with a squash; the next run marks the area built."
+            }
             OwnerReason::Unknown(_) => "",
         }
     }
@@ -326,6 +334,15 @@ pub struct Pin {
     pub repository: String,
     pub from: Option<String>,
     pub to: String,
+}
+
+/// A change a pull request's own commit made and a later one put back (0.3.0, #100), which the gate
+/// keeps out of the branch's history by merging the pull request with a squash: the commit's id and
+/// the path, protected or a symbolic link that leads outside the project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Squashed {
+    pub commit: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +415,15 @@ pub enum Event {
         pr: Option<u64>,
         reason: OwnerReason,
         detail: String,
+    },
+    /// The gate merged PR `pr` with a squash, whatever `merge_method` says, because its own
+    /// `commits` changed a protected path, or added a symbolic link that leads outside the project,
+    /// and a later one put it back (0.3.0, #100): those commits never reach the branch's history.
+    /// Written once the merge is known made, before `area_built`.
+    MergedSquashed {
+        area: String,
+        pr: u64,
+        commits: Vec<Squashed>,
     },
     RunEnded {
         exit_code: i32,
@@ -653,6 +679,9 @@ pub(crate) fn base_change_names(files: &[BaseChange]) -> String {
     named(&names, ", ")
 }
 
+/// The most changes `merged_squashed`'s text names, one a line.
+const MAX_SQUASHED_LINES: usize = 20;
+
 /// One pin's line under `area_built`'s: its path escaped, its repository, both commits and GitHub's
 /// compare link (a new submodule's commit link).
 fn pin_line(p: &Pin) -> String {
@@ -816,6 +845,26 @@ pub fn render_text(e: &Envelope) -> String {
             detail_text(detail),
             advice_text(detail, reason.advice())
         ),
+        Event::MergedSquashed { area, pr, commits } => {
+            let lines: Vec<String> = commits
+                .iter()
+                .take(MAX_SQUASHED_LINES)
+                .map(|c| format!("  {} in {}", shown(&c.path), shown(&c.commit)))
+                .collect();
+            let more = commits.len().saturating_sub(MAX_SQUASHED_LINES);
+            let more = if more > 0 {
+                format!("\n  and {more} more")
+            } else {
+                String::new()
+            };
+            format!(
+                "area {area}: PR #{pr} merged with a squash, since its own commits changed and put \
+                 back what it may not change ({} change{}):\n{}{more}",
+                commits.len(),
+                plural(commits.len()),
+                lines.join("\n")
+            )
+        }
         Event::RunEnded {
             exit_code,
             reason,

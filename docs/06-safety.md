@@ -164,6 +164,7 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | every comment of the owner's on the area issue is **the same**, exactly, as one a session that finished has read (**0.2.0, Task 14**, replacing B1's "no owner comment newer than the last session's start") | another session, which reads the ruling |
 | with `plans_by = "owner"`, the area's plan **approved now** is one a session that finished read and confirmed with its receipt, and no plan given since a replacement is still unread (**0.3.0, #63**, [below](#approved-plans)); read from `plans.json` again just before the merge | another session (`plan_unread`); a record that cannot be read stops (`config`) |
 | no symbolic link it adds or changes (mode `120000`, its net files, read from GitHub's tree of its head, each target the blob's text) leads outside the project: an absolute target, one above the repository's root counted from the link's own folder, one into a `.git` or a packages folder, to a protected path or a folder that is the root, protected or holding one, one with a `..` after a named part, one through another link of the head's tree, or a link with a protected path under it; a link the base branch's newest commit holds at the same path with the same target passes (**0.3.0, #101**, below); checked only when every rule above would merge, before the pins | stop: the owner is needed (`link_out`); an outage is waited out |
+| none of its own commits (those the integration branch's newest commit, told by its id, cannot reach, listed by GitHub's comparison) changes a protected path, or adds or changes a symbolic link that leads outside the project by the rules above, against every one of its parents (a merge commit counts for what it changes against all its parents, so what a session merged in from the integration branch is the owner's); the net change holds none, so such a change was put back (**0.3.0, #100**, below); checked only when every rule above would merge, after the links and before the pins; not made with `merge_method = "squash"` | merged **with a squash**, whatever `merge_method` says, and `merged_squashed` names each commit and path; a list GitHub cuts short, or of more than 250 commits, stops (`commit_list_short`); a squash GitHub refuses stops at once (`merge_refused`, naming the commits); an outage is waited out |
 | every submodule pin it moves (mode `160000`, its head against its merge base with the integration branch, from GitHub's trees) is of a repository in `[content_repositories]`, read from `.gitmodules` at the head, its new commit on that repository's branch of the integration branch's name and its old commit an ancestor of the new one; the same for a submodule whose `.gitmodules` address or path changed; no submodule removed or moved (**0.3.0, #65**, below); checked last, only when every rule above would merge | stop: the owner is needed (`submodule_pin`); an outage is waited out |
 | GitHub merges **exactly the head SHA that was checked** (`sha=` on the merge call) | another session |
 
@@ -212,9 +213,36 @@ factoryctl merges an area's pull request only when **all** of these hold:
   cannot follow; a target that is not UTF-8, empty or holds a NUL byte; and a link with a
   protected path under it wherever it leads. The detail names each path, its target and why,
   escaped, at most 300 bytes each and 20 links. **Limits:** a link added in one commit and removed
-  in a later one is not in the net files (#100); and links inside a submodule's own repository are
+  in a later one is not in the net files (the check of the pull request's own commits, below, finds
+  it, #100); and links inside a submodule's own repository are
   not seen by this check, which reads only the build's repository (the pins' rules cover which of
   its commits is used).
+- **A pull request's own commits (0.3.0, #100):** the rules above read the net change, so a session
+  can change a protected file, or plant a link that leads out, in one commit and put it back in a
+  later one. With a merge commit or a rebase both commits would enter the integration branch's
+  history for good, and the base branch's after the final merge, where anything that trusts "this
+  commit is in the branch's history" (a checkout of an old commit, a `git bisect`, a revert) can be
+  handed it. So, last but the pins, the gate reads the integration branch's newest commit's id, lists
+  the commits the head has and that commit has not (`compare/<id>...<head>`, 100 a page), and compares
+  each one's tree on GitHub with each of its parents' trees: a path whose entry differs from every
+  parent's is the commit's own change. Such a change to a protected path, or a link it adds or
+  changes that leads outside the project by [the links' rules](#3-the-gate-factoryctl) (a link the
+  base branch holds at the same path with the same target is the owner's), makes the gate merge the
+  pull request with a **squash**, whatever `merge_method` says: the single commits never reach the
+  branch, and the build does not stop for a mistake the session put right. The session cannot remove
+  such a commit itself: that takes a force push, which the guard refuses. `merged_squashed` names
+  each commit and path, before `area_built`, once the merge is known made (also for a squash whose
+  answer was lost and that was found made afterwards). With `merge_method = "squash"` nothing is read.
+  A list shorter than GitHub's `total_commits`, or of more than 250 commits (GitHub's own limit for a
+  pull request's list; the gate reads no more one by one), stops for the owner (`commit_list_short`);
+  an answer that cannot be used (no total, a commit listed twice, the head missing, an id that is not
+  a commit's) is a failed read, never "nothing found". When GitHub refuses the squash (the repository
+  does not allow squash merging, or a ruleset's allowed merge methods leave it out) the run stops at
+  once (`merge_refused`, the detail naming the commits): another pass would only squash again, and
+  nothing is merged another way. `doctor`'s `squash merges` row warns when squash merging is not
+  allowed, and `setup` prints the setting. **Limits:** a merge found afterwards (a merge whose answer
+  was lost in an earlier run, or the owner's) has no `merged_squashed` line, since which commits it
+  squashed is not recorded; and the cost is two reads per commit (its tree), each tree once.
 - **Renames** were an M39 review finding: a PR that moves a protected file elsewhere changes it as
   surely as one that edits it.
 - **The file list's limit:** GitHub's PR files endpoint returns at most 3000 files (*confirmed*). A
@@ -280,7 +308,8 @@ factoryctl merges an area's pull request only when **all** of these hold:
   limit) stops for the owner at once (`github_error`, naming the merge). Any other refusal (a 405, a
   409 that is not a moved head) gets one fresh pass with no session; if the gate decides to merge
   the same head again and it is refused again, the run stops (`merge_refused`, with GitHub's message,
-  escaped). A 409 because the head moved is the gate's `changed`, then one fresh pass. **No session
+  escaped); a squash the gate needed for the pull request's own commits (#100) that is refused stops
+  at once. A 409 because the head moved is the gate's `changed`, then one fresh pass. **No session
   starts because a merge failed.**
 - **Marking built after an outage (R3-9).** The label keeps its three tries (adding it twice changes
   nothing); the `Built:` comment is never posted again blindly: after a marking outage the driver

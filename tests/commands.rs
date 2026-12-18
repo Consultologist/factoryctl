@@ -2307,6 +2307,7 @@ fn foreground_wiring() {
         Ok(json!({"sha": HEAD, "merged": true})),
     );
     common::pins::no_pins(&mut gh, cfg, HEAD);
+    common::commits::one_commit(&mut gh, cfg, HEAD);
     gh.on(
         Method::Post,
         &format!("{R}/issues/47/labels"),

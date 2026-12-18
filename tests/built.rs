@@ -92,3 +92,18 @@ fn error_propagates() {
     let got = is_built(&gh, &cfg, "00", &issue(&cfg, &[&cfg.labels.built]));
     assert_eq!(got.unwrap_err().status, Some(502));
 }
+
+/// A pull request the gate merged with a squash (0.3.0, #100) counts as one merged with a merge
+/// commit: GitHub gives it `merged_at` either way, and the built check reads nothing else of how it
+/// merged (its merge commit is the squash, with no parent on the area's branch).
+#[test]
+fn a_squash_merge_is_built_as_a_merge_is() {
+    let (_t, cfg) = cfg();
+    let gh = scripted(
+        &cfg,
+        Ok(json!([{"number": 22, "merged_at": "2026-11-20T10:00:00Z",
+                   "merge_commit_sha": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c"}])),
+    );
+    let got = is_built(&gh, &cfg, "00", &issue(&cfg, &[&cfg.labels.built])).unwrap();
+    assert_eq!(got, Built::Yes { pr: 22 });
+}

@@ -197,7 +197,7 @@ pub fn leads_out(
 
 /// The target of the link at `path`, its blob `entry` in the tree of `head`: the blob's bytes, which
 /// must hash to the entry's id.
-fn target_of(
+pub(crate) fn target_of(
     gh: &dyn Gh,
     repo: &str,
     path: &str,

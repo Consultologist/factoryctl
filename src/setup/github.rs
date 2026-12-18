@@ -52,6 +52,14 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
         )),
     ]);
     if i == 0 {
+        lines.push(text(&format!(
+            "The gate merges with a squash a pull request whose own commits change and put back a protected path or a link that leads outside the project, whatever merge_method says, and stops the run when GitHub refuses. So allow squash merging, and keep squash among the allowed merge methods of any ruleset on {}:",
+            v.integration
+        )));
+        lines.push(cmd(format!(
+            "gh api -X PATCH {} -F allow_squash_merge=true",
+            v.q(&format!("repos/{repo}"))
+        )));
         lines.push(text(
             "factoryctl run creates the integration branch and the labels when they are missing.",
         ));
@@ -65,21 +73,25 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
             v.q(&v.owner)
         )));
     }
+    let mut rows = vec![
+        "rulesets",
+        "tag ruleset",
+        "approving reviews",
+        "secrets",
+        "environments",
+        "interaction limits",
+        "workflow permissions",
+        "checks: write",
+        "integration branch",
+        "labels",
+    ];
+    if i == 0 {
+        rows.push("squash merges");
+    }
     Step {
         title: format!("GitHub: {repo}"),
         lines,
-        check: Check::Rows(vec![
-            "rulesets",
-            "tag ruleset",
-            "approving reviews",
-            "secrets",
-            "environments",
-            "interaction limits",
-            "workflow permissions",
-            "checks: write",
-            "integration branch",
-            "labels",
-        ]),
+        check: Check::Rows(rows),
     }
 }
 
@@ -208,6 +220,22 @@ mod tests {
                     v.integration, v.base
                 )
             ));
+        }
+    }
+
+    #[test]
+    fn the_build_repository_allows_squash_merges() {
+        let v = fixture_values();
+        let all = steps(&v);
+        assert!(has(
+            &all[0],
+            "gh api -X PATCH repos/Consultologist/Consultologist-Blazor -F allow_squash_merge=true"
+        ));
+        assert!(has(&all[0], "allowed merge methods"));
+        assert!(matches!(&all[0].check, Check::Rows(r) if r.contains(&"squash merges")));
+        for s in &all[1..4] {
+            assert!(!has(s, "allow_squash_merge"));
+            assert!(!matches!(&s.check, Check::Rows(r) if r.contains(&"squash merges")));
         }
     }
 
