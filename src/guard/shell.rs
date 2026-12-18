@@ -2006,18 +2006,13 @@ fn gh_api_shape(path: &str) -> Option<&'static str> {
     GH_API_WRITES.iter().map(|(_, s)| *s).find(|s| *s == shape)
 }
 
-/// The path goes to GraphQL: `graphql`, or a path or an address whose last part is, read as
-/// GitHub would: before any `?` or `#`, without a trailing `/`, percent-decoded, in lower case,
-/// without a scheme and host.
+/// The path may go to GraphQL: it holds `graphql`, in any case, percent-decoded. Matching one
+/// exact form missed dot segments (`x/../graphql`) and parameters (`graphql;x`) (#97).
 fn is_graphql(path: &GhWord) -> bool {
-    let p = path.text.split(['?', '#']).next().unwrap_or_default();
-    let p = percent_decoded(p).to_ascii_lowercase();
-    let p = match p.split_once("://") {
-        Some((_, rest)) => rest.split_once('/').map(|(_, p)| p).unwrap_or_default(),
-        None => p.as_str(),
-    };
-    let p = p.trim_end_matches('/');
-    !path.unreadable && (p == "graphql" || p.ends_with("/graphql"))
+    !path.unreadable
+        && percent_decoded(&path.text)
+            .to_ascii_lowercase()
+            .contains("graphql")
 }
 
 /// `text` with each `%XX` read as its byte; one that is not two hex digits stays.

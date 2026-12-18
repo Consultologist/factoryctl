@@ -2465,3 +2465,23 @@ fn runners_of_git_gh_and_factoryctl_are_refused() {
         ("find . -name '*.git'", true),
     ]);
 }
+
+/// Any path that holds `graphql`, in any case and percent-decoded, is GraphQL (#97, S7).
+#[test]
+fn any_path_holding_graphql_is_graphql() {
+    check_all(&[
+        ("gh api -X GET graphql/. -f query=\"$Q\"", false),
+        ("gh api -X GET x/../graphql --input /tmp/q.json", false),
+        (
+            "gh api -X GET 'x/../graphql' -f query='mutation { x }'",
+            false,
+        ),
+        ("gh api -X GET 'graphql;x' --input /tmp/q.json", false),
+        ("gh api -X GET /Graph%51L/ --input /tmp/q.json", false),
+        (
+            "gh api -X POST 'x/../graphql' -f query='{ viewer { login } }'",
+            true,
+        ),
+        ("gh api repos/o/r/issues --input /tmp/q.json -X GET", true),
+    ]);
+}
