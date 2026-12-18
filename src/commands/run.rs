@@ -589,6 +589,7 @@ fn foreground_inner(
             Mode::Foreground
         },
         config_dir: Path::new(CONFIG_DIR),
+        usage_missed: Default::default(),
     };
     run_with(&d, from.as_deref(), lock)
 }

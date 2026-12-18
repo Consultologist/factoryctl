@@ -642,6 +642,7 @@ fn used(input: u64, cost_usd: f64, models: &[&str]) -> Usage {
         cache_written: input * 4,
         cost_usd,
         models: models.iter().map(|m| m.to_string()).collect(),
+        more_models: 0,
     }
 }
 
@@ -722,6 +723,7 @@ fn usage_totals() {
                 cache_written: 440,
                 cost_usd: 2.5,
                 models: vec!["claude-fable-5".into(), "claude-sonnet-5-5".into()],
+                more_models: 0,
             },
         }
     );
@@ -737,6 +739,7 @@ fn usage_totals() {
                 cache_written: 44,
                 cost_usd: 0.75,
                 models: vec!["claude-haiku-5".into(), "claude-sonnet-5-5".into()],
+                more_models: 0,
             },
         }
     );
@@ -803,4 +806,54 @@ fn usage_record_that_cannot_be_read() {
     fs::remove_file(p.usage()).unwrap();
     fs::create_dir(p.usage()).unwrap();
     assert!(UsageRecord::load(&p).is_err(), "a folder");
+}
+
+/// Review Minor 1: totals whose sessions are all unknown have `usage: null` in JSON, never zeros
+/// beside the count; no session at all has zeros, which is known; and a `null` reads back.
+#[test]
+fn usage_totals_json_when_all_unknown() {
+    let all_unknown = Totals {
+        sessions: 2,
+        unknown: 2,
+        usage: Usage::default(),
+    };
+    let json = serde_json::to_value(&all_unknown).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"sessions": 2, "unknown": 2, "usage": null})
+    );
+    assert_eq!(serde_json::from_value::<Totals>(json).unwrap(), all_unknown);
+    let none = serde_json::to_value(Totals::default()).unwrap();
+    assert_eq!(none["usage"]["input"], 0, "{none}");
+    let some = Totals {
+        sessions: 2,
+        unknown: 1,
+        usage: used(1, 0.5, &["m"]),
+    };
+    let json = serde_json::to_value(&some).unwrap();
+    assert_eq!(json["usage"]["input"], 1, "{json}");
+    assert_eq!(serde_json::from_value::<Totals>(json).unwrap(), some);
+}
+
+/// Review Minor 2: the models joined in totals are capped at 20 names; a name already kept is not
+/// counted again, every other one is counted in `more_models`, and the counts add up.
+#[test]
+fn usage_models_capped() {
+    let mut t = Usage::default();
+    let names: Vec<String> = (0..20).map(|n| format!("m{n:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    t.add(&used(0, 0.0, &refs));
+    t.add(&used(0, 0.0, &["m00", "x1", "x2"]));
+    assert_eq!(t.models, names);
+    assert_eq!(t.more_models, 2);
+    t.add(&Usage {
+        more_models: 3,
+        ..used(0, 0.0, &[])
+    });
+    assert_eq!(t.more_models, 5);
+    // Kept sorted while there is room.
+    let mut u = Usage::default();
+    u.add(&used(0, 0.0, &["b"]));
+    u.add(&used(0, 0.0, &["a"]));
+    assert_eq!(u.models, ["a", "b"]);
 }

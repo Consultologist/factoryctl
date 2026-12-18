@@ -718,10 +718,13 @@ fn pr_text(pr: Option<u64>) -> String {
 /// A session's figures, or several sessions' sum, in words (0.3.0, #82): the tokens, the cost in US
 /// dollars to the cent, and the models.
 pub fn usage_text(u: &Usage) -> String {
-    let models = if u.models.is_empty() {
+    let mut names: Vec<String> = u.models.iter().map(|m| shown(m)).collect();
+    if u.more_models > 0 {
+        names.push(format!("and {} more", u.more_models));
+    }
+    let models = if names.is_empty() {
         String::new()
     } else {
-        let names: Vec<String> = u.models.iter().map(|m| shown(m)).collect();
         format!(" ({})", names.join(", "))
     };
     format!(

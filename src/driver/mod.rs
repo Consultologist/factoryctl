@@ -92,6 +92,32 @@ pub struct Driver<'a> {
     /// The build configs' folder, `/etc/factoryctl/builds` in production: it must hold this
     /// build's config only, checked at the start of the run and before each session is counted.
     pub config_dir: &'a Path,
+    /// The sessions of this run whose figures could not be kept in `usage.json`, by area: counted
+    /// as unknown in the area's and the run's totals (0.3.0, #82, ruling R15). Start it empty.
+    pub usage_missed: UsageMissed,
+}
+
+/// The sessions of a run whose figures could not be kept, by area (ruling R15).
+#[derive(Debug, Default)]
+pub struct UsageMissed(std::cell::RefCell<std::collections::BTreeMap<String, u32>>);
+
+impl UsageMissed {
+    fn note(&self, area: &str) {
+        let mut m = self.0.borrow_mut();
+        let n = m.entry(area.to_string()).or_default();
+        *n = n.saturating_add(1);
+    }
+
+    fn of(&self, area: &str) -> u32 {
+        self.0.borrow().get(area).copied().unwrap_or(0)
+    }
+
+    fn all(&self) -> u32 {
+        self.0
+            .borrow()
+            .values()
+            .fold(0, |a, n| a.saturating_add(*n))
+    }
 }
 
 /// How a run ended: its exit code and the `run_ended` reason.
@@ -164,7 +190,7 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
             exit_code: i32::from(end.code),
             reason: end.reason.clone(),
             detail,
-            totals: usage_totals(d, |r| r.run(d.log.run())),
+            totals: run_totals(d),
         },
     );
     status.last_exit = Some(i32::from(end.code));
@@ -1541,11 +1567,12 @@ fn keep_usage(d: &Driver, area: &str, n: u32, log: &Path) -> Option<crate::state
     if let Err(e) = crate::state::UsageRecord::append(d.paths, entry) {
         let line = format!(
             "the session's tokens and cost could not be kept in {}: {e}; the area's and the run's \
-             totals leave it out",
+             totals count it as unknown",
             d.paths.usage().display()
         );
         note(log, &format!("factoryctl-driver: {line}"));
         eprintln!("factoryctl: area {area}, session {n}: {line}");
+        d.usage_missed.note(area);
     }
     usage
 }
@@ -1565,9 +1592,23 @@ fn usage_totals(
     }
 }
 
-/// The area's totals across runs, for `area_built`.
+/// The area's totals across runs, for `area_built`, with its sessions of this run whose figures
+/// could not be kept as unknown.
 fn area_totals(d: &Driver, area: &str) -> Option<crate::state::Totals> {
-    usage_totals(d, |r| r.area(area))
+    usage_totals(d, |r| {
+        let mut t = r.area(area);
+        t.add_unknown(d.usage_missed.of(area));
+        t
+    })
+}
+
+/// The run's totals, for `run_ended`, with its sessions whose figures could not be kept as unknown.
+fn run_totals(d: &Driver) -> Option<crate::state::Totals> {
+    usage_totals(d, |r| {
+        let mut t = r.run(d.log.run());
+        t.add_unknown(d.usage_missed.all());
+        t
+    })
 }
 
 /// The reason to stop on for a refusal by the root step (its first line, trusted): its word

@@ -2096,6 +2096,7 @@ fn usage(
         cache_written,
         cost_usd,
         models: models.iter().map(|m| m.to_string()).collect(),
+        more_models: 0,
     }
 }
 

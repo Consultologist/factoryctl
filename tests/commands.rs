@@ -1358,7 +1358,8 @@ fn status_json_shape() {
                         "cost_usd": 2.5, "models": ["claude-sonnet-5-5"]}},
                     "01": {"sessions": 2, "unknown": 1, "usage": {
                         "input": 10, "output": 5, "cache_read": 100, "cache_written": 20,
-                        "cost_usd": 0.25, "models": ["claude-haiku-5"]}}
+                        "cost_usd": 0.25, "models": ["claude-haiku-5"]}},
+                    "02": {"sessions": 1, "unknown": 1, "usage": null}
                 },
                 "unreadable": {}
             },
@@ -1384,8 +1385,8 @@ fn status_json_shape() {
     );
 }
 
-/// `usage.json` for the status tests: area 00 one session, 01 two, one of them unknown, and an
-/// area that is not the build's, which is not shown.
+/// `usage.json` for the status tests: area 00 one session, 01 two, one of them unknown, 02 one
+/// unknown, and an area that is not the build's, which is not shown.
 fn status_usage(fx: &Fx) {
     use factoryctl::state::{SessionUsage, Usage, UsageRecord};
     let used = |n: u64, cost_usd: f64, model: &str| Usage {
@@ -1395,6 +1396,7 @@ fn status_usage(fx: &Fx) {
         cache_written: n * 2,
         cost_usd,
         models: vec![model.into()],
+        more_models: 0,
     };
     let entry = |area: &str, session, usage| SessionUsage {
         area: area.into(),
@@ -1408,6 +1410,7 @@ fn status_usage(fx: &Fx) {
             entry("00", 1, Some(used(100, 2.5, "claude-sonnet-5-5"))),
             entry("01", 1, None),
             entry("01", 2, Some(used(10, 0.25, "claude-haiku-5"))),
+            entry("02", 1, None),
             entry("99", 1, Some(used(7, 7.0, "claude-x"))),
         ],
     }
@@ -1435,7 +1438,8 @@ fn status_shows_usage() {
     let want = format!(
         "{head}\n  00  1 session: 100 input, 50 output, 1000 cache read and 200 cache written \
          tokens, $2.50 (claude-sonnet-5-5)\n  01  2 sessions, 1 of them unknown: 10 input, 5 \
-         output, 100 cache read and 20 cache written tokens, $0.25 (claude-haiku-5)\n"
+         output, 100 cache read and 20 cache written tokens, $0.25 (claude-haiku-5)\n  02  1 \
+         session, all unknown\n"
     );
     assert!(got.contains(&want), "{got}");
     assert!(!got.contains("claude-x"), "{got}");
@@ -2527,6 +2531,7 @@ fn foreground_wiring() {
         log: &log,
         mode: Mode::Background,
         config_dir: &fx._tmp.path().join("etc"),
+        usage_missed: Default::default(),
     };
     let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let disabled = Mutex::new(0);

@@ -1629,6 +1629,7 @@ fn usage_in(result: &serde_json::Map<String, serde_json::Value>) -> Option<crate
         cache_written: count("cache_creation_input_tokens")?,
         cost_usd,
         models,
+        more_models: 0,
     })
 }
 

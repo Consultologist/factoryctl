@@ -24,9 +24,12 @@ pub fn cost_ok(cost: f64) -> bool {
     cost.is_finite() && (0.0..=MAX_COST_USD).contains(&cost)
 }
 
-/// A session's tokens and cost, or the sum of several sessions'.
+/// The most model names [`Usage::add`] keeps; the others are counted in `more_models`.
+pub const MAX_MODELS: usize = 20;
+
+/// A session's tokens and cost, or the sum of several sessions'. It goes into events too, so it
+/// reads leniently: a field a later version adds does not make a line unreadable.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Usage {
     /// Input tokens, not read from or written to the cache.
     pub input: u64,
@@ -35,8 +38,16 @@ pub struct Usage {
     pub cache_written: u64,
     /// Claude Code's own estimate, at list prices.
     pub cost_usd: f64,
-    /// The models used, sorted, each once.
+    /// The models used, sorted, each once, at most [`MAX_MODELS`].
     pub models: Vec<String>,
+    /// In a sum: the model names left out once [`MAX_MODELS`] were kept, each counted again for
+    /// every session that names it. Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_models: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Usage {
@@ -47,9 +58,15 @@ impl Usage {
         self.cache_read = self.cache_read.saturating_add(other.cache_read);
         self.cache_written = self.cache_written.saturating_add(other.cache_written);
         self.cost_usd += other.cost_usd;
+        self.more_models = self.more_models.saturating_add(other.more_models);
         for m in &other.models {
-            if !self.models.contains(m) {
+            if self.models.contains(m) {
+                continue;
+            }
+            if self.models.len() < MAX_MODELS {
                 self.models.push(m.clone());
+            } else {
+                self.more_models = self.more_models.saturating_add(1);
             }
         }
         self.models.sort();
@@ -57,15 +74,52 @@ impl Usage {
 }
 
 /// The sum of several sessions' usage: `sessions` of them, `unknown` of which had no figures, so
-/// `usage` is the sum of the others'.
+/// `usage` is the sum of the others'. In JSON `usage` is `null` when every session is unknown, so
+/// that no zero stands for figures nobody knows; it reads leniently, as [`Usage`] does.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(into = "TotalsJson", from = "TotalsJson")]
 pub struct Totals {
     pub sessions: u32,
     pub unknown: u32,
     pub usage: Usage,
 }
 
+/// [`Totals`] as JSON.
+#[derive(Serialize, Deserialize)]
+struct TotalsJson {
+    sessions: u32,
+    unknown: u32,
+    usage: Option<Usage>,
+}
+
+impl From<Totals> for TotalsJson {
+    fn from(t: Totals) -> Self {
+        let all_unknown = t.sessions > 0 && t.unknown >= t.sessions;
+        TotalsJson {
+            sessions: t.sessions,
+            unknown: t.unknown,
+            usage: (!all_unknown).then_some(t.usage),
+        }
+    }
+}
+
+impl From<TotalsJson> for Totals {
+    fn from(t: TotalsJson) -> Self {
+        Totals {
+            sessions: t.sessions,
+            unknown: t.unknown,
+            usage: t.usage.unwrap_or_default(),
+        }
+    }
+}
+
 impl Totals {
+    /// `n` more sessions whose figures are unknown.
+    pub fn add_unknown(&mut self, n: u32) {
+        self.sessions = self.sessions.saturating_add(n);
+        self.unknown = self.unknown.saturating_add(n);
+    }
+
     fn add(&mut self, usage: Option<&Usage>) {
         self.sessions = self.sessions.saturating_add(1);
         match usage {

@@ -648,6 +648,7 @@ fn run_with_tamper(
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
     };
     run_driver(&d, from)
 }
@@ -3116,6 +3117,7 @@ fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts:
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -3322,6 +3324,7 @@ fn run_keep(w: &World, gh: &FakeGh, starter: &dyn SessionStarter, parts: &Parts)
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -5811,6 +5814,7 @@ fn run_notified(
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -6141,6 +6145,7 @@ fn run_down_at(
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
     };
     let end = run_driver(&d, None);
     (end, down.seen.into_inner())
@@ -6414,6 +6419,7 @@ fn outage_waits_share_the_cap() {
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
     };
     let got = run_driver(&d, None);
     assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
@@ -6539,6 +6545,7 @@ fn claude_and_github_both_down() {
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
     };
     let got = run_driver(&d, None);
     let seen = down.seen.into_inner();
@@ -11093,6 +11100,7 @@ fn usage_with(input: u64, cost_usd: f64) -> factoryctl::state::Usage {
         cache_written: 1,
         cost_usd,
         models: vec!["claude-sonnet-5-5".into()],
+        more_models: 0,
     }
 }
 
@@ -11195,6 +11203,7 @@ fn usage_per_session_area_and_run() {
         cache_written: 2,
         cost_usd: 1.5,
         models: vec!["claude-sonnet-5-5".into()],
+        more_models: 0,
     };
     assert_eq!(
         area_totals(&w),
@@ -11307,10 +11316,11 @@ fn usage_file_failures_stop_nothing() {
             );
         }
         if row == "cannot be written" {
-            // Read as no sessions: totals of none, never of these two.
-            let none = Some(factoryctl::state::Totals::default());
-            assert_eq!(area_totals(&w), none, "row {row}");
-            assert_eq!(run_totals(&w), none, "row {row}");
+            // Ruling R15: the two sessions whose figures could not be kept count as unknown, never
+            // left out.
+            let missed = unknown(2);
+            assert_eq!(area_totals(&w), missed, "row {row}");
+            assert_eq!(run_totals(&w), missed, "row {row}");
             std::fs::remove_dir(&tmp).unwrap();
         } else {
             assert_eq!(area_totals(&w), None, "row {row}");
@@ -11331,4 +11341,33 @@ fn unknown(n: u32) -> Option<factoryctl::state::Totals> {
         unknown: n,
         usage: Default::default(),
     })
+}
+
+/// Ruling R15: a session whose figures could not be kept counts as unknown in the area's and the
+/// run's totals, beside the sessions that were kept; the file holds only those.
+#[test]
+fn usage_not_kept_counts_as_unknown() {
+    use factoryctl::state::{Totals, UsageRecord};
+    let w = world(&["07"]);
+    let tmp = w
+        .paths
+        .usage()
+        .with_file_name(format!("usage.json.tmp-{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    // Writable again during the wait after the first session.
+    let again = tmp.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || std::fs::remove_dir(&again).unwrap()));
+    let (a, b) = (result_with(10, 0.5), result_with(20, 1.0));
+    let got = two_sessions(&w, &[&a], &[&b]);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let record = UsageRecord::load(&w.paths).unwrap();
+    assert_eq!(record.sessions.len(), 1);
+    assert_eq!(record.sessions[0].session, 2);
+    let want = Some(Totals {
+        sessions: 2,
+        unknown: 1,
+        usage: usage_with(20, 1.0),
+    });
+    assert_eq!(area_totals(&w), want);
+    assert_eq!(run_totals(&w), want);
 }

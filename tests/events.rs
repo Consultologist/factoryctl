@@ -27,6 +27,7 @@ fn used(input: u64, cost_usd: f64) -> Usage {
         cache_written: input * 2,
         cost_usd,
         models: vec!["claude-haiku-5".into(), "claude-sonnet-5-5".into()],
+        more_models: 0,
     }
 }
 
@@ -247,7 +248,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                     usage: Usage::default(),
                 }),
             },
-            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":2,"unknown":2,"usage":{"input":0,"output":0,"cache_read":0,"cache_written":0,"cost_usd":0.0,"models":[]}}}"#,
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":2,"unknown":2,"usage":null}}"#,
             "2026-11-23 10:15:00Z  run ended, exit 0, built; the run's 2 sessions, all unknown",
         ),
         (
@@ -1134,4 +1135,35 @@ fn link_out_reason() {
     ] {
         assert!(a.contains(want), "no {want:?} in {a}");
     }
+}
+
+/// The figures inside events read leniently (0.3.0, #82, review Minor 3): a field a later version
+/// adds to them does not make the line unreadable.
+#[test]
+fn usage_in_events_reads_fields_added_later() {
+    let line = r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456","pins":[],"totals":{"sessions":1,"unknown":0,"later":true,"usage":{"input":1,"output":2,"cache_read":3,"cache_written":4,"cost_usd":0.5,"models":["m"],"later":7}}}"#;
+    let e: Envelope = serde_json::from_str(line).unwrap();
+    match e.event {
+        Event::AreaBuilt {
+            totals: Some(t), ..
+        } => assert_eq!((t.sessions, t.usage.input, t.usage.cost_usd), (1, 1, 0.5)),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// More than 20 models across sessions (review Minor 2): the first 20 names are kept, the rest
+/// counted, so a session's own `result` lines cannot make an event line grow without a bound.
+#[test]
+fn usage_models_capped_in_text() {
+    let mut u = Usage::default();
+    for n in 0..25 {
+        u.add(&Usage {
+            models: vec![format!("m{n:02}")],
+            ..Usage::default()
+        });
+    }
+    assert_eq!(u.models.len(), 20);
+    assert_eq!(u.more_models, 5);
+    let text = usage_text(&u);
+    assert!(text.ends_with("m19, and 5 more)"), "{text}");
 }
