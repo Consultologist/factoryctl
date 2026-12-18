@@ -2534,7 +2534,7 @@ fn what_a_command_is_fed_is_read_unless_it_is_a_known_non_shell() {
         ("frob <<EOF\n$x\nEOF", false),
         ("cat <<< 'gh issue close 7'", true),
         ("grep -c x <<< \"$var\"", true),
-        ("while read -r l; do echo \"$l\"; done <<< \"$list\"", true),
+        ("while read -r l; do echo \"$l\"; done <<< \"$list\"", false),
         ("jq . <<< \"$json\"", true),
         ("cat > /tmp/a.md <<EOF\n$x\nEOF", true),
         ("python3 <<EOF\nprint($x)\nEOF", true),
@@ -2583,5 +2583,58 @@ fn a_runners_command_from_a_placeholder_or_an_expansion() {
         ("echo x | xargs -n1", true),
         ("echo x | xargs -I{} echo {}", true),
         ("parallel -j 4 echo {} ::: a", true),
+    ]);
+}
+
+/// xargs, parallel and find -exec run only programs on a short read-only list (#97, S13-S15).
+#[test]
+fn runners_run_only_listed_programs() {
+    check_all(&[
+        ("echo x | xargs env gh issue close", false),
+        ("echo x | xargs timeout 5 git push", false),
+        ("echo x | xargs nice git push", false),
+        ("echo x | xargs nohup git push", false),
+        ("echo x | xargs stdbuf -o0 git push", false),
+        ("echo x | xargs command git push", false),
+        ("echo x | xargs sudo git push", false),
+        ("echo x | xargs setsid git push", false),
+        ("echo x | xargs time git push", false),
+        ("echo x | xargs rm", false),
+        ("echo x | xargs --frob grep x", false),
+        ("parallel ::: 'gh issue close 7'", false),
+        ("parallel :::+ 'gh issue close 7'", false),
+        ("parallel :::: /tmp/cmds", false),
+        ("parallel < /tmp/cmds", false),
+        ("find . -exec rm {} \\;", false),
+        (
+            "find . -name x -exec grep -l y {} \\; -exec sh -c x \\;",
+            false,
+        ),
+        ("find . -okdir mv {} /tmp \\;", false),
+        ("echo x | xargs", true),
+        ("git ls-files | xargs grep -n foo", true),
+        ("echo x | xargs -n1 wc -l", true),
+        ("printf '%s\\n' a b | xargs -I{} echo {}", true),
+        ("parallel -j 4 echo {} ::: a b", true),
+        ("find . -name '*.rs' -exec grep -l x {} +", true),
+        ("find . -name x -exec sha256sum {} \\; -print", true),
+        ("find . -type f -execdir wc -l {} +", true),
+    ]);
+}
+
+/// done, sed and awk can run commands; a here-document whose pipeline goes on to a shell is
+/// read (#97, S15).
+#[test]
+fn input_to_a_pipeline_that_reaches_a_shell_is_read() {
+    check_all(&[
+        ("cat <<EOF | bash\n$x\nEOF", false),
+        ("cat <<'EOF' | bash\ngh issue close 7\nEOF", false),
+        ("cat <<< 'gh issue close 7' | sh", false),
+        ("cat <<< 'gh issue close 7' | grep gh | sh -s", false),
+        ("sed 1p <<< \"$x\"", false),
+        ("awk '{print}' <<< \"$x\"", false),
+        ("cat <<EOF | grep x\n$x\nEOF", true),
+        ("cat <<< 'gh issue close 7' | wc -l", true),
+        ("cat <<EOF || bash\nhi\nEOF", true),
     ]);
 }

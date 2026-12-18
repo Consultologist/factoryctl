@@ -107,9 +107,48 @@ const RUNNER_VALUED: [&str; 24] = [
     "--joblog",
     "--tmpdir",
 ];
-/// The shells, as the program `xargs` or `parallel` runs.
-const SHELLS: [&str; 5] = ["bash", "sh", "dash", "zsh", "ksh"];
-
+/// Their options that take no value.
+const RUNNER_FLAGS: [&str; 14] = [
+    "-0",
+    "--null",
+    "-r",
+    "--no-run-if-empty",
+    "-t",
+    "--verbose",
+    "-p",
+    "--interactive",
+    "-x",
+    "--exit",
+    "-k",
+    "--keep-order",
+    "--will-cite",
+    "--bar",
+];
+/// The programs `xargs`, `parallel` and `find -exec` may run (#97): they only read.
+const RUNNER_ALLOWED: [&str; 22] = [
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "cat",
+    "wc",
+    "head",
+    "tail",
+    "ls",
+    "stat",
+    "file",
+    "sha1sum",
+    "sha256sum",
+    "md5sum",
+    "du",
+    "basename",
+    "dirname",
+    "echo",
+    "printf",
+    "jq",
+    "true",
+    "test",
+];
 /// What may stand before a path named in shell text: start, `/`, whitespace, a
 /// quote, `=`, `:`, the end of a `$` expansion (`}`, `)`), or a shell
 /// separator, a redirection or a brace expansion. Here and in [`AFTER`], `\x01` is a
@@ -328,8 +367,6 @@ pub struct ShellRules {
     /// `GH_TOKEN` and `GITHUB_TOKEN` as words, and `${!prefix*}`, which lists the names.
     token: Regex,
     token_names: Regex,
-    /// `xargs`, `parallel` or `find -exec` running `git`, `gh` or `factoryctl`.
-    runner: Regex,
 
     /// The command and its regex.
     forbid: Vec<(String, Regex)>,
@@ -425,7 +462,7 @@ impl ShellRules {
                 pushes: self.push_args(cmd),
             })
             .collect();
-        let rules: [fn(&ShellRules, &Text) -> Option<String>; 12] = [
+        let rules: [fn(&ShellRules, &Text) -> Option<String>; 11] = [
             writing_commands,
             merging,
             tags_and_releases,
@@ -437,7 +474,6 @@ impl ShellRules {
             forbidden_commands,
             git_aliases_and_push_settings,
             the_tokens_names,
-            runners,
         ];
         match self
             .fed_to_a_shell(command)
@@ -484,8 +520,9 @@ fn separates(c: char) -> bool {
 
 /// Programs known not to run what their input holds as shell commands. A here-string or a
 /// here-document given to any other program, or to a `{ … }` group or a subshell, is read as
-/// a command (#97). Python, Node, Ruby and Perl run their own code, a named limit.
-const NOT_SHELLS: [&str; 44] = [
+/// a command (#97). Python, Node, Ruby and Perl run their own code, a named limit. Not `done` (a
+/// loop's body can run a shell), `sed` (its `e` command) or `awk` (`system`).
+const NOT_SHELLS: [&str; 40] = [
     "cat",
     "tee",
     "grep",
@@ -500,9 +537,6 @@ const NOT_SHELLS: [&str; 44] = [
     "sort",
     "uniq",
     "tr",
-    "sed",
-    "awk",
-    "gawk",
     "cut",
     "base64",
     "xxd",
@@ -514,7 +548,6 @@ const NOT_SHELLS: [&str; 44] = [
     "read",
     "mapfile",
     "readarray",
-    "done",
     "echo",
     "printf",
     "python",
@@ -676,7 +709,21 @@ impl ShellRules {
                 c.get(start..i).unwrap_or_default(),
                 c.get(end..stop).unwrap_or_default(),
             );
-            let read = !NOT_SHELLS.contains(&program.as_str());
+            // Its own command, and every later one of its pipeline on this line (`cat <<EOF | bash`).
+            let mut read = !NOT_SHELLS.contains(&program.as_str());
+            let mut at = stop;
+            while c.get(at) == Some(&'|') && c.get(at + 1) != Some(&'|') {
+                let from = at + 1 + usize::from(c.get(at + 1) == Some(&'&'));
+                let to = c
+                    .get(from..)
+                    .unwrap_or_default()
+                    .iter()
+                    .position(|&ch| separates(ch))
+                    .map_or(c.len(), |k| from + k);
+                let next = program_of(c.get(from..to).unwrap_or_default(), &[]);
+                read |= !NOT_SHELLS.contains(&next.as_str());
+                at = to;
+            }
             i = end.max(i + 2);
             if string {
                 if !read {
@@ -860,11 +907,6 @@ impl ShellRules {
             forbid,
             token: re(r"\b(?:GH_TOKEN|GITHUB_TOKEN)\b")?,
             token_names: re(r"\$\{!([A-Za-z_][A-Za-z0-9_]*)[*@]\}")?,
-            runner: re(concat!(
-                r"(?:^|[\s/;&|(`\x01])(?:xargs|parallel)\b[^;&|\n]*?[\s/\x01](?:git|gh|factoryctl)(?:$|[\s;&|)`\x01])",
-                // Any words up to the `;` or `+` that ends the command (`-exec env gh …`).
-                r"|\bfind\b[^;&|\n]*\s-(?:exec|execdir|ok|okdir)\s+(?:[^;+\n]*?[\s/\x01])?(?:git|gh|factoryctl)(?:$|[\s;&|)`\x01])",
-            ))?,
         })
     }
 
@@ -1253,16 +1295,6 @@ fn git_aliases_and_push_settings(re: &ShellRules, text: &Text) -> Option<String>
     .map(|(_, reason)| reason.to_string())
 }
 
-/// Rule 14 (0.3.0, #97): `xargs`, `parallel` or `find -exec`, `-execdir`, `-ok` or `-okdir`
-/// running `git`, `gh` or `factoryctl`, which gives it words the guard never sees.
-fn runners(re: &ShellRules, text: &Text) -> Option<String> {
-    re.runner.is_match(text.cmd).then(|| {
-        "the guard cannot see what xargs, parallel or find -exec gives git, gh or factoryctl: run \
-         it directly, with its subcommand written out"
-            .to_string()
-    })
-}
-
 /// Rule 13 (0.3.0, #97): the session's GitHub token named, as a word (`$GH_TOKEN`,
 /// `${GITHUB_TOKEN}`, `printenv GH_TOKEN`) or by a prefix that lists it (`${!GH_*}`). GitHub is
 /// reached through gh, whose commands the guard reads; a program that reads its own environment
@@ -1283,14 +1315,21 @@ fn the_tokens_names(re: &ShellRules, text: &Text) -> Option<String> {
     })
 }
 
-/// `xargs` or `parallel` whose command is its placeholder (`-I R`, `-i`, `--replace`, and
-/// `{…}` for parallel), an expansion, or a shell: what runs is in its input, which the guard
-/// never sees (#97). With no command, `xargs` runs `echo`.
+/// `xargs`, `parallel` and `find -exec`, `-execdir`, `-ok` or `-okdir` may run only the programs
+/// in [`RUNNER_ALLOWED`], which only read (#97): what they run takes words from their input or
+/// the files found, which the guard never sees. A wrapper (`env`, `timeout`, `sudo`), a
+/// placeholder, an expansion, an unknown program, an option the guard cannot read, and
+/// `parallel` with no command (it runs its arguments) are refused. `xargs` with no command runs
+/// `echo`.
 fn runners_command(reading: &Reading) -> Option<String> {
-    let refuse = || {
-        "the guard cannot read the command xargs or parallel runs: write it out, not as a \
-         placeholder, a variable or a shell"
-            .to_string()
+    let refuse = |what: &str| {
+        format!(
+            "{what} may run only {}: the program it runs takes words the guard never sees",
+            RUNNER_ALLOWED.join(", ")
+        )
+    };
+    let allowed = |text: &str, unreadable: bool| {
+        !unreadable && RUNNER_ALLOWED.contains(&text.rsplit('/').next().unwrap_or_default())
     };
     let mut words = reading.words().peekable();
     while let Some(token) = words.next() {
@@ -1298,57 +1337,73 @@ fn runners_command(reading: &Reading) -> Option<String> {
             continue;
         };
         let name = text.rsplit('/').next().unwrap_or_default();
+        if name == "find" {
+            // Each -exec's program, up to its `;` or `+`.
+            let mut program_next = false;
+            while let Some(Token::Word {
+                text, unreadable, ..
+            }) = words.peek()
+            {
+                let (text, unreadable) = (text.clone(), *unreadable);
+                words.next();
+                if program_next {
+                    if !allowed(&text, unreadable) {
+                        return Some(refuse("find -exec"));
+                    }
+                    program_next = false;
+                    continue;
+                }
+                if matches!(text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    program_next = true;
+                }
+            }
+            if program_next {
+                return Some(refuse("find -exec"));
+            }
+            continue;
+        }
         let parallel = name == "parallel";
         if name != "xargs" && !parallel {
             continue;
         }
-        let mut replace: Vec<String> = Vec::new();
-        if parallel {
-            replace.push("{}".to_string());
-        }
-        // The next word may be a value (`-I R`), or an unknown option's value or the command.
-        let mut value_of: Option<String> = None;
-        let mut either = false;
+        let what = if parallel { "parallel" } else { "xargs" };
+        // Its options, then its command: the first word that is no option or option's value.
+        let mut value_next = false;
+        let mut command = None;
         while let Some(Token::Word {
             text, unreadable, ..
         }) = words.peek()
         {
             let (text, unreadable) = (text.clone(), *unreadable);
             words.next();
-            if let Some(option) = value_of.take() {
-                if option == "-I" {
-                    replace.push(text);
-                }
+            if std::mem::replace(&mut value_next, false) {
                 continue;
             }
-            if text.starts_with('-') && text != "-" {
-                if let Some(r) = text.strip_prefix("--replace=") {
-                    replace.push(r.to_string());
-                } else if text == "--replace" || text == "-i" {
-                    replace.push("{}".to_string());
-                } else if let Some(r) = text.strip_prefix("-i") {
-                    replace.push(r.to_string());
-                } else if let Some(r) = text.strip_prefix("-I").filter(|r| !r.is_empty()) {
-                    replace.push(r.to_string());
-                } else if RUNNER_VALUED.contains(&text.as_str()) {
-                    value_of = Some(text);
-                } else if !text.contains('=') && !RUNNER_VALUED.iter().any(|o| text.starts_with(o))
-                {
-                    either = true;
-                }
-                continue;
-            }
-            let program = text.rsplit('/').next().unwrap_or_default();
-            let placeholder = replace
-                .iter()
-                .any(|r| !r.is_empty() && text.contains(r.as_str()))
-                || (parallel && text.contains('{'));
-            if unreadable || placeholder || SHELLS.contains(&program) {
-                return Some(refuse());
-            }
-            if !std::mem::replace(&mut either, false) {
+            if parallel && text.starts_with(":::") {
                 break;
             }
+            if text.starts_with('-') && text != "-" {
+                let joined = text.contains('=')
+                    || RUNNER_VALUED
+                        .iter()
+                        .any(|o| !o.starts_with("--") && text != *o && text.starts_with(o));
+                let flag = RUNNER_FLAGS.contains(&text.as_str())
+                    || text.starts_with("-i")
+                    || text.starts_with("-e");
+                if RUNNER_VALUED.contains(&text.as_str()) {
+                    value_next = true;
+                } else if !joined && !flag {
+                    return Some(refuse(what));
+                }
+                continue;
+            }
+            command = Some((text, unreadable));
+            break;
+        }
+        match command {
+            Some((text, unreadable)) if !allowed(&text, unreadable) => return Some(refuse(what)),
+            None if parallel => return Some(refuse(what)),
+            _ => {}
         }
     }
     None
