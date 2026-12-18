@@ -2246,6 +2246,7 @@ impl Tamper for Untouched {
     fn check_worktree(
         &self,
         _: &str,
+        _: Option<&str>,
     ) -> Result<factoryctl::tamper::Worktree, factoryctl::tamper::TamperFailure> {
         Ok(factoryctl::tamper::Worktree::Current)
     }

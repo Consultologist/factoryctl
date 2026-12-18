@@ -9,7 +9,7 @@ pub mod plans;
 pub mod status;
 pub mod stop;
 
-pub use counts::Counts;
+pub use counts::{Counts, Start};
 pub use lock::RunLock;
 pub use plans::{AreaPlans, PlansRecord};
 pub use status::{DriverStatus, Mode};

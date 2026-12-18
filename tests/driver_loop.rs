@@ -165,6 +165,8 @@ struct FakeTamper(
     Scripted<Result<Worktree, TamperFailure>>,
     /// The area of each worktree asked about.
     Mutex<Vec<String>>,
+    /// The commit each worktree check was bounded by.
+    Mutex<Vec<Option<String>>>,
 );
 
 impl FakeTamper {
@@ -174,6 +176,7 @@ impl FakeTamper {
             Scripted::new(checkout),
             Scripted::new(vec![]),
             Mutex::default(),
+            Mutex::default(),
         )
     }
 }
@@ -182,8 +185,9 @@ impl Tamper for FakeTamper {
     fn check(&self) -> Result<Checked, TamperFailure> {
         self.0.next().unwrap_or(Ok(current(&[])))
     }
-    fn check_worktree(&self, area: &str) -> Result<Worktree, TamperFailure> {
+    fn check_worktree(&self, area: &str, since: Option<&str>) -> Result<Worktree, TamperFailure> {
         self.2.lock().unwrap().push(area.to_string());
+        self.3.lock().unwrap().push(since.map(str::to_string));
         self.1.next().unwrap_or(Ok(Worktree::Current))
     }
 }
@@ -7930,6 +7934,45 @@ fn failed_update_of_a_checkout_behind_is_waited_out() {
     }
 }
 
+/// The wait's words say what failed: an update that gave no answer is the session service's, not
+/// GitHub's (final review, M3); a failed fetch may be GitHub's.
+#[test]
+fn failed_update_wait_says_what_failed() {
+    let rows: Vec<(&str, Result<Updated, String>, bool)> = vec![
+        (
+            "no answer",
+            Err("no answer within 600 seconds".into()),
+            true,
+        ),
+        (
+            "fetch failed",
+            Ok(Updated::FetchFailed("down".into())),
+            false,
+        ),
+    ];
+    for (name, failure, update) in rows {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        for _ in 0..3 {
+            starter.push_update(failure.clone());
+        }
+        starter.push_update(Ok(moved()));
+        starter.push_session(exited(0), &[]);
+        let parts = parts_with(vec![behind(), behind(), behind(), Ok(current(&[]))]);
+        run(&w, gh, &starter, &parts, None);
+        let detail = events(&w)
+            .iter()
+            .find_map(|e| match &e.event {
+                Event::SessionWaitStarted { detail, .. } => Some(detail.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}: no wait"));
+        let said = "the update before the session gave no answer, not GitHub";
+        assert_eq!(detail.contains(said), update, "{name}: {detail}");
+        assert!(detail.contains("behind main"), "{name}: {detail}");
+    }
+}
+
 /// With the area's waiting used up, a checkout that stays behind ends the run as every other
 /// GitHub wait does, no session counted.
 #[test]
@@ -8277,7 +8320,7 @@ impl Tamper for DownTamper<'_> {
         }
         Err(TamperFailure::Unreachable("down".into()))
     }
-    fn check_worktree(&self, _: &str) -> Result<Worktree, TamperFailure> {
+    fn check_worktree(&self, _: &str, _: Option<&str>) -> Result<Worktree, TamperFailure> {
         Ok(Worktree::Current)
     }
 }
@@ -8459,6 +8502,7 @@ fn parts_with_worktree(
             Scripted::new(checkout),
             Scripted::new(worktree),
             Mutex::default(),
+            Mutex::default(),
         ),
         ..Parts::good()
     }
@@ -8619,6 +8663,158 @@ fn absent_worktree_is_logged_after_the_first_session() {
     }
 }
 
+// ---- the commit an area started from (final review, I1) ----
+
+fn counts_text(w: &World) -> String {
+    std::fs::read_to_string(w.paths.counts()).unwrap_or_default()
+}
+
+/// The worktree checks of the run, each with the commit it was bounded by.
+fn bounds(parts: &Parts) -> Vec<Option<String>> {
+    parts.tamper.3.lock().unwrap().clone()
+}
+
+/// Before the area's first session the integration branch's newest commit is recorded, and every
+/// later check of its worktree is bounded by it: the first session cannot choose to start the
+/// area's branch from an older commit (the check itself is in tests/tamper.rs). The retry of a
+/// session that never connected is not the first session, but nothing was counted: the record is
+/// kept, not made again.
+#[test]
+fn area_start_bounds_later_sessions() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 2;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(0), &[]);
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 3);
+    let head = Some(HEAD.to_string());
+    assert_eq!(bounds(&parts), [None, head.clone(), head]);
+    let text = counts_text(&w);
+    assert!(
+        text.contains(&format!("integration_at_start = \"{HEAD}\"")),
+        "{text}"
+    );
+    assert!(!session_logs(&w).contains("had sessions before"));
+}
+
+/// The record is saved before the session is counted: a session that is not started after it
+/// (here the area's waiting is used up) leaves the record and no count.
+#[test]
+fn area_start_saved_before_the_count() {
+    let (w, gh) = one_session();
+    std::fs::write(
+        w.paths.counts(),
+        "[areas.\"07\"]\nwaited_minutes = 100000\n",
+    )
+    .unwrap();
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    run(&w, gh, &starter, &parts, None);
+    assert!(starter.calls().is_empty());
+    assert_eq!(used(&w, "07"), 0);
+    let text = counts_text(&w);
+    assert!(
+        text.contains(&format!("integration_at_start = \"{HEAD}\"")),
+        "{text}"
+    );
+}
+
+/// An area with sessions counted before the record was kept: its next session goes on, unbounded
+/// as before, with the integration branch's newest commit recorded and one line in its log. The
+/// sessions after it are bounded.
+#[test]
+fn older_area_without_a_record_is_recorded_and_goes_on() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 3;
+    std::fs::write(w.paths.counts(), "[areas.\"07\"]\nused = 1\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 2);
+    assert_eq!(bounds(&parts), [None, Some(HEAD.to_string())]);
+    let logs = session_logs(&w);
+    assert_eq!(logs.matches("had sessions before").count(), 1, "{logs}");
+    assert!(logs.contains(HEAD), "{logs}");
+    assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+}
+
+/// A record that cannot be read, or that is missing where one must be, stops the run as `config`
+/// before the worktree is looked at: never "behind".
+#[test]
+fn area_start_unreadable_or_missing_stops() {
+    for (name, text, want) in [
+        (
+            "not a commit",
+            "[areas.\"07\"]\nused = 1\nintegration_at_start = \"m39-build\"\n",
+            "m39-build",
+        ),
+        (
+            "missing",
+            "starts_recorded = true\n\n[areas.\"07\"]\nused = 1\n",
+            "no record",
+        ),
+    ] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 3;
+        std::fs::write(w.paths.counts(), text).unwrap();
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let parts = Parts::good();
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::Config, "{name}");
+        assert!(detail.contains(want), "{name}: {detail}");
+        assert!(bounds(&parts).is_empty(), "{name}");
+        assert!(starter.calls().is_empty(), "{name}");
+        assert_eq!(used(&w, "07"), 1, "{name}");
+    }
+}
+
+/// When the integration branch's newest commit cannot be read for the record: tried, then the
+/// owner's when it is not an outage. No session is counted. (An older area, so the check of the
+/// base branch before a first session, which reads the same branch, does not run.)
+#[test]
+fn area_start_not_read_stops() {
+    let (mut w, mut gh) = one_session();
+    w.cfg.sessions.max_sessions = 2;
+    std::fs::write(w.paths.counts(), "[areas.\"07\"]\nused = 1\n").unwrap();
+    gh.on(
+        Method::Get,
+        &format!("{R}/branches/m39-build"),
+        Err(GhError {
+            status: Some(403),
+            message: "forbidden".into(),
+            kind: factoryctl::github::GhErrorKind::Rejected,
+        }),
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::GithubError);
+    assert!(detail.contains("forbidden"), "{detail}");
+    assert!(starter.calls().is_empty());
+    assert_eq!(used(&w, "07"), 1);
+    assert_eq!(w.clock.sleeps()[..2], [MINUTE, MINUTE]);
+    assert!(!counts_text(&w).contains("integration_at_start"));
+}
+
 // ---- 0.3.0, plan 2, Task 7: the approved plan before every session ----
 
 use factoryctl::config::{ApprovedPlan, Plans};
@@ -8714,6 +8910,8 @@ fn record_plans(w: &World, given: Option<&str>, accepted: Option<&str>) {
 
 fn count_sessions(w: &World, n: u32) {
     let mut c = Counts::load(&w.paths).unwrap();
+    // As the driver counts them: with the commit the area started from recorded first.
+    c.record_start("07", HEAD);
     (0..n).for_each(|_| c.record_session("07"));
     c.save(&w.paths).unwrap();
 }

@@ -123,7 +123,7 @@ impl Tamper for FakeTamper {
         self.0.clone()
     }
 
-    fn check_worktree(&self, _: &str) -> Result<Worktree, TamperFailure> {
+    fn check_worktree(&self, _: &str, _: Option<&str>) -> Result<Worktree, TamperFailure> {
         Ok(Worktree::Current)
     }
 }

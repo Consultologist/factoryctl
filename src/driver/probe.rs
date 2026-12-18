@@ -127,8 +127,9 @@ pub trait Tamper {
     fn check(&self) -> Result<Checked, TamperFailure>;
 
     /// `Ok` when every protected file in `area`'s worktree is the owner's, or there is no
-    /// worktree; otherwise as [`Tamper::check`].
-    fn check_worktree(&self, area: &str) -> Result<Worktree, TamperFailure>;
+    /// worktree; otherwise as [`Tamper::check`]. `since` is the integration branch's newest commit
+    /// recorded before the area's first session, if there is one: a worktree is never behind it.
+    fn check_worktree(&self, area: &str, since: Option<&str>) -> Result<Worktree, TamperFailure>;
 }
 
 /// The real check: the build's checkout against its base branch on GitHub.
@@ -150,7 +151,7 @@ impl Tamper for RealTamper<'_> {
         )
     }
 
-    fn check_worktree(&self, area: &str) -> Result<Worktree, TamperFailure> {
-        check_worktree(self.gh, self.cfg, self.protected, area)
+    fn check_worktree(&self, area: &str, since: Option<&str>) -> Result<Worktree, TamperFailure> {
+        check_worktree(self.gh, self.cfg, self.protected, area, since)
     }
 }

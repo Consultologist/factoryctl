@@ -114,7 +114,7 @@ impl Tamper for Untampered {
         Ok(Checked::Current { links: vec![] })
     }
 
-    fn check_worktree(&self, _: &str) -> Result<Worktree, TamperFailure> {
+    fn check_worktree(&self, _: &str, _: Option<&str>) -> Result<Worktree, TamperFailure> {
         Ok(Worktree::Current)
     }
 }
@@ -130,7 +130,7 @@ impl Tamper for OnlyBehind {
         })
     }
 
-    fn check_worktree(&self, _: &str) -> Result<Worktree, TamperFailure> {
+    fn check_worktree(&self, _: &str, _: Option<&str>) -> Result<Worktree, TamperFailure> {
         Ok(Worktree::Current)
     }
 }

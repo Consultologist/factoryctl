@@ -5,6 +5,7 @@
 //! cannot tell, a failed tamper check or an event it cannot write stops the run for the owner.
 
 pub(crate) mod area;
+mod area_start;
 pub(crate) mod base_change;
 mod failed;
 mod login;
@@ -760,10 +761,16 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // Checked first, so a used-up area ends the run before the other checks; checked again
     // below, under the counts lock, where the session is recorded.
     let max = d.cfg.sessions.max_sessions;
-    let first = match Counts::load(d.paths) {
-        Ok(c) if c.allowed(area, max) => c.used(area) == 0,
+    let (first, start) = match Counts::load(d.paths) {
+        Ok(c) if c.allowed(area, max) => (c.used(area) == 0, c.start(area)),
         Ok(_) => return Err(Halt::End(RunEndReason::SessionsUsedUp)),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
+    };
+    // How far behind the worktree may be (final review, I1): never unbounded where a record must
+    // be, so a record that is gone or unreadable stops before the worktree is looked at.
+    let since = match area_start::bound(d, area, start) {
+        Ok(since) => since,
+        Err(why) => return owner(d, area, OwnerReason::Config, why),
     };
     // 2 and 3: the build user's side, the update, the tamper check. GitHub not reached: waited
     // out, then the loop starts again at its top.
@@ -772,7 +779,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         folder_links,
         not_updated,
         worktree,
-    } = match before_session(d, area, &spent_in)? {
+    } = match before_session(d, area, &spent_in, since.as_deref())? {
         Ok(ready) => ready,
         Err(why) => return not_started(d, area, why, status, rows),
     };
@@ -815,6 +822,18 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
             )?;
             rows.base_told = changes;
         }
+    }
+    // The commit the area starts from, recorded before its first session is counted (final
+    // review, I1), or before the next one of an area that had sessions before records were kept.
+    let recorded_now = match since {
+        Some(_) => None,
+        None => match area_start::record(d, area) {
+            Ok(at) => (!first).then_some(at),
+            Err(why) => return not_started(d, area, why, status, rows),
+        },
+    };
+    if let Some(i) = d.clock.interrupted() {
+        return interrupt(d, i);
     }
     // The look just before the session is counted: every unbuilt area, and the snapshot the step
     // after the session marks from.
@@ -915,6 +934,9 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         note(&log, &why);
     }
     note_worktree(d, area, n, &log, rows, worktree);
+    if let Some(at) = recorded_now {
+        note(&log, &area_start::recorded_line(d, area, &at));
+    }
     let mut run = Run {
         area,
         n,
@@ -1129,7 +1151,15 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
         Ok(Some(reason)) => return Ok(Retry::Stop(reason)),
         Err(e) => return Ok(Retry::Owner((area, OwnerReason::Config, e))),
     }
-    match before_session(d, &area, run.log)? {
+    // The record made before the session was counted bounds the worktree from here on.
+    let since = match Counts::load(d.paths)
+        .map_err(|e| e.to_string())
+        .and_then(|c| area_start::bound(d, &area, c.start(&area)))
+    {
+        Ok(since) => since,
+        Err(why) => return Ok(Retry::Owner((area, OwnerReason::Config, why))),
+    };
+    match before_session(d, &area, run.log, since.as_deref())? {
         Ok(ready) => {
             if let Some(why) = ready.not_updated {
                 note(run.log, &why);
@@ -1687,7 +1717,12 @@ fn claude_version_ok(d: &Driver) -> Result<(), String> {
 ///
 /// An interrupt and the stop file are obeyed after each update, after each minute's wait and before
 /// the capped one. Nothing here is counted as a session.
-fn before_session(d: &Driver, area: &str, log: &Path) -> Step<Result<Ready, Before>> {
+fn before_session(
+    d: &Driver,
+    area: &str,
+    log: &Path,
+    since: Option<&str>,
+) -> Step<Result<Ready, Before>> {
     // No user manager of the build user (0.2.0, Task 17): a login or lingering since the last
     // session stops the driver for the owner, before the version and the processes.
     let user = &d.cfg.build_user;
@@ -1773,7 +1808,7 @@ fn before_session(d: &Driver, area: &str, log: &Path) -> Step<Result<Ready, Befo
         let checked = match d.tamper.check() {
             Ok(Checked::Current { links }) => d
                 .tamper
-                .check_worktree(area)
+                .check_worktree(area, since)
                 .map(|worktree| Passed::Both { links, worktree })
                 .map_err(|e| (worktree_path(d, area), e)),
             Ok(Checked::Behind { head, .. }) => Ok(Passed::Behind { head }),
@@ -1810,6 +1845,15 @@ fn before_session(d: &Driver, area: &str, log: &Path) -> Step<Result<Ready, Befo
                             format!("{behind}, and {why}"),
                         )));
                     }
+                    // Waited out as an outage is: the service may be slow, not gone. Said so,
+                    // so the wait is not read as GitHub's (final review, M3).
+                    (Err(_), Some(why)) => (
+                        format!(
+                            "{behind}, and {why}; waited out as an outage, though it was the \
+                             update before the session gave no answer, not GitHub"
+                        ),
+                        true,
+                    ),
                     (_, Some(why)) => (format!("{behind}, and {why}"), true),
                     (_, None) if behind_once => {
                         return Ok(Err(Before::Owner(

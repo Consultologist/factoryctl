@@ -175,6 +175,44 @@ fn allowed_uses_grants() {
     assert!(!c.allowed("a", 8));
 }
 
+/// The commit an area started from (final review, I1): the first record marks the other areas
+/// with sessions as unrecorded, so a record that is gone afterwards is told apart from one never
+/// kept; it survives a reload and a grant.
+#[test]
+fn area_start_records() {
+    const AT: &str = "0123456789abcdef0123456789abcdef01234567";
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    p.ensure().unwrap();
+    let mut c = Counts::default();
+    c.record_session("old");
+    assert_eq!(c.start("new"), Start::NotYet);
+    assert_eq!(c.start("old"), Start::Unrecorded);
+    c.record_start("new", AT);
+    c.record_session("new");
+    c.save(&p).unwrap();
+    Counts::update(&p, |c| -> Result<(), StateError> {
+        c.grant("new", 1);
+        Ok(())
+    })
+    .unwrap();
+    let mut c = Counts::load(&p).unwrap();
+    assert_eq!(c.start("new"), Start::Recorded(AT.to_string()));
+    assert_eq!(c.start("old"), Start::Unrecorded);
+    assert_eq!(c.start("never"), Start::NotYet);
+    c.record_session("later");
+    assert_eq!(c.start("later"), Start::Missing);
+    c.record_start("old", AT);
+    assert_eq!(c.start("old"), Start::Recorded(AT.to_string()));
+    fs::write(
+        p.counts(),
+        "[areas.\"x\"]\nused = 1\nintegration_at_start = \"main\"\n",
+    )
+    .unwrap();
+    let c = Counts::load(&p).unwrap();
+    assert_eq!(c.start("x"), Start::Unreadable("main".to_string()));
+}
+
 #[test]
 fn corrupt_counts_refused() {
     let t = tempfile::tempdir().unwrap();

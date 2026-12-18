@@ -2,7 +2,10 @@
 //! `[areas."<id>"]` with `used = n` and `granted = m`; either key may be omitted when 0. From
 //! 0.2.0 (Task 11) also `waited_minutes` (the minutes charged to waits on usage limits, outages
 //! and sign-in retries) and `wait_granted_minutes` (`grant wait`'s minutes), each omitted when 0,
-//! so a 0.1.0 file still loads.
+//! so a 0.1.0 file still loads. From 0.3.0 (final review, I1) also `integration_at_start`, the
+//! integration branch's newest commit recorded before the area's first session, and at the top
+//! `starts_recorded = true` once any is: from then on an area with sessions and no record has lost
+//! it, unless it is marked `"unrecorded"` (it had sessions before the first record was kept).
 
 use super::{StateError, StatePaths, write_atomic};
 use nix::fcntl::{Flock, FlockArg};
@@ -22,17 +25,44 @@ struct AreaCounts {
     waited_minutes: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     wait_granted_minutes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    integration_at_start: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// The value of `integration_at_start` for an area that had sessions before the first record was
+/// kept.
+const UNRECORDED: &str = "unrecorded";
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Counts {
+    #[serde(default, skip_serializing_if = "is_false")]
+    starts_recorded: bool,
     #[serde(default)]
     areas: BTreeMap<String, AreaCounts>,
+}
+
+/// What `sessions.toml` holds of the commit an area started from (final review, I1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    /// The integration branch's newest commit before the area's first session.
+    Recorded(String),
+    /// No session counted and nothing recorded: the next session is the area's first.
+    NotYet,
+    /// The area had sessions before records were kept: its next session records one.
+    Unrecorded,
+    /// The area has had sessions, but its record is gone: the owner's.
+    Missing,
+    /// The record is not a commit id: the owner's.
+    Unreadable(String),
 }
 
 impl Counts {
@@ -126,6 +156,38 @@ impl Counts {
     pub fn wait_left(&self, area: &str, cap_hours: u32) -> u64 {
         (u64::from(cap_hours) * 60 + u64::from(self.wait_granted_minutes(area)))
             .saturating_sub(u64::from(self.waited_minutes(area)))
+    }
+
+    /// The commit `area` started from, as recorded.
+    pub fn start(&self, area: &str) -> Start {
+        let recorded = self
+            .areas
+            .get(area)
+            .and_then(|a| a.integration_at_start.as_deref());
+        match recorded {
+            Some(UNRECORDED) => Start::Unrecorded,
+            Some(commit) if crate::tamper::is_commit(commit) => Start::Recorded(commit.to_string()),
+            Some(other) => Start::Unreadable(other.to_string()),
+            None if self.used(area) == 0 => Start::NotYet,
+            None if self.starts_recorded => Start::Missing,
+            None => Start::Unrecorded,
+        }
+    }
+
+    /// Records `commit` as the one `area` started from. The first record in the file marks every
+    /// other area that has had sessions as [`Start::Unrecorded`], so that from then on a record
+    /// that is gone is told apart from one never kept.
+    pub fn record_start(&mut self, area: &str, commit: &str) {
+        if !self.starts_recorded {
+            for (id, a) in &mut self.areas {
+                if id != area && a.used > 0 && a.integration_at_start.is_none() {
+                    a.integration_at_start = Some(UNRECORDED.to_string());
+                }
+            }
+            self.starts_recorded = true;
+        }
+        let a = self.areas.entry(area.to_string()).or_default();
+        a.integration_at_start = Some(commit.to_string());
     }
 
     /// `used < max + granted`

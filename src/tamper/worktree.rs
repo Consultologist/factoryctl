@@ -44,11 +44,18 @@ pub enum Worktree {
 /// itself pointed at. With `merge_method = "rebase"` an area's single commits are on that line,
 /// so there only the newest commit counts.
 ///
+/// How far back the worktree may be is bounded by `since`, the integration branch's newest commit
+/// that the driver records before the area's first session (final review, I1): the session that
+/// creates the area's branch chooses the commit it starts from, and a normal push of a branch made
+/// from an older commit on the line would otherwise put every later session of the area on the
+/// owner's older files. So the merge base counts only when it is `since` or comes after it on the
+/// line; an older one stops, naming both. `None` (an area with no record yet) is bounded by the
+/// [`LINE_COMMITS`] read alone.
+///
 /// What is left: an area brought into the integration branch by hand with a rebase or a
 /// fast-forward, or while `merge_method` was `rebase`, put its single commits on the line too. And
-/// how far back the worktree may be has no limit but the [`LINE_COMMITS`] read: a session that gets
-/// its area branch put back (a force push or a deletion, which the guard refuses) starts the next
-/// one on the owner's own older files, with a line in the session's log.
+/// a worktree may still be behind by what the owner brought into the integration branch since the
+/// area's first session: its own older files, with a line in the session's log.
 ///
 /// The files are walked on disk as the checkout's are (untracked and ignored ones count), but for
 /// folders of installed packages, passed over on both sides ([`passed_over`]), and fifos, sockets
@@ -58,6 +65,7 @@ pub fn check_worktree(
     cfg: &BuildConfig,
     protected: &Protected,
     area: &str,
+    since: Option<&str>,
 ) -> Result<Worktree, TamperFailure> {
     let (repo, branch) = (cfg.repository.as_str(), cfg.integration_branch.as_str());
     let area_branch = area_branch(cfg, area);
@@ -168,6 +176,31 @@ pub fn check_worktree(
             ));
         }
     }
+    if let Some(since) = since.filter(|since| *since != base) {
+        let at_or_after = on_first_parent_line(gh, repo, since, &base).map_err(|e| {
+            failed(
+                &format!(
+                    "cannot tell whether commit {base} comes after commit {since} on {branch}"
+                ),
+                e,
+            )
+        })?;
+        let older = match at_or_after {
+            Line::On => None,
+            Line::Off => Some("it is older"),
+            Line::TooFar => {
+                Some("whether it is older could not be told within the commits read from it")
+            }
+        };
+        if let Some(older) = older {
+            return changed(format!(
+                "the commit where {area_branch} left {branch}, {base}, does not count: {older} \
+                 than {since}, {branch}'s newest commit when the area's first session started, \
+                 and a worktree may be behind only as far as that. Rebase {area_branch} onto \
+                 {branch}, or delete it and its worktree"
+            ));
+        }
+    }
     let older = commit_tree(gh, repo, &base).map_err(undecided)?;
     match against(&older).map_err(undecided)? {
         Ok(()) => Ok(Worktree::Behind),
@@ -227,7 +260,8 @@ type OnBase<'a> = &'a dyn Fn(&str, &Entry) -> Result<bool, (String, bool)>;
 ///   proof that a link is the owner's: it also holds what areas merged, and the gate does not look
 ///   at links.
 ///
-/// The outer error is a failed read of the base branch, which is asked about such links only.
+/// The outer error is a failed read of the base branch, which is asked about such links only; it
+/// names the differences found before that link too.
 fn compare(
     github: &BTreeMap<String, Entry>,
     disk: &Disk,
@@ -270,10 +304,12 @@ fn compare(
         let mut error = format!("{path} is a symbolic link, and {why}");
         if committed {
             let held = on_base(path, link).map_err(|(e, waits)| {
-                (
-                    format!("{error}; whether it is {base}'s own could not be read: {e}"),
-                    waits,
-                )
+                // What was found before this link is kept.
+                let mut all = errors.clone();
+                all.push(format!(
+                    "{error}; whether it is {base}'s own could not be read: {e}"
+                ));
+                (all.join("; "), waits)
             })?;
             if held {
                 continue;

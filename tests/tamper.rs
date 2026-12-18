@@ -2222,7 +2222,7 @@ mod first_parents {
         let at = |commit: &str| {
             git(u, &["branch", "-f", "m39-area-07", commit]);
             git(&worktree, &["checkout", "-q", "-B", "m39-area-07", commit]);
-            check_worktree(&gh, &cfg, &protected, "07")
+            check_worktree(&gh, &cfg, &protected, "07", None)
         };
         assert_eq!(at(&newest), Ok(Worktree::Current));
         assert_eq!(at(&first), Ok(Worktree::Behind));
@@ -2240,7 +2240,7 @@ mod first_parents {
             git(&worktree, &["add", "."]);
             git(&worktree, &["commit", "-qm", "work"]);
             git(&worktree, &["push", "-qf", "origin", "m39-area-07"]);
-            let got = check_worktree(&gh, &cfg, &protected, "07");
+            let got = check_worktree(&gh, &cfg, &protected, "07", None);
             assert_eq!(got == Ok(Worktree::Behind), passes, "{got:?}");
         }
 
@@ -2256,13 +2256,13 @@ mod first_parents {
         );
         git(&worktree, &["push", "-qf", "origin", "m39-area-07"]);
         assert_eq!(
-            check_worktree(&gh, &cfg, &protected, "07"),
+            check_worktree(&gh, &cfg, &protected, "07", None),
             Ok(Worktree::Current)
         );
         fs::write(u.join("CLAUDE.md"), "owner's newest rules\n").unwrap();
         commit("the owner again");
         assert_eq!(
-            check_worktree(&gh, &cfg, &protected, "07"),
+            check_worktree(&gh, &cfg, &protected, "07", None),
             Ok(Worktree::Behind)
         );
     }
@@ -2328,6 +2328,8 @@ mod worktree {
         old: Vec<Value>,
         /// The base branch's newest tree.
         base: Vec<Value>,
+        /// The integration branch's newest commit before the area's first session.
+        since: Option<String>,
     }
 
     struct Answers {
@@ -2391,7 +2393,7 @@ mod worktree {
         }
         fn check_gh(&self, gh: &FakeGh) -> Result<Worktree, TamperFailure> {
             let protected = Protected::for_build(&self.cfg).unwrap();
-            check_worktree(gh, &self.cfg, &protected, "07")
+            check_worktree(gh, &self.cfg, &protected, "07", self.since.as_deref())
         }
         fn check(&self) -> Result<Worktree, TamperFailure> {
             self.check_gh(&self.gh(good()))
@@ -2435,6 +2437,7 @@ mod worktree {
             newest: vec![],
             old: vec![],
             base: vec![],
+            since: None,
         };
         for (path, content) in [
             ("CLAUDE.md", "rules\n"),
@@ -2915,6 +2918,119 @@ mod worktree {
             ..good()
         });
         assert_eq!(w.check_gh(&gh), Ok(Worktree::Behind));
+    }
+
+    /// The base branch not read for one link: the differences already found stay in the message
+    /// (final review, M2).
+    #[test]
+    fn base_branch_not_read_keeps_what_differs() {
+        let mut w = wt();
+        w.link("x", ".git");
+        w.newest.push(blob("x", "120000", ".git"));
+        // Before `x` in path order.
+        w.disk(".claude/settings.json", "{\"changed\": true}\n");
+        let gh = w.gh(Answers {
+            base: failed(None, GhErrorKind::Unreachable),
+            ..good()
+        });
+        let got = w.check_gh(&gh);
+        let Err(TamperFailure::Undecided { why, waits: true }) = got else {
+            panic!("{got:?}");
+        };
+        assert!(
+            why.contains(".claude/settings.json differs from m39-integration on GitHub")
+                && why.contains("x is a symbolic link")
+                && why.contains("down"),
+            "{why}"
+        );
+    }
+
+    /// The integration branch's newest commit before the area's first session.
+    const START: &str = "a000000000000000000000000000000000000005";
+    /// A commit before [`COMMIT`] on the integration branch's first-parent line.
+    const BEFORE: &str = "a000000000000000000000000000000000000006";
+
+    /// `commits?sha=<COMMIT>`, page 1: the walk from the merge base.
+    fn line_from_base() -> String {
+        format!("repos/{REPO}/commits?sha={COMMIT}&per_page=100&page=1")
+    }
+
+    /// A worktree behind, whose area started at `since`, the integration branch's line being
+    /// `NEWEST`, `START`, `COMMIT` (the merge base), `BEFORE`.
+    fn started(since: &str, from_base: Result<Value, GhError>) -> (Wt, FakeGh) {
+        let mut w = behind();
+        w.since = Some(since.to_string());
+        let mut gh = w.gh(Answers {
+            line: Ok(json!([
+                listed(NEWEST, &[START]),
+                listed(START, &[COMMIT]),
+                listed(COMMIT, &[BEFORE]),
+                listed(BEFORE, &[]),
+            ])),
+            ..good()
+        });
+        gh.on(Method::Get, &line_from_base(), from_base);
+        (w, gh)
+    }
+
+    /// The reviewer's case (final review, I1): the area's first session started its branch from
+    /// a commit older than the one recorded before it, with a normal push. The next session's
+    /// check stops, naming both commits and what to do.
+    #[test]
+    fn behind_older_than_the_areas_start_stops() {
+        let from_base = Ok(json!([listed(COMMIT, &[BEFORE]), listed(BEFORE, &[])]));
+        let (w, gh) = started(START, from_base);
+        let found = w.stops("older than the start", &gh);
+        let why = found.last().unwrap();
+        assert!(
+            why.contains(START)
+                && why.contains(COMMIT)
+                && why.contains("Rebase m39-area-07 onto m39-integration")
+                && why.contains("delete"),
+            "{found:?}"
+        );
+        // The owner's newer files are what differ.
+        assert!(
+            found
+                .iter()
+                .any(|p| p == "CLAUDE.md differs from m39-integration on GitHub"),
+            "{found:?}"
+        );
+        // The older commit's files are never read.
+        assert!(!gh.calls().iter().any(|c| c.1 == old_tree_path()));
+    }
+
+    /// Behind, at the recorded commit or one after it on the line: as before.
+    #[test]
+    fn behind_since_the_areas_start_passes() {
+        // The merge base is the recorded commit: nothing more is read.
+        let (w, gh) = started(COMMIT, failed(None, GhErrorKind::Other));
+        assert_eq!(w.check_gh(&gh), Ok(Worktree::Behind));
+        assert!(!gh.calls().iter().any(|c| c.1 == line_from_base()));
+        // The merge base came after the recorded commit.
+        let from_base = Ok(json!([listed(COMMIT, &[BEFORE]), listed(BEFORE, &[])]));
+        let (w, gh) = started(BEFORE, from_base);
+        assert_eq!(w.check_gh(&gh), Ok(Worktree::Behind));
+        // No record: as before.
+        let w = behind();
+        assert_eq!(w.check(), Ok(Worktree::Behind));
+    }
+
+    /// The walk from the merge base not read: never "behind".
+    #[test]
+    fn areas_start_not_read_is_undecided() {
+        for (kind, waits) in [
+            (GhErrorKind::Unreachable, true),
+            (GhErrorKind::Other, false),
+        ] {
+            let (w, gh) = started(START, failed(None, kind));
+            let got = w.check_gh(&gh);
+            let Err(TamperFailure::Undecided { why, waits: w }) = got else {
+                panic!("{kind:?}: {got:?}");
+            };
+            assert_eq!(w, waits, "{kind:?}");
+            assert!(why.contains(START) && why.contains("down"), "{why}");
+        }
     }
 
     /// A link to nothing is judged by where its way leads by its text, when that is in the
