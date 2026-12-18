@@ -37,7 +37,7 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
             v.integration,
             v.required_checks.join(", ")
         )),
-        text("- a tag ruleset blocking creation, update and deletion for all but the owner;"),
+        text("- a tag ruleset on all tags blocking creation, update and deletion, which no one but the repository admin role or the owner may bypass (doctor sees the bypass list only with an admin's token, so check it here);"),
         text(&format!(
             "- secrets only in environments whose deployment rules are each {}, a tag pattern (the tag ruleset above keeps sessions from making tags), or {} with {} as the environment's only required reviewer;",
             v.base, v.integration, v.owner
@@ -234,6 +234,18 @@ mod tests {
         let v = fixture_values();
         for s in &steps(&v)[1..4] {
             assert!(!has(s, "Automatically delete head branches"), "{}", s.title);
+        }
+    }
+
+    /// R30: who may bypass the tag ruleset is the owner's to check, since doctor may not see it.
+    #[test]
+    fn github_step_says_who_may_bypass_the_tag_ruleset() {
+        for s in steps(&fixture_values()).iter().take(4) {
+            assert!(has(
+                s,
+                "which no one but the repository admin role or the owner may bypass (doctor sees \
+                 the bypass list only with an admin's token, so check it here)"
+            ));
         }
     }
 

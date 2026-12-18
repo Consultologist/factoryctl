@@ -134,8 +134,13 @@ user's deploy key could push straight to the integration branch around the gate,
 tag. **`run` refuses to start without them** (exit 5), and `doctor` checks them. A rule counts only
 when its ruleset's `enforcement` is `active` (an `evaluate` ruleset enforces nothing); each ruleset
 is read on its own to tell. **Accepted limit:** a ruleset's `bypass_actors` are visible only to an
-admin, so `run` and `doctor` cannot see a bypass; that the branch rulesets have none, and the tag
-ruleset only the owner, is a step `setup` prints. (**Decided (A6):** `deletion` and the tag ruleset
+admin, so `run` cannot see a bypass; that the branch rulesets have none, and the tag
+ruleset only the owner, is a step `setup` prints. Since 0.3.0 (ruling R30), `doctor` reads
+`bypass_actors` where a ruleset's answer has them, for the tag ruleset an environment's tag rule
+relies on (#68): empty, or only the repository admin role
+or `[gate] owner`'s own user, passes; anyone else is a `✗` naming the actor; a list it cannot read is
+a `✗`; and with no `bypass_actors` in the answer (a token that is not an admin's) a `!` says the owner
+checks them by hand. (**Decided (A6):** `deletion` and the tag ruleset
 are new; M39 required only `pull_request`, `required_status_checks` and `non_fast_forward`.)
 
 **Tested** on a throwaway public repository on the Free plan (2026-11-21): with a branch ruleset

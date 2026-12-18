@@ -460,29 +460,183 @@ fn user(login: &str) -> Value {
     json!({"type": "User", "reviewer": {"login": login, "id": 7}})
 }
 
-/// `repo`'s rulesets: `tag` an active tag ruleset (id 9) covering all tags, with creation, update
-/// and deletion, `enforcement` as given; `None`, no tag ruleset at all.
+/// `repo`'s rulesets: an active tag ruleset (id 9) covering `include`, with creation, update and
+/// deletion, `enforcement` as given, and no one who may bypass it; `None`, no tag ruleset at all.
 fn tag_ruleset(gh: &mut FakeGh, repo: &str, enforcement: Option<&str>, include: &str) {
-    let Some(enforcement) = enforcement else {
-        gh.on(
-            Method::Get,
-            &format!("{repo}/rulesets?includes_parents=true&{PAGE}"),
-            Ok(json!([{"id": 3, "target": "branch", "enforcement": "active"}])),
-        );
-        return;
-    };
+    match enforcement {
+        None => {
+            gh.on(
+                Method::Get,
+                &format!("{repo}/rulesets?includes_parents=true&{PAGE}"),
+                Ok(json!([{"id": 3, "target": "branch", "enforcement": "active"}])),
+            );
+        }
+        Some(e) => tag_ruleset_with(gh, repo, e, include, Some(json!([]))),
+    }
+}
+
+/// As [`tag_ruleset`], with the ruleset's `bypass_actors` as given (`None`: left out of the
+/// answer, as GitHub does for a reader who is not an admin).
+fn tag_ruleset_with(
+    gh: &mut FakeGh,
+    repo: &str,
+    enforcement: &str,
+    include: &str,
+    bypass: Option<Value>,
+) {
     gh.on(
         Method::Get,
         &format!("{repo}/rulesets?includes_parents=true&{PAGE}"),
         Ok(json!([{"id": 9, "target": "tag", "enforcement": enforcement}])),
     );
+    let mut detail = json!({"id": 9, "target": "tag", "enforcement": enforcement,
+              "conditions": {"ref_name": {"include": [include], "exclude": []}},
+              "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}]});
+    if let Some(b) = bypass {
+        detail["bypass_actors"] = b;
+    }
+    gh.on(Method::Get, &format!("{repo}/rulesets/9"), Ok(detail));
+}
+
+/// `[gate] owner`'s user, as `users/owner` answers: id 42.
+fn owner_user(gh: &mut FakeGh) {
     gh.on(
         Method::Get,
-        &format!("{repo}/rulesets/9"),
-        Ok(json!({"id": 9, "target": "tag", "enforcement": enforcement,
-                  "conditions": {"ref_name": {"include": [include], "exclude": []}},
-                  "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}]})),
+        "users/owner",
+        Ok(json!({"login": "owner", "id": 42, "type": "User"})),
     );
+}
+
+fn actor(kind: &str, id: Value) -> Value {
+    json!({"actor_id": id, "actor_type": kind, "bypass_mode": "always"})
+}
+
+/// An environment deployed from tag `v*` of the build's repository, its tag ruleset's
+/// `bypass_actors` as given; the owner's user readable.
+fn tag_bypass_report(bypass: Option<Value>) -> (String, bool, FakeGh) {
+    let mut gh = FakeGh::new();
+    deploys(
+        &mut gh,
+        R,
+        "production",
+        json!([{"name": "v*", "type": "tag"}]),
+        json!([]),
+    );
+    tag_ruleset_with(&mut gh, R, "active", "~ALL", bypass);
+    owner_user(&mut gh);
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    (out, failed, gh)
+}
+
+/// R30: the tag ruleset counts when no one but the repository admin role or the owner's own user
+/// may bypass it.
+#[test]
+fn environment_tag_ruleset_bypassed_by_the_admin_role_or_the_owner_passes() {
+    for bypass in [
+        json!([]),
+        json!([actor("RepositoryRole", json!(5))]),
+        json!([actor("User", json!(42))]),
+        json!([actor("RepositoryRole", json!(5)), actor("User", json!(42))]),
+    ] {
+        let (out, failed, _) = tag_bypass_report(Some(bypass.clone()));
+        assert!(!failed, "{bypass}: {out}");
+        assert!(line(&out, "✓", "environments").is_some(), "{bypass}: {out}");
+    }
+}
+
+/// R30: anyone else who may bypass the tag ruleset fails, naming the actor.
+#[test]
+fn environment_tag_ruleset_bypassed_by_anyone_else_fails_naming_the_actor() {
+    for (bypass, named) in [
+        (json!([actor("Team", json!(12))]), "Team 12"),
+        (json!([actor("Integration", json!(34))]), "Integration 34"),
+        (json!([actor("User", json!(99))]), "User 99"),
+        (
+            json!([actor("RepositoryRole", json!(4))]),
+            "RepositoryRole 4",
+        ),
+        (
+            json!([actor("OrganizationAdmin", Value::Null)]),
+            "OrganizationAdmin",
+        ),
+        (json!([actor("DeployKey", Value::Null)]), "DeployKey"),
+        (
+            json!([actor("User", json!(42)), actor("Team", json!(12))]),
+            "Team 12",
+        ),
+    ] {
+        let (out, failed, _) = tag_bypass_report(Some(bypass.clone()));
+        assert!(failed, "{bypass}: {out}");
+        assert_line(
+            &out,
+            "✗",
+            "environments",
+            &[
+                "production",
+                "tag v*",
+                "ruleset 9",
+                "may be bypassed by",
+                named,
+                WANTED,
+            ],
+        );
+    }
+}
+
+/// R30: `bypass_actors` left out (the token is not an admin's): a warning that doctor cannot see
+/// the bypasses, and the owner checks them by hand.
+#[test]
+fn environment_tag_ruleset_bypass_unseen_warns() {
+    let (out, failed, gh) = tag_bypass_report(None);
+    assert!(!failed, "{out}");
+    assert_line(
+        &out,
+        "!",
+        "environments",
+        &[
+            "production",
+            "tag ruleset 9",
+            "cannot see who may bypass",
+            "check by hand",
+            "owner",
+        ],
+    );
+    assert!(!gh.calls().iter().any(|(_, p, _)| p == "users/owner"));
+}
+
+/// R30: a malformed `bypass_actors`, or an owner's user that cannot be read, fails and says so.
+#[test]
+fn environment_tag_ruleset_bypass_unreadable_fails() {
+    for bypass in [
+        json!("all"),
+        json!([{"actor_id": 5}]),
+        json!([actor("User", json!("42"))]),
+    ] {
+        let (out, failed, _) = tag_bypass_report(Some(bypass.clone()));
+        assert!(failed, "{bypass}: {out}");
+        assert_line(&out, "✗", "environments", &["rulesets/9", "bypass_actors"]);
+    }
+    let mut gh = FakeGh::new();
+    deploys(
+        &mut gh,
+        R,
+        "production",
+        json!([{"name": "v*", "type": "tag"}]),
+        json!([]),
+    );
+    tag_ruleset_with(
+        &mut gh,
+        R,
+        "active",
+        "~ALL",
+        Some(json!([actor("User", json!(42))])),
+    );
+    gh.on(Method::Get, "users/owner", Err(status(502)));
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "environments", &["users/owner", "HTTP 502"]);
 }
 
 #[test]

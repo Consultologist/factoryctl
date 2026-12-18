@@ -186,6 +186,7 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
         "Wanted: {base}, a tag pattern with an active tag ruleset on all tags, or {integration} \
          with {owner} as the only required reviewer"
     );
+    let owner_id = OwnerId::new(gh, owner);
     let mut found = Found::default();
     for (name, repo) in repos {
         let path = format!("{repo}/environments");
@@ -197,7 +198,7 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
             }
         };
         // Read once per repository, and only when a tag rule needs it.
-        let mut tags: Option<Result<bool, String>> = None;
+        let mut tags: Option<Result<TagRuleset, String>> = None;
         for env in &envs {
             let Some(e) = env.get("name").and_then(Value::as_str) else {
                 found.fails.push(misread(&path, "an environment's name"));
@@ -273,14 +274,29 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
                         "branch {rname}, which is neither {base} nor {integration}"
                     ))),
                     Some("tag") => {
-                        let has = tags.get_or_insert_with(|| tag_ruleset_on(gh, repo)).clone();
+                        let has = tags
+                            .get_or_insert_with(|| tag_ruleset_on(gh, repo, &owner_id))
+                            .clone();
                         match has {
-                            Ok(true) => {}
-                            Ok(false) => found.fails.push(held(format!(
+                            Ok(TagRuleset::Kept) => {}
+                            Ok(TagRuleset::Missing) => found.fails.push(held(format!(
                                 "tag {rname}, but {name} has no active tag ruleset on all tags \
                                  (creation, update and deletion), so a tag a session made could \
                                  deploy"
                             ))),
+                            Ok(TagRuleset::Bypassed(id, who)) => found.fails.push(held(format!(
+                                "tag {rname}, but {name}'s tag ruleset {id} may be bypassed by \
+                                 {}, so they could make a tag that deploys; only the repository \
+                                 admin role and {owner} may bypass it",
+                                who.join(", ")
+                            ))),
+                            Ok(TagRuleset::Unseen(id)) => found.warns.push(format!(
+                                "environment {e} of {name} can be deployed from tag {rname}, kept \
+                                 by tag ruleset {id}, but doctor cannot see who may bypass it: \
+                                 this token's answer has no bypass_actors (only an admin sees \
+                                 them). As {owner}, check by hand that it names no one but the repository \
+                                 admin role and {owner} (Settings, Rules, Rulesets)."
+                            )),
                             Err(err) => found.fails.push(err),
                         }
                     }
@@ -339,10 +355,25 @@ fn owner_alone(env: &Value, owner: &str) -> Result<(), String> {
     }
 }
 
+/// What keeps a session from making a tag in a repository (R30).
+#[derive(Clone)]
+enum TagRuleset {
+    /// An active tag ruleset on all tags that no one but the admin role or the owner may bypass.
+    Kept,
+    /// Such a ruleset, whose bypasses this token cannot see.
+    Unseen(u64),
+    /// Such rulesets, each of which someone else may bypass: the first, and who.
+    Bypassed(u64, Vec<String>),
+    /// None.
+    Missing,
+}
+
 /// Whether `repo` has an active tag ruleset on all tags with creation, update and deletion (as
-/// `run`'s `tag ruleset` check asks of the build's repository). A read that fails is an `Err`.
-fn tag_ruleset_on(gh: &dyn Gh, repo: &str) -> Result<bool, String> {
+/// `run`'s `tag ruleset` check asks of the build's repository), and who may bypass it. A read that
+/// fails is an `Err`.
+fn tag_ruleset_on(gh: &dyn Gh, repo: &str, owner: &OwnerId) -> Result<TagRuleset, String> {
     let lpath = format!("{repo}/rulesets?includes_parents=true");
+    let mut best = TagRuleset::Missing;
     for rs in list(gh, &lpath, None)? {
         let text = |key: &str| rs.get(key).and_then(Value::as_str);
         if text("target") != Some("tag") || text("enforcement") != Some("active") {
@@ -351,11 +382,106 @@ fn tag_ruleset_on(gh: &dyn Gh, repo: &str) -> Result<bool, String> {
         let Some(id) = rs.get("id").and_then(Value::as_u64) else {
             return Err(misread(&lpath, "a tag ruleset's id"));
         };
-        if covers_all_tags(&get(gh, &format!("{repo}/rulesets/{id}"))?) {
-            return Ok(true);
+        let dpath = format!("{repo}/rulesets/{id}");
+        let detail = get(gh, &dpath)?;
+        if !covers_all_tags(&detail) {
+            continue;
+        }
+        // Rulesets add up: one that no one else may bypass is enough.
+        match bypass_of(&detail, &dpath, owner)? {
+            Bypass::Nobody => return Ok(TagRuleset::Kept),
+            Bypass::Unseen => best = TagRuleset::Unseen(id),
+            Bypass::Others(who) => {
+                if matches!(best, TagRuleset::Missing) {
+                    best = TagRuleset::Bypassed(id, who);
+                }
+            }
         }
     }
-    Ok(false)
+    Ok(best)
+}
+
+/// GitHub's id of the repository admin role among a ruleset's bypass actors (`RepositoryRole`).
+/// *To verify* on GitHub (REST, "Rulesets", `bypass_actors`).
+const ADMIN_ROLE: u64 = 5;
+
+/// `[gate] owner`'s user id, read with `GET users/<owner>` once, when a bypass actor is a user.
+struct OwnerId<'a> {
+    gh: &'a dyn Gh,
+    login: &'a str,
+    id: std::cell::OnceCell<Result<u64, String>>,
+}
+
+impl<'a> OwnerId<'a> {
+    fn new(gh: &'a dyn Gh, login: &'a str) -> Self {
+        OwnerId {
+            gh,
+            login,
+            id: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn get(&self) -> Result<u64, String> {
+        self.id
+            .get_or_init(|| {
+                let path = format!("users/{}", enc(self.login));
+                get(self.gh, &path)?
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| misread(&path, "id"))
+            })
+            .clone()
+    }
+}
+
+/// Who may bypass a ruleset, from its own answer (R30, amended).
+enum Bypass {
+    /// No one, or only the repository admin role and the owner's own user.
+    Nobody,
+    /// The answer has no `bypass_actors`: GitHub shows them only to an admin.
+    Unseen,
+    /// Anyone else, each as `<actor_type> <actor_id>`.
+    Others(Vec<String>),
+}
+
+/// Reads `bypass_actors` of the ruleset `detail`, answered to `GET call`. A list that is not one,
+/// or an actor without a type or with an id that is not a number, is an `Err`, never a pass.
+fn bypass_of(detail: &Value, call: &str, owner: &OwnerId) -> Result<Bypass, String> {
+    let Some(actors) = detail.get("bypass_actors") else {
+        return Ok(Bypass::Unseen);
+    };
+    let Some(actors) = actors.as_array() else {
+        return Err(misread(call, "bypass_actors as a list"));
+    };
+    let mut others = Vec::new();
+    for a in actors {
+        let Some(kind) = a.get("actor_type").and_then(Value::as_str) else {
+            return Err(misread(call, "an actor_type for each of bypass_actors"));
+        };
+        let id =
+            match a.get("actor_id") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| {
+                    misread(call, "a number as actor_id for each of bypass_actors")
+                })?),
+            };
+        let allowed = match (kind, id) {
+            ("RepositoryRole", Some(ADMIN_ROLE)) => true,
+            ("User", Some(id)) => id == owner.get()?,
+            _ => false,
+        };
+        if !allowed {
+            others.push(match id {
+                Some(id) => format!("{kind} {id}"),
+                None => kind.to_string(),
+            });
+        }
+    }
+    Ok(if others.is_empty() {
+        Bypass::Nobody
+    } else {
+        Bypass::Others(others)
+    })
 }
 
 fn interaction_limits(
