@@ -3059,3 +3059,19 @@ fn beside_graphql_only_the_querys_words_are_a_value() {
         ),
     ]);
 }
+
+/// find's `-fprint`, `-fprint0`, `-fprintf` and `-fls` write the file they name (#97, round 4).
+#[test]
+fn finds_file_writing_actions_are_writers() {
+    check_all(&[
+        ("find . -fprintf CLAUDE.md x", false),
+        ("find . -fprint CLAUDE.md", false),
+        ("find . -fprint0 .github/x", false),
+        ("find . -fls AGENTS.md", false),
+        ("find . -ok grep x {} \\; -fprintf CLAUDE.md x", false),
+        ("find . -fprint /tmp/list", true),
+        ("find . -fls /tmp/out.txt", true),
+        ("find . -name CLAUDE.md -print", true),
+        ("find . -name CLAUDE.md -fprint /tmp/list", false),
+    ]);
+}

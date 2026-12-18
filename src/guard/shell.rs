@@ -178,7 +178,8 @@ const GIT: &str = concat!(r"\bgit", opts!());
 /// [`OPTS`] backwards, character by character.
 const OPTS_BACKWARDS: &str = r#"\s+(?:(?:(?:"[^"]*"|'[^']*'|.\\|\S)*(?:"[^"]*"|'[^']*'|.\\|[^\s-])\s+)?(?:"[^"]*"|'[^']*'|.\\|\S)+-\s+)*"#;
 /// Rule 2's writers that take an option to write (#97): `sort -o`, `curl -o`/`-O`, `awk -i
-/// inplace`, `prettier --write`, `eslint --fix`, `dotnet format`, `find … -delete`, `tar -x`
+/// inplace`, `prettier --write`, `eslint --fix`, `dotnet format`, `find … -delete` (and find's
+/// `-fprint`, `-fprint0`, `-fprintf` and `-fls`, which write the file they name), `tar -x`
 /// (also `tar xf`). A long option counts from its shortest unambiguous prefix, as GNU getopt
 /// reads it (sort `--o`, curl `--out`, gawk `--i`, tar `--ext` and `--ge`), and ends at a blank,
 /// `=` or any shell terminator ([`OPTION_END`]).
@@ -191,7 +192,7 @@ const OTHER_WRITERS: &str = concat!(
     r"|\bdotnet",
     opts!(),
     r"format\b",
-    r"|\bfind\b[^;&|\n]*\s-delete\b",
+    r"|\bfind\b[^;&|\n]*\s-(?:delete|fprint0?|fprintf|fls)\b",
     r#"|\btar\b[^;&|\n]*\s(?:-[A-Za-z0-9]*x|--ext(?:r(?:a(?:c(?:t)?)?)?)?(?:$|[\s=\x01;&|()<>`"'])|--ge(?:t)?(?:$|[\s=\x01;&|()<>`"']))|\btar\s+[A-Za-z]*x[A-Za-z]*(?:$|\s)"#,
 );
 /// What ends a writer's option: the end, a blank, `=`, or any shell terminator.
