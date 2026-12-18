@@ -3120,6 +3120,31 @@ fn a_nul_in_ansi_c_quotes_ends_that_part() {
     ]);
 }
 
+/// The `$'…'` forms the security review of the first #111 fix found read otherwise than bash
+/// reads them (#97, #111), each checked with /bin/bash's `printf %s`: an octal escape kept to 8
+/// bits (`\400` is a NUL, `\542` is `b`); `\x{…}` with any number of hex digits, kept to 8 bits
+/// (`\x{62}` is `b`, `\x{0}` a NUL); and the closing quote found before the escapes are read,
+/// so `\c\'` and `\c\\` do not move it (`$'\c\''` is 0x1c and a quote, `$'\c\\'` is 0x1c).
+#[test]
+fn ansi_c_escapes_read_as_bash_reads_them() {
+    check_all(&[
+        ("$'bash\\400x' -c \"$c\"", false),
+        ("$'bash\\400x' -c 'gh issue close 7'", false),
+        ("$'\\542ash' -c \"$c\"", false),
+        ("$'\\542ash' -c 'gh issue close 7'", false),
+        ("$'bash\\x{0}x' -c \"$c\"", false),
+        ("$'bash\\x{}x' -c \"$c\"", false),
+        ("$'\\x{62}ash' -c \"$c\"", false),
+        ("$'\\x{fffffff62}ash' -c \"$c\"", false),
+        ("$'\\x{62}ash' -c 'gh issue close 7'", false),
+        (": $'\\c\\'' ; $'\\x62ash' -c \"$c\"", false),
+        (": $'\\c\\\\' ; $'\\x62ash' -c \"$c\"", false),
+        // Read as bash, so a harmless command it is given is allowed.
+        ("$'\\542ash' -c 'gh pr view 1'", true),
+        ("$'\\x{62}ash' -c 'gh pr view 1'", true),
+    ]);
+}
+
 /// Backslash-newlines are not joined inside a quoted here-document's body, as bash does not join
 /// them (#97, round 4).
 #[test]

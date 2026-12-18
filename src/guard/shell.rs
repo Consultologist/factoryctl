@@ -1654,89 +1654,119 @@ fn targets(cmd: &str) -> Vec<String> {
 /// The text of a `$'…'` from `from`, just after its opening quote, decoded into `w` as bash
 /// decodes it; returns where the word goes on, after the closing quote.
 ///
-/// A decoded NUL ends what the part adds: bash drops the rest of that `$'…'` part, up to its
-/// closing quote, and the word goes on after it (#111; ruling R35; checked with /bin/bash's
-/// `printf %s`: `$'ba\0x'sh` and `$'bash\0x'` both give `bash`). The escapes after it are still
-/// read, so an escaped quote does not end the part early. A `\c` with the closing quote (or
-/// nothing) after it is kept as written, as bash keeps it, and the quote still ends the part.
+/// As bash does, the closing quote is found first: each backslash is skipped with the character
+/// after it, up to a quote not so skipped; only that span is decoded, and the word always goes on
+/// after that quote, whatever the escapes inside it read (#97, #111; final fix wave, the security
+/// review of the first #111 fix). Within the span, as checked with /bin/bash's `printf %s`:
+/// - a decoded NUL ends what the part adds; the rest of the span is dropped and the word goes on
+///   after the quote (`$'ba\0x'sh` and `$'bash\0x'` both give `bash`; ruling R35);
+/// - an octal escape takes up to three digits, kept to 8 bits (`\400` is a NUL, `\542` is `b`);
+/// - `\x` takes up to two hex digits, or in `\x{…}` every hex digit up to an optional `}`, kept to
+///   8 bits (`\x{62}` is `b`, `\x{0}` and `\x{}` are a NUL);
+/// - `\c` takes the next character as a control character (`\c\\` is one character, 0x1c,
+///   both backslashes read; `\c\'` reads one backslash and keeps the quote; `\c?` is DEL); a `\c`
+///   at the span's end is kept as written.
 fn ansi_c(c: &[char], from: usize, w: &mut String) -> usize {
-    let mut i = from;
-    // Set at a decoded NUL: nothing more of this part is added.
-    let mut ended = false;
-    let push = |w: &mut String, ended: &mut bool, ch: char| {
-        if ch == '\0' {
-            *ended = true;
+    // The closing quote, found as bash finds it.
+    let mut end = from;
+    while let Some(&ch) = c.get(end) {
+        match ch {
+            '\\' => end += 2,
+            '\'' => break,
+            _ => end += 1,
         }
-        if !*ended {
-            w.push(ch);
-        }
-    };
-    // Up to `most` digits of `radix` from `i`, as a character.
-    let number = |i: &mut usize, radix: u32, most: usize| -> Option<char> {
+    }
+    let end = end.min(c.len());
+    let span = c.get(from..end).unwrap_or(&[]);
+    let after = (end + 1).min(c.len());
+    // Up to `most` digits of `radix` from `i`, kept to 8 bits when `byte`, as a character; `None`
+    // when there is none.
+    let number = |i: &mut usize, radix: u32, most: usize, byte: bool| -> Option<u32> {
         let mut n: u32 = 0;
         let mut read = 0;
         while read < most {
-            match c.get(*i).and_then(|d| d.to_digit(radix)) {
+            match span.get(*i).and_then(|d| d.to_digit(radix)) {
                 Some(d) => {
-                    n = n.saturating_mul(radix).saturating_add(d);
+                    n = n.wrapping_mul(radix).wrapping_add(d);
                     *i += 1;
                     read += 1;
                 }
                 None => break,
             }
         }
-        (read > 0).then(|| char::from_u32(n)).flatten()
+        (read > 0).then_some(if byte { n & 0xff } else { n })
     };
-    while let Some(&ch) = c.get(i) {
+    let mut i = 0;
+    while let Some(&ch) = span.get(i) {
         i += 1;
-        if ch == '\'' {
-            return i;
-        }
-        if ch != '\\' {
-            push(w, &mut ended, ch);
-            continue;
-        }
-        let Some(&e) = c.get(i) else {
-            push(w, &mut ended, ch);
-            break;
-        };
-        i += 1;
-        let decoded = match e {
-            'a' => Some('\u{7}'),
-            'b' => Some('\u{8}'),
-            'e' | 'E' => Some('\u{1b}'),
-            'f' => Some('\u{c}'),
-            'n' => Some('\n'),
-            'r' => Some('\r'),
-            't' => Some('\t'),
-            'v' => Some('\u{b}'),
-            '\\' | '\'' | '"' | '?' => Some(e),
-            '0'..='7' => {
-                i -= 1;
-                number(&mut i, 8, 3)
-            }
-            'x' => number(&mut i, 16, 2),
-            'u' => number(&mut i, 16, 4),
-            'U' => number(&mut i, 16, 8),
-            'c' => match c.get(i).copied() {
-                // Kept as written: the quote ends the part.
-                None | Some('\'') => None,
-                Some(x) => {
-                    i += 1;
-                    char::from_u32(u32::from(x) & 0x1f)
+        let decoded: Option<char> = if ch != '\\' {
+            Some(ch)
+        } else {
+            let Some(&e) = span.get(i) else {
+                // A lone backslash at the end (an unclosed part): kept as written.
+                w.push(ch);
+                break;
+            };
+            i += 1;
+            let d = match e {
+                'a' => Some('\u{7}'),
+                'b' => Some('\u{8}'),
+                'e' | 'E' => Some('\u{1b}'),
+                'f' => Some('\u{c}'),
+                'n' => Some('\n'),
+                'r' => Some('\r'),
+                't' => Some('\t'),
+                'v' => Some('\u{b}'),
+                '\\' | '\'' | '"' | '?' => Some(e),
+                '0'..='7' => {
+                    i -= 1;
+                    number(&mut i, 8, 3, true).and_then(char::from_u32)
                 }
-            },
-            _ => None,
+                'x' if span.get(i) == Some(&'{') => {
+                    i += 1;
+                    let n = number(&mut i, 16, usize::MAX, true).unwrap_or(0);
+                    if span.get(i) == Some(&'}') {
+                        i += 1;
+                    }
+                    char::from_u32(n)
+                }
+                'x' => number(&mut i, 16, 2, true).and_then(char::from_u32),
+                'u' => number(&mut i, 16, 4, false).and_then(char::from_u32),
+                'U' => number(&mut i, 16, 8, false).and_then(char::from_u32),
+                'c' => match span.get(i).copied() {
+                    // At the span's end: kept as written.
+                    None => None,
+                    Some(x) => {
+                        i += 1;
+                        // `\c\\` is the control character of a backslash, both backslashes
+                        // read (`\c\'` reads one: the quote stays a character).
+                        if x == '\\' && span.get(i) == Some(&'\\') {
+                            i += 1;
+                        }
+                        if x == '?' {
+                            Some('\u{7f}')
+                        } else {
+                            char::from_u32(u32::from(x) & 0x1f)
+                        }
+                    }
+                },
+                _ => None,
+            };
+            if d.is_none() {
+                w.push(ch);
+                w.push(e);
+                continue;
+            }
+            d
         };
         match decoded {
-            Some(d) => push(w, &mut ended, d),
-            None => {
-                push(w, &mut ended, ch);
-                push(w, &mut ended, e);
-            }
+            // A NUL: nothing more of this part; the word goes on after the quote.
+            Some('\0') => return after,
+            Some(d) => w.push(d),
+            None => {}
         }
     }
-    i.min(c.len())
+    after
 }
 
 /// One shell word from `start`: up to unquoted whitespace or a shell operator.
