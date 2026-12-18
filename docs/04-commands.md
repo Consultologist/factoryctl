@@ -568,9 +568,10 @@ After
 every session the driver removes any request: used ones are logged as `config_accepted`, unused ones
 are withdrawn (`config_accept_withdrawn`, notified) and must be given again. The log line for a used one carries the time the root step recorded the baseline, which is before the session starts (not the time the session ended), though the line itself is written after the session, where the log's order keeps it (**Decided (owner, 2026-12-16, 0.2.2)**, #58). So one request accepts
 at most one change: run `accept config` again. `accept config` is refused while a session runs; a request the root step did not use (for example one given in the moment a session started) is withdrawn when the session ends, and the withdrawal is notified. A session runs when `driver.json` shows
-The log line for a used request names what changed (0.3.0, #75): a folder wholly added or removed is one entry with its count (`~/.claude/plugins (added, 412 paths)`), a changed file is named on its own and first; at most 20 entries are named, then `N entries too long to show` (a path too long for the line) and `and N more entries`, so the line is never cut inside a path. The full list is kept nowhere else.
 one and a driver holds the run lock; `accept config` then prints what to do and exits 1, writing
 nothing (a `driver.json` that cannot be read under the lock is refused too).
+
+The log line for a used request names what changed (0.3.0, #75): a folder wholly added or removed is one entry with its count (`~/.claude/plugins (added, 412 paths)`), a changed file is named on its own and first; at most 20 entries are named, then `1 entry too long to show` or `N entries too long to show` (a path too long for the line) and `and N more entries`, so the line is never cut inside a path. The full list is kept nowhere else.
 
 **With a staged copy (Decided, plan 3c build, 2026-11-24).** When `stage config`'s copy exists,
 `accept config`:
