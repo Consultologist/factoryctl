@@ -49,6 +49,9 @@ enum Once {
         looks: BTreeMap<String, (u64, IssueLook)>,
         /// The owner's edits per area: what `comments_updated` names.
         edited: Vec<(String, Vec<u64>)>,
+        /// The listed areas found built (their label, with a merged PR behind it), for the
+        /// clean-up of the session logs (0.3.0, #94).
+        built: std::collections::BTreeSet<String>,
     },
     Stop {
         area: String,
@@ -103,6 +106,7 @@ pub(super) fn look_all(d: &Driver, area: &str) -> Step<Looked> {
                 record: next,
                 looks,
                 edited,
+                built,
             }) => {
                 if next != record
                     && let Err(e) = next.save(d.paths)
@@ -119,6 +123,7 @@ pub(super) fn look_all(d: &Driver, area: &str) -> Step<Looked> {
                 for (a, ids) in edited {
                     emit(d, Event::CommentsUpdated { area: a, ids })?;
                 }
+                d.built_seen.looked(built);
                 return Ok(Looked::Clean {
                     record: next,
                     looks,
@@ -143,6 +148,7 @@ fn look_once(d: &Driver, record: &Record) -> Result<Once, (String, bool)> {
     let mut next = Record::default();
     let mut looks = BTreeMap::new();
     let mut edited = Vec::new();
+    let mut built = std::collections::BTreeSet::new();
     let mut ambiguous: Vec<(String, String)> = Vec::new();
     let mut changes: Vec<(String, Option<u64>, Vec<Change>)> = Vec::new();
     for area in &cfg.areas.ids {
@@ -159,6 +165,7 @@ fn look_once(d: &Driver, record: &Record) -> Result<Once, (String, bool)> {
                 .map_err(|e| failed_read(format!("looking for a merged PR of area {area}"), &e))?
                 .is_some()
         {
+            built.insert(area.clone());
             continue;
         }
         let rec = record.area(area);
@@ -240,6 +247,7 @@ fn look_once(d: &Driver, record: &Record) -> Result<Once, (String, bool)> {
         record: next,
         looks,
         edited,
+        built,
     })
 }
 

@@ -6,6 +6,7 @@ pub mod comments;
 pub mod counts;
 pub mod lock;
 pub mod plans;
+pub mod prune;
 pub mod status;
 pub mod stop;
 pub mod usage;

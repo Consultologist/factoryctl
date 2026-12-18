@@ -2518,6 +2518,22 @@ fn foreground_wiring() {
         .unwrap()
         .with_echo(move |l| sink.lock().unwrap().push(l.to_string()));
     let protected = Protected::for_build(&fx.cfg).unwrap();
+    // The tool's own config (0.3.0, #94): its folder and file the test's, written by no other.
+    let tool_dir = fx._tmp.path().join("tool/etc");
+    std::fs::create_dir_all(&tool_dir).unwrap();
+    let tool_config = tool_dir.join("factoryctl.toml");
+    std::fs::write(
+        &tool_config,
+        "format = 1\n[logs]\nkeep_days = 3650\n[journal]\nstop_on_write_failure = false\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for d in [tool_dir.parent().unwrap(), &tool_dir] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::set_permissions(&tool_config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     let d = Driver {
         gh: &gh,
         clock: &WiringClock,
@@ -2532,6 +2548,9 @@ fn foreground_wiring() {
         mode: Mode::Background,
         config_dir: &fx._tmp.path().join("etc"),
         usage_missed: Default::default(),
+        tool_config: &tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
     };
     let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let disabled = Mutex::new(0);

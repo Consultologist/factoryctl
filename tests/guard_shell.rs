@@ -79,6 +79,9 @@ fn table() {
         ("sudo /usr/bin/factoryctl add plan x 1 p.md", false),
         ("factoryctl add protected x docs/", false),
         ("factoryctl add-helper x lock", false),
+        ("factoryctl delete logs unlisted m39", false),
+        ("/usr/bin/factoryctl delete logs unneeded m39", false),
+        ("x; factoryctl delete logs unneeded m39", false),
         (
             "socat - UNIX-CONNECT:/run/factoryctl/session-m39.sock",
             false,
@@ -232,6 +235,8 @@ fn factoryctl_options_before_the_verb() {
         ("factoryctl --color never add area x 1", false),
         ("factoryctl --color never add-helper x lock", false),
         ("factoryctl --color never session", false),
+        ("factoryctl --color never delete logs unlisted x", false),
+        ("factoryctl --color=never delete logs unneeded x", false),
         (
             "/usr/bin/factoryctl --color 'never' run background x",
             false,

@@ -519,6 +519,15 @@ pub enum Event {
         area: String,
         files: Vec<BaseChange>,
     },
+    /// Old session logs were deleted (0.3.0, #94), by the driver's clean-up or by `delete logs`:
+    /// how many files and their bytes. `detail` says what was not deleted and why (a file that
+    /// could not be, or factoryctl's own config that could not be read); omitted when empty.
+    LogsRemoved {
+        files: u64,
+        bytes: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
     /// The owner edited these comments on the area's issue: each is now an unread ruling.
     CommentsUpdated { area: String, ids: Vec<u64> },
     /// `accept comments` accepted these changes (comment ids, deletion event ids, issue numbers
@@ -943,6 +952,16 @@ pub fn render_text(e: &Envelope) -> String {
                 detail_text(detail)
             )
         }
+        Event::LogsRemoved {
+            files,
+            bytes,
+            detail,
+        } => format!(
+            "old session logs deleted: {}, {}{}",
+            crate::state::prune::count_text(*files, "file"),
+            crate::state::prune::size_text(*bytes),
+            detail_text(detail)
+        ),
         Event::SessionsGranted { area, count } => {
             format!("area {area}: {count} more sessions granted")
         }

@@ -95,6 +95,36 @@ pub struct Driver<'a> {
     /// The sessions of this run whose figures could not be kept in `usage.json`, by area: counted
     /// as unknown in the area's and the run's totals (0.3.0, #82, ruling R15). Start it empty.
     pub usage_missed: UsageMissed,
+    /// The tool's own config, [`TOOL_CONFIG`](crate::config::tool::TOOL_CONFIG) in production, read
+    /// again before each clean-up of the session logs (0.3.0, #94, ruling F19).
+    pub tool_config: &'a Path,
+    /// Who must own it: 0 but in tests.
+    pub tool_config_owner: u32,
+    /// The areas known built: the last look's, and those merged since (0.3.0, #94). Start it empty.
+    pub built_seen: BuiltSeen,
+}
+
+/// The areas known built, for the clean-up of the session logs (0.3.0, #94): `None` until a look
+/// has read them, so no clean-up is made before one.
+#[derive(Debug, Default)]
+pub struct BuiltSeen(std::cell::RefCell<Option<std::collections::BTreeSet<String>>>);
+
+impl BuiltSeen {
+    /// What a look found built: it replaces what was known.
+    pub(crate) fn looked(&self, built: std::collections::BTreeSet<String>) {
+        *self.0.borrow_mut() = Some(built);
+    }
+
+    /// `area` was merged in this run.
+    fn merged(&self, area: &str) {
+        if let Some(b) = self.0.borrow_mut().as_mut() {
+            b.insert(area.to_string());
+        }
+    }
+
+    fn get(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.0.borrow().clone()
+    }
 }
 
 /// The sessions of a run whose figures could not be kept, by area (ruling R15).
@@ -273,11 +303,82 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
             }
             Ok(None) => looked(d, first, status, &mut last_why)?,
         }
+        // The session logs, once the look has said which areas are built (0.3.0, #94).
+        clean_logs(d, &[])?;
     }
     for area in todo {
         run_area(d, area, status)?;
     }
+    // The end of the run that built every area from `from` on: each of them is built.
+    clean_logs(d, todo)?;
     Ok(())
+}
+
+/// The clean-up of the session logs (0.3.0, #94): at the start of a run, after each merge (`merged`
+/// names the area) and at the end of the run (`merged` names every area it went through). Never with
+/// a step after a session still owed, nor before a look has read which areas are built. The tool's
+/// own config is read again first: one that cannot be used deletes nothing, and `driver.log` says
+/// so. A file that cannot be deleted is named in `logs_removed`, and stops nothing; nothing deleted
+/// and nothing failed writes nothing.
+fn clean_logs(d: &Driver, merged: &[String]) -> Step {
+    use crate::state::prune::{log_files, remove, to_delete};
+    if !matches!(after::load(d.paths), Ok(None)) {
+        return Ok(());
+    }
+    let Some(mut built) = d.built_seen.get() else {
+        return Ok(());
+    };
+    built.extend(merged.iter().cloned());
+    let said = |detail: String| Event::LogsRemoved {
+        files: 0,
+        bytes: 0,
+        detail,
+    };
+    let tool = match crate::config::tool::load_tool_owned(d.tool_config, d.tool_config_owner) {
+        Ok(t) => t,
+        Err(e) => {
+            return emit(
+                d,
+                said(format!(
+                    "no session log was deleted: {}",
+                    crate::config::tool::refusal(&e)
+                )),
+            );
+        }
+    };
+    let logs = match log_files(d.paths) {
+        Ok(l) => l,
+        Err(e) => {
+            return emit(
+                d,
+                said(format!(
+                    "no session log was deleted: {} cannot be read: {e}",
+                    d.paths.logs().display()
+                )),
+            );
+        }
+    };
+    let ids = &d.cfg.areas.ids;
+    let finished = ids.iter().all(|id| built.contains(id));
+    let gone = to_delete(&logs, ids, &built, finished, &tool, d.clock.now());
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let done = remove(&d.paths.logs(), &gone);
+    emit(
+        d,
+        Event::LogsRemoved {
+            files: done.files,
+            bytes: done.bytes,
+            detail: done.failed_text(),
+        },
+    )
+}
+
+/// After `area` was merged in this run: it is known built, and the session logs are cleaned up.
+fn after_merge(d: &Driver, area: &str) -> Step {
+    d.built_seen.merged(area);
+    clean_logs(d, &[])
 }
 
 /// The config folder holds this build's config and no other (one build per server in this
@@ -532,7 +633,8 @@ fn built(d: &Driver, area: &str, pr: u64, merge_sha: String, head_sha: String) -
         Ok(r) => r.area(area),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
     };
-    rulings_after_merge(d, area, &record)
+    rulings_after_merge(d, area, &record)?;
+    after_merge(d, area)
 }
 
 /// One area, until it is built (`Ok`) or the run ends.
@@ -614,7 +716,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                     },
                 )?;
                 rulings_after_merge(d, area, &record)?;
-                return Ok(());
+                return after_merge(d, area);
             }
             Next::Repaired {
                 pr,
@@ -638,7 +740,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                     },
                 )?;
                 rulings_after_merge(d, area, &record)?;
-                return Ok(());
+                return after_merge(d, area);
             }
             Next::NeedsOwner(r, pr, text) => return owner_pr(d, area, r, pr, text),
             Next::MergedNotMarked {

@@ -592,6 +592,9 @@ fn foreground_inner(
         },
         config_dir: Path::new(CONFIG_DIR),
         usage_missed: Default::default(),
+        tool_config: Path::new(crate::config::tool::TOOL_CONFIG),
+        tool_config_owner: 0,
+        built_seen: Default::default(),
     };
     run_with(&d, from.as_deref(), lock)
 }

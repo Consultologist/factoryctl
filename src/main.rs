@@ -10,8 +10,8 @@
 )]
 use clap::{CommandFactory, Parser};
 use factoryctl::cli::{
-    AcceptMode, AddMode, Cli, Command, ConfigMode, GrantMode, HelperAsk, InitCommand, LogMode,
-    RunMode, StageMode, StopMode, WatchMode,
+    AcceptMode, AddMode, Cli, Command, ConfigMode, DeleteLogsMode, DeleteWhat, GrantMode,
+    HelperAsk, InitCommand, LogMode, RunMode, StageMode, StopMode, WatchMode,
 };
 use factoryctl::commands::{
     self, Env, Style, accept, add, add_helper, grant, list, log, rulings, run, stage, status, stop,
@@ -264,6 +264,33 @@ fn main() -> ExitCode {
                 &mut std::io::stderr(),
             )
         }),
+        Some(Command::Delete {
+            what: DeleteWhat::Logs { mode },
+        }) => {
+            let (which, build) = match mode {
+                DeleteLogsMode::Unlisted(b) => (commands::delete::Which::Unlisted, b.build),
+                DeleteLogsMode::Unneeded(b) => (commands::delete::Which::Unneeded, b.build),
+            };
+            with_env(&build, |env| {
+                let stdin = std::io::stdin();
+                let mut input = stdin.lock();
+                let confirm = if stdin.is_terminal() {
+                    accept::Confirm::Ask(&mut input)
+                } else {
+                    accept::Confirm::NoTerminal
+                };
+                commands::delete::logs(
+                    env,
+                    &BoundedGh::new(),
+                    std::path::Path::new(factoryctl::config::tool::TOOL_CONFIG),
+                    0,
+                    which,
+                    confirm,
+                    &mut std::io::stdout(),
+                    &mut std::io::stderr(),
+                )
+            })
+        }
         Some(Command::Log { mode }) => {
             let (follow, args) = match mode {
                 LogMode::Show(a) => (false, a),

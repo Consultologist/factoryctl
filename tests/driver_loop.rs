@@ -6,6 +6,7 @@ mod common;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -563,6 +564,13 @@ struct World {
     accepted: std::path::PathBuf,
     /// The folder holding the build's config, `m39.toml`, and nothing else.
     config_dir: std::path::PathBuf,
+    /// The tool's own config (0.3.0, #94), the test's: session logs kept ten years.
+    tool_config: std::path::PathBuf,
+}
+
+/// A tool config keeping the session logs `logs` says (the `[logs]` lines).
+fn tool_text(logs: &str) -> String {
+    format!("format = 1\n[logs]\n{logs}\n[journal]\nstop_on_write_failure = false\n")
 }
 
 /// The M39 fixture with `areas` as its areas, its state folder created.
@@ -573,7 +581,17 @@ fn world(areas: &[&str]) -> World {
     let protected = Protected::for_build(&cfg).unwrap();
     let paths = StatePaths::for_build(&cfg);
     paths.ensure().unwrap();
+    // The folder and the one above it are checked too: both the test's, 0755.
+    let tool_dir = tmp.path().join("tool/etc");
+    std::fs::create_dir_all(&tool_dir).unwrap();
+    for d in [tool_dir.parent().unwrap(), &tool_dir] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let tool_config = tool_dir.join("factoryctl.toml");
+    std::fs::write(&tool_config, tool_text("keep_days = 3650")).unwrap();
+    std::fs::set_permissions(&tool_config, std::fs::Permissions::from_mode(0o644)).unwrap();
     World {
+        tool_config,
         accepted: tmp.path().join("claude-version"),
         config_dir: tmp.path().join("etc"),
         _tmp: tmp,
@@ -649,6 +667,9 @@ fn run_with_tamper(
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
         usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
     };
     run_driver(&d, from)
 }
@@ -3118,6 +3139,9 @@ fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts:
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
         usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -3325,6 +3349,9 @@ fn run_keep(w: &World, gh: &FakeGh, starter: &dyn SessionStarter, parts: &Parts)
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
         usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -5815,6 +5842,9 @@ fn run_notified(
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
         usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -6146,6 +6176,9 @@ fn run_down_at(
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
         usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
     };
     let end = run_driver(&d, None);
     (end, down.seen.into_inner())
@@ -6420,6 +6453,9 @@ fn outage_waits_share_the_cap() {
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
         usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
     };
     let got = run_driver(&d, None);
     assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
@@ -6546,6 +6582,9 @@ fn claude_and_github_both_down() {
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
         usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
     };
     let got = run_driver(&d, None);
     let seen = down.seen.into_inner();
@@ -11370,4 +11409,298 @@ fn usage_not_kept_counts_as_unknown() {
     });
     assert_eq!(area_totals(&w), want);
     assert_eq!(run_totals(&w), want);
+}
+
+// ---- old session logs (0.3.0, #94) ----
+
+/// A session log of `area` in the world's `logs/`, started `days` before the clock's now, holding
+/// `body`: its path.
+fn old_log(w: &World, area: &str, days: i64, body: &str) -> std::path::PathBuf {
+    let started = w.clock.now() - time::Duration::days(days);
+    let p = w.paths.session_log(area, started);
+    std::fs::write(&p, body).unwrap();
+    p
+}
+
+fn logs_removed(w: &World) -> Vec<(u64, u64, String)> {
+    events(w)
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::LogsRemoved {
+                files,
+                bytes,
+                detail,
+            } => Some((*files, *bytes, detail.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// At the start of a run (after the look), after each merge and at the end of the run: an area no
+/// longer listed goes by age at once, a listed area's logs only once it is built, and the young and
+/// the unbuilt stay. Only names factoryctl writes, plain files directly in `logs/`: the rest stays.
+#[test]
+fn old_logs_go_at_the_start_and_after_a_merge() {
+    let w = world(&["07"]);
+    std::fs::write(&w.tool_config, tool_text("keep_days = 30")).unwrap();
+    let unlisted = old_log(&w, "99", 40, "abc");
+    let old_07 = old_log(&w, "07", 40, "hello");
+    let young_07 = old_log(&w, "07", 1, "x");
+    // Not factoryctl's names, a link named as a log, and the state's own files: never deleted.
+    let logs = w.paths.logs();
+    let outside = w.paths.dir.join("outside.jsonl");
+    std::fs::write(&outside, "keep").unwrap();
+    let link = w
+        .paths
+        .session_log("98", w.clock.now() - time::Duration::days(50));
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    std::fs::write(logs.join("notes.txt"), "x").unwrap();
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &["{\"type\":\"result\"}"]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let n = names(&w);
+    let at = |name: &str| n.iter().position(|x| x == name).unwrap();
+    let removed: Vec<usize> = n
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| *x == "logs_removed")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(removed.len(), 2, "{n:?}");
+    // The first before the session, the second after the merge; none at the end (nothing left).
+    assert!(
+        at("run_started") < removed[0] && removed[0] < at("session_started"),
+        "{n:?}"
+    );
+    assert!(
+        at("area_built") < removed[1] && removed[1] < at("run_ended"),
+        "{n:?}"
+    );
+    assert_eq!(
+        logs_removed(&w),
+        [(1, 3, String::new()), (1, 5, String::new())]
+    );
+    assert!(!unlisted.exists() && !old_07.exists());
+    assert!(young_07.exists());
+    assert!(link.symlink_metadata().is_ok());
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+    assert!(logs.join("notes.txt").exists());
+    assert!(w.paths.driver_log().exists());
+    // The session's own log is young: it stays.
+    assert!(w.paths.session_log("07", w.clock.now()).exists());
+}
+
+/// `0` keeps every log until the whole build is finished, then the run that finishes it deletes
+/// them all, the session's own included; `driver.log` stays.
+#[test]
+fn zero_deletes_every_log_when_the_run_finishes_the_build() {
+    for logs_line in [
+        "keep_days = 0",
+        "max_megabytes = 0",
+        "keep_days = 0\nmax_megabytes = 9",
+    ] {
+        let w = world(&["07"]);
+        std::fs::write(&w.tool_config, tool_text(logs_line)).unwrap();
+        let old_07 = old_log(&w, "07", 400, "hello");
+        let unlisted = old_log(&w, "99", 400, "abc");
+        let mut gh = FakeGh::new();
+        issues(
+            &mut gh,
+            &w.cfg,
+            vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+        );
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &["{\"type\":\"result\"}"]);
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(0, RunEndReason::Built), "{logs_line}");
+        // Nothing at the start: an area is left.
+        let n = names(&w);
+        assert_eq!(
+            n.iter().filter(|x| *x == "logs_removed").count(),
+            1,
+            "{logs_line}: {n:?}"
+        );
+        let removed = logs_removed(&w);
+        assert_eq!(removed[0].0, 3, "{logs_line}: {removed:?}");
+        assert!(!old_07.exists() && !unlisted.exists(), "{logs_line}");
+        assert!(
+            !w.paths.session_log("07", w.clock.now()).exists(),
+            "{logs_line}"
+        );
+        assert!(w.paths.driver_log().exists());
+    }
+}
+
+/// `0` with an area left deletes nothing by it: a run that does not finish the build keeps every
+/// log, an area no longer listed included.
+#[test]
+fn zero_with_an_area_left_deletes_nothing() {
+    let w = world(&["07", "08"]);
+    std::fs::write(&w.tool_config, tool_text("keep_days = 0")).unwrap();
+    let old_07 = old_log(&w, "07", 400, "hello");
+    let unlisted = old_log(&w, "99", 400, "abc");
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![issue(&w.cfg, "07", &[&w.cfg.labels.built])]],
+    );
+    built_on_github(&mut gh, &w.cfg, "07");
+    let starter = FakeStarter::new();
+    // Area 08's run stops for the owner: no session left.
+    let mut w = w;
+    w.cfg.sessions.max_sessions = 0;
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got.code, 4, "{:?}", names(&w));
+    assert!(logs_removed(&w).is_empty(), "{:?}", names(&w));
+    assert!(old_07.exists() && unlisted.exists());
+}
+
+/// A file that cannot be deleted is logged, and the run goes on.
+#[test]
+fn a_log_that_cannot_be_deleted_stops_nothing() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let w = world(&["07"]);
+    std::fs::write(&w.tool_config, tool_text("keep_days = 30")).unwrap();
+    let unlisted = old_log(&w, "99", 40, "abc");
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![issue(&w.cfg, "07", &[&w.cfg.labels.built])]],
+    );
+    built_on_github(&mut gh, &w.cfg, "07");
+    let logs = w.paths.logs();
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let got = run(&w, gh, &FakeStarter::new(), &Parts::good(), None);
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(got, end(0, RunEndReason::Built));
+    // Tried at the start and again at the end of the run that finished the build.
+    let removed = logs_removed(&w);
+    assert_eq!(removed.len(), 2, "{removed:?}");
+    let name = unlisted.file_name().unwrap().to_string_lossy().to_string();
+    for (files, bytes, detail) in &removed {
+        assert_eq!((*files, *bytes), (0, 0));
+        assert!(
+            detail.starts_with("1 file could not be deleted: ") && detail.contains(&name),
+            "{removed:?}"
+        );
+    }
+    assert!(unlisted.exists());
+}
+
+/// The tool's own config is read again before each clean-up: missing, or not the right owner's,
+/// nothing is deleted, `driver.log` says so, and the run goes on.
+#[test]
+fn no_tool_config_deletes_nothing_and_says_so() {
+    for broken in ["missing", "unknown key", "group-writable"] {
+        let w = world(&["07"]);
+        let unlisted = old_log(&w, "99", 4000, "abc");
+        match broken {
+            "missing" => std::fs::remove_file(&w.tool_config).unwrap(),
+            "unknown key" => {
+                std::fs::write(&w.tool_config, tool_text("keep_days = 1\nkeep = 2")).unwrap()
+            }
+            _ => {
+                std::fs::write(&w.tool_config, tool_text("keep_days = 1")).unwrap();
+                std::fs::set_permissions(&w.tool_config, std::fs::Permissions::from_mode(0o664))
+                    .unwrap();
+            }
+        }
+        let mut gh = FakeGh::new();
+        issues(
+            &mut gh,
+            &w.cfg,
+            vec![vec![issue(&w.cfg, "07", &[&w.cfg.labels.built])]],
+        );
+        built_on_github(&mut gh, &w.cfg, "07");
+        let got = run(&w, gh, &FakeStarter::new(), &Parts::good(), None);
+        assert_eq!(got, end(0, RunEndReason::Built), "{broken}");
+        let removed = logs_removed(&w);
+        // At the start and at the end of the run that finished the build: both say so.
+        assert_eq!(removed.len(), 2, "{broken}: {removed:?}");
+        for (files, bytes, detail) in &removed {
+            assert_eq!((*files, *bytes), (0, 0), "{broken}");
+            assert!(
+                detail.starts_with(
+                    "no session log was deleted: factoryctl's own config cannot be used"
+                ) && detail.contains("sudo factoryctl init tool"),
+                "{broken}: {detail}"
+            );
+        }
+        assert!(unlisted.exists(), "{broken}");
+    }
+}
+
+/// A step after a session still owed: the run that cannot finish it deletes nothing at its start.
+#[test]
+fn no_clean_up_with_a_step_after_a_session_owed() {
+    let w = world(&["07"]);
+    std::fs::write(&w.tool_config, tool_text("keep_days = 30")).unwrap();
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect to the session socket: refused");
+    starter.push_session_err("cannot connect to the session socket: refused");
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert!(w.paths.after_session().exists());
+    // Owed now: a log of an area no longer listed, old enough to go.
+    let unlisted = old_log(&w, "99", 40, "abc");
+    let before = logs_removed(&w).len();
+    let next = FakeStarter::new();
+    for _ in 0..3 {
+        next.push_doctor_run(DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::Failed("cannot connect".into())),
+        });
+    }
+    let got = run_keep(&w, &gh, &next, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert!(w.paths.after_session().exists());
+    assert_eq!(logs_removed(&w).len(), before);
+    assert!(unlisted.exists());
+}
+
+#[test]
+fn logs_removed_reads_and_renders() {
+    let e = Event::LogsRemoved {
+        files: 3,
+        bytes: 1536 * 1024,
+        detail: String::new(),
+    };
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(
+        v,
+        json!({"event": "logs_removed", "files": 3, "bytes": 1572864})
+    );
+    assert_eq!(serde_json::from_value::<Event>(v).unwrap(), e);
+    let text = factoryctl::events::render_text(&Envelope {
+        format: 1,
+        time: "2026-12-18T00:00:00Z".into(),
+        build: "m39".into(),
+        run: "2026-12-18T00:00:00Z".into(),
+        event: Event::LogsRemoved {
+            files: 1,
+            bytes: 10,
+            detail: "1 file could not be deleted: x".into(),
+        },
+    });
+    assert!(
+        text.ends_with(
+            "old session logs deleted: 1 file, 10 bytes: 1 file could not be deleted: x"
+        ),
+        "{text}"
+    );
+    assert!(!factoryctl::notify::notifies(&e));
 }

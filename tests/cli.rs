@@ -510,7 +510,7 @@ fn who_may_run(name: &str) -> Option<&'static str> {
         | "watch raw" | "stop session" | "stop area" | "stop clear" | "stop status"
         | "stop abort" | "stage config" | "grant sessions" | "grant wait" => DRIVER,
         "accept config" => "(run as the driver user, at a terminal when a staged copy exists)",
-        "accept comments" | "accept plan" => {
+        "accept comments" | "accept plan" | "delete logs unlisted" | "delete logs unneeded" => {
             "(run as the driver user, at a terminal, with no driver running)"
         }
         "init units" | "init credentials" | "init settings" | "add area" | "add plan"
@@ -573,4 +573,27 @@ fn accept_plan_help_and_usage() {
     );
     let out = bin().args(["accept", "plan", "m39"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+
+/// `delete logs unlisted|unneeded <build>` (0.3.0, #94): the first three-word commands, each
+/// taking exactly one build; `delete` and `delete logs` alone are usage errors.
+#[test]
+fn delete_logs_takes_one_build() {
+    for args in [
+        &["delete"][..],
+        &["delete", "logs"],
+        &["delete", "logs", "unlisted"],
+        &["delete", "logs", "unneeded"],
+        &["delete", "logs", "unlisted", "m39", "m40"],
+        &["delete", "logs", "all", "m39"],
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+    assert!(
+        documented_commands()
+            .iter()
+            .any(|p| p == &["delete", "logs", "unlisted"] || p == &["delete", "logs", "unneeded"]),
+        "docs/04's table has no delete logs"
+    );
 }
