@@ -79,6 +79,9 @@ fn table() {
         ("sudo /usr/bin/factoryctl add plan x 1 p.md", false),
         ("factoryctl add protected x docs/", false),
         ("factoryctl add-helper x lock", false),
+        ("factoryctl delete logs unlisted m39", false),
+        ("/usr/bin/factoryctl delete logs unneeded m39", false),
+        ("x; factoryctl delete logs unneeded m39", false),
         (
             "socat - UNIX-CONNECT:/run/factoryctl/session-m39.sock",
             false,
@@ -232,6 +235,8 @@ fn factoryctl_options_before_the_verb() {
         ("factoryctl --color never add area x 1", false),
         ("factoryctl --color never add-helper x lock", false),
         ("factoryctl --color never session", false),
+        ("factoryctl --color never delete logs unlisted x", false),
+        ("factoryctl --color=never delete logs unneeded x", false),
         (
             "/usr/bin/factoryctl --color 'never' run background x",
             false,
@@ -1626,7 +1631,7 @@ fn a_method_that_cannot_be_read_may_write() {
         ("gh api repos/o/r/git/refs/heads/x --method=\"$M\"", false),
         ("gh api -X GET repos/o/r/git/refs/heads/x", true),
         ("gh api repos/o/r/git/refs/heads/x", true),
-        ("gh api repos/o/r/issues/1 -X \"$M\"", true),
+        ("gh api repos/o/r/issues/1 -X \"$M\"", false),
     ]);
 }
 
@@ -1640,7 +1645,7 @@ fn gh_aliases_are_refused() {
         ("gh alias import /tmp/a.yml", false),
         ("gh 2>/dev/null alias set m \"pr merge\"", false),
         ("gh alias list", true),
-        ("gh alias delete m", true),
+        ("gh alias delete m", false),
         ("gh issue list --search \"alias set\"", true),
     ]);
 }
@@ -1703,6 +1708,11 @@ fn every_push_on_a_line_is_read() {
             "bash -c 'echo \"git --foo\" && git push \"a|b\" --force && echo \" push\"'",
             false,
         ),
+        // One command: the first push's arguments hold the later push and what follows it.
+        ("git push origin x git push origin y --force", false),
+        ("git push origin \"a b\" git push origin --delete y", false),
+        ("git push origin x 'git push' origin y --tags", false),
+        ("git push origin x \"git push\" origin main", false),
         ("git --no-pager push origin x; git push origin y", true),
         (
             "git --no-pager log --oneline | cat; git push origin HEAD",
@@ -1747,4 +1757,1459 @@ fn a_forbidden_command_with_a_blank() {
     for cmd in ["npm test", "npm run publish-docs", "npm\npublish"] {
         assert!(rules.check(cmd).is_ok(), "{cmd:?} should be allowed");
     }
+}
+
+/// The gh commands a session may run (#97): an allow list, the owner's of 2026-12-18. Every row is
+/// made up.
+#[test]
+fn gh_commands_on_the_allow_list() {
+    check_all(&[
+        ("gh pr view 12", true),
+        ("gh pr view 12 --json state,mergeable --jq .state", true),
+        ("gh pr list --state open --head m39-area-03", true),
+        ("gh pr checks 12", true),
+        ("gh pr diff 12 --name-only", true),
+        ("gh pr status", true),
+        (
+            "gh pr create --base m39-build --head m39-area-03 --title t --body-file /tmp/b.md",
+            true,
+        ),
+        ("gh pr comment 12 --body done", true),
+        ("gh pr edit 12 --title t --add-label needs_decision", true),
+        ("gh pr edit 12 --body-file /tmp/b.md", true),
+        ("gh pr ready 12", true),
+        ("gh issue view 7 --comments", true),
+        ("gh issue list --label m39-area --state all", true),
+        ("gh issue status", true),
+        ("gh issue create --title t --body b --label m39-area", true),
+        ("gh issue comment 7 --body-file /tmp/c.md", true),
+        ("gh issue edit 7 --add-label needs_decision", true),
+        ("gh run view 99 --log-failed", true),
+        ("gh run list --branch m39-area-03", true),
+        ("gh run watch 99 --exit-status", true),
+        ("gh workflow view ci.yml", true),
+        ("gh workflow list", true),
+        ("gh label list", true),
+        ("gh label create needs_decision --color d93f0b", true),
+        ("gh release view v1.2.0", true),
+        ("gh release list --limit 5", true),
+        ("gh repo view o/r --json name", true),
+        ("gh search issues \"a bug\" --repo o/r", true),
+        ("gh search prs --state open x", true),
+        ("gh status", true),
+        ("gh auth status", true),
+        ("gh alias list", true),
+        ("gh version", true),
+        ("gh help", true),
+        ("gh help pr", true),
+        ("gh --version", true),
+        ("gh --help", true),
+        ("gh -h", true),
+        ("gh pr --help", true),
+        ("gh issue -h", true),
+        ("gh api --help", true),
+        ("gh issue close --help", true),
+        ("gh --version && gh auth status", true),
+        ("gh -R o/r pr view 1", true),
+        ("gh pr -R o/r view 1", true),
+        ("gh pr view 1 --repo o/r", true),
+        ("/usr/bin/gh pr view 1", true),
+        ("x=$(gh pr view 12 --json number --jq .number)", true),
+        // Named word for word by the runbook and the session's prompt.
+        ("gh pr checks 12 --watch", true),
+        (
+            "gh api -X POST repos/o/r/issues/7/sub_issues -F sub_issue_id=4242",
+            true,
+        ),
+        (
+            "gh api --paginate repos/o/r/issues/7/comments --jq '.[] | select((.user.login // \"\" | ascii_downcase) == \"owner\") | .id'",
+            true,
+        ),
+        ("git ls-remote origin refs/heads/m39-area-03", true),
+        (
+            "git worktree add --no-track -b m39-area-03 /srv/wt/m39-area-03 origin/m39-build",
+            true,
+        ),
+        ("git push origin HEAD", true),
+    ]);
+}
+
+#[test]
+fn gh_commands_off_the_allow_list() {
+    check_all(&[
+        // #97, section 2.
+        ("gh pr close 12", false),
+        ("gh pr close 12 --delete-branch", false),
+        ("gh issue close 7", false),
+        ("gh issue delete 7 --yes", false),
+        ("gh issue transfer 7 o/x", false),
+        ("gh repo delete o/r --yes", false),
+        ("gh repo edit --visibility public", false),
+        ("gh repo sync", false),
+        ("gh workflow run ci.yml", false),
+        ("gh secret set TOKEN", false),
+        ("gh variable set X --body y", false),
+        ("gh ruleset list", false),
+        // Others, read or write.
+        ("gh pr reopen 12", false),
+        ("gh pr checkout 12", false),
+        ("gh pr review 12 --approve", false),
+        ("gh issue reopen 7", false),
+        ("gh issue lock 7", false),
+        ("gh run rerun 99", false),
+        ("gh run cancel 99", false),
+        ("gh repo clone o/r", false),
+        ("gh repo list", false),
+        ("gh auth logout", false),
+        ("gh auth logout -h github.com", false),
+        ("gh auth token", false),
+        ("gh alias delete m", false),
+        ("gh release download v1", false),
+        ("gh release edit v1 --draft", false),
+        ("gh label delete needs_decision --yes", false),
+        ("gh label edit needs_decision --name x", false),
+        ("gh secret list", false),
+        ("gh variable list", false),
+        ("gh ssh-key list", false),
+        ("gh extension install o/gh-x", false),
+        ("gh codespace list", false),
+        ("gh config set editor vi", false),
+        ("gh browse", false),
+        // A subcommand from an expansion, or an option before it that cannot be read.
+        ("gh issue $c 7", false),
+        ("gh run \"$c\" 99", false),
+        ("gh $(echo issue) close 7", false),
+        ("gh {issue,close} 7", false),
+        ("gh --frob issue close 7", false),
+        ("gh pr --frob view 1", false),
+        // Wherever it stands.
+        ("x; gh issue close 7", false),
+        ("true && gh pr close 12", false),
+        ("bash -c 'gh issue close 7'", false),
+        ("out=$(gh pr close 12)", false),
+        ("echo \"don't\"; gh issue close 7", false),
+        ("sudo -u x gh repo delete o/r", false),
+        ("timeout 9 gh workflow run ci.yml", false),
+        // Labels are only added, and a base is set when the pull request is made.
+        ("gh pr edit 12 --remove-label needs_decision", false),
+        ("gh pr edit 12 --remove-label=needs_decision", false),
+        ("gh issue edit 7 --remove-label needs_decision", false),
+        ("gh pr edit 12 --title t --remove-label x", false),
+        ("gh pr edit 12 --base main", false),
+        ("gh pr edit 12 --base=main", false),
+        ("gh pr edit 12 -B main", false),
+        ("gh pr edit 12 -Bmain", false),
+        ("gh -R o/r pr edit 12 --base m39-build", false),
+    ]);
+}
+
+#[test]
+fn gh_api_reads_anywhere() {
+    check_all(&[
+        ("gh api repos/o/r/pulls/12", true),
+        (
+            "gh api /repos/o/r/issues/7/comments --paginate --jq '.[].id'",
+            true,
+        ),
+        ("gh api repos/o/r/commits/abc123/check-runs", true),
+        ("gh api \"repos/$R/issues/$N\"", true),
+        ("gh api \"$url\"", true),
+        ("gh api -X GET search/issues -f q=is:open", true),
+        ("gh api --method GET repos/o/r/issues -f state=closed", true),
+        ("gh api user", true),
+        ("gh api -i repos/o/r", true),
+        (
+            "gh api -H 'Accept: application/vnd.github+json' repos/o/r/rulesets",
+            true,
+        ),
+        ("gh api graphql -f query='query { viewer { login } }'", true),
+        (
+            "gh api graphql -F n=12 -f query='query($n: Int!) { repository(owner: \"o\", name: \"r\") { pullRequest(number: $n) { id } } }'",
+            true,
+        ),
+    ]);
+}
+
+#[test]
+fn gh_api_writes_only_on_the_listed_paths() {
+    check_all(&[
+        // Allowed.
+        ("gh api -X POST repos/o/r/issues -f title=t -f body=b", true),
+        (
+            "gh api repos/o/r/issues -f title=t -f 'labels[]=m39-area'",
+            true,
+        ),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 -f body=b -f title=t",
+            true,
+        ),
+        ("gh api -X PATCH repos/o/r/issues/7 -f state=open", true),
+        ("gh api -X PATCH repos/o/r/issues/7 -F milestone=3", true),
+        (
+            "gh api -X POST repos/o/r/issues/7/comments -F body=@/tmp/c.md",
+            true,
+        ),
+        (
+            "gh api -XPOST repos/o/r/issues/7/comments -fbody=done",
+            true,
+        ),
+        (
+            "gh api --method=post repos/o/r/issues/7/comments --raw-field body=x",
+            true,
+        ),
+        (
+            "gh api -X POST repos/o/r/issues/7/labels -f 'labels[]=needs_decision'",
+            true,
+        ),
+        (
+            "gh api -X POST repos/o/r/labels -f name=m39-area -f color=ededed",
+            true,
+        ),
+        (
+            "gh api -X POST repos/o/r/pulls -f base=m39-build -f head=m39-area-03 -f title=t",
+            true,
+        ),
+        ("gh api -X PATCH repos/o/r/pulls/12 -f body=b", true),
+        ("gh api -X PATCH /repos/o/r/pulls/12 -f title=\"$T\"", true),
+        (
+            "gh api -X POST 'repos/{owner}/{repo}/issues/7/comments' -f body=x",
+            true,
+        ),
+        (
+            "gh api -X POST repos/o/r/issues/7/comments -f body=\"$(cat /tmp/c.md)\"",
+            true,
+        ),
+        // #97's API list.
+        ("gh api -X PUT repos/o/r/pulls/12/%6Derge", false),
+        ("gh api -X PUT repos/o/r/pulls//12/merge", false),
+        ("gh api -X DELETE repos/o/r/git//refs/heads/x", false),
+        ("gh api -X DELETE repos/o/r/git/{refs,x}/heads/x", false),
+        ("R=repos/o/r/pulls/12; gh api -X PUT $R/merge", false),
+        ("R=repos/o/r; gh api -X POST $R/merges -f base=x", false),
+        ("gh api repos/o/r/releases -f tag_name=v1", false),
+        ("gh api -X PUT repos/o/r/contents/a.md -f message=m", false),
+        ("gh api -X POST repos/o/r/merge-upstream -f branch=x", false),
+        ("gh api -X POST repos/o/r/rulesets -f name=x", false),
+        ("gh api -X PUT repos/o/r/environments/x", false),
+        // Other paths and methods.
+        (
+            "gh api -X PATCH repos/o/r/issues/comments/99 -f body=x",
+            false,
+        ),
+        (
+            "gh api -X DELETE repos/o/r/issues/7/labels/needs_decision",
+            false,
+        ),
+        (
+            "gh api -X PUT repos/o/r/issues/7/labels -f 'labels[]=x'",
+            false,
+        ),
+        ("gh api -X DELETE repos/o/r/issues/comments/99", false),
+        (
+            "gh api -X POST repos/o/r/issues/7/dependencies/blocked_by -F issue_id=9",
+            false,
+        ),
+        ("gh api -X POST repos/o/r/milestones -f title=x", false),
+        (
+            "gh api -X PATCH repos/o/r/milestones/3 -f state=closed",
+            false,
+        ),
+        (
+            "gh api -X POST repos/o/r/actions/workflows/ci.yml/dispatches -f ref=x",
+            false,
+        ),
+        (
+            "gh api -X PATCH repos/o/r -F allow_squash_merge=true",
+            false,
+        ),
+        ("gh api -X POST repos/o/r/issues/7 -f body=x", false),
+        (
+            "gh api -X PATCH repos/o/r/issues/7/comments -f body=x",
+            false,
+        ),
+        ("gh api -X POST repos/../x/issues -f title=t", false),
+        (
+            "gh api -X POST repos/o/r/issues/7/comments/ -f body=x",
+            false,
+        ),
+        (
+            "gh api -X PATCH 'repos/o/r/issues/7?state=closed' -f body=x",
+            false,
+        ),
+        (
+            "gh api -X POST https://api.github.com/repos/o/r/issues -f title=t",
+            false,
+        ),
+        (
+            "gh api -X POST repos/o/r/issues/7/comments repos/o/r/issues/8/comments -f body=x",
+            false,
+        ),
+        // Closing, removing labels and changing a base.
+        ("gh api -X PATCH repos/o/r/issues/7 -f state=closed", false),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 -F state=closed -f state_reason=completed",
+            false,
+        ),
+        ("gh api repos/o/r/issues/7 -X PATCH -f state=\"$S\"", false),
+        ("gh api -X PATCH repos/o/r/issues/7 -F state=@/tmp/s", false),
+        ("gh api -X PATCH repos/o/r/pulls/12 -f state=closed", false),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 -f 'labels[]=m39-area'",
+            false,
+        ),
+        ("gh api -X PATCH repos/o/r/pulls/12 -f labels[]=x", false),
+        ("gh api -X PATCH repos/o/r/pulls/12 -f base=main", false),
+        (
+            "gh api -X PATCH repos/o/r/pulls/12 -F base=m39-build",
+            false,
+        ),
+        // A body, a path, a method or an option the guard cannot read.
+        (
+            "gh api -X PATCH repos/o/r/issues/7 --input /tmp/b.json",
+            false,
+        ),
+        ("gh api repos/o/r/issues --input /tmp/b.json", false),
+        (
+            "gh api -X POST \"repos/$R/issues/7/comments\" -f body=x",
+            false,
+        ),
+        ("gh api -X PATCH repos/o/r/issues/$N -f body=x", false),
+        ("gh api \"$P\" -f body=x", false),
+        ("gh api repos/o/r/issues/1 -X \"$M\"", false),
+        ("gh api -X \"$M\" repos/o/r/issues/7 -f body=x", false),
+        ("gh api -X PATCH repos/o/r/issues/7 -f \"$K=closed\"", false),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 --frob x -f body=b",
+            false,
+        ),
+        ("gh api -X PATCH repos/o/r/issues/7 $opts", false),
+    ]);
+}
+
+#[test]
+fn gh_api_graphql_only_reads() {
+    check_all(&[
+        (
+            "gh api graphql -f query='mutation { markPullRequestReadyForReview(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
+            false,
+        ),
+        (
+            "gh api graphql -f query='mutation { convertPullRequestToDraft(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
+            false,
+        ),
+        ("gh api graphql -F query=@/tmp/q.graphql", false),
+        ("gh api graphql --input /tmp/q.json", false),
+        ("gh api graphql -f query=\"$Q\"", false),
+        ("gh api graphql -f query='{ viewer { login } }'", true),
+    ]);
+}
+
+/// A refusal says what to use instead.
+#[test]
+fn gh_refusals_say_what_to_use_instead() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m39 = fixture_build(tmp.path());
+    let rules = ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).unwrap();
+    let cases: &[(&str, &str)] = &[
+        (
+            "gh issue close 7",
+            "gh issue close is not one of the gh commands a session may run",
+        ),
+        (
+            "gh issue close 7",
+            "pr view|list|checks|diff|status|create|comment|edit|ready",
+        ),
+        ("gh secret set X", "gh secret is not one of the gh commands"),
+        (
+            "gh issue $c 7",
+            "the guard cannot read which gh command this is",
+        ),
+        (
+            "gh pr edit 1 --remove-label x",
+            "removing labels is refused: add them",
+        ),
+        (
+            "gh pr edit 1 --base main",
+            "a pull request's base is set when it is created",
+        ),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 -f state=closed",
+            "closing an issue or a pull request is the owner's",
+        ),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 -f labels[]=x",
+            "removing labels is refused",
+        ),
+        (
+            "gh api -X PATCH repos/o/r/pulls/7 -f base=main",
+            "a pull request's base is set when it is created",
+        ),
+        (
+            "gh api -X POST \"repos/$R/issues/7/comments\" -f body=x",
+            "write the path out, or use repos/{owner}/{repo}/",
+        ),
+        (
+            "gh api -X POST repos/o/r/milestones -f title=x",
+            "gh api writes only POST repos/<owner>/<repo>/issues",
+        ),
+        (
+            "gh api -X PATCH repos/o/r/issues/7 --input b.json",
+            "give each field with -f or -F",
+        ),
+        (
+            "gh api -X \"$M\" repos/o/r/issues/7",
+            "the guard cannot read the method",
+        ),
+        (
+            "gh api graphql -f query='mutation { x }'",
+            "GraphQL mutations are refused",
+        ),
+        ("gh api graphql -f query=\"$Q\"", "write the query out"),
+    ];
+    let mut wrong = Vec::new();
+    for (cmd, want) in cases {
+        match rules.check(cmd) {
+            Err(reason) if reason.contains(want) => {}
+            got => wrong.push(format!("{cmd:?}: want a reason with {want:?}, got {got:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// More ways of writing a file (#97, section 1): each refused on a protected path, and allowed
+/// reading it or writing elsewhere.
+#[test]
+fn more_ways_of_writing_a_file() {
+    check_all(&[
+        ("sort -o CLAUDE.md notes.txt", false),
+        ("sort -uo .github/CODEOWNERS x", false),
+        ("sort --output=AGENTS.md x", false),
+        ("sort CLAUDE.md", true),
+        ("sort -o /tmp/out.txt notes.txt", true),
+        (
+            "curl -o .github/workflows/ci.yml https://example.com/ci.yml",
+            false,
+        ),
+        (
+            "curl -fsSLo .claude/settings.json https://example.com/s",
+            false,
+        ),
+        ("curl --output CLAUDE.md https://example.com/c", false),
+        ("cd .github && curl -O https://example.com/ci.yml", false),
+        ("curl -o /tmp/x https://example.com/x", true),
+        ("curl -s https://example.com/CLAUDE.md", true),
+        ("wget -O CLAUDE.md https://example.com/c", false),
+        ("wget -P .github https://example.com/ci.yml", false),
+        ("wget -O /tmp/x https://example.com/x", true),
+        ("awk -i inplace '{print}' CLAUDE.md", false),
+        ("gawk -i inplace '{print}' AGENTS.md", false),
+        ("awk '{print $1}' CLAUDE.md", true),
+        ("ruby -i -pe 'x' CLAUDE.md", false),
+        ("ruby -pi -e 'x' .github/ci.yml", false),
+        ("ruby -ne 'puts $_' CLAUDE.md", true),
+        ("prettier --write .github/workflows/ci.yml", false),
+        ("npx prettier -w CLAUDE.md", false),
+        ("prettier --check .github/workflows/ci.yml", true),
+        ("eslint --fix .claude/hooks/x.js", false),
+        ("eslint .claude/hooks/x.js", true),
+        ("dotnet format --include .github/x.cs", false),
+        ("dotnet format src/App.csproj", true),
+        ("dotnet build .github/x.csproj", true),
+        ("find .github -name '*.bak' -delete", false),
+        ("find .github -name '*.yml'", true),
+        ("shred -u CLAUDE.md", false),
+        ("shred -u /tmp/x", true),
+        ("rmdir .claude/agents", false),
+        ("rmdir /tmp/x", true),
+        ("jq . .mcp.json | sponge .mcp.json", false),
+        ("jq . a.json | sponge a.json", true),
+        ("tar -xf /tmp/a.tar .github", false),
+        ("tar xzf /tmp/a.tgz CLAUDE.md", false),
+        ("tar --extract -f /tmp/a.tar .claude", false),
+        ("tar -tf /tmp/a.tar .github", true),
+        ("tar -czf /tmp/a.tgz .github", true),
+        ("unzip -o /tmp/a.zip .github/ci.yml", false),
+        ("unzip -o /tmp/a.zip -d /tmp/x", true),
+        ("ed CLAUDE.md < /tmp/script", false),
+        ("x; ex -s CLAUDE.md < /tmp/script", false),
+        ("printf '%s\\n' w | ed -s .github/ci.yml", false),
+        ("echo ed CLAUDE.md", false),
+        ("git log --grep ex CLAUDE.md", false),
+    ]);
+}
+
+/// A help flag allows only as the last word; `-h` is a value's option in some subcommands.
+#[test]
+fn a_gh_help_flag_allows_only_as_the_last_word() {
+    check_all(&[
+        ("gh auth -h github.com logout", false),
+        ("gh auth -h github.com token", false),
+        ("gh repo -h x delete o/r --yes", false),
+        ("gh pr --help close 12", false),
+        ("gh --help issue close 7", false),
+        ("gh -h issue close 7", false),
+        ("gh --version issue close 7", false),
+        ("gh issue close --help 7", false),
+        ("gh issue close -h 7", false),
+        ("gh auth logout -h github.com", false),
+        ("gh auth -h", true),
+        ("gh pr --help", true),
+        ("gh issue close --help", true),
+        ("gh --help", true),
+        ("gh --version", true),
+        ("gh -h pr view 12", true),
+    ]);
+}
+
+/// `gh auth status` may run, but not print the token.
+#[test]
+fn gh_auth_status_does_not_show_the_token() {
+    check_all(&[
+        ("gh auth status -t", false),
+        ("gh auth status --show-token", false),
+        ("gh auth status --show-token=true", false),
+        ("gh auth status -ht", false),
+        ("gh auth status --hostname github.com -t", false),
+        ("gh auth status", true),
+        ("gh auth status --hostname github.com", true),
+    ]);
+}
+
+/// A `gh` with nothing after it only prints help, but after another word that program can give it
+/// arguments the guard never sees (`xargs gh`).
+#[test]
+fn a_gh_with_no_group_is_refused() {
+    check_all(&[
+        ("echo issue close 7 | xargs gh", false),
+        ("find . -name x -exec gh \\;", false),
+        ("x=1 gh", false),
+        ("echo close 7 | xargs gh issue", false),
+        ("gh issue", true),
+        ("command -v gh", false),
+        ("which gh", false),
+        // Alone, it only prints help.
+        ("gh", true),
+        ("gh --version", true),
+        ("gh status", true),
+        ("command -v git", true),
+    ]);
+}
+
+/// GraphQL is read wherever gh sends it, whatever the method; a method cannot be overridden.
+#[test]
+fn graphql_and_method_overrides_whatever_the_path_or_method() {
+    check_all(&[
+        ("gh api -X GET /graphql -f query='mutation { x }'", false),
+        (
+            "gh api https://api.github.com/graphql -X GET -f query='mutation { x }'",
+            false,
+        ),
+        ("gh api -X GET graphql -f query='mutation { x }'", false),
+        ("gh api '/graphql?query=mutation%20{x}'", false),
+        ("gh api -X GET /graphql -f query=\"$Q\"", false),
+        ("gh api \"$U\" -X GET -f query='mutation { x }'", false),
+        (
+            "gh api -X GET /graphql -f query='{ viewer { login } }'",
+            true,
+        ),
+        (
+            "gh api -X POST repos/o/r/issues/7/labels -H 'X-HTTP-Method-Override: PUT' -f 'labels[]=x'",
+            false,
+        ),
+        (
+            "gh api repos/o/r/git/refs/heads/x --header 'x-http-method-override: DELETE'",
+            false,
+        ),
+        (
+            "gh api repos/o/r/issues/7 -H\"X-Http-Method-Override: PATCH\"",
+            false,
+        ),
+        (
+            "gh api -X POST repos/o/r/issues/7/comments -f _method=DELETE",
+            false,
+        ),
+        (
+            "gh api -X POST repos/o/r/issues/7/comments -H \"$H\" -f body=x",
+            false,
+        ),
+        (
+            "gh api repos/o/r/pulls/12 -H 'Accept: application/vnd.github.v3.diff'",
+            true,
+        ),
+        ("gh api repos/o/r -H \"Authorization: token $T\"", true),
+    ]);
+}
+
+/// The session's GitHub token is reached through gh, whose commands the guard reads, not named
+/// by a command (#97, ruling R23).
+#[test]
+fn the_tokens_names_are_refused() {
+    check_all(&[
+        (
+            "curl -X PATCH -H \"Authorization: Bearer $GH_TOKEN\" https://api.github.com/repos/o/r/issues/7 -d '{\"state\":\"closed\"}'",
+            false,
+        ),
+        (
+            "curl -H \"Authorization: token ${GITHUB_TOKEN}\" https://api.github.com/user",
+            false,
+        ),
+        ("echo ${GH_TOKEN:-none}", false),
+        ("printenv GH_TOKEN", false),
+        ("env | grep GITHUB_TOKEN", false),
+        ("echo ${!GH_*}", false),
+        ("echo ${!G@}", false),
+        (
+            "python3 -c 'import os; print(os.environ[\"GH_TOKEN\"])'",
+            false,
+        ),
+        ("echo $MY_GH_TOKEN_NOTE", true),
+        ("echo ${!PATH*}", true),
+        ("curl -s https://example.com/x", true),
+        ("gh auth status", true),
+    ]);
+}
+
+/// In the careful reading, a `gh` after another word of its command is refused, whatever follows:
+/// that program may give it more words (#97, S4).
+#[test]
+fn a_gh_led_by_another_word_is_refused() {
+    check_all(&[
+        ("echo 7 | xargs gh issue close", false),
+        ("echo 7 | xargs gh issue view", false),
+        ("find . -name x -exec gh pr view {} \\;", false),
+        ("parallel gh pr view ::: 1 2", false),
+        ("timeout 60 gh run watch 99", false),
+        ("GH_PAGER=cat gh pr view 12", false),
+        ("gh pr view 12", true),
+        ("x; gh pr view 12", true),
+        ("true && gh run watch 99", true),
+        ("x=$(gh pr view 12 --json number)", true),
+    ]);
+}
+
+/// The token is not shown whatever stands before `status` (#97, S5).
+#[test]
+fn gh_auth_status_options_anywhere() {
+    check_all(&[
+        ("gh --show-token auth status", false),
+        ("gh auth -t status", false),
+        ("gh auth --show-token=1 status", false),
+        ("gh auth status --hostname github.com", true),
+    ]);
+}
+
+/// A GraphQL path is read as gh sends it, and a query field that cannot be read is refused
+/// wherever it goes (#97, S6).
+#[test]
+fn a_graphql_path_however_written() {
+    check_all(&[
+        ("gh api -X GET /GraphQL -f query='mutation { x }'", false),
+        ("gh api -X GET /graphql/ -f query='mutation { x }'", false),
+        (
+            "gh api -X GET '/graphql#x' -f query='mutation { x }'",
+            false,
+        ),
+        ("gh api -X GET /graph%71l -f query='mutation { x }'", false),
+        (
+            "gh api -X GET HTTPS://API.GITHUB.COM/GRAPHQL -f query='mutation { x }'",
+            false,
+        ),
+        ("gh api -X GET repos/o/r/issues -F query=@/tmp/q", false),
+        ("gh api -X GET repos/o/r/issues -F query=@-", false),
+        ("gh api -X GET repos/o/r/issues -f query", false),
+        ("gh api -X GET repos/o/r/issues -f q=x", true),
+        (
+            "gh api -X GET /GraphQL -f query='{ viewer { login } }'",
+            true,
+        ),
+    ]);
+}
+
+/// What a shell is given on its input is read as a command, as `bash -c` is (#97, R24).
+#[test]
+fn a_shell_fed_text_reads_it_as_a_command() {
+    check_all(&[
+        ("bash <<< 'gh issue close 7'", false),
+        ("sh <<< \"gh pr close 12\"", false),
+        ("dash -s <<<'gh issue close 7'", false),
+        ("/bin/zsh <<< 'gh repo delete o/r'", false),
+        ("bash <<< \"$cmd\"", false),
+        ("bash <<< `cat /tmp/c`", false),
+        ("bash <<EOF\n$cmd\nEOF", false),
+        ("sh <<-EOF\n\techo $(date)\n\tEOF", false),
+        ("bash <<'EOF'\ngh issue close 7\nEOF", false),
+        ("bash <<< 'echo hi'", true),
+        ("bash <<< 'gh pr view 1'", true),
+        ("grep -c x <<< \"$var\"", true),
+        ("bash <<'EOF'\necho $HOME\nEOF", true),
+        ("cat <<EOF\n$x\nEOF", true),
+        ("python3 <<EOF\nprint($x)\nEOF", true),
+    ]);
+}
+
+/// A program that runs git, gh or factoryctl with words of its own hides the subcommand (#97, R24).
+#[test]
+fn runners_of_git_gh_and_factoryctl_are_refused() {
+    check_all(&[
+        ("git ls-files -m | xargs git add", false),
+        ("echo push --force | xargs git", false),
+        ("xargs -n1 factoryctl status < /tmp/b", false),
+        ("parallel git push origin ::: a b", false),
+        ("find . -name '*.rs' -exec git add {} +", false),
+        ("find . -execdir gh pr view \\;", false),
+        ("find . -name x -okdir git rm {} \\;", false),
+        ("find . -name x -ok /usr/bin/git rm {} \\;", false),
+        ("git ls-files | xargs grep -n foo", true),
+        ("find . -name '*.rs' -exec grep -l x {} +", true),
+        ("xargs -n1 echo < /tmp/b", true),
+        ("find . -name '*.git'", true),
+    ]);
+}
+
+/// A path is read as GitHub would read it: exactly `graphql` is GraphQL, anything else naming
+/// `graphql` is refused as ambiguous, and a REST write never reaches the GraphQL checks (#97, S12).
+#[test]
+fn a_graphql_path_is_read_as_github_reads_it() {
+    check_all(&[
+        // A REST write that names graphql elsewhere is refused.
+        (
+            "gh api -X PATCH 'repos/o/r/issues/7?x=graphql' -f state=closed",
+            false,
+        ),
+        (
+            "gh api -X PATCH 'repos/o/r/issues/7?q=graphql' -f body=x",
+            false,
+        ),
+        (
+            "gh api -X PATCH 'repos/o/r/issues/7#graphql' -f body=x",
+            false,
+        ),
+        (
+            "gh api -X PATCH repos/o/r/graphql/../issues/7 -f state=closed",
+            false,
+        ),
+        ("gh api -X GET 'search/issues?q=graphql'", false),
+        ("gh api -X GET graphql/x -f query='{ a }'", false),
+        (
+            "bash -c \"gh api -X PATCH repos/o/r/issues/7 -f state=closed -f body=graphql\"",
+            false,
+        ),
+        // GraphQL however written: its checks hold.
+        ("gh api graphql -f query='mutation { x }'", false),
+        ("gh api /graphql -f query='mutation { x }'", false),
+        (
+            "gh api https://api.github.com/graphql -X GET -f query='mutation { x }'",
+            false,
+        ),
+        ("gh api GraphQL/ -f query='mutation { x }'", false),
+        ("gh api 'graphql?x' -f query='mutation { x }'", false),
+        ("gh api x/../graphql -f query='mutation { x }'", false),
+        ("gh api './graphql;p' --input /tmp/q.json", false),
+        ("gh api /Graph%51L/ --input /tmp/q.json", false),
+        ("gh api graphql -f query='{ viewer { login } }'", true),
+        ("gh api /graphql -f query='{ viewer { login } }'", true),
+        // The blunt reading takes only a plain graphql word as a path beside a query (S23).
+        (
+            "gh api https://api.github.com/graphql -f query='{ viewer { login } }'",
+            false,
+        ),
+        ("gh api GraphQL/ -f query='{ viewer { login } }'", true),
+        // The blunt reading takes only a plain graphql word as a path beside a query (S23).
+        ("gh api 'graphql?x' -f query='{ viewer { login } }'", false),
+        // Dot segments are not resolved: a path naming graphql that is not exactly it is
+        // refused (S16).
+        ("gh api x/../graphql -f query='{ viewer { login } }'", false),
+        ("gh api -X PATCH repos/o/r/issues/7 -f body=x", true),
+    ]);
+}
+
+/// A here-string or here-document is read as a command unless its command is a known non-shell,
+/// however the command is written (#97, S8).
+#[test]
+fn what_a_command_is_fed_is_read_unless_it_is_a_known_non_shell() {
+    check_all(&[
+        ("\"ba\"sh <<< 'gh issue close 7'", false),
+        ("b\\ash <<< 'gh issue close 7'", false),
+        ("{ bash; } <<< 'gh issue close 7'", false),
+        ("( bash ) <<< 'gh issue close 7'", false),
+        ("X=1 bash <<< 'gh issue close 7'", false),
+        ("frob <<< 'gh issue close 7'", false),
+        ("frob <<< \"$x\"", false),
+        ("frob <<EOF\n$x\nEOF", false),
+        ("cat <<< 'gh issue close 7'", true),
+        ("grep -c x <<< \"$var\"", true),
+        ("while read -r l; do echo \"$l\"; done <<< \"$list\"", false),
+        ("jq . <<< \"$json\"", true),
+        ("cat > /tmp/a.md <<EOF\n$x\nEOF", true),
+        ("python3 <<EOF\nprint($x)\nEOF", true),
+    ]);
+}
+
+/// Several here-documents on one line: the bodies follow in the operators' order (#97, S9).
+#[test]
+fn here_documents_are_read_in_their_queue() {
+    check_all(&[
+        ("cat <<A; bash <<B\nx\nA\n$cmd\nB", false),
+        ("cat <<'A'; bash <<B\n$x\nA\n$cmd\nB", false),
+        ("cat <<A; bash <<'B'\n$x\nA\ngh issue close 7\nB", false),
+        ("bash <<A\necho hi\n", false),
+        // R26b: a line with a separator or a pipe reads what the here-document or here-string holds.
+        ("cat <<A; bash <<B\n$x\nA\necho hi\nB", false),
+        // R26b: a line with a separator or a pipe reads what the here-document or here-string holds.
+        ("cat <<A; cat <<B\n$x\nA\n$y\nB", false),
+    ]);
+}
+
+/// `find -exec` with words before the program (#97, S10).
+#[test]
+fn find_exec_with_words_before_the_program() {
+    check_all(&[
+        ("find . -exec env gh pr view {} \\;", false),
+        ("find . -exec timeout 5 git push origin {} \\;", false),
+        ("find . -execdir nice -n 5 factoryctl status {} +", false),
+        ("find . -exec grep -l x {} \\; -print", true),
+        ("find . -exec grep x {} + ; git status", true),
+    ]);
+}
+
+/// xargs or parallel whose command is its placeholder or an expansion (#97, S11).
+#[test]
+fn a_runners_command_from_a_placeholder_or_an_expansion() {
+    check_all(&[
+        ("cat /tmp/cmds | xargs -I{} sh -c {}", false),
+        ("cat /tmp/cmds | xargs bash -c", false),
+        ("parallel sh -c ::: 'a b'", false),
+        ("echo x | xargs -I CMD CMD arg", false),
+        ("echo x | xargs -i {} arg", false),
+        ("echo x | xargs --replace=R R arg", false),
+        ("echo x | xargs $cmd", false),
+        ("parallel {} ::: 'a b'", false),
+        ("parallel -j 4 \"$c\" ::: a", false),
+        ("echo x | xargs", true),
+        ("echo x | xargs -n1", true),
+        ("echo x | xargs -I{} echo {}", true),
+        ("parallel -j 4 echo {} ::: a", true),
+    ]);
+}
+
+/// xargs, parallel and find -exec run only programs on a short read-only list (#97, S13-S15).
+#[test]
+fn runners_run_only_listed_programs() {
+    check_all(&[
+        ("echo x | xargs env gh issue close", false),
+        ("echo x | xargs timeout 5 git push", false),
+        ("echo x | xargs nice git push", false),
+        ("echo x | xargs nohup git push", false),
+        ("echo x | xargs stdbuf -o0 git push", false),
+        ("echo x | xargs command git push", false),
+        ("echo x | xargs sudo git push", false),
+        ("echo x | xargs setsid git push", false),
+        ("echo x | xargs time git push", false),
+        ("echo x | xargs rm", false),
+        ("echo x | xargs --frob grep x", false),
+        ("parallel ::: 'gh issue close 7'", false),
+        ("parallel :::+ 'gh issue close 7'", false),
+        ("parallel :::: /tmp/cmds", false),
+        ("parallel < /tmp/cmds", false),
+        ("find . -exec rm {} \\;", false),
+        (
+            "find . -name x -exec grep -l y {} \\; -exec sh -c x \\;",
+            false,
+        ),
+        ("find . -okdir mv {} /tmp \\;", false),
+        ("echo x | xargs", true),
+        ("git ls-files | xargs grep -n foo", true),
+        ("echo x | xargs -n1 wc -l", true),
+        ("printf '%s\\n' a b | xargs -I{} echo {}", true),
+        ("parallel -j 4 echo {} ::: a b", true),
+        ("find . -name '*.rs' -exec grep -l x {} +", true),
+        ("find . -name x -exec sha256sum {} \\; -print", true),
+        ("find . -type f -execdir wc -l {} +", true),
+    ]);
+}
+
+/// done, sed and awk can run commands; a here-document whose pipeline goes on to a shell is
+/// read (#97, S15).
+#[test]
+fn input_to_a_pipeline_that_reaches_a_shell_is_read() {
+    check_all(&[
+        ("cat <<EOF | bash\n$x\nEOF", false),
+        ("cat <<'EOF' | bash\ngh issue close 7\nEOF", false),
+        ("cat <<< 'gh issue close 7' | sh", false),
+        ("cat <<< 'gh issue close 7' | grep gh | sh -s", false),
+        ("sed 1p <<< \"$x\"", false),
+        ("awk '{print}' <<< \"$x\"", false),
+        // R26b: a line with a separator or a pipe reads what the here-document or here-string holds.
+        ("cat <<EOF | grep x\n$x\nEOF", false),
+        // R26b: a line with a separator or a pipe reads what the here-document or here-string holds.
+        ("cat <<< 'gh issue close 7' | wc -l", false),
+        ("cat <<EOF || bash\nhi\nEOF", true),
+    ]);
+}
+
+/// The GraphQL path is judged on the raw path; an encoded `/`, `?`, `#`, `;` or `.` is refused,
+/// and in the blunt reading any path word naming graphql brings the GraphQL checks (#97, S16-S17).
+#[test]
+fn graphql_on_the_raw_path_and_every_split_word() {
+    check_all(&[
+        (
+            "gh api -X PATCH 'repos/o/r/issues/7%3Fgraphql' -f state=closed",
+            false,
+        ),
+        ("gh api -X PATCH 'repos/o/r/issues/7%23x' -f body=x", false),
+        ("gh api -X PATCH 'repos%2Fo/r/issues/7' -f body=x", false),
+        ("gh api -X GET 'repos/o/r/issues%3b7'", false),
+        ("gh api -X GET 'repos/o/r/%2e%2e/x'", false),
+        (
+            "gh api -X PATCH 'graphql%3F/repos/o/r/issues/7' -f state=closed",
+            false,
+        ),
+        ("gh api './graphql'", false),
+        ("gh api 'graphql;p' -f query='{ a }'", false),
+        // The blunt reading takes only a plain graphql word as a path beside a query (S23).
+        ("gh api 'graphql?x' -f query='{ viewer { login } }'", false),
+        ("gh api //graphql// -f query='{ viewer { login } }'", true),
+        ("gh api -X GET 'repos/o/r/issues?q=a%20b'", true),
+        // The blunt reading: whatever word comes first.
+        (
+            "bash -c \"gh api -f x='a b' graphql -f query='mutation { y }'\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api -X PATCH -f body='a b' repos/o/r/issues/7 graphql -f state=closed\"",
+            false,
+        ),
+        // Since S23 `graphql` after a field's value may be that value: refused, fail closed.
+        (
+            "bash -c \"gh api -f x='a b' graphql -f query='{ y }'\"",
+            false,
+        ),
+    ]);
+}
+
+/// A long option may be written as any unambiguous prefix (GNU getopt), and `ed` and `ex` run
+/// after a wrapper or an assignment (#97, R25).
+#[test]
+fn writers_with_abbreviated_options_and_after_wrappers() {
+    check_all(&[
+        ("sort --o=CLAUDE.md x", false),
+        ("sort --out CLAUDE.md x", false),
+        ("sort --outp=AGENTS.md x", false),
+        ("tar --extr -f /tmp/a.tar CLAUDE.md", false),
+        ("tar --ext -f /tmp/a.tar .github", false),
+        ("sed --in-pl s/a/b/ CLAUDE.md", false),
+        ("sed --i s/a/b/ AGENTS.md", false),
+        ("curl --out .github/ci.yml https://example.com/x", false),
+        ("gawk --inc inplace '{print}' CLAUDE.md", false),
+        ("timeout 5 ed CLAUDE.md < /tmp/s", false),
+        ("env ed CLAUDE.md < /tmp/s", false),
+        ("nice -n 5 ex -s CLAUDE.md < /tmp/s", false),
+        ("command ed CLAUDE.md < /tmp/s", false),
+        ("exec ed CLAUDE.md < /tmp/s", false),
+        ("X=1 ed CLAUDE.md < /tmp/s", false),
+        ("sort --numeric-sort CLAUDE.md", true),
+        ("tar --exclude=x -cf /tmp/a.tar .github", true),
+        ("sed --quiet 1p CLAUDE.md", true),
+        ("timeout 5 cat CLAUDE.md", true),
+        // `ed` anywhere beside a protected path refuses (S22).
+        ("X=1 echo ed CLAUDE.md", false),
+    ]);
+}
+
+/// In the blunt reading a call is GraphQL only when every path word is exactly graphql, the
+/// split words of its query aside; GraphQL takes only GET and POST (#97, S18).
+#[test]
+fn graphql_only_when_every_path_word_is_graphql() {
+    check_all(&[
+        (
+            "bash -c \"gh api -X PATCH user -f body='a graphql'\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api -X PATCH user -f query='a graphql'\"",
+            false,
+        ),
+        ("bash -c \"gh api user graphql -f query='{ x }'\"", false),
+        (
+            "bash -c \"gh api -X DELETE graphql -f query='{ x }'\"",
+            false,
+        ),
+        ("gh api -X PATCH graphql -f query='{ x }'", false),
+        ("gh api -X PUT /graphql -f query='{ x }'", false),
+        (
+            "bash -c \"gh api graphql -f query='{ viewer { login } }'\"",
+            true,
+        ),
+        (
+            "gh api graphql -f query='{ viewer { login } }' -F n=1",
+            true,
+        ),
+        ("gh api -X GET graphql -f query='{ x }'", true),
+    ]);
+}
+
+/// No word is dropped from the blunt reading's paths, and a gh api call holding `mutation` in any
+/// word, in any case, is refused whatever its path or method (#97, S19).
+#[test]
+fn every_word_counts_and_mutation_anywhere_refuses() {
+    check_all(&[
+        ("gh api repos/o/r/issues -X GET -f q='MUTATION'", false),
+        (
+            "gh api repos/o/r/issues --jq '.[] | select(.title | test(\"Mutation\"))'",
+            false,
+        ),
+        ("gh api \"$U\" -f x=mUtAtIoN", false),
+        // The words after a value may be that value (S23); the real calls only read, or gh
+        // refuses a second path.
+        // S24: a value's words count too; this one holds a REST path.
+        (
+            "bash -c \"gh api graphql -f query='{ x } repos/o/r/issues/7' -X POST -f state=closed\"",
+            false,
+        ),
+        // R26a reads the -c argument strictly: two paths, refused (gh would refuse it too).
+        (
+            "bash -c \"gh api graphql -f query='{ a }' gists -f x=y\"",
+            false,
+        ),
+        // R26a reads the -c argument strictly: two paths, refused (gh would refuse it too).
+        (
+            "bash -c \"gh api -X POST graphql -f query='{ a b }' /markdown\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api graphql -f query='{ viewer { login } }'\"",
+            true,
+        ),
+        ("gh api repos/o/r/issues -X GET -f q='a b'", true),
+    ]);
+}
+
+/// A writer's option ends at any shell terminator, counts from its shortest unambiguous prefix,
+/// and `ed` or `ex` anywhere beside a protected path refuses (#97, S20-S22).
+#[test]
+fn writer_options_end_anywhere_and_ed_anywhere() {
+    check_all(&[
+        ("sed s/a/b/ CLAUDE.md --in-place; true", false),
+        ("sed s/a/b/ CLAUDE.md --i&& true", false),
+        ("tar -f a.tar CLAUDE.md --extract>/dev/null", false),
+        ("tar -f a.tar CLAUDE.md --ge|cat", false),
+        ("sort x --output=CLAUDE.md;true", false),
+        ("sort x CLAUDE.md --o)", false),
+        ("curl https://example.com/x .github/a --output;true", false),
+        ("eslint .claude/x.js --fix;true", false),
+        ("prettier CLAUDE.md --write;true", false),
+        ("prettier CLAUDE.md -w|cat", false),
+        ("gawk --i inplace '{print}' CLAUDE.md", false),
+        ("gawk --in inplace '{print}' CLAUDE.md", false),
+        ("tar --ge -f a.tar CLAUDE.md", false),
+        ("timeout -s KILL 5 ed CLAUDE.md < /tmp/s", false),
+        ("/usr/bin/timeout 5 ed CLAUDE.md < /tmp/s", false),
+        ("X='a b' ed CLAUDE.md < /tmp/s", false),
+        ("echo ed CLAUDE.md", false),
+        ("tar --gzip -cf /tmp/a.tgz .github", true),
+        ("sed --quiet 1p CLAUDE.md; true", true),
+        ("eslint .claude/x.js --fix-dry-run", true),
+        ("ed /tmp/notes.txt < /tmp/s", true),
+        ("cat CLAUDE.md", true),
+    ]);
+}
+
+/// In the blunt reading a GraphQL call's words, its fields' split values aside, must each be
+/// exactly graphql (#97, S23).
+#[test]
+fn graphql_leftover_words_are_an_allow_list() {
+    check_all(&[
+        // `repos` may be the split query; gh would refuse a second path anyway.
+        // R26a reads the -c argument strictly: two paths, refused (gh would refuse it too).
+        ("bash -c \"gh api graphql -f query='{ a }' repos\"", false),
+        (
+            "bash -c \"gh api graphql -f query='{ a }' -X POST orgs\"",
+            false,
+        ),
+        ("bash -c \"gh api graphql x.y -f query='{ a }'\"", false),
+        ("bash -c \"gh api graphql 'a?b' -f query='{ a }'\"", false),
+        (
+            // Its extra word may be the value of -F n, split; gh would refuse a second path.
+            // R26a reads the -c argument strictly: two paths, refused (gh would refuse it too).
+            "bash -c \"gh api graphql -F n=1 'issues' -f query='{ a }'\"",
+            false,
+        ),
+        ("gh api 'graphql?x' -f query='{ viewer { login } }'", false),
+        (
+            "gh api https://api.github.com/graphql -f query='{ viewer { login } }'",
+            false,
+        ),
+        // R27c: only the query's words are a value's beside graphql in the blunt reading.
+        (
+            "bash -c \"gh api graphql -f query='{ viewer { login } }' -F n=1 -f x='a b'\"",
+            false,
+        ),
+        ("gh api /graphql/ -f query='{ viewer { login } }'", true),
+    ]);
+}
+
+/// A word after an option's value may be that value, split by the blunt reading, so a `graphql`
+/// there does not make a REST call GraphQL (#97, S23).
+#[test]
+fn a_graphql_word_inside_a_value_does_not_make_graphql() {
+    check_all(&[
+        (
+            "bash -c \"gh api -X POST -H 'x graphql' -f x=y repos/o/r/merges\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api -X POST -f x=y repos/o/r/merges -f body='a graphql'\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api -X POST --jq 'a graphql' repos/o/r/milestones -f x=y\"",
+            false,
+        ),
+        // R27c: only the query's words are a value's beside graphql in the blunt reading.
+        (
+            "bash -c \"gh api graphql -H 'Accept: x' -f query='{ a b }'\"",
+            false,
+        ),
+    ]);
+}
+
+/// What `bash -c`, `sh -c`, `dash -c`, `zsh -c` and `eval` run is read as a command, with every
+/// rule (#97, R26a).
+#[test]
+fn a_shells_c_argument_and_eval_are_read_as_commands() {
+    check_all(&[
+        (
+            "bash -c \"gh api -f a=b repos/o/r/hooks -f 'c=d -i graphql'\"",
+            false,
+        ),
+        (
+            "eval \"gh api -f a=b repos/o/r/hooks -f 'c=d -i graphql'\"",
+            false,
+        ),
+        (
+            "bash -c \"gh api -X POST -H 'Accept: x' repos/o/r/hooks -f 'q=1 --silent graphql'\"",
+            false,
+        ),
+        ("sh -ec 'gh issue close 7'", false),
+        ("zsh -o pipefail -c 'gh pr close 12'", false),
+        ("eval gh issue close 7", false),
+        ("bash -c \"$cmd\"", false),
+        ("eval \"$(frob)\"", false),
+        ("bash -c 'gh pr view 12'", true),
+        ("eval echo hi", true),
+        ("sh -c 'cat CLAUDE.md'", true),
+    ]);
+}
+
+/// A here-string or here-document is read unless its command is a known non-shell on a line with
+/// no separator, pipe, process substitution or escaped separator (#97, R26b).
+#[test]
+fn input_is_read_unless_a_plain_non_shell_takes_it() {
+    check_all(&[
+        ("bash -s \\;cat <<< 'gh issue close 7'", false),
+        ("bash -s x\\&cat <<< 'gh issue close 7'", false),
+        ("bash -s x\\`cat <<< 'gh issue close 7'", false),
+        ("sh -s \\(cat <<< 'gh pr close 12'", false),
+        ("dash -s \\;tee <<< 'gh issue close 7'", false),
+        ("cat <<< 'gh issue close 7' > >(bash)", false),
+        ("cat <<< 'gh issue close 7'", true),
+        ("tee /tmp/x <<< 'gh issue close 7'", true),
+        ("jq . <<< \"$json\"", true),
+    ]);
+}
+
+/// Here-documents nested deeper than 16 levels are refused (#97, R26d).
+#[test]
+fn here_documents_nested_too_deep_are_refused() {
+    let nest = |n: usize| {
+        let mut cmd = "echo hi".to_string();
+        for k in 0..n {
+            cmd = format!("bash <<'E{k}'\n{cmd}\nE{k}");
+        }
+        cmd
+    };
+    check_all(&[(&nest(20), false), (&nest(3), true)]);
+}
+
+/// A reader under xargs, parallel or find -exec may not run a program of its own (#97, R26e).
+#[test]
+fn a_runners_reader_may_not_run_a_program() {
+    check_all(&[
+        ("echo x | xargs rg --pre git y", false),
+        ("echo x | xargs rg --pre=git y", false),
+        ("find . -exec rg --pre-glob '*' --pre sh x {} +", false),
+        ("parallel rg --pre gh x ::: a", false),
+        // rg leaves the readers' list (R27e).
+        ("echo x | xargs rg -n y", false),
+    ]);
+}
+
+/// In the blunt reading, beside a word naming graphql, no path word may hold `/`, have a REST
+/// write's shape, or be unreadable, a value's words included (#97, S24).
+#[test]
+fn beside_graphql_no_rest_path_in_any_word() {
+    check_all(&[
+        (
+            "ssh h \"gh api -f a=b repos/o/r/hooks -f 'c=d -i graphql'\"",
+            false,
+        ),
+        (
+            "ssh h \"gh api -H 'x y' repos/o/r/issues -f 'q=1 --silent graphql'\"",
+            false,
+        ),
+        ("ssh h \"gh api graphql -f query='{ a }' $p\"", false),
+        (
+            "ssh h \"gh api graphql -f query='{ viewer { login } }'\"",
+            true,
+        ),
+    ]);
+}
+
+/// Every action of a find is checked, and rg is no runner's reader (#97, R27d, R27e).
+#[test]
+fn every_find_action_is_checked() {
+    check_all(&[
+        ("find . -exec rg -q x {} \\; -exec rm {} \\;", false),
+        ("find . -exec rg -q x {} + -exec sed -i s/a/b/ {} +", false),
+        (
+            "find . -exec /usr/bin/rg -q x {} \\; -execdir bash {} \\;",
+            false,
+        ),
+        ("find . -exec grep -q x {} \\; -exec rm {} \\;", false),
+        ("echo x | xargs rg y", false),
+        ("RIPGREP_CONFIG_PATH=/tmp/c rg x", false),
+        ("export RIPGREP_CONFIG_PATH=/tmp/c", false),
+        ("echo x | xargs grep \"$p\"", false),
+        ("find . -exec grep -l \"$p\" {} +", false),
+        ("find . -exec grep -q x {} \\; -exec wc -l {} \\;", true),
+        ("rg -n x src/", true),
+        ("echo x | xargs grep -n y", true),
+    ]);
+}
+
+/// What a here-string or here-document holds is read unless the whole input is one simple command
+/// led by a known non-shell (#97, R27a).
+#[test]
+fn input_is_read_unless_the_whole_command_is_one_plain_non_shell() {
+    check_all(&[
+        ("bash -s \\\ncat <<< 'gh issue close 7'", false),
+        ("cat <<< 'gh issue close 7' \\\n| bash", false),
+        ("cat <<< 'gh issue close 7' >\\\n >(bash)", false),
+        ("{\ncat <<< 'gh issue close 7'\n} | bash", false),
+        ("(\ncat <<< 'gh issue close 7'\n) | bash", false),
+        ("if true; then\ncat <<< 'gh issue close 7'\nfi | sh", false),
+        ("exec > >(bash)\ncat <<< 'gh issue close 7'", false),
+        ("cat <<< 'gh issue close 7'", true),
+        ("cat > /tmp/a.md <<'EOF'\nplain notes\nEOF", true),
+        ("cat \\\n<<< \"$x\"", true),
+    ]);
+}
+
+/// A shell or a command-string runner anywhere has its command string read, its argv modelled
+/// (#97, R27b).
+#[test]
+fn every_shell_and_runner_has_its_command_read() {
+    let gist = "gh api -f 'files[a][content]=x' gists -f 'c=d -i graphql' -f query='{ a }'";
+    check_all(&[
+        (&format!("bash -O extglob -c \"{gist}\""), false),
+        (&format!("bash +O extglob -c \"{gist}\""), false),
+        (&format!("bash --rcfile /dev/null -c \"{gist}\""), false),
+        (&format!("bash --init-file /dev/null -c \"{gist}\""), false),
+        (&format!("echo x`bash -c \"{gist}\"`"), false),
+        // After `--`, -c is a script's name; the blunt reading still refuses the text.
+        ("bash -- -c 'gh issue close 7'", false),
+        ("bash -c -- 'gh issue close 7'", false),
+        ("rbash -c 'gh issue close 7'", false),
+        ("busybox ash -c 'gh issue close 7'", false),
+        ("busybox sed -i s/a/b/ x", false),
+        ("flock /tmp/l -c 'gh issue close 7'", false),
+        ("watch 'gh issue close 7'", false),
+        ("su -c 'gh issue close 7' x", false),
+        ("runuser -u x -c 'gh issue close 7'", false),
+        ("script -q -c 'gh issue close 7' /dev/null", false),
+        ("env -S 'gh issue close 7'", false),
+        ("fish -c 'gh issue close 7'", false),
+        ("x=$(mksh -c 'gh issue close 7')", false),
+        ("bash --frob -c 'gh issue close 7'", false),
+        ("bash -c", false),
+        ("bash -O extglob -c 'gh pr view 1'", true),
+        ("watch -n 5 'gh pr view 1'", true),
+        ("bash ./build.sh", true),
+        ("gh run watch 99", true),
+        ("gh run watch \"$id\"", true),
+        ("x run watch \"$c\"", false),
+    ]);
+}
+
+/// Beside graphql in the blunt reading, only `query`'s words are a value's; another field's
+/// value split into words, or any other leftover, is refused (#97, R27c).
+#[test]
+fn beside_graphql_only_the_querys_words_are_a_value() {
+    let gist = "gh api -f 'files[a][content]=x' gists -f 'c=d -i graphql' -f query='{ a }'";
+    check_all(&[
+        (&format!("ssh h \"{gist}\""), false),
+        (
+            "ssh h \"gh api graphql -f 'x=a b' -f query='{ a }'\"",
+            false,
+        ),
+        ("ssh h \"gh api graphql gists -f query='{ a }'\"", false),
+        (
+            "ssh h \"gh api graphql -f query='{ viewer { login } }' -F n=1\"",
+            true,
+        ),
+    ]);
+}
+
+/// A shell or runner whose name is split by quotes or backslashes, or written as ANSI-C `$'…'`,
+/// is found on the word as the shell reads it; a redirection does not end its argv (#97, round 4).
+#[test]
+fn a_runner_named_through_quotes_is_found() {
+    let gist = "gh api -f query=a gists -f 'files[a][content]=x' -f 'c=d -i graphql'";
+    check_all(&[
+        ("bas''h -c \"$c\"", false),
+        ("ba\"s\"h -c \"$c\"", false),
+        ("$'bash' -c \"$c\"", false),
+        ("$'\\x62ash' -c \"$c\"", false),
+        ("$'ba\\163h' -c \"$c\"", false),
+        ("$'\\u0062ash' -c \"$c\"", false),
+        ("\"bash\" -c \"$c\"", false),
+        ("\"bash\" -c 'gh issue close 7'", false),
+        (&format!("bas''h -c \"{gist}\""), false),
+        ("bas\\\nh -c \"$c\"", false),
+        ("bash 2>/dev/null -c \"$c\"", false),
+        ("bash &>/dev/null -c \"$c\"", false),
+        ("bash </dev/null -c 'gh issue close 7'", false),
+        ("e''nv -S \"$c\"", false),
+        ("bash >&- -c \"$c\"", false),
+        ("bash 2>&1 -c \"$c\"", false),
+        ("bash {fd}>/dev/null -c \"$c\"", false),
+        ("bash >| /tmp/x -c \"$c\"", false),
+        ("w''atch \"$c\"", false),
+        ("echo $(\"bash\" -c \"$c\")", false),
+        ("\"bash\" ./build.sh", true),
+        ("ba''sh -c 'gh pr view 1'", true),
+        ("bash 2>/dev/null ./build.sh", true),
+    ]);
+}
+
+/// A NUL decoded inside `$'…'` (`\0`, `\000`, `\x00`, `\u0000`, `\U00000000`, `\c@`) ends what
+/// that `$'…'` part adds, as bash drops the rest of the part up to its closing quote, and the word
+/// goes on after it (#97, #111; ruling R35; checked with /bin/bash's printf %s: `$'ba\0x'sh` and
+/// `$'bash\0x'` both give `bash`). The escapes after the NUL are still read, so an escaped quote
+/// does not end the part early.
+#[test]
+fn a_nul_in_ansi_c_quotes_ends_that_part() {
+    check_all(&[
+        ("$'bash\\0x' -c 'gh issue close 7'", false),
+        ("$'ba\\0x'sh -c 'gh issue close 7'", false),
+        ("$'ba\\x73h\\x00' -c 'gh issue close 7'", false),
+        ("$'ba\\x00zz'sh -c 'gh issue close 7'", false),
+        ("$'\\x73h\\c@' -c 'gh issue close 7'", false),
+        ("$'\\x73h\\U00000000' -c 'gh issue close 7'", false),
+        ("$'\\x73h\\u0000z' -c 'gh issue close 7'", false),
+        ("$'ba\\000zz'sh -c 'gh issue close 7'", false),
+        ("$'ba\\0\\'x'sh -c 'gh issue close 7'", false),
+        ("$'ba\\0'sh -c 'gh issue close 7'", false),
+        ("$'bash\\0x' -c \"$c\"", false),
+        // Read as bash, so the command it is given is read too: a harmless one is allowed.
+        ("$'ba\\0'sh -c 'gh pr view 1'", true),
+        ("$'bash\\0x' -c 'gh pr view 1'", true),
+        // A `\c` before the closing quote is not an escape (bash keeps `\c` as written), so the
+        // quote still ends the part and what follows is read as the shell reads it.
+        ("$'\\c' ; bash -c \"$c\"", false),
+    ]);
+}
+
+/// The `$'…'` forms the security review of the first #111 fix found read otherwise than bash
+/// reads them (#97, #111), each checked with /bin/bash's `printf %s`: an octal escape kept to 8
+/// bits (`\400` is a NUL, `\542` is `b`); `\x{…}` with any number of hex digits, kept to 8 bits
+/// (`\x{62}` is `b`, `\x{0}` a NUL); and the closing quote found before the escapes are read,
+/// so `\c\'` and `\c\\` do not move it (`$'\c\''` is 0x1c and a quote, `$'\c\\'` is 0x1c).
+#[test]
+fn ansi_c_escapes_read_as_bash_reads_them() {
+    check_all(&[
+        ("$'bash\\400x' -c \"$c\"", false),
+        ("$'bash\\400x' -c 'gh issue close 7'", false),
+        ("$'\\542ash' -c \"$c\"", false),
+        ("$'\\542ash' -c 'gh issue close 7'", false),
+        ("$'bash\\x{0}x' -c \"$c\"", false),
+        ("$'bash\\x{}x' -c \"$c\"", false),
+        ("$'\\x{62}ash' -c \"$c\"", false),
+        ("$'\\x{fffffff62}ash' -c \"$c\"", false),
+        ("$'\\x{62}ash' -c 'gh issue close 7'", false),
+        (": $'\\c\\'' ; $'\\x62ash' -c \"$c\"", false),
+        (": $'\\c\\\\' ; $'\\x62ash' -c \"$c\"", false),
+        // `\u` and `\U` (the security review of the second #111 fix): 0x80000000 or more adds
+        // nothing and the part goes on; a surrogate or a value past U+10FFFF is no character, and
+        // the command is refused whatever it runs.
+        ("$'ba\\Uffffffffsh' -c \"$c\"", false),
+        ("$'ba\\U80000000sh' -c 'gh issue close 7'", false),
+        ("$'ba\\U0000d800sh' -c 'gh pr view 1'", false),
+        ("$'ba\\ud800sh' -c 'gh pr view 1'", false),
+        ("$'ba\\U00110000sh' -c 'gh pr view 1'", false),
+        ("$'ba\\U7fffffffsh' -c 'gh pr view 1'", false),
+        ("$'ba\\Uffffffffsh' -c 'gh pr view 1'", true),
+        ("$'\\u0062ash' -c 'gh pr view 1'", true),
+        // Read as bash, so a harmless command it is given is allowed.
+        ("$'\\542ash' -c 'gh pr view 1'", true),
+        ("$'\\x{62}ash' -c 'gh pr view 1'", true),
+    ]);
+}
+
+/// Backslash-newlines are not joined inside a quoted here-document's body, as bash does not join
+/// them (#97, round 4).
+#[test]
+fn continuations_are_not_joined_in_a_quoted_body() {
+    check_all(&[
+        (
+            "cat <<'EOF'\nx\\\nEOF\nbash <<< 'gh issue close 7'\nEOF",
+            false,
+        ),
+        ("cat <<'EOF'\nx\\\nEOF\nbash <<< \"$c\"\nEOF", false),
+        (
+            "cat <<\"EOF\"\nx\\\nEOF\nbash <<< 'gh issue close 7'\nEOF",
+            false,
+        ),
+        (
+            "cat <<\\EOF\nx\\\nEOF\nbash <<< 'gh issue close 7'\nEOF",
+            false,
+        ),
+        ("cat <<'EOF'\nx\\\nEOF", true),
+        ("cat <<EOF\na\\\nb\nEOF", true),
+        ("cat <<'EOF'\nit's\nEOF\necho a \\\n b", true),
+    ]);
+}
+
+/// `gh run watch` is gh's own only when gh, run and watch are the first three words of one simple
+/// command (#97, round 4).
+#[test]
+fn gh_run_watch_only_as_one_simple_command() {
+    check_all(&[
+        ("gh run;watch \"$c\"", false),
+        ("gh run ; watch \"$c\"", false),
+        ("gh run && watch \"$c\"", false),
+        ("gh run&watch \"$c\"", false),
+        ("gh run|watch \"$c\"", false),
+        ("gh run\nwatch \"$c\"", false),
+        ("gh run watch \"$id\"", true),
+        ("gh run watch --exit-status 123", true),
+        ("gh run \\\nwatch \"$id\"", true),
+        ("x=$(gh run watch \"$id\")", true),
+    ]);
+}
+
+/// find's `-fprint`, `-fprint0`, `-fprintf` and `-fls` write the file they name (#97, round 4).
+#[test]
+fn finds_file_writing_actions_are_writers() {
+    check_all(&[
+        ("find . -fprintf CLAUDE.md x", false),
+        ("find . -fprint CLAUDE.md", false),
+        ("find . -fprint0 .github/x", false),
+        ("find . -fls AGENTS.md", false),
+        ("find . -ok grep x {} \\; -fprintf CLAUDE.md x", false),
+        ("find . -fprint /tmp/list", true),
+        ("find . -fls /tmp/out.txt", true),
+        ("find . -name CLAUDE.md -print", true),
+        ("find . -name CLAUDE.md -fprint /tmp/list", false),
+    ]);
 }

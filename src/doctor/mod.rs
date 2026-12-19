@@ -4,6 +4,7 @@
 pub mod areas;
 pub mod drop;
 pub mod github;
+pub mod journal;
 pub mod local;
 pub mod probe;
 pub mod remote;
@@ -207,6 +208,9 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
         service::driver_rows(&sys, &cfg, &mut report);
         // `gh` is verified once, before the sections that run it.
         let gh = DoctorGh::checked(&sys, BoundedGh::new());
+        // The logs' space (0.3.0, #94): which areas are built is read from GitHub, so after `gh`.
+        let built = || crate::commands::delete::built_areas(&gh, &cfg);
+        local::logs_row(&sys, &cfg, &paths, &built, &mut report);
         run_section(&cfg, &paths, &gh, &mut report);
         github::section(&gh, &cfg, sys.now, &mut report);
         remote::driver_rows(&cfg, &paths, &SocketStarter::for_build(build), &mut report);

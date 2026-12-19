@@ -35,9 +35,7 @@ impl Pattern {
             return Err("a protected pattern must not be empty".to_string());
         }
         if text.starts_with('/') {
-            return Err(format!(
-                "protected pattern \"{text}\" must be relative to the repository root"
-            ));
+            return Err("a protected pattern must be relative to the repository root".to_string());
         }
         let (anywhere, rest) = match text.strip_prefix("**/") {
             Some(r) => (true, r),
@@ -48,18 +46,16 @@ impl Pattern {
             None => (false, rest),
         };
         if body.contains('*') {
-            return Err(format!(
-                "protected pattern \"{text}\" may only use * as a leading **/"
-            ));
+            return Err("a protected pattern may only use * as a leading **/".to_string());
         }
         if body.is_empty()
             || body
                 .split('/')
                 .any(|s| s.is_empty() || s == "." || s == "..")
         {
-            return Err(format!(
-                "protected pattern \"{text}\" has an empty, \".\" or \"..\" segment"
-            ));
+            return Err(
+                "a protected pattern must not have an empty, \".\" or \"..\" segment".to_string(),
+            );
         }
         Ok(Pattern {
             text: text.to_string(),

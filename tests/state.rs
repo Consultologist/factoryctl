@@ -631,3 +631,704 @@ fn after_session_without_a_plan_is_as_before() {
     after::save(&p, &after).unwrap();
     assert_eq!(after::load(&p).unwrap(), Some(after));
 }
+
+// ---- usage.json (0.3.0, #82) ----
+
+fn used(input: u64, cost_usd: f64, models: &[&str]) -> Usage {
+    Usage {
+        input,
+        output: input * 2,
+        cache_read: input * 3,
+        cache_written: input * 4,
+        cost_usd,
+        models: models.iter().map(|m| m.to_string()).collect(),
+        more_models: 0,
+    }
+}
+
+fn entry(area: &str, session: u32, run: &str, usage: Option<Usage>) -> SessionUsage {
+    SessionUsage {
+        area: area.into(),
+        session,
+        run: run.into(),
+        usage,
+    }
+}
+
+const RUN_1: &str = "2026-11-23T08:00:00Z";
+const RUN_2: &str = "2026-11-24T08:00:00Z";
+
+/// `usage.json` is beside `sessions.toml`, never in `logs/`; no file is no sessions; each entry is
+/// appended, the file is private, and an unknown session stays unknown.
+#[test]
+fn usage_record_round_trip() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    assert_eq!(p.usage(), p.dir.join("usage.json"));
+    assert_eq!(p.usage().parent(), p.counts().parent());
+    assert!(!p.usage().starts_with(p.logs()));
+    assert_eq!(UsageRecord::load(&p).unwrap(), UsageRecord::default());
+    let a = entry("07", 1, RUN_1, Some(used(10, 0.5, &["claude-sonnet-5-5"])));
+    let b = entry("07", 2, RUN_1, None);
+    UsageRecord::append(&p, a.clone()).unwrap();
+    UsageRecord::append(&p, b.clone()).unwrap();
+    let record = UsageRecord::load(&p).unwrap();
+    assert_eq!(record.sessions, [a, b]);
+    let mode = fs::metadata(p.usage()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(p.usage()).unwrap()).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "format": 1,
+            "sessions": [
+                {"area": "07", "session": 1, "run": RUN_1, "usage": {
+                    "input": 10, "output": 20, "cache_read": 30, "cache_written": 40,
+                    "cost_usd": 0.5, "models": ["claude-sonnet-5-5"]}},
+                {"area": "07", "session": 2, "run": RUN_1, "usage": null}
+            ]
+        })
+    );
+}
+
+/// The totals of an area across runs and of a run across areas: an unknown session is counted as
+/// such and adds nothing, never a zero that looks known; the models are joined, sorted, each once.
+#[test]
+fn usage_totals() {
+    let record = UsageRecord {
+        format: 1,
+        sessions: vec![
+            entry("07", 1, RUN_1, Some(used(10, 0.5, &["claude-sonnet-5-5"]))),
+            entry("07", 2, RUN_1, None),
+            entry("08", 1, RUN_1, Some(used(1, 0.25, &["claude-haiku-5"]))),
+            entry(
+                "07",
+                3,
+                RUN_2,
+                Some(used(100, 2.0, &["claude-sonnet-5-5", "claude-fable-5"])),
+            ),
+        ],
+    };
+    assert_eq!(
+        record.area("07"),
+        Totals {
+            sessions: 3,
+            unknown: 1,
+            usage: Usage {
+                input: 110,
+                output: 220,
+                cache_read: 330,
+                cache_written: 440,
+                cost_usd: 2.5,
+                models: vec!["claude-fable-5".into(), "claude-sonnet-5-5".into()],
+                more_models: 0,
+            },
+        }
+    );
+    assert_eq!(
+        record.run(RUN_1),
+        Totals {
+            sessions: 3,
+            unknown: 1,
+            usage: Usage {
+                input: 11,
+                output: 22,
+                cache_read: 33,
+                cache_written: 44,
+                cost_usd: 0.75,
+                models: vec!["claude-haiku-5".into(), "claude-sonnet-5-5".into()],
+                more_models: 0,
+            },
+        }
+    );
+    assert_eq!(record.area("09"), Totals::default());
+    assert_eq!(record.run("2026-11-25T08:00:00Z"), Totals::default());
+    // Only unknown sessions: all of them counted as unknown, the usage nothing known.
+    let unknown = UsageRecord {
+        format: 1,
+        sessions: vec![entry("07", 1, RUN_1, None), entry("07", 2, RUN_1, None)],
+    };
+    assert_eq!(
+        unknown.area("07"),
+        Totals {
+            sessions: 2,
+            unknown: 2,
+            usage: Usage::default(),
+        }
+    );
+    // Counts saturate.
+    let big = UsageRecord {
+        format: 1,
+        sessions: vec![
+            entry("07", 1, RUN_1, Some(used(u64::MAX / 4, 1.0, &[]))),
+            entry("07", 2, RUN_1, Some(used(u64::MAX / 4, 1.0, &[]))),
+        ],
+    };
+    assert_eq!(big.area("07").usage.cache_written, u64::MAX);
+}
+
+/// What cannot be read in full is an error naming the file, never "no sessions"; and nothing is
+/// appended to it.
+#[test]
+fn usage_record_that_cannot_be_read() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    for (row, text) in [
+        ("empty", ""),
+        ("cut", "{\"format\":1,"),
+        ("no sessions", "{\"format\":1}"),
+        ("another format", "{\"format\":2,\"sessions\":[]}"),
+        ("unknown field", "{\"format\":1,\"sessions\":[],\"x\":1}"),
+        (
+            "unknown field of a session",
+            "{\"format\":1,\"sessions\":[{\"area\":\"07\",\"session\":1,\"run\":\"r\",\"usage\":null,\"x\":1}]}",
+        ),
+        (
+            "a negative count",
+            "{\"format\":1,\"sessions\":[{\"area\":\"07\",\"session\":1,\"run\":\"r\",\"usage\":{\"input\":-1,\"output\":0,\"cache_read\":0,\"cache_written\":0,\"cost_usd\":0,\"models\":[]}}]}",
+        ),
+        (
+            "a negative cost",
+            "{\"format\":1,\"sessions\":[{\"area\":\"07\",\"session\":1,\"run\":\"r\",\"usage\":{\"input\":1,\"output\":0,\"cache_read\":0,\"cache_written\":0,\"cost_usd\":-0.5,\"models\":[]}}]}",
+        ),
+    ] {
+        fs::write(p.usage(), text).unwrap();
+        let e = UsageRecord::load(&p).expect_err(row).to_string();
+        assert!(e.contains("usage.json"), "{row}: {e}");
+        let e = UsageRecord::append(&p, entry("07", 9, RUN_1, None))
+            .expect_err(row)
+            .to_string();
+        assert!(e.contains("usage.json"), "{row}: {e}");
+        assert_eq!(fs::read_to_string(p.usage()).unwrap(), text, "{row}");
+    }
+    fs::remove_file(p.usage()).unwrap();
+    fs::create_dir(p.usage()).unwrap();
+    assert!(UsageRecord::load(&p).is_err(), "a folder");
+}
+
+/// Review Minor 1: totals whose sessions are all unknown have `usage: null` in JSON, never zeros
+/// beside the count; no session at all has zeros, which is known; and a `null` reads back.
+#[test]
+fn usage_totals_json_when_all_unknown() {
+    let all_unknown = Totals {
+        sessions: 2,
+        unknown: 2,
+        usage: Usage::default(),
+    };
+    let json = serde_json::to_value(&all_unknown).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"sessions": 2, "unknown": 2, "usage": null})
+    );
+    assert_eq!(serde_json::from_value::<Totals>(json).unwrap(), all_unknown);
+    let none = serde_json::to_value(Totals::default()).unwrap();
+    assert_eq!(none["usage"]["input"], 0, "{none}");
+    let some = Totals {
+        sessions: 2,
+        unknown: 1,
+        usage: used(1, 0.5, &["m"]),
+    };
+    let json = serde_json::to_value(&some).unwrap();
+    assert_eq!(json["usage"]["input"], 1, "{json}");
+    assert_eq!(serde_json::from_value::<Totals>(json).unwrap(), some);
+}
+
+/// Review Minor 2: the models joined in totals are capped at 20 names; a name already kept is not
+/// counted again, every other one is counted in `more_models`, and the counts add up.
+#[test]
+fn usage_models_capped() {
+    let mut t = Usage::default();
+    let names: Vec<String> = (0..20).map(|n| format!("m{n:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    t.add(&used(0, 0.0, &refs));
+    t.add(&used(0, 0.0, &["m00", "x1", "x2"]));
+    assert_eq!(t.models, names);
+    assert_eq!(t.more_models, 2);
+    t.add(&Usage {
+        more_models: 3,
+        ..used(0, 0.0, &[])
+    });
+    assert_eq!(t.more_models, 5);
+    // Kept sorted while there is room.
+    let mut u = Usage::default();
+    u.add(&used(0, 0.0, &["b"]));
+    u.add(&used(0, 0.0, &["a"]));
+    assert_eq!(u.models, ["a", "b"]);
+}
+
+// ---- old session logs (0.3.0, #94) ----
+
+mod prune_logs {
+    use factoryctl::config::tool::{Limits, ToolConfig};
+    use factoryctl::state::prune::{
+        LogFile, MIB, log_files, log_name, remove, size_text, to_delete, unlisted,
+    };
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use time::{Duration, OffsetDateTime};
+
+    /// 2026-12-18T00:00:00Z.
+    fn now() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_797_552_000).unwrap()
+    }
+
+    fn tool(keep_days: Option<u32>, max_megabytes: Option<u32>) -> ToolConfig {
+        ToolConfig {
+            logs: Limits {
+                keep_days,
+                max_megabytes,
+            },
+            journal: Limits {
+                keep_days: None,
+                max_megabytes: None,
+            },
+            stop_on_write_failure: false,
+        }
+    }
+
+    /// A log of `area` started `hours` ago, of `bytes`; its path is only a name here.
+    fn log(area: &str, hours: i64, bytes: u64) -> LogFile {
+        let started = now() - Duration::hours(hours);
+        LogFile {
+            area: area.to_string(),
+            started,
+            path: PathBuf::from(format!("/state/m39/logs/{area}-{hours}h")),
+            bytes,
+        }
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn set(list: &[&str]) -> BTreeSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn names(paths: &[PathBuf]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Areas 07 and 08 listed, 07 built; 99 no longer listed (never built).
+    fn listed() -> (Vec<String>, BTreeSet<String>) {
+        (ids(&["07", "08"]), set(&["07"]))
+    }
+
+    #[test]
+    fn age_alone() {
+        let (ids, built) = listed();
+        let logs = [
+            log("07", 24 * 40, 10),
+            log("08", 24 * 40, 10),
+            log("99", 24 * 31, 10),
+            log("07", 24 * 29, 10),
+            log("99", 24 * 2, 10),
+        ];
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(Some(30), None), now());
+        // Built 07's and unlisted 99's old logs go; unbuilt 08's never; the young ones stay.
+        assert_eq!(names(&gone), ["07-960h", "99-744h"]);
+    }
+
+    #[test]
+    fn age_is_strictly_older_than_keep_days() {
+        let (ids, built) = listed();
+        let logs = [log("07", 24 * 30, 10), log("07", 24 * 30 + 1, 10)];
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(Some(30), None), now());
+        assert_eq!(names(&gone), ["07-721h"]);
+    }
+
+    #[test]
+    fn size_alone_oldest_first_stopping_as_soon_as_it_fits() {
+        let (ids, built) = listed();
+        let logs = [
+            log("07", 50, MIB),
+            log("99", 40, MIB),
+            log("07", 30, MIB),
+            log("07", 20, MIB),
+        ];
+        // 4 MiB over 3: only the oldest goes.
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(None, Some(3)), now());
+        assert_eq!(names(&gone), ["07-50h"]);
+        // 4 MiB over 2: the two oldest.
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(None, Some(2)), now());
+        assert_eq!(names(&gone), ["07-50h", "99-40h"]);
+        // Exactly at the limit fits: nothing goes.
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(None, Some(4)), now());
+        assert!(gone.is_empty(), "{gone:?}");
+    }
+
+    #[test]
+    fn size_skips_an_unbuilt_listed_area_and_counts_it() {
+        let (ids, built) = listed();
+        let logs = [
+            log("08", 60, 2 * MIB),
+            log("07", 50, MIB),
+            log("07", 40, MIB),
+            log("07", 30, MIB),
+        ];
+        // 5 MiB over 3: 08's oldest log is kept, so 07's two oldest go.
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(None, Some(3)), now());
+        assert_eq!(names(&gone), ["07-50h", "07-40h"]);
+        // Over 1 MiB: every 07 log goes, and 08's 2 MiB stay over the limit.
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(None, Some(1)), now());
+        assert_eq!(names(&gone), ["07-50h", "07-40h", "07-30h"]);
+    }
+
+    /// Ruling R20: driver.log's size counts toward the total, though it is never deleted.
+    #[test]
+    fn driver_log_counts_toward_the_size_limit() {
+        let (ids, built) = listed();
+        let logs = [log("07", 50, MIB), log("99", 40, MIB), log("07", 30, MIB)];
+        // 3 MiB of session logs fit in 3; with driver.log's 1 MiB the oldest goes.
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(None, Some(3)), now());
+        assert!(gone.is_empty(), "{gone:?}");
+        let gone = to_delete(&logs, MIB, &ids, &built, false, &tool(None, Some(3)), now());
+        assert_eq!(names(&gone), ["07-50h"]);
+        let gone = to_delete(
+            &logs,
+            2 * MIB,
+            &ids,
+            &built,
+            false,
+            &tool(None, Some(3)),
+            now(),
+        );
+        assert_eq!(names(&gone), ["07-50h", "99-40h"]);
+    }
+
+    /// driver.log alone over the limit: every log that may go goes; driver.log and the unbuilt
+    /// listed area's logs stay.
+    #[test]
+    fn driver_log_alone_over_the_limit() {
+        let (ids, built) = listed();
+        let logs = [
+            log("08", 60, MIB),
+            log("07", 50, MIB),
+            log("99", 40, MIB),
+            log("07", 1, 10),
+        ];
+        let gone = to_delete(
+            &logs,
+            5 * MIB,
+            &ids,
+            &built,
+            false,
+            &tool(None, Some(4)),
+            now(),
+        );
+        assert_eq!(names(&gone), ["07-50h", "99-40h", "07-1h"]);
+    }
+
+    #[test]
+    fn both_whichever_is_reached_first() {
+        let (ids, built) = listed();
+        let logs = [
+            log("07", 24 * 40, MIB),
+            log("07", 3, MIB),
+            log("07", 2, MIB),
+            log("07", 1, MIB),
+        ];
+        // The age takes the old one; the three left pass 2 MiB, so the oldest of them goes too.
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(30), Some(2)),
+            now(),
+        );
+        assert_eq!(names(&gone), ["07-960h", "07-3h"]);
+        // The age alone is reached: the size is then within the limit.
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(30), Some(3)),
+            now(),
+        );
+        assert_eq!(names(&gone), ["07-960h"]);
+        // The size alone is reached.
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(60), Some(3)),
+            now(),
+        );
+        assert_eq!(names(&gone), ["07-960h"]);
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(60), Some(2)),
+            now(),
+        );
+        assert_eq!(names(&gone), ["07-960h", "07-3h"]);
+    }
+
+    #[test]
+    fn zero_deletes_nothing_while_areas_are_left() {
+        let (ids, built) = listed();
+        let logs = [log("07", 24 * 400, 50 * MIB), log("99", 24 * 400, MIB)];
+        for cfg in [
+            tool(Some(0), None),
+            tool(None, Some(0)),
+            tool(Some(0), Some(0)),
+        ] {
+            let gone = to_delete(&logs, 0, &ids, &built, false, &cfg, now());
+            assert!(gone.is_empty(), "{cfg:?}: {gone:?}");
+        }
+    }
+
+    #[test]
+    fn zero_deletes_every_log_once_the_last_area_is_built() {
+        let ids = ids(&["07", "08"]);
+        let built = set(&["07", "08"]);
+        let logs = [log("07", 2, 10), log("08", 1, 10), log("99", 3, 10)];
+        for cfg in [
+            tool(Some(0), None),
+            tool(None, Some(0)),
+            tool(Some(0), Some(1024)),
+            tool(Some(365), Some(0)),
+        ] {
+            let gone = to_delete(&logs, 0, &ids, &built, true, &cfg, now());
+            assert_eq!(names(&gone), ["99-3h", "07-2h", "08-1h"], "{cfg:?}");
+        }
+    }
+
+    #[test]
+    fn zero_with_the_other_limit_set_applies_the_other_while_areas_are_left() {
+        let (ids, built) = listed();
+        let logs = [
+            log("07", 24 * 40, MIB),
+            log("07", 2, MIB),
+            log("07", 1, MIB),
+        ];
+        // keep_days = 0: the size limit applies.
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(0), Some(2)),
+            now(),
+        );
+        assert_eq!(names(&gone), ["07-960h"]);
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(0), Some(1)),
+            now(),
+        );
+        assert_eq!(names(&gone), ["07-960h", "07-2h"]);
+        // max_megabytes = 0: the age applies.
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &built,
+            false,
+            &tool(Some(30), Some(0)),
+            now(),
+        );
+        assert_eq!(names(&gone), ["07-960h"]);
+    }
+
+    #[test]
+    fn an_area_not_listed_is_treated_as_built() {
+        let ids = ids(&["07"]);
+        let built = set(&[]);
+        let logs = [log("07", 24 * 40, MIB), log("gone", 24 * 40, MIB)];
+        let gone = to_delete(&logs, 0, &ids, &built, false, &tool(Some(30), None), now());
+        assert_eq!(names(&gone), ["gone-960h"]);
+        // A name in `built` that is not listed changes nothing.
+        let gone = to_delete(
+            &logs,
+            0,
+            &ids,
+            &set(&["gone"]),
+            false,
+            &tool(Some(30), None),
+            now(),
+        );
+        assert_eq!(names(&gone), ["gone-960h"]);
+    }
+
+    #[test]
+    fn unlisted_takes_only_areas_not_in_ids() {
+        let logs = [
+            log("07", 1, 10),
+            log("08", 2, 10),
+            log("99", 3, 10),
+            log("gone", 4, 10),
+        ];
+        assert_eq!(
+            names(&unlisted(&logs, &ids(&["07", "08"]))),
+            ["gone-4h", "99-3h"]
+        );
+        assert!(unlisted(&logs, &ids(&["07", "08", "99", "gone"])).is_empty());
+    }
+
+    #[test]
+    fn log_name_takes_only_names_factoryctl_writes() {
+        let t = log_name("area-07-20261201T103000Z.jsonl").unwrap();
+        assert_eq!(t.0, "07");
+        assert_eq!(t.1.unix_timestamp(), 1_796_121_000);
+        assert_eq!(
+            log_name("area-a-b.c_d-20261201T103000Z.jsonl").unwrap().0,
+            "a-b.c_d"
+        );
+        for name in [
+            "driver.log",
+            "usage.json",
+            "sessions.toml",
+            "area-07-20261201T103000Z.jsonl.tmp-12",
+            "area-07-20261201T103000Z.json",
+            "area--20261201T103000Z.jsonl",
+            "area-07-20261301T103000Z.jsonl",
+            "area-07-2026120T1103000Z.jsonl",
+            "area-07-20261201T103000z.jsonl",
+            "area-07-+0261201T103000Z.jsonl",
+            "area-.hidden-20261201T103000Z.jsonl",
+            "area-a..b-20261201T103000Z.jsonl",
+            "area-x.lock-20261201T103000Z.jsonl",
+            "area-a/b-20261201T103000Z.jsonl",
+            "Area-07-20261201T103000Z.jsonl",
+        ] {
+            assert!(log_name(name).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn log_files_lists_plain_files_with_factoryctls_names_only() {
+        let t = tempfile::tempdir().unwrap();
+        let p = super::paths(t.path());
+        let logs = p.logs();
+        std::fs::write(logs.join("area-07-20261201T103000Z.jsonl"), "abc").unwrap();
+        std::fs::write(logs.join("area-08-20261202T103000Z.jsonl"), "").unwrap();
+        std::fs::write(logs.join("notes.txt"), "x").unwrap();
+        std::fs::create_dir(logs.join("area-09-20261203T103000Z.jsonl")).unwrap();
+        let outside = t.path().join("outside.jsonl");
+        std::fs::write(&outside, "0123456789").unwrap();
+        symlink(&outside, logs.join("area-10-20261204T103000Z.jsonl")).unwrap();
+        nix::unistd::mkfifo(
+            &logs.join("area-11-20261205T103000Z.jsonl"),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+        let found = log_files(&p).unwrap();
+        let shown: Vec<(String, u64)> = found.iter().map(|l| (l.area.clone(), l.bytes)).collect();
+        assert_eq!(shown, [("07".to_string(), 3), ("08".to_string(), 0)]);
+        assert_eq!(found[0].path, logs.join("area-07-20261201T103000Z.jsonl"));
+        // No logs/ folder is no logs.
+        std::fs::remove_dir_all(&logs).unwrap();
+        assert!(log_files(&p).unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_deletes_plain_files_in_logs_only_and_follows_no_link() {
+        let t = tempfile::tempdir().unwrap();
+        let p = super::paths(t.path());
+        let logs = p.logs();
+        let a = logs.join("area-07-20261201T103000Z.jsonl");
+        let b = logs.join("area-08-20261202T103000Z.jsonl");
+        std::fs::write(&a, "abc").unwrap();
+        std::fs::write(&b, "hello").unwrap();
+        let outside = t.path().join("outside.jsonl");
+        std::fs::write(&outside, "keep").unwrap();
+        let link = logs.join("area-10-20261204T103000Z.jsonl");
+        symlink(&outside, &link).unwrap();
+        let not_ours = logs.join("notes.txt");
+        std::fs::write(&not_ours, "x").unwrap();
+        let elsewhere = t.path().join("area-07-20261201T103000Z.jsonl");
+        std::fs::write(&elsewhere, "x").unwrap();
+        let missing = logs.join("area-12-20261206T103000Z.jsonl");
+        let done = remove(
+            &logs,
+            &[
+                a.clone(),
+                link.clone(),
+                not_ours.clone(),
+                elsewhere.clone(),
+                missing,
+                b.clone(),
+            ],
+        );
+        assert_eq!((done.files, done.bytes), (2, 8));
+        assert!(!a.exists() && !b.exists());
+        // The link, the file not named as factoryctl names its logs and the one outside stay.
+        assert!(link.symlink_metadata().is_ok());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert!(not_ours.exists() && elsewhere.exists());
+        let failed: Vec<String> = done
+            .failed
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            failed,
+            [
+                "area-10-20261204T103000Z.jsonl",
+                "notes.txt",
+                "area-07-20261201T103000Z.jsonl",
+                "area-12-20261206T103000Z.jsonl"
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_goes_on_past_a_file_it_cannot_delete() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let p = super::paths(t.path());
+        let logs = p.logs();
+        let a = logs.join("area-07-20261201T103000Z.jsonl");
+        std::fs::write(&a, "abc").unwrap();
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let done = remove(&logs, std::slice::from_ref(&a));
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!((done.files, done.bytes), (0, 0));
+        assert_eq!(done.failed.len(), 1);
+        assert!(done.failed[0].1.contains("ermission"), "{:?}", done.failed);
+        assert!(a.exists());
+        // A logs/ folder that is a link is not opened at all.
+        let real = t.path().join("real-logs");
+        std::fs::create_dir(&real).unwrap();
+        let inside = real.join("area-07-20261201T103000Z.jsonl");
+        std::fs::write(&inside, "abc").unwrap();
+        std::fs::remove_dir_all(&logs).unwrap();
+        symlink(&real, &logs).unwrap();
+        let done = remove(&logs, &[logs.join("area-07-20261201T103000Z.jsonl")]);
+        assert_eq!(done.files, 0);
+        assert!(inside.exists());
+    }
+
+    #[test]
+    fn sizes_in_words() {
+        assert_eq!(size_text(0), "0 bytes");
+        assert_eq!(size_text(1), "1 byte");
+        assert_eq!(size_text(1023), "1023 bytes");
+        assert_eq!(size_text(1024), "1.0 KiB");
+        assert_eq!(size_text(1536 * 1024), "1.5 MiB");
+        assert_eq!(size_text(3 * 1024 * MIB), "3.0 GiB");
+    }
+}

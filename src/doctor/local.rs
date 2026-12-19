@@ -808,3 +808,115 @@ fn checkout_branch(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         ),
     }
 }
+
+/// `logs` (0.3.0, #94): the space the build's session logs and `driver.log` use, always shown, and
+/// a `!` when what is never deleted (`driver.log`, and the logs of the areas in `ids` that are not
+/// built) passes `[logs] max_megabytes` by itself, or when that cannot be told. `built` reads
+/// which areas are built, from GitHub; it is called only when a size limit is set.
+pub fn logs_row(
+    sys: &Sys,
+    cfg: &BuildConfig,
+    paths: &StatePaths,
+    built: &dyn Fn() -> Result<std::collections::BTreeSet<String>, String>,
+    r: &mut Report,
+) {
+    use crate::config::tool::{INIT_TOOL, TOOL_CONFIG, load_tool_owned, refusal};
+    use crate::state::prune::{MIB, count_text, log_files, size_text};
+    const NAME: &str = "logs";
+    let real = StatePaths {
+        dir: sys.at(&paths.dir.to_string_lossy()),
+    };
+    let logs = match log_files(&real) {
+        Ok(l) => l,
+        Err(e) => {
+            r.fail(NAME, &cannot(&paths.logs().to_string_lossy(), &e));
+            return;
+        }
+    };
+    let driver = match lstat(&real.driver_log()) {
+        Ok(Some(m)) if m.is_file() => m.len(),
+        Ok(Some(_)) => {
+            r.fail(
+                NAME,
+                &format!(
+                    "{} is not a plain file (a link or a folder). Remove it; the driver makes it.",
+                    paths.driver_log().display()
+                ),
+            );
+            return;
+        }
+        Ok(None) => 0,
+        Err(e) => {
+            r.fail(NAME, &cannot(&paths.driver_log().to_string_lossy(), &e));
+            return;
+        }
+    };
+    let sessions = logs.iter().fold(0u64, |t, l| t.saturating_add(l.bytes));
+    let space = format!(
+        "{} in all: {}, {}, and driver.log, {}",
+        size_text(sessions.saturating_add(driver)),
+        count_text(logs.len() as u64, "session log"),
+        size_text(sessions),
+        size_text(driver)
+    );
+    let tool = match load_tool_owned(&sys.at(TOOL_CONFIG), sys.owner) {
+        Ok(t) => t,
+        Err(e) => {
+            r.warn(
+                NAME,
+                &format!(
+                    "{space}; the limits could not be checked: {}",
+                    crate::service::escape_text(&refusal(&e))
+                ),
+            );
+            return;
+        }
+    };
+    let Some(mb) = tool.logs.max_megabytes.filter(|m| *m > 0) else {
+        r.pass(NAME, &space);
+        return;
+    };
+    let built = match built() {
+        Ok(b) => b,
+        Err(e) => {
+            r.warn(
+                NAME,
+                &format!(
+                    "{space}; whether what is never deleted passes [logs] max_megabytes = {mb} by \
+                     itself could not be told: which areas are built could not be read: {}",
+                    crate::service::escape_text(&e)
+                ),
+            );
+            return;
+        }
+    };
+    let mut kept_areas: Vec<&str> = Vec::new();
+    let mut kept = driver;
+    for l in &logs {
+        if cfg.areas.ids.contains(&l.area) && !built.contains(&l.area) {
+            kept = kept.saturating_add(l.bytes);
+            if !kept_areas.contains(&l.area.as_str()) {
+                kept_areas.push(&l.area);
+            }
+        }
+    }
+    if kept <= u64::from(mb).saturating_mul(MIB) {
+        r.pass(NAME, &space);
+        return;
+    }
+    let areas = if kept_areas.is_empty() {
+        String::new()
+    } else {
+        let named: Vec<String> = kept_areas.iter().map(|a| format!("area {a}")).collect();
+        format!(" and the logs of {}, not built yet,", named.join(", "))
+    };
+    r.warn(
+        NAME,
+        &format!(
+            "{space}; what is never deleted, driver.log{areas} ({}), passes [logs] max_megabytes = \
+             {mb} by itself. Raise the limit ({INIT_TOOL}) or free space for it; the driver deletes \
+             these only once their areas are built (driver.log never)",
+            size_text(kept)
+        ),
+    );
+}

@@ -229,7 +229,12 @@ pub(super) fn login_check(
         let answer = d
             .starter
             .doctor_watched(&d.cfg.name, &watch, &|| super::now_text(d));
-        let spent = spend_request(d, &log, answer.accepted.clone())?;
+        let refusal = match &answer.result {
+            Err(DoctorFailure::Refused(why)) => Some(why.as_str()),
+            _ => None,
+        };
+        let spent = spend_request(d, &log, answer.accepted.clone(), refusal)?;
+        super::journal_missed(d, area, "doctor", answer.unjournaled.as_ref(), &log)?;
         if let Err(e) = spent {
             return owner(d, area, OwnerReason::Config, e);
         }

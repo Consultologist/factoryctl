@@ -278,9 +278,33 @@ const CONTROL: &[u8] = b"factoryctl: ";
 
 /// The word a refusal by the root step begins with, `<word>: <text>`, when it is one the driver
 /// stops on with its own reason (0.2.0, Task 15, review M2): one build per server
-/// (`several_builds`), the build user's manager (`user_manager`), and the groups the build user
-/// shares with the driver user (`groups`). Any other refusal has no word.
-pub const REFUSAL_WORDS: [&str; 3] = ["several_builds", "user_manager", "groups"];
+/// (`several_builds`), the build user's manager (`user_manager`), the groups the build user
+/// shares with the driver user (`groups`), the tool's own config (`tool_config`, 0.3.0, #94), and
+/// a decision that could not be written to factoryctl's journal with `stop_on_write_failure =
+/// true` (`journal`, 0.3.0, #94). Any other refusal has no word.
+pub const REFUSAL_WORDS: [&str; 5] = [
+    "several_builds",
+    "user_manager",
+    "groups",
+    "tool_config",
+    "journal",
+];
+
+/// How a `journal` refusal names the accept request the root step used before its entry could not
+/// be written (0.3.0, #94, ruling R28): `<ACCEPT_USED><nonce>`.
+pub const ACCEPT_USED: &str = "using accept request ";
+
+/// The nonce of the accept request a root step's `journal` refusal says it used, its baseline
+/// recorded ([`ACCEPT_USED`]). `None` for any other refusal: only the first line's refusal, the
+/// root step's own, is ever given here.
+pub fn accept_used_unjournaled(reason: &str) -> Option<&str> {
+    if refusal_word(reason) != Some("journal") {
+        return None;
+    }
+    let (_, rest) = reason.split_once(ACCEPT_USED)?;
+    let nonce = rest.get(..32)?;
+    is_nonce(nonce).then_some(nonce)
+}
 
 /// A refusal's text with its word in front: `<word>: <text>`.
 pub fn worded_refusal(word: &str, text: &str) -> String {
@@ -383,6 +407,10 @@ pub enum SessionReply {
 pub struct SessionRun {
     pub reply: SessionReply,
     pub accepted: Option<Accepted>,
+    /// The root step's `unjournaled <why>` line, directly before its first line (0.3.0, #94): its
+    /// decision was not written to factoryctl's journal, and the reply goes on. A refusal's own
+    /// reason carries it instead, so this is `None` when the root step refused.
+    pub unjournaled: Option<String>,
 }
 
 /// The root step's `accepted <nonce> <paths>`: the accept request's nonce it echoed, and the
@@ -421,6 +449,10 @@ impl std::fmt::Display for StartError {
     }
 }
 
+/// A `doctor` request's check lines and exit code (or why there are none), and the root step's
+/// `unjournaled` note when it sent one ([`SessionStarter::doctor_noted`]).
+pub type DoctorNoted = (Result<(Vec<String>, i32), String>, Option<String>);
+
 /// Starts work as the build user. `SocketStarter` is the real one; tests script a fake.
 pub trait SessionStarter {
     /// `now` is the driver's clock as an RFC 3339 time: it stamps the root step's `accepted`
@@ -446,6 +478,11 @@ pub trait SessionStarter {
     }
     /// The build user's side of `doctor`: its check lines and its exit code.
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String>;
+    /// [`SessionStarter::doctor`], with the root step's `unjournaled` note when it sent one before
+    /// its first line (0.3.0, #94). By default, `doctor` and no note.
+    fn doctor_noted(&self, build: &str) -> DoctorNoted {
+        (self.doctor(build), None)
+    }
     /// `doctor` as the driver sends it before a stop for the owner (0.2.0, Task 11): it carries
     /// a pending accept request (the root step's `accepted` line comes back, for the driver to
     /// spend), and `watch` is looked at while it runs: once it gives `Some`, the request is ended
@@ -459,6 +496,7 @@ pub trait SessionStarter {
         DoctorRun {
             accepted: None,
             result: self.doctor(build).map_err(DoctorFailure::Failed),
+            unjournaled: None,
         }
     }
     /// Brings the build's checkout up to its base branch, before the tamper check (0.3.0, #72):
@@ -541,6 +579,8 @@ impl Updated {
 pub struct UpdateRun {
     pub accepted: Option<Accepted>,
     pub answer: Result<Updated, String>,
+    /// As [`SessionRun::unjournaled`].
+    pub unjournaled: Option<String>,
 }
 
 /// A watched `doctor` request: what the root step accepted on the connection, if it did
@@ -550,6 +590,8 @@ pub struct UpdateRun {
 pub struct DoctorRun {
     pub accepted: Option<Accepted>,
     pub result: Result<(Vec<String>, i32), DoctorFailure>,
+    /// As [`SessionRun::unjournaled`].
+    pub unjournaled: Option<String>,
 }
 
 /// Why a watched `doctor` request gave no answer.
@@ -685,6 +727,22 @@ impl SocketStarter {
         build: &str,
         timeout: Duration,
     ) -> Result<(Vec<String>, i32), String> {
+        self.doctor_noted_within(build, timeout).0
+    }
+
+    /// [`SocketStarter::doctor_within`], with the root step's `unjournaled` note (0.3.0, #94).
+    pub fn doctor_noted_within(&self, build: &str, timeout: Duration) -> DoctorNoted {
+        let mut note = None;
+        let result = self.doctor_reply(build, timeout, &mut note);
+        (result, note)
+    }
+
+    fn doctor_reply(
+        &self,
+        build: &str,
+        timeout: Duration,
+        note: &mut Option<String>,
+    ) -> Result<(Vec<String>, i32), String> {
         check_word("build", build)?;
         let stream = self
             .connect(&format!("doctor {build}\n"))
@@ -718,6 +776,7 @@ impl SocketStarter {
                 _ => format!("reading the doctor reply from {}: {e}", self.path.display()),
             });
         }
+        note.clone_from(&outcome.run.unjournaled);
         // The root step accepted a pending accept request on this connection (one written
         // after the caller found none pending): the baseline changed, and the driver did not
         // log it. Never a pass, whatever the exit code.
@@ -1055,6 +1114,7 @@ impl SocketStarter {
         Ok(UpdateRun {
             accepted: run.accepted,
             answer,
+            unjournaled: run.unjournaled,
         })
     }
 
@@ -1069,6 +1129,7 @@ impl SocketStarter {
         let failed = |e: String| DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::Failed(e)),
+            unjournaled: None,
         };
         if let Err(e) = check_word("build", build) {
             return failed(e);
@@ -1104,6 +1165,7 @@ impl SocketStarter {
         DoctorRun {
             accepted: run.accepted,
             result,
+            unjournaled: run.unjournaled,
         }
     }
 }
@@ -1136,6 +1198,10 @@ impl SessionStarter for SocketStarter {
 
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.doctor_within(build, DOCTOR_TIMEOUT)
+    }
+
+    fn doctor_noted(&self, build: &str) -> DoctorNoted {
+        self.doctor_noted_within(build, DOCTOR_TIMEOUT)
     }
 
     fn doctor_watched(
@@ -1208,6 +1274,25 @@ fn first_line(line: &[u8], now: &dyn Fn() -> String) -> First {
     }
 }
 
+/// The reason of a complete `factoryctl: unjournaled <why>` line: not blank, with no tab or raw
+/// control character (the root step escapes it). `None` for anything else.
+fn unjournaled_of(line: &[u8]) -> Option<String> {
+    let why = control(line, "unjournaled")?;
+    (!why.trim().is_empty() && !why.contains('\t') && escape_controls(why) == why)
+        .then(|| why.to_string())
+}
+
+/// A refusal's reason, saying when the root step's decision was not written to factoryctl's
+/// journal; a refusal for that reason (`journal: …`) says it already.
+fn with_unjournaled(reason: String, unjournaled: Option<String>) -> String {
+    match unjournaled {
+        Some(why) if refusal_word(&reason) != Some("journal") => {
+            format!("{reason} (this decision was not written to factoryctl's journal: {why})")
+        }
+        _ => reason,
+    }
+}
+
 /// Could `bytes`, the start of a line, still be a control line we must hold?
 fn may_be_control(bytes: &[u8]) -> bool {
     bytes.len() <= MAX_CONTROL_LINE && (bytes.starts_with(CONTROL) || CONTROL.starts_with(bytes))
@@ -1240,6 +1325,8 @@ fn read_reply<R: BufRead>(
     let mut held: Option<Vec<u8>> = None;
     // How the first line read, once it is decided.
     let mut first: Option<First> = None;
+    // The root step's `unjournaled <why>`, when it came directly before its first line.
+    let mut unjournaled: Option<String> = None;
     let mut read_error = None;
     let mut interrupted = None;
     // When the watch was last looked at: a session that keeps writing never lets a read time
@@ -1304,10 +1391,19 @@ fn read_reply<R: BufRead>(
         if line_done {
             if !streaming {
                 let line = std::mem::take(&mut current);
-                if first.is_none() {
-                    first = Some(first_line(&line, now));
+                // The root step's `unjournaled` line, once, directly before its first line
+                // (0.3.0, #94): kept, never logged, never held as a final line.
+                let note = (first.is_none() && unjournaled.is_none())
+                    .then(|| unjournaled_of(&line))
+                    .flatten();
+                if note.is_some() {
+                    unjournaled = note;
+                } else {
+                    if first.is_none() {
+                        first = Some(first_line(&line, now));
+                    }
+                    held = Some(line);
                 }
-                held = Some(line);
             }
             streaming = false;
         }
@@ -1353,8 +1449,11 @@ fn read_reply<R: BufRead>(
     let is_final_control = final_exit.is_some() || final_refused.is_some();
     let mut accepted = None;
     let reply = match (first.unwrap_or(First::Invalid), interrupted) {
-        // The root step refused: the session never started, whatever came after.
-        (First::Refused(reason), _) => SessionReply::Refused(reason),
+        // The root step refused: the session never started, whatever came after. A decision
+        // not written to the journal says so in the reason.
+        (First::Refused(reason), _) => {
+            SessionReply::Refused(with_unjournaled(reason, unjournaled.take()))
+        }
         // Ended by the driver: no exit line came. What the root step accepted stands.
         (valid, Some(i)) => {
             if let First::Accepted(a) = valid {
@@ -1380,7 +1479,11 @@ fn read_reply<R: BufRead>(
         sink(&l)?;
     }
     Ok(ReplyOutcome {
-        run: SessionRun { reply, accepted },
+        run: SessionRun {
+            reply,
+            accepted,
+            unjournaled,
+        },
         read_error,
     })
 }
@@ -1541,6 +1644,97 @@ struct Turn {
 /// before any request for a model, and prints no stream-json.
 pub const SETTINGS_NOT_LOADED: &str =
     "Your organization requires remote managed settings to load, but they could not be loaded.";
+
+/// The most models a session's figures may name before they are taken as unknown.
+const MAX_MODELS: usize = 20;
+
+/// The longest name of a model kept, in bytes.
+const MAX_MODEL_NAME: usize = 100;
+
+/// The session's tokens and cost from the last `result` line of its `log` (0.3.0, #82): the
+/// `result` object's `usage` (`input_tokens`, `output_tokens`, `cache_read_input_tokens`,
+/// `cache_creation_input_tokens`), `total_cost_usd` and the names of `modelUsage`, as Claude Code
+/// 2.1.330 writes them (`tests/claude-api/evidence/2.1.330/`; the figures are the whole session's,
+/// summed over its requests, row `after-ok`).
+///
+/// `None`, unknown and never zero, when there is no such line, or the last is broken: a line that
+/// starts with `{` but is not a JSON object or is longer than [`MAX_LOG_LINE`] after the last
+/// `result` may have been one. Also when a figure is missing, not a whole number of 0 or more, or
+/// above [`crate::state::usage::MAX_TOKENS`]; when the cost is not a number of 0 or more up to
+/// [`crate::state::usage::MAX_COST_USD`]; and when `modelUsage` is not an object of at most 20
+/// models, each named by 1 to 100 printable ASCII characters other than a space. A log that cannot
+/// be read is unknown too.
+///
+/// The figures are the session's own report: its process writes the log, so they decide nothing.
+pub fn usage_of(log: &Path) -> Option<crate::state::Usage> {
+    let file = File::open(log).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut last: Option<serde_json::Map<String, serde_json::Value>> = None;
+    loop {
+        let line = match bounded_line(&mut reader) {
+            LogLine::End => break,
+            LogLine::Failed => return None,
+            LogLine::TooLong(first) => {
+                if first == Some(b'{') {
+                    last = None;
+                }
+                continue;
+            }
+            LogLine::Line(l) => l,
+        };
+        if line.first() != Some(&b'{') {
+            continue;
+        }
+        match serde_json::from_slice(&line) {
+            Ok(serde_json::Value::Object(object)) => {
+                if object.get("type").and_then(|v| v.as_str()) == Some("result") {
+                    last = Some(object);
+                }
+            }
+            _ => last = None,
+        }
+    }
+    usage_in(&last?)
+}
+
+/// The figures of one `result` object ([`usage_of`]'s rules).
+fn usage_in(result: &serde_json::Map<String, serde_json::Value>) -> Option<crate::state::Usage> {
+    use crate::state::usage::{MAX_TOKENS, cost_ok};
+    let usage = result.get("usage")?.as_object()?;
+    let count = |key: &str| {
+        usage
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .filter(|n| *n <= MAX_TOKENS)
+    };
+    let cost_usd = result
+        .get("total_cost_usd")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|c| cost_ok(*c))?;
+    let named = result.get("modelUsage")?.as_object()?;
+    if named.len() > MAX_MODELS {
+        return None;
+    }
+    let mut models = Vec::new();
+    for name in named.keys() {
+        let plain = (1..=MAX_MODEL_NAME).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_graphic());
+        if !plain {
+            return None;
+        }
+        models.push(name.clone());
+    }
+    models.sort();
+    Some(crate::state::Usage {
+        input: count("input_tokens")?,
+        output: count("output_tokens")?,
+        cache_read: count("cache_read_input_tokens")?,
+        cache_written: count("cache_creation_input_tokens")?,
+        cost_usd,
+        models,
+        more_models: 0,
+    })
+}
 
 /// Why session `reply` ended, from its `log` ([`session_end`]'s `stop`).
 pub fn session_stop(reply: &SessionReply, log: &Path) -> SessionStop {

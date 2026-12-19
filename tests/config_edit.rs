@@ -95,7 +95,7 @@ fn append_area_refuses_what_makes_the_edit_wrong() {
         "{e}"
     );
     let e = append_area(&text, "a b").unwrap_err();
-    assert!(e.contains("\"a b\""), "{e}");
+    assert!(e.contains("areas.ids") && e.contains("not allowed"), "{e}");
     let e = append_area(&text, "").unwrap_err();
     assert!(e.contains("areas.ids") && e.contains("not allowed"), "{e}");
     let e = append_area("[areas]\nplans_by = \"owner\"\n", "00").unwrap_err();
@@ -262,7 +262,7 @@ fn set_plan_never_makes_a_second_table_and_names_the_forms_it_cannot_edit() {
     let e = set_plan(&none, "00", &p).unwrap_err();
     assert!(e.contains("areas.plans"), "{e}");
     let e = set_plan(&none, "a b", &p).unwrap_err();
-    assert!(e.contains("\"a b\""), "{e}");
+    assert!(e.contains("areas.ids") && e.contains("not allowed"), "{e}");
     let e = set_plan("not [toml", "00", &p).unwrap_err();
     assert!(e.contains("TOML"), "{e}");
 }
@@ -435,9 +435,9 @@ fn an_area_id_is_checked_by_the_configs_own_rule() {
     let text = file(r#"ids = ["00"]"#, &plans_header(""), "extra = []");
     for id in ["a.lock", "a..b", "HEAD"] {
         let e = append_area(&text, id).unwrap_err();
-        assert!(e.contains(id) && e.contains("worktree"), "{e}");
+        assert!(e.contains("areas.ids") && e.contains("worktree"), "{e}");
         let e = set_plan(&text, id, &plan("p", SHA_A, None)).unwrap_err();
-        assert!(e.contains(id) && e.contains("worktree"), "{e}");
+        assert!(e.contains("areas.ids") && e.contains("worktree"), "{e}");
     }
 }
 

@@ -845,3 +845,311 @@ fn another_builds_rules_apply() {
         );
     }
 }
+
+#[test]
+fn lsp_tool_allows_read_operations_by_name_only() {
+    let t = Tree::new();
+    let wt = t.wt();
+    let mut rows: Vec<(String, Value, Expect)> = Vec::new();
+    for op in [
+        "goToDefinition",
+        "findReferences",
+        "hover",
+        "documentSymbol",
+        "workspaceSymbol",
+        "goToImplementation",
+        "prepareCallHierarchy",
+        "incomingCalls",
+        "outgoingCalls",
+    ] {
+        rows.push((
+            format!("LSP {op}"),
+            event(
+                "LSP",
+                json!({"operation": op, "filePath": "src/a.rs", "line": 1, "character": 1}),
+                &wt,
+            ),
+            Expect::Allow,
+        ));
+    }
+    let refused: Vec<(&str, Value, &'static str)> = vec![
+        (
+            "rename",
+            json!({"operation": "rename"}),
+            "not a read operation",
+        ),
+        (
+            "unknown",
+            json!({"operation": "format"}),
+            "not a read operation",
+        ),
+        (
+            "other case",
+            json!({"operation": "GoToDefinition"}),
+            "not a read operation",
+        ),
+        (
+            "lower case",
+            json!({"operation": "hover "}),
+            "not a read operation",
+        ),
+        ("empty", json!({"operation": ""}), "is empty"),
+        ("number", json!({"operation": 3}), "not a string"),
+        ("null", json!({"operation": null}), "not a string"),
+        ("array", json!({"operation": ["hover"]}), "not a string"),
+        ("missing", json!({"filePath": "x"}), "no operation"),
+        ("empty input", json!({}), "no operation"),
+    ];
+    for (name, input, why) in refused {
+        rows.push((
+            format!("LSP {name}"),
+            event("LSP", input, &wt),
+            Expect::Refuse(why),
+        ));
+    }
+    // Names that only look like the tool.
+    for tool in ["lsp", "LSP ", "LSPTool", "mcp__github__LSP"] {
+        rows.push((
+            format!("tool {tool:?}"),
+            event(tool, json!({"operation": "hover"}), &wt),
+            Expect::Refuse("not a tool the guard knows"),
+        ));
+    }
+    let builds = [t.build.clone()];
+    let failures: Vec<String> = rows
+        .iter()
+        .filter_map(|(n, ev, want)| run(n, ev, &builds, &t.homes, want))
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// `t`'s build, refusing these skills.
+fn refusing(t: &Tree, skills: &[&str]) -> BuildConfig {
+    let mut b = t.build.clone();
+    b.skills_refused = skills.iter().map(|s| s.to_string()).collect();
+    b
+}
+
+/// `Skill` (#77, Ruling R13): refused when its `skill` cannot be read or is not a plain skill's
+/// name (letters, digits and `. _ -`, one `:` at most, `/` only between folders before it; spaces
+/// and a leading `/` are refused outright, as Claude Code may tidy them away), whatever the list;
+/// and, letter case folded, when it equals a listed name, its part after `:` equals a listed bare
+/// name, or it equals a listed name's part after `:`. Every other plain name is allowed. The
+/// refusal names the setting and the skill, escaped.
+#[test]
+fn skill_tool_refuses_listed_skills_by_name() {
+    let t = Tree::new();
+    let wt = t.wt();
+    let one = [refusing(&t, &["superpowers:brainstorming"])];
+    let two = [refusing(
+        &t,
+        &["superpowers:brainstorming", "apps/web:deploy"],
+    )];
+    let bare = [refusing(&t, &["brainstorming"])];
+    let none = [refusing(&t, &[])];
+    let skill = |name: Value| event("Skill", json!({"skill": name}), &wt);
+    let listed = "is in [guard] skills_refused";
+    let mut rows: Vec<(String, Value, &[BuildConfig], Expect)> = Vec::new();
+    for (name, builds, want) in [
+        // The listed name, and its skill alone.
+        (
+            "superpowers:brainstorming",
+            &one[..],
+            Expect::Refuse(listed),
+        ),
+        ("brainstorming", &one[..], Expect::Refuse(listed)),
+        // Another skill of the same plugin, alone or not.
+        ("superpowers:writing-plans", &one[..], Expect::Allow),
+        ("writing-plans", &one[..], Expect::Allow),
+        // A skill of a folder is told apart from the plugin's, both ways.
+        ("apps/superpowers:brainstorming", &one[..], Expect::Allow),
+        ("superpowers/apps:brainstorming", &one[..], Expect::Allow),
+        ("apps/web:deploy", &two[..], Expect::Refuse(listed)),
+        ("deploy", &two[..], Expect::Refuse(listed)),
+        ("web:deploy", &two[..], Expect::Allow),
+        ("apps:deploy", &two[..], Expect::Allow),
+        ("superpowers", &two[..], Expect::Allow),
+        (
+            "superpowers:brainstorming",
+            &two[..],
+            Expect::Refuse(listed),
+        ),
+        // Letter case is folded; a name with more to it is another name.
+        (
+            "Superpowers:Brainstorming",
+            &one[..],
+            Expect::Refuse(listed),
+        ),
+        (
+            "superpowers:Brainstorming",
+            &one[..],
+            Expect::Refuse(listed),
+        ),
+        ("BRAINSTORMING", &one[..], Expect::Refuse(listed)),
+        ("APPS/WEB:DEPLOY", &two[..], Expect::Refuse(listed)),
+        ("superpowers:brainstorming2", &one[..], Expect::Allow),
+        ("xsuperpowers:brainstorming", &one[..], Expect::Allow),
+        // A bare listed name refuses that skill of any plugin or folder.
+        ("brainstorming", &bare[..], Expect::Refuse(listed)),
+        ("x:brainstorming", &bare[..], Expect::Refuse(listed)),
+        (
+            "superpowers:Brainstorming",
+            &bare[..],
+            Expect::Refuse(listed),
+        ),
+        ("apps/web:brainstorming", &bare[..], Expect::Refuse(listed)),
+        ("brainstorming:x", &bare[..], Expect::Allow),
+        ("superpowers:writing-plans", &bare[..], Expect::Allow),
+        // An empty list allows every plain name.
+        ("superpowers:brainstorming", &none[..], Expect::Allow),
+        ("brainstorming", &none[..], Expect::Allow),
+        ("apps/web:deploy", &none[..], Expect::Allow),
+        ("a_b.c-1:D_e.f-2", &none[..], Expect::Allow),
+    ] {
+        rows.push((
+            format!("skill {name:?} ({} listed)", builds[0].skills_refused.len()),
+            skill(json!(name)),
+            builds,
+            want,
+        ));
+    }
+    // A name that is not plain is refused, whatever the list: Claude Code may tidy it into a
+    // listed one (spaces, a leading `/`), or it is no skill's name.
+    let plain = "is not a plain skill's name";
+    for builds in [&one[..], &bare[..], &none[..]] {
+        for name in [
+            " brainstorming",
+            "brainstorming ",
+            "/brainstorming",
+            "/superpowers:brainstorming",
+            "superpowers: brainstorming",
+            "\tbrainstorming",
+            "brainstorming\n",
+            "brain\nstorming",
+            "brain\u{0}storming",
+            "superpowers::brainstorming",
+            "a:b:brainstorming",
+            ":brainstorming",
+            "superpowers:",
+            "superpowers:apps/brainstorming",
+            "apps/web",
+            "apps//web:deploy",
+            "apps/:deploy",
+            "/apps/web:deploy",
+            "../brainstorming",
+            "../web:deploy",
+            "apps/./web:deploy",
+            "brainstorming\u{202e}",
+            "brainstorming\u{e9}",
+            "odd \u{202e}\n name",
+        ] {
+            rows.push((
+                format!("skill {name:?} ({} listed)", builds[0].skills_refused.len()),
+                skill(json!(name)),
+                builds,
+                Expect::Refuse(plain),
+            ));
+        }
+    }
+    // A `skill` that cannot be read is refused, whatever the list.
+    for builds in [&one[..], &none[..]] {
+        let n = builds[0].skills_refused.len();
+        for (name, input, why) in [
+            ("missing", json!({"args": "x"}), "Skill: it has no skill"),
+            ("empty input", json!({}), "Skill: it has no skill"),
+            ("empty", json!({"skill": ""}), "Skill: its skill is empty"),
+            (
+                "number",
+                json!({"skill": 3}),
+                "Skill: its skill is not a string",
+            ),
+            (
+                "null",
+                json!({"skill": null}),
+                "Skill: its skill is not a string",
+            ),
+            (
+                "list",
+                json!({"skill": ["superpowers:brainstorming"]}),
+                "Skill: its skill is not a string",
+            ),
+            (
+                "object",
+                json!({"skill": {"name": "brainstorming"}}),
+                "Skill: its skill is not a string",
+            ),
+        ] {
+            rows.push((
+                format!("skill {name} ({n} listed)"),
+                event("Skill", input, &wt),
+                builds,
+                Expect::Refuse(why),
+            ));
+        }
+    }
+    // Names that only look like the tool.
+    for tool in [
+        "skill",
+        "Skill ",
+        "SkillTool",
+        "mcp__github__Skill",
+        "SlashCommand",
+        "Workflow",
+    ] {
+        rows.push((
+            format!("tool {tool:?}"),
+            event(tool, json!({"skill": "writing-plans"}), &wt),
+            &none[..],
+            Expect::Refuse("not a tool the guard knows"),
+        ));
+    }
+    let failures: Vec<String> = rows
+        .iter()
+        .filter_map(|(n, ev, builds, want)| run(n, ev, builds, &t.homes, want))
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The refusal of a listed skill, word for word: the skill as the call names it, escaped, the
+/// build and the listed name; any build's list refuses, as every loaded build's rules apply.
+#[test]
+fn skill_refusal_names_the_setting() {
+    let t = Tree::new();
+    let wt = t.wt();
+    let mut other = other_repository_build(&t);
+    other.skills_refused = vec!["superpowers:brainstorming".into()];
+    let builds = [refusing(&t, &[]), other];
+    let parse = |name: &str| {
+        let ev = event("Skill", json!({"skill": name}), &wt);
+        HookEvent::parse(&serde_json::to_vec(&ev).unwrap()).unwrap()
+    };
+    assert_eq!(
+        decide(&parse("brainstorming"), &builds, &t.homes),
+        Decision::Refuse(format!(
+            "Skill: \"brainstorming\" is in [guard] skills_refused of build {} \
+             (superpowers:brainstorming)",
+            builds[1].name
+        ))
+    );
+    assert_eq!(
+        decide(&parse("superpowers:brainstorming"), &builds, &t.homes),
+        Decision::Refuse(format!(
+            "Skill: \"superpowers:brainstorming\" is in [guard] skills_refused of build {} \
+             (superpowers:brainstorming)",
+            builds[1].name
+        ))
+    );
+    assert_eq!(
+        decide(&parse("writing-plans"), &builds, &t.homes),
+        Decision::Allow
+    );
+    // A name that is not plain, escaped in the refusal.
+    assert_eq!(
+        decide(&parse("/brain\nstorming\u{0}"), &builds, &t.homes),
+        Decision::Refuse(
+            "Skill: \"/brain\\nstorming\\0\" is not a plain skill's name (letters, digits and \
+             . _ - only, one : at most, / only between folders before it)"
+                .into()
+        )
+    );
+}

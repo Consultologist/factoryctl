@@ -46,6 +46,18 @@ fn every_subcommand_has_a_page() {
             "{mode}"
         );
     }
+    // Three words (0.3.0, #94): the page tree recurses.
+    for page in [
+        "factoryctl-delete.1",
+        "factoryctl-delete-logs.1",
+        "factoryctl-delete-logs-unlisted.1",
+        "factoryctl-delete-logs-unneeded.1",
+    ] {
+        assert!(
+            names.contains(&page.to_string()),
+            "missing {page} in {names:?}"
+        );
+    }
     // `stop session` is a real mode, so only the top-level names are checked.
     for hidden in ["factoryctl-session.1", "factoryctl-guard.1"] {
         assert!(!names.contains(&hidden.to_string()), "{hidden}");

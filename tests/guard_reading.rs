@@ -414,7 +414,9 @@ fn a_huge_command_is_read_in_time_both_ways() {
                     reading.targets().count();
                     let took = started.elapsed();
                     let start = cmd.get(..8).unwrap_or_default();
-                    assert!(took < Duration::from_secs(60), "{start:?} took {took:?}");
+                    // A debug build on GitHub's runner took about half of 60 seconds (#97):
+                    // the bound is for work that is not linear, not for a slow machine.
+                    assert!(took < Duration::from_secs(180), "{start:?} took {took:?}");
                 }
             });
         }

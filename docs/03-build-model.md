@@ -93,7 +93,11 @@ the integration branch into `main`.
    [04](04-commands.md#factoryctl-run-backgroundforeground-build---from-area) gives the whole order.
 2. **A session** runs `claude -p` as the build user, with a fixed prompt: run area NN of build B,
    unattended; read the runbook in full and follow it until its last step's done line holds or a
-   block is recorded; follow only the owner's comments; then stop. The session resumes wherever the
+   block is recorded; follow only the owner's comments; then stop. Its last paragraph (0.3.0, #77)
+   says what to do when a skill asks for a choice or an approval: first follow the rulings, the plan
+   and the runbook; where they say to stop, record a block; otherwise take the skill's recommended
+   choice and record it in the pull request (`[sessions] stop_on_skill_choice = false`), or record
+   a block (`true`). The session resumes wherever the
    area stands (the runbook's first step is to orient).
 3. **The gate** runs whenever an area issue exists ([06](06-safety.md) lists its rules). It merges,
    or says why not. **Decided (0.2.0):** every comment of the owner's on the area issue must be the
@@ -103,11 +107,19 @@ the integration branch into `main`.
    session](#after-a-session)). A change to the owner's comments by anyone else stops the run
    (`comments_changed`, [06](06-safety.md#rulings)). **With approved plans (0.3.0, #63)** the gate
    also holds the merge (`plan_unread`) until a session that finished confirmed the plan approved now
-   with its receipt ([below](#after-a-session)). With no open PR, a merged PR from the area's branch without the
+   with its receipt ([below](#after-a-session)). **Since 0.3.0 (#101)** it stops for the owner
+   (`link_out`) on a pull request that adds a symbolic link leading outside the project, by the
+   rules of the worktree's tamper check and stricter, since it sees only the link's text
+   ([06](06-safety.md#3-the-gate-factoryctl)). **Since 0.3.0 (#100)** it reads the pull request's
+   own commits too, and when one of them changed a protected path, moved a submodule's pin, or added
+   a link leading outside the project, that a later one put back, so that the net change does not show it, it merges the
+   pull request with a squash, whatever `merge_method` says, so those commits never reach the
+   branch's history (`merged_squashed` names them); a squash GitHub refuses stops the run at once
+   (`merge_refused`). With no open PR, a merged PR from the area's branch without the
    `built` label (a run that merged but did not mark it, or a merge call that timed out after
    merging) is labelled built then, and the area is done; with none, another session. **No session
    starts because a merge failed (0.2.0, Task 15):** a merge GitHub refused gets one fresh pass (the
-   same head refused again stops the run, `merge_refused`); a merge call whose result is unknown (an
+   same head refused again stops the run, `merge_refused`; a squash the gate needed, at once); a merge call whose result is unknown (an
    outage, its time limit) is waited out, then the PR is read back before anything else, and the
    gate makes every check again before any new merge call
    ([06](06-safety.md#3-the-gate-factoryctl)). **A GitHub outage** (unreachable or busy, past a
@@ -359,10 +371,13 @@ reads.
 3. The integration branch's ruleset needs nothing new. Its rules (a pull request, the required checks,
    no force push, no deletion) apply to this pull request as to any: the required checks must pass on
    it, and the ruleset's allowed merge methods must include merge (the test build's allowed all three,
-   with the required checks not required to be up to date). With "Automatically delete head branches"
-   on, whether GitHub keeps the base branch, this pull request's head, is the same open question as for
-   the integration branch ([07](07-build-server.md#github-access)): *to verify*. A pull request from a
-   helper branch sidesteps it: the helper branch is the head, and deleting it loses nothing.
+   with the required checks not required to be up to date). "Automatically delete head branches" may
+   be on: the base branch's ruleset's `deletion` rule keeps it when it is this pull request's head, as
+   the integration branch's keeps it when the owner merges it into the base branch
+   ([07](07-build-server.md#github-access); **Decided (owner, 2026-12-17, 0.3.0)**, issue #73). No
+   caution is needed about merging either way in the middle of a build. Milestone 39 opened this pull
+   request from a helper branch made from the base branch, before the rule was verified; that still
+   works, and deleting the helper branch loses nothing.
 4. Nothing to do for the checkout (0.3.0): the update before the next session fast-forwards it. Until
    0.2.2 a protected change on the base branch stopped the next session (`tamper`) until the checkout
    was fast-forwarded by hand; there is no such step now, and no `update checkout` command.

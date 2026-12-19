@@ -205,7 +205,7 @@ pub(super) fn after_failure(
 
 /// Gives `area`'s last session back in `c`, and in the record of the plan it was given, which is saved
 /// here, before `c` is.
-fn give_back(d: &Driver, c: &mut Counts, area: &str) -> Result<(), StateError> {
+pub(super) fn give_back(d: &Driver, c: &mut Counts, area: &str) -> Result<(), StateError> {
     c.refund_session(area);
     super::plan::give_back(d, area, c.used(area))
 }
@@ -523,7 +523,7 @@ fn stop_failing(d: &Driver, run: &mut Run) -> Step {
 /// Before a stop for the owner: `doctor` asked what else is broken, its answer added, then the
 /// stop. A `stop abort` or a signal during it ends the run on the interrupt, after the notice.
 fn stop_with(d: &Driver, run: &mut Run, reason: OwnerReason, detail: String) -> Step {
-    let (checked, interrupted) = diagnose(d, run.log)?;
+    let (checked, interrupted) = diagnose(d, run.area, run.log)?;
     emit(
         d,
         Event::StoppedForOwner {
@@ -568,12 +568,17 @@ pub fn failed_checks(lines: &[String], known: &[String]) -> Vec<String> {
 /// `doctor`, as `run` sends it, once: the sentence on what else is broken, and the interrupt that
 /// cut it short, if one did. A pending accept request goes with it and is spent as a session's.
 /// Never changes what is counted, nor whether the run stops.
-fn diagnose(d: &Driver, log: &std::path::Path) -> Step<(String, Option<Interrupt>)> {
+fn diagnose(d: &Driver, area: &str, log: &std::path::Path) -> Step<(String, Option<Interrupt>)> {
     let watch = || d.clock.interrupted();
     let answer = d
         .starter
         .doctor_watched(&d.cfg.name, &watch, &|| super::now_text(d));
-    let spent = spend_request(d, log, answer.accepted.clone())?;
+    let refused = match &answer.result {
+        Err(DoctorFailure::Refused(why)) => Some(why.as_str()),
+        _ => None,
+    };
+    let spent = spend_request(d, log, answer.accepted.clone(), refused)?;
+    super::journal_missed(d, area, "doctor", answer.unjournaled.as_ref(), log)?;
     let b = &d.cfg.name;
     let mut interrupted = None;
     let mut text = match answer.result {

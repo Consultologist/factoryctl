@@ -22,15 +22,16 @@ use crate::fingerprint::{
     template_link_into, worktree_git_file,
 };
 use crate::service::above::instruction_files_above;
+use crate::service::journal::{self, Decided};
 use crate::service::repos::find_repositories;
-use crate::service::{build_from_env, control_line, peer_allowed, peer_uid_of};
+use crate::service::{build_from_env, control_line, escape_into, peer_allowed, peer_uid_of};
 use crate::session::worded_refusal;
 use crate::session_settings::{
     SETTINGS_ROOT, check as check_settings, searchable_by_others, source_dir,
 };
 use crate::state::{AcceptRequest, StatePaths, is_nonce, random_hex, read_accept_request};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -558,16 +559,24 @@ pub fn decide(i: RootInputs) -> RootDecision {
     }
 }
 
-/// What changed from `baseline` to `now`, as shown to people, a standard worktree added or
-/// removed left out.
-fn changes(baseline: &Fingerprint, now: &Fingerprint, shape: &Shape) -> Vec<String> {
+/// What changed from `baseline` to `now`, `<key> (added|removed|changed)`, keys as they are, a
+/// standard worktree added or removed left out.
+fn raw_changes(baseline: &Fingerprint, now: &Fingerprint, shape: &Shape) -> Vec<String> {
     let standard = standard_worktrees(baseline, now, shape);
     fingerprint::compare(baseline, now)
-        .iter()
+        .into_iter()
         .filter(|c| {
             let key = c.rsplit_once(" (").map_or(c.as_str(), |(k, _)| k);
             !worktree_of(key).is_some_and(|n| standard.contains(n))
         })
+        .collect()
+}
+
+/// What changed from `baseline` to `now`, as shown to people, a standard worktree added or
+/// removed left out.
+fn changes(baseline: &Fingerprint, now: &Fingerprint, shape: &Shape) -> Vec<String> {
+    raw_changes(baseline, now, shape)
+        .iter()
         .map(|k| shown(k))
         .collect()
 }
@@ -635,16 +644,16 @@ fn compared(
     shape: &Shape,
 ) -> (Option<Fingerprint>, Vec<String>) {
     let paths = |baseline: &Fingerprint, rehashed: &[String]| {
-        let mut paths = changes(baseline, now, shape);
-        paths.extend(
-            rehashed
-                .iter()
-                .map(|k| format!("{} (rehashed for format 3)", shown(k))),
-        );
-        if paths.is_empty() {
-            paths.push("no change".into());
+        let notes: Vec<String> = rehashed
+            .iter()
+            .map(|k| format!("{} (rehashed for format 3)", shown(k)))
+            .collect();
+        let summary = summarise_changes(&raw_changes(baseline, now, shape), &notes);
+        if summary.entries.is_empty() && summary.more == 0 {
+            vec!["no change".into()]
+        } else {
+            summary.lines()
         }
-        paths
     };
     match prior {
         Prior::None => (None, vec!["first baseline".into()]),
@@ -771,6 +780,143 @@ fn standard_shape(f: &Fingerprint, n: &str, shape: &Shape) -> bool {
     seen == files.len()
 }
 
+/// The most bytes of entries the accepted line carries: the line's 4096 less its head
+/// (`factoryctl: accepted <nonce> `, 53 bytes), the closing `and N more entries` and a margin.
+/// An entry that would pass it is counted instead, so the line is never cut inside a path.
+const ACCEPT_ENTRIES_BUDGET: usize = 3900;
+
+/// What an accept names: at most [`MAX_NAMED`] entries, and how many entries were left out.
+/// One function for the log's accepted line and the journal's accepted entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSummary {
+    /// The entries, shown (`~/…`), in the order they are read. They are **not** escaped: the
+    /// caller that writes them (the log line through `control_line`, the journal) escapes them.
+    pub entries: Vec<String>,
+    /// How many entries are not named (those too long to show included).
+    pub more: usize,
+    /// How many of those were left out because one entry alone does not fit the line.
+    pub too_long: usize,
+}
+
+impl ChangeSummary {
+    /// The entries, then `N entries too long to show` and `and N more entries` when some are
+    /// left out.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = self.entries.clone();
+        if self.too_long > 0 {
+            let what = if self.too_long == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            lines.push(format!("{} {what} too long to show", self.too_long));
+        }
+        let rest = self.more.saturating_sub(self.too_long);
+        if rest > 0 {
+            lines.push(format!("and {rest} more entries"));
+        }
+        lines
+    }
+}
+
+/// The folders a key lies in, outermost first: `a/b/c` is in `a` and `a/b`.
+fn folders_of(key: &str) -> impl Iterator<Item = &str> {
+    key.match_indices('/')
+        .filter_map(move |(at, _)| key.get(..at))
+}
+
+/// The accepted line's entries. `changes` are the differences as [`fingerprint::compare`] writes
+/// them (`<key> (added)`, `(removed)`, `(changed)`; keys as they are); `notes` are entries
+/// already shown (a rehashed file). A folder wholly added, or wholly removed (it and every path
+/// under it), is one entry with the count of paths under it, `~/x (added, 412 paths)`; the
+/// outermost such folder stands for the folders and files in it. A folder with any other change
+/// under it is not folded: its paths are named. Read order: changed and removed single paths,
+/// then folded folders, then the added single paths and the notes, so a cut falls on the
+/// least telling entries and a changed file is never hidden by a folder. At most [`MAX_NAMED`]
+/// entries and [`ACCEPT_ENTRIES_BUDGET`] bytes are named; the rest are counted.
+pub fn summarise_changes(changes: &[String], notes: &[String]) -> ChangeSummary {
+    let parsed: Vec<(&str, &str)> = changes
+        .iter()
+        .map(|c| {
+            let (key, kind) = c.rsplit_once(" (").unwrap_or((c.as_str(), ""));
+            (key, kind.strip_suffix(')').unwrap_or(kind))
+        })
+        .collect();
+    // For each folder on the way to a change: how many paths under it were added, removed or
+    // changed.
+    let mut under: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
+    for (key, kind) in &parsed {
+        for folder in folders_of(key) {
+            let n = under.entry(folder).or_default();
+            match *kind {
+                "added" => n.0 += 1,
+                "removed" => n.1 += 1,
+                _ => n.2 += 1,
+            }
+        }
+    }
+    // A folder that is itself added or removed, with only that under it.
+    let folded: BTreeMap<&str, (&str, usize)> = parsed
+        .iter()
+        .filter_map(|(key, kind)| {
+            let (added, removed, other) = *under.get(key)?;
+            let (what, count) = match *kind {
+                "added" if removed == 0 && other == 0 => ("added", added),
+                "removed" if added == 0 && other == 0 => ("removed", removed),
+                _ => return None,
+            };
+            (count > 0).then_some((*key, (what, count)))
+        })
+        .collect();
+    let inside_folded = |key: &str| folders_of(key).any(|f| folded.contains_key(f));
+    let (mut first, mut folders, mut last) = (Vec::new(), Vec::new(), Vec::new());
+    for (key, kind) in &parsed {
+        if inside_folded(key) {
+            continue;
+        }
+        if let Some((what, count)) = folded.get(key) {
+            let paths = if *count == 1 { "path" } else { "paths" };
+            folders.push(format!("{} ({what}, {count} {paths})", shown(key)));
+        } else if *kind == "added" {
+            last.push(format!("{} (added)", shown(key)));
+        } else {
+            first.push(format!("{} ({kind})", shown(key)));
+        }
+    }
+    let all: Vec<String> = first
+        .into_iter()
+        .chain(folders)
+        .chain(last)
+        .chain(notes.iter().cloned())
+        .collect();
+    let mut entries = Vec::new();
+    let mut bytes = 0;
+    let mut too_long = 0;
+    for entry in &all {
+        if entries.len() == MAX_NAMED {
+            break;
+        }
+        // The line escapes its body again, so measure each entry as it will be written there.
+        let mut escaped = String::new();
+        escape_into(&mut escaped, entry.as_bytes(), usize::MAX);
+        if escaped.len() + 2 > ACCEPT_ENTRIES_BUDGET {
+            // One entry that can never fit: not named, but the entries after it still are.
+            too_long += 1;
+            continue;
+        }
+        if bytes + escaped.len() + 2 > ACCEPT_ENTRIES_BUDGET {
+            break;
+        }
+        bytes += escaped.len() + 2;
+        entries.push(entry.clone());
+    }
+    ChangeSummary {
+        more: all.len() - entries.len(),
+        too_long,
+        entries,
+    }
+}
+
 /// The first `MAX_NAMED` items joined by `sep`, then `and N more`.
 pub(crate) fn named(items: &[String], sep: &str) -> String {
     let mut text = items
@@ -818,6 +964,9 @@ pub struct RootEnv<'a> {
     pub env_api_key: bool,
     /// The build configurations (`/etc/factoryctl/builds`).
     pub config_dir: &'a Path,
+    /// The tool's own config ([`TOOL_CONFIG`](crate::config::tool::TOOL_CONFIG)), which must be
+    /// `baseline_owner`'s (0.3.0, #94).
+    pub tool_config: &'a Path,
     /// The baseline folders' parent (`/var/lib/factoryctl`).
     pub baseline_root: &'a Path,
     /// The templates' parent ([`TEMPLATES_ROOT`]): the build's template is `<it>/<build>`, as
@@ -842,6 +991,11 @@ pub struct RootEnv<'a> {
     pub users: &'a dyn crate::doctor::sys::Users,
     /// The build user's lingering and user manager, read by name.
     pub user_manager: &'a dyn Fn(&str) -> crate::user_manager::Facts,
+    /// factoryctl's journal, where each decision is recorded (0.3.0, #94).
+    pub journal: &'a dyn crate::service::journal::Journal,
+    /// What the request is, as its line is peeked at on the connection: called once, after the
+    /// decision.
+    pub request: &'a dyn Fn() -> crate::service::journal::Seen,
 }
 
 /// The build's own managed settings: [`check_settings`] from `stop` with `owner`, then
@@ -863,14 +1017,81 @@ fn check_builds_settings(
     Ok(())
 }
 
-/// The root step: its control line and exit code. On `Accept` the new baseline is recorded
-/// before the line is made; if it cannot be, the line is a refusal.
-pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
-    let d = gather_and_decide(env);
-    (render(&d), exit_code(&d))
+/// What the decision's journal entry needs beside the decision, found while it is made.
+#[derive(Debug, Default)]
+struct Found {
+    /// The build, once read from the environment.
+    build: Option<String>,
+    /// The tool config's `stop_on_write_failure`, once it is read: always read before anything
+    /// but a refusal can be decided.
+    stop_on_write_failure: Option<bool>,
+    /// The entry's reason in place of the refusal's, when the refusal quotes a file's content
+    /// (the build config's parser quotes the line it refuses).
+    reason: Option<String>,
 }
 
-fn gather_and_decide(env: &RootEnv) -> RootDecision {
+/// The root step: its control line and exit code, its decision recorded in factoryctl's journal
+/// (0.3.0, #94). On `Accept` the new baseline is recorded before the line is made; if it cannot
+/// be, the line is a refusal.
+///
+/// The entry is written after the decision is made, and read back ([`journal::record`]). When
+/// it is not known written, the reply starts with `factoryctl: unjournaled <why>`, then the line:
+/// a refusal stays the same refusal; anything else stands with `stop_on_write_failure = false`,
+/// and is refused (`journal: …`) with `true`, an accepted baseline staying recorded.
+pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
+    let mut found = Found::default();
+    let d = gather_and_decide(env, &mut found);
+    let decided = match &d {
+        RootDecision::Ready => Decided::Ready,
+        RootDecision::Accept { paths, .. } => Decided::Accepted {
+            names: paths.clone(),
+        },
+        RootDecision::Refuse(reason) => Decided::Refused {
+            reason: found.reason.clone().unwrap_or_else(|| reason.clone()),
+        },
+    };
+    // Only root can write factoryctl's journal: a root step that is not root does not try (nor
+    // asks journalctl anything), and says so.
+    let written = if env.euid == 0 {
+        let entry = journal::Entry {
+            build: found.build.clone(),
+            request: (env.request)(),
+            decided,
+        };
+        journal::record(env.journal, &entry)
+    } else {
+        Err("the root step does not run as root, so it cannot write factoryctl's journal".into())
+    };
+    let Err(why) = written else {
+        return (render(&d), exit_code(&d));
+    };
+    let note = control_line("unjournaled ", why.as_bytes());
+    let d = match (d, found.stop_on_write_failure) {
+        (d @ RootDecision::Refuse(_), _) | (d, Some(false)) => d,
+        // `true`, or (never: it is read before anything else is decided) not read: refused.
+        (d, _) => {
+            let what = match &d {
+                RootDecision::Accept { nonce, .. } => format!(
+                    "; the new baseline was recorded all the same, {}{nonce} (a new accept \
+                     config says no change)",
+                    crate::session::ACCEPT_USED
+                ),
+                _ => String::new(),
+            };
+            RootDecision::Refuse(worded_refusal(
+                "journal",
+                &format!(
+                    "the root step's decision could not be written to factoryctl's journal, and \
+                     stop_on_write_failure = true in {}, so nothing starts{what}: {why}",
+                    crate::config::tool::TOOL_CONFIG
+                ),
+            ))
+        }
+    };
+    (format!("{note}{}", render(&d)), exit_code(&d))
+}
+
+fn gather_and_decide(env: &RootEnv, found: &mut Found) -> RootDecision {
     use RootDecision::Refuse;
     if env.euid != 0 {
         return Refuse(format!(
@@ -883,6 +1104,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         Ok(b) => b,
         Err(e) => return Refuse(e),
     };
+    found.build = Some(build.clone());
     // One build per server in this release: exactly one config, this build's. Before anything
     // else is read or acted on, a pending accept request included.
     let cfg = match load_only(env.config_dir, &build) {
@@ -893,6 +1115,9 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
             | crate::config::ConfigError::NotThisBuild { .. }
             | crate::config::ConfigError::NoBuilds { .. }),
         ) => return Refuse(worded_refusal("several_builds", &e.to_string())),
+        // A refusal of the config names the file, the line or the key, and the rule broken,
+        // never a value of the file (final review I1), so the reply and the journal's entry may
+        // carry it as it is.
         Err(e) => return Refuse(e.to_string()),
     };
     // Who connected (0.2.0, Task 16; review B4): only the build's own driver user or root,
@@ -911,6 +1136,17 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     };
     if let Err(e) = peer_allowed(peer, driver_uid) {
         return Refuse(e);
+    }
+    // The tool's own config (0.3.0, #94): without a valid one no session starts, and a pending
+    // accept request is not acted on.
+    match crate::config::tool::load_tool_owned(env.tool_config, env.baseline_owner) {
+        Ok(tool) => found.stop_on_write_failure = Some(tool.stop_on_write_failure),
+        Err(e) => {
+            return Refuse(worded_refusal(
+                "tool_config",
+                &crate::config::tool::refusal(&e),
+            ));
+        }
     }
     if let Err(e) = check_accounts(&cfg, env.homes) {
         return Refuse(e);
@@ -1795,6 +2031,10 @@ fn copy_file(
     out.sync_all().map_err(|e| err(&e))
 }
 
+/// How long the root step waits for the request's line to arrive, to name it in the journal's
+/// entry: the driver sends it as it connects, so it is there long before the decision is made.
+const PEEK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// `factoryctl session --fingerprint`: the root step with the real system, its line on stdout.
 pub fn root_main() -> ExitCode {
     let build = std::env::var_os("FACTORYCTL_BUILD");
@@ -1809,6 +2049,7 @@ pub fn root_main() -> ExitCode {
         build: build.as_deref(),
         env_api_key: std::env::var_os("ANTHROPIC_API_KEY").is_some(),
         config_dir: Path::new(crate::guard::CONFIG_DIR),
+        tool_config: Path::new(crate::config::tool::TOOL_CONFIG),
         baseline_root: Path::new(BASELINE_ROOT),
         templates_root: Path::new(TEMPLATES_ROOT),
         baseline_owner: 0,
@@ -1824,6 +2065,11 @@ pub fn root_main() -> ExitCode {
         settings_root: Path::new(SETTINGS_ROOT),
         users: &crate::doctor::sys::SystemUsers,
         user_manager: &crate::user_manager::read_system,
+        journal: &crate::service::journal::SystemJournal::installed(),
+        request: &|| {
+            use std::os::fd::AsFd;
+            crate::service::journal::seen_on(io::stdin().as_fd(), PEEK_WAIT)
+        },
     });
     let mut out = io::stdout().lock();
     if out

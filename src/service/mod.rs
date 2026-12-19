@@ -6,6 +6,7 @@
 pub mod above;
 pub mod exit_line;
 pub mod home;
+pub mod journal;
 pub mod org_policy;
 pub mod repos;
 pub mod root_step;
@@ -111,8 +112,12 @@ pub fn escape_text(s: &str) -> String {
 }
 
 /// `s` with every control character escaped as [`escape_text`] escapes it (the tab kept), but
-/// the backslash left as it is: for text already escaped once (a child doctor's lines), so it
-/// reads as it was written and no raw control byte gets through.
+/// the backslash left as it is: for text already escaped once (a child doctor's lines, the session
+/// service's control lines), or whose backslashes are its own (a printed shell command, a systemd
+/// unit's name), so it reads as it was written and no raw control byte gets through. Raw text from
+/// outside (a path, GitHub's or a helper's words) is escaped with [`escape_text`] or [`shown`]
+/// instead, so that a name holding the four characters `\x0a` never reads as an escaped line
+/// break.
 pub fn escape_controls(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -123,6 +128,16 @@ pub fn escape_controls(s: &str) -> String {
         } else {
             out.push_str(&format!("\\u{{{:04x}}}", c as u32));
         }
+    }
+    out
+}
+
+/// Text from outside (GitHub's message, a path, an address) as it may be shown: escaped as
+/// [`escape_into`] escapes it, at most 300 bytes, `…` when cut.
+pub fn shown(text: &str) -> String {
+    let mut out = String::new();
+    if !escape_into(&mut out, text.as_bytes(), 300) {
+        out.push('…');
     }
     out
 }

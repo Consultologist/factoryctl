@@ -227,7 +227,10 @@ fn users_row_fails_on_another_home() {
     assert_fail(
         &out,
         "users",
-        &["builder's home is /srv/builder", "declares /home/builder"],
+        &[
+            "accounts.build.home is not the home",
+            "which is /srv/builder",
+        ],
     );
 }
 
@@ -1022,4 +1025,175 @@ fn checkout_branch_rows() {
     let (out, failed) = w.rows();
     assert!(failed, "{out}");
     assert_fail(&out, "checkout branch", &[".git/HEAD does not exist"]);
+}
+
+// ---- `logs` (0.3.0, #94) ----
+
+mod logs_row {
+    use super::*;
+    use factoryctl::doctor::local::logs_row;
+    use std::collections::BTreeSet;
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// The tool's config under the world's root, its `[logs]` lines `logs`, the test's own.
+    fn tool(w: &World, logs: &str) {
+        w.dir("/etc/factoryctl", 0o755);
+        w.file(
+            "/etc/factoryctl/factoryctl.toml",
+            &format!("format = 1\n[logs]\n{logs}\n[journal]\nstop_on_write_failure = false\n"),
+        );
+        fs::set_permissions(
+            w.at("/etc/factoryctl/factoryctl.toml"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::set_permissions(w.at("/etc"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A session log of `area` (started on day `day` of December 2026) of `bytes`.
+    fn log(w: &World, area: &str, day: u32, bytes: u64) {
+        let p = w.at(&format!(
+            "{}/area-{area}-202612{day:02}T100000Z.jsonl",
+            w.paths.logs().display()
+        ));
+        fs::File::create(&p).unwrap().set_len(bytes).unwrap();
+    }
+
+    fn driver_log(w: &World, bytes: u64) {
+        let p = w.at(&w.paths.driver_log().to_string_lossy());
+        fs::File::create(&p).unwrap().set_len(bytes).unwrap();
+    }
+
+    /// The row's lines, with `built` as which areas are built.
+    fn row(w: &World, built: &dyn Fn() -> Result<BTreeSet<String>, String>) -> (String, bool) {
+        let env = |_: &str| None;
+        let sys = Sys {
+            root: w.root.path(),
+            owner: nix::unistd::getuid().as_raw(),
+            users: &w.users,
+            runner: &w.runner,
+            env: &env,
+            now: time::OffsetDateTime::now_utc(),
+            uid: 1001,
+        };
+        let mut buf = Vec::new();
+        let failed = {
+            let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
+            logs_row(&sys, &w.cfg, &w.paths, built, &mut r);
+            r.failed()
+        };
+        (String::from_utf8(buf).unwrap(), failed)
+    }
+
+    fn never() -> Result<BTreeSet<String>, String> {
+        panic!("GitHub read without a size limit")
+    }
+
+    #[test]
+    fn shows_the_space_and_driver_logs_share() {
+        let w = World::new();
+        tool(&w, "keep_days = 30");
+        log(&w, "07", 1, 3);
+        log(&w, "99", 2, 5);
+        driver_log(&w, 10);
+        // Not a session log: not counted.
+        w.file(
+            &format!("{}/notes.txt", w.paths.logs().display()),
+            "0123456789",
+        );
+        let (out, failed) = row(&w, &never);
+        assert!(!failed, "{out}");
+        let line = line_of(&out, "✓", "logs").unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            line.contains("18 bytes in all: 2 session logs, 8 bytes, and driver.log, 10 bytes"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn no_logs_yet_passes() {
+        let w = World::new();
+        tool(&w, "max_megabytes = 1");
+        let (out, failed) = row(&w, &|| Ok(BTreeSet::new()));
+        assert!(!failed, "{out}");
+        assert!(
+            line_of(&out, "✓", "logs")
+                .is_some_and(|l| l.contains("0 bytes in all: 0 session logs")),
+            "{out}"
+        );
+    }
+
+    /// What is never deleted (an unbuilt listed area's logs, and driver.log) passing the size
+    /// limit by itself warns; a built area's logs, which the driver deletes, do not.
+    #[test]
+    fn warns_when_what_must_be_kept_passes_the_limit() {
+        let w = World::new();
+        tool(&w, "max_megabytes = 1");
+        log(&w, "07", 1, 2 * MIB);
+        driver_log(&w, 10);
+        let (out, failed) = row(&w, &|| Ok(BTreeSet::new()));
+        assert!(!failed, "{out}");
+        let line = line_of(&out, "!", "logs").unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            line.contains("2.0 MiB in all")
+                && line.contains("passes [logs] max_megabytes = 1 by itself")
+                && line.contains("area 07")
+                && line.contains("sudo factoryctl init tool"),
+            "{line}"
+        );
+        // Built: the driver deletes it, so nothing kept passes the limit.
+        let (out, _) = row(&w, &|| Ok(["07".to_string()].into()));
+        assert!(line_of(&out, "✓", "logs").is_some(), "{out}");
+        // driver.log alone.
+        let w = World::new();
+        tool(&w, "max_megabytes = 1");
+        driver_log(&w, 2 * MIB);
+        let (out, _) = row(&w, &|| Ok(BTreeSet::new()));
+        let line = line_of(&out, "!", "logs").unwrap_or_else(|| panic!("{out}"));
+        assert!(line.contains("driver.log"), "{line}");
+    }
+
+    #[test]
+    fn built_unreadable_is_said() {
+        let w = World::new();
+        tool(&w, "max_megabytes = 1");
+        log(&w, "07", 1, 3);
+        let (out, failed) = row(&w, &|| Err("GitHub said 502".into()));
+        assert!(!failed, "{out}");
+        let line = line_of(&out, "!", "logs").unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            line.contains("3 bytes in all")
+                && line.contains("could not be told")
+                && line.contains("GitHub said 502"),
+            "{line}"
+        );
+    }
+
+    /// Ruling R21: the row names the line and the kind of error, never the line's value.
+    #[test]
+    fn a_bad_line_is_not_repeated() {
+        let w = World::new();
+        tool(&w, "keep_days = 1");
+        w.file(
+            "/etc/factoryctl/factoryctl.toml",
+            &common::tool_toml_with_secret(),
+        );
+        let (out, _) = row(&w, &never);
+        let line = line_of(&out, "!", "logs").unwrap_or_else(|| panic!("{out}"));
+        assert!(line.contains("line 4, column 13"), "{line}");
+        assert!(!out.contains(common::SECRET), "{out}");
+    }
+
+    #[test]
+    fn no_tool_config_warns_and_still_shows_the_space() {
+        let w = World::new();
+        log(&w, "07", 1, 3);
+        let (out, _) = row(&w, &never);
+        let line = line_of(&out, "!", "logs").unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            line.contains("3 bytes in all") && line.contains("sudo factoryctl init tool"),
+            "{line}"
+        );
+    }
 }

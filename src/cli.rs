@@ -79,6 +79,12 @@ pub enum Command {
         #[command(subcommand)]
         mode: AcceptMode,
     },
+    /// Delete old session logs by hand, after listing them and asking; run as the driver user
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Delete {
+        #[command(subcommand)]
+        what: DeleteWhat,
+    },
     /// Show the driver's events as text; run as the driver user
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Log {
@@ -182,6 +188,8 @@ pub enum InitCommand {
     Credentials(BuildArg),
     /// Write the build's own Claude Code managed settings, which its sessions alone see, after showing the change and asking; sessions started afterwards use them (run as root)
     Settings(BuildArg),
+    /// Write factoryctl's own settings, /etc/factoryctl/factoryctl.toml, and its journal's, /etc/systemd/journald@factoryctl.conf, asking for each value and showing each file before writing it (run as root, at a terminal)
+    Tool,
 }
 
 #[derive(Subcommand)]
@@ -309,6 +317,24 @@ pub enum AcceptMode {
         /// The area whose plan was replaced
         area: String,
     },
+}
+
+#[derive(Subcommand)]
+pub enum DeleteWhat {
+    /// Delete session logs the build no longer needs: never driver.log, nor the logs of an area in the config that is not built (run as the driver user)
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Logs {
+        #[command(subcommand)]
+        mode: DeleteLogsMode,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum DeleteLogsMode {
+    /// Delete at once the session logs of the areas no longer in the build's config, after listing them and asking (run as the driver user, at a terminal, with no driver running)
+    Unlisted(BuildArg),
+    /// Delete those, and the session logs the limits in /etc/factoryctl/factoryctl.toml delete now, after listing them and asking; it reads GitHub for which areas are built (run as the driver user, at a terminal, with no driver running)
+    Unneeded(BuildArg),
 }
 
 #[derive(clap::Args)]

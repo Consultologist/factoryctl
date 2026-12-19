@@ -15,25 +15,16 @@ one message that names every change; **it is converted by hand**, in the steps o
 config, `add area`, `add plan` and `add protected`, are in
 [04](04-commands.md#factoryctl-add-areaplanprotected-build).
 
-### Settings that are read but do nothing yet
-
-0.3.0 is built in four plans (1, 1b, 2 and 3) and released when all
-four are merged. The loader reads and checks every setting of format 3 since plan 1, and since plan 2
-(approved plans and the base branch) all but two act. The two skills settings are not used by the
-driver, the gate or the guard until plan 3
-([the design](superpowers/specs/2026-12-17-0.3.0-design.md#6-building-and-releasing-it)).
-**Do not trust them in a build run from `main` before the release:**
-
-| Setting | What it will do | Does nothing until |
-|---|---|---|
-| `[guard] skills_refused` | the guard refuses a `Skill` call naming one of them | plan 3 |
-| `[sessions] stop_on_skill_choice` | stop (or take the skill's recommended choice) when a skill asks for a choice | plan 3 |
-
-What acts since plan 2: `[build] stop_on_base_change`, `[areas] issues_by`, `[areas] plans_by`,
-`[areas] stop_on_plan_change` and `[areas.plans]`, each as its row below says
-([03](03-build-model.md#one-area-start-to-finish), [06](06-safety.md#approved-plans)).
+Every setting of format 3 acts from 0.3.0 on. The settings on approved plans, the owner's issues
+and the base branch (`[build] stop_on_base_change`, `[areas] issues_by`, `plans_by`,
+`stop_on_plan_change` and `[areas.plans]`) act as their rows below say
+([03](03-build-model.md#one-area-start-to-finish), [06](06-safety.md#approved-plans));
 `factoryctl runbook` prints the steps that fit `issues_by` and `plans_by`, and `doctor` has the rows
-`plans`, `area issues` and `base changes` ([04](04-commands.md#factoryctl-doctor-build)).
+`plans`, `area issues` and `base changes` ([04](04-commands.md#factoryctl-doctor-build)). The guard
+refuses a `Skill` call naming one of `[guard] skills_refused`, and the prompt's paragraph on a
+skill's choices comes from `[sessions] stop_on_skill_choice`
+([06](06-safety.md)). factoryctl's own settings, the same for every build, are in a file of their
+own ([below](#the-tools-own-settings)).
 
 **One build per server in this release (Decided, the owner, 2026-12-01, decision 2; 0.2.0's
 Task 8).** `/etc/factoryctl/builds` holds **one** config, counted as every loader counts
@@ -54,6 +45,10 @@ so the rule holds when several builds return. Several builds on one server are a
 | File | Owner and mode | Holds |
 |---|---|---|
 | `/etc/factoryctl/builds/<build>.toml` | root, `0644` | the build's config, the folder's only one (one build per server in this release); written by `factoryctl init config ask` or `init config file` (plan 4b) |
+| `/etc/factoryctl/factoryctl.toml` | root, `0644`, not writable by group or others, nor its folders | **0.3.0, #94:** factoryctl's own settings, the same for every build: the session logs' limits and the journal's ([below](#the-tools-own-settings)); written by `sudo factoryctl init tool`. Read by `run` (before each clean-up again), the root step and `doctor`, so the driver user must be able to read it |
+| `/etc/systemd/journald@factoryctl.conf` | root, `0644` | **0.3.0, #94:** the journal namespace `factoryctl`'s settings, the stricter of `[journal]` and the server's own limits, written by `init tool` ([07](07-build-server.md#the-root-steps-record)) |
+| `/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf` | root, `0644`; the package's | **0.3.0, #94:** the namespace's sockets root's alone (`SocketMode=0600`) and kept open (`StopWhenUnneeded=no`) |
+| `/var/log/journal/<machine-id>.factoryctl/` | systemd's | **0.3.0, #94:** the root step's decisions, the official record (`sudo journalctl --namespace=factoryctl`; a plain `journalctl` does not show them) |
 | `/etc/factoryctl/claude-code/` | root, `0755` | the builds' managed settings folders; made by the package (a creation-only `tmpfiles.d` line, 0.2.0) |
 | `/etc/factoryctl/claude-code/<build>/managed-settings.json` | root, `0644`, its folder root `0755` and **its folder's only entry** | the build's own Claude Code managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, the reviewed keys and this build's `[guard] plugins`. The build's session unit mounts the folder read-only over `/etc/claude-code`, so only its sessions see it ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); 0.2.0, Task 7). Written by `factoryctl init settings <build>`, which keeps the key order of a file it merges into; numbers may still be reformatted (a number is written as the JSON library prints it) |
 | `/etc/claude-code/managed-settings.json` | the server's, not factoryctl's | every other account's Claude Code reads it; factoryctl's sessions never see it. `doctor`'s `old settings` row warns while it still holds the guard's hook (0.1.0 wrote it), and nothing removes it for the admin |
@@ -62,6 +57,7 @@ so the rule holds when several builds return. Several builds on one server are a
 | `<state>/<build>/logs/area-<area>-<YYYYMMDDTHHMMSSZ>.jsonl` | driver user | one session's log |
 | `<state>/<build>/stop` | driver user | the stop file |
 | `<state>/<build>/sessions.toml` | driver user | sessions used **and granted** per area, across runs (B2); from 0.2.0 (Task 11) also `waited_minutes` (the minutes charged to the area's waits on limits, outages and sign-in retries) and `wait_granted_minutes` (`grant wait`'s), each omitted when 0, so a 0.1.0 file still loads; from 0.3.0 also `integration_at_start`, the integration branch's newest commit recorded before the area's first session, which bounds how far behind its worktree may be ([06](06-safety.md#6-the-tamper-check-before-every-session)), and at the top `starts_recorded = true` once any area has one (an area with sessions from before then is marked `"unrecorded"` and recorded at its next session) |
+| `<state>/<build>/usage.json` | driver user, `0600` | **0.3.0, #82:** each session's tokens and cost, one entry per session as it ends, with its area, number and run, `null` when unknown ([04](04-commands.md#tokens-and-cost)). Beside `sessions.toml`, never in `logs/`, so the figures stay when the logs are deleted. Advisory: a file that cannot be read or written is noted and stops nothing |
 | `<state>/<build>/sessions.toml.lock` | driver user | held while the driver, `grant sessions` or `grant wait` updates the counts |
 | `<state>/<build>/accept-config` | driver user | `accept config`'s request (`nonce <hex>`, and `staged <hash>` when it accepts a staged copy), removed after the next session |
 | `<state>/<build>/home-next/` | driver user, `0700` | the staged copy of the template, made by `stage config` for the owner to edit, removed by the driver once the root step installed it ([04](04-commands.md#factoryctl-stage-config-build)) |
@@ -278,7 +274,7 @@ path, and matches shell text, is in [06](06-safety.md#4-the-guard-factoryctl-gua
 |---|---|---|---|
 | `forbid_commands` | commands a session may not run at all (cloud CLIs) | required | `["az"]` |
 | `plugins` | the runbook's Claude Code plugins, each `<plugin>@<marketplace>` (letters, digits, `._-`); `doctor` and every session check that the build's own managed settings force-enable exactly this list, and `init settings <build>` writes it (0.2.0: per build, no longer the union of every build's) | required (may be empty) | `["superpowers@claude-plugins-official"]` (*to verify* against the plugin installed on the M39 server) |
-| `skills_refused` | **0.3.0; does nothing until plan 3.** Skills a session may not use, each a name as Claude Code gives it: `<plugin>:<skill>`, `<skill>`, or `<folder>/<folder>:<skill>` for a skill of a folder in the repository (one or more folders before the `:`); each part letters, digits and `._-` only; none twice. A bare name that equals the part after the `:` of a listed skill will be refused too, in case Claude Code accepts the short form | required (may be empty) | `[]` |
+| `skills_refused` | **0.3.0.** Skills a session may not use: the guard refuses a `Skill` call naming one ([06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)), each a name as Claude Code gives it: `<plugin>:<skill>`, `<skill>`, or `<folder>/<folder>:<skill>` for a skill of a folder in the repository (one or more folders before the `:`); each part letters, digits and `._-` only, and no part `.` or `..` (the guard refuses a skill so named whatever the list holds, so such an entry could never act; 0.3.0, final review); none twice. Matched with letter case folded; a bare name that equals the part after the `:` of a listed skill is refused too, in case Claude Code accepts the short form, and a listed bare name refuses that skill of every plugin and folder | required (may be empty) | `[]` |
 
 ### `[sessions]`
 
@@ -288,7 +284,7 @@ path, and matches shell text, is in [06](06-safety.md#4-the-guard-factoryctl-gua
 | `wait_minutes` | pause after a failed session that named no limit, outage or sign-in failure; the fallback wait after one is `max(wait_minutes, 15)` minutes (0.2.0, Task 11) | required | `60` (30 was the script's default; 60 was used) |
 | `limit_wait_hours` | **0.2.0 (Task 11):** the most one area may wait on usage limits, outages and sign-in retries, **in all, across every run**, counted sessions' waits included: a whole number of hours from 1 to 720 ([03](03-build-model.md), point 4; [06](06-safety.md#failed-sessions-and-the-cap-on-waiting)) | required | `192` (8 days: a weekly limit, with room) |
 | `claude_args` | extra arguments for `claude -p` (for example a model) | required | `[]` |
-| `stop_on_skill_choice` | **0.3.0; does nothing until plan 3.** A boolean. When a skill asks a session for a choice or an approval, the session first follows the rulings, the plan and the runbook; where they say to stop it records a block; otherwise `false`: it takes the skill's recommended choice and records it in the pull request, and `true`: it records a block | required | `false` |
+| `stop_on_skill_choice` | **0.3.0.** A boolean, the prompt's last paragraph ([04](04-commands.md#factoryctl-session)). When a skill asks a session for a choice or an approval, the session first follows the rulings, the plan and the runbook; where they say to stop it records a block; otherwise `false`: it takes the skill's recommended choice and records it in the pull request, and `true`: it records a block | required | `false` |
 
 `max_sessions` is counted in the driver's state. To give an area more sessions after exit 4, the
 owner runs `factoryctl grant sessions <build> <area> --count <n>` (**Decided**, question 20, in the sentence form of 2026-11-22), so the extra sessions are a deliberate
@@ -412,12 +408,53 @@ in line with XDG, `init` suggests the XDG default under the driver's declared ho
 when the driver user's `XDG_STATE_HOME` is set and the configured folder is not under it
 ([04](04-commands.md#factoryctl-doctor-build)).
 
+## The tool's own settings
+
+**Decided (the owner, 2026-12-17; 0.3.0, #94).** These settings describe the server, not a build, so
+they are in a file of their own, `/etc/factoryctl/factoryctl.toml`, root's, checked as a build's
+config is: a plain file (not a link), root's and writable by neither its group nor others, nor its
+folder or that folder's parent, at most 64 KiB of UTF-8, unknown keys refused. **Required:** without
+it `run` refuses to start and the root step refuses every request, each naming `sudo factoryctl
+init tool`, which writes it ([04](04-commands.md#factoryctl-init-tool)); no value is filled in.
+`format` is this file's own number, apart from the build config's (`factoryctl version --json`
+shows it as `tool_config_format`). A limit that is not wanted is left out, since TOML has no
+`null`.
+
+```toml
+# /etc/factoryctl/factoryctl.toml
+format = 1
+
+[logs]                  # session logs
+keep_days = 90          # example values
+max_megabytes = 1024
+
+[journal]               # the root step's decisions
+keep_days = 365
+max_megabytes = 64
+stop_on_write_failure = false
+```
+
+| Key | Meaning | Default |
+|---|---|---|
+| `format` | `1` | required |
+| `[logs] keep_days` | a session log is deleted once older than this many days; `0`: none is kept once the whole build is finished (every area in `ids` built), and until then this limit deletes nothing | at least one of the two |
+| `[logs] max_megabytes` | the oldest session logs are deleted while a build's logs (`driver.log` counted, never deleted) pass this many megabytes (1024² bytes); `0` as for `keep_days` | at least one of the two |
+| `[journal] keep_days` | the journal namespace keeps entries this many days, or the server's limit if that is shorter; `0` is refused (systemd reads an age of `0` as no limit) | left out: the server's alone |
+| `[journal] max_megabytes` | the namespace uses at most this many megabytes, or the server's `SystemMaxUse=` if that is smaller; at least 4; `0` is refused (systemd reads a size of `0` as a limit of nothing) | left out: the server's alone |
+| `[journal] stop_on_write_failure` | when the journal did not keep the root step's entry: `true` refuses the request (`journal`, the run stops before the session is counted), `false` lets it go on and notifies the owner (`journal_missed`) | required |
+
+The logs' limits apply to each build apart, as [04](04-commands.md#old-session-logs) says, with
+what is never deleted. The journal's limits become `/etc/systemd/journald@factoryctl.conf`, as
+[07](07-build-server.md#the-root-steps-record) says: a namespace does not follow the server's
+`journald.conf`, so `init tool` takes the stricter of each pair, and since systemd deletes whole
+files and starts one a day, an age is right to about a day. A refusal of this file names the file,
+the line and column and the kind of error, never a value of it (ruling R21).
+
 ## The M39 build as a config
 
 In format 3, the form 0.3.0 reads. `stop_on_base_change`, `issues_by` and `plans_by` are set to what
 M39 did (nothing stops for the base branch, and the sessions file their issues and write their
-plans). The two skills settings that the table [above](#settings-that-are-read-but-do-nothing-yet)
-lists do nothing until plan 3.
+plans); no skill is refused, and a skill's choice is taken and recorded in the pull request.
 
 ```toml
 # /etc/factoryctl/builds/m39.toml
@@ -593,8 +630,7 @@ ask for the new settings; reading both formats would keep two versions of the sa
 `init config file <build> <file>` shows the difference between the installed config and the new
 file and asks before it replaces it, and `init config ask` asks the new questions from the start.
 A format 1 config also needs the two settings 0.2.0 added (`[sessions] limit_wait_hours` and `[gate]
-session_account`, [08](08-distribution.md#upgrading-from-010-to-020)). A binary built from `main`
-before the 0.3.0 release still reports version 0.2.2, but reads format 3 only.
+session_account`, [08](08-distribution.md#upgrading-from-010-to-020)).
 
 Here is a format 2 config, 0.2.2's, as `m39.toml`:
 
@@ -706,6 +742,23 @@ upgrade as a whole, with the package, is in
 
 ## Validation (proposed)
 
+**A refusal repeats nothing of the file (0.3.0, final review I1; ruling R21's rule, as for the tool's
+own settings).** Wherever it is written (the root step's refusal and its journal entry,
+`driver.log`, the `session_refused` event, `doctor`, `run`, the guard, `init`, `add`), a refusal of
+a build config names the file and either the line and column and the kind of error (`not valid
+TOML`, `an unknown key`, `a missing key, <key>`, `a value of the wrong type for <key>`, `a value that
+is not allowed`, `a key given twice`, with what was expected when that is factoryctl's own text,
+such as `expected one of merge, squash, rebase`) or the key and the rule broken. It never quotes a
+line or a value of the file, which could be a secret written there by mistake: a path, a user name,
+a login, a pattern, a plan's hash are found by their key. A list's entry is named by its place,
+counted from 1 (`home.binds entry 2`), and a table's entry by its place in the order of its keys
+(`home.read_only_binds entry 1`, `content_repositories entry 3 (in name order)`), except where the
+key has passed its own rule and is a name factoryctl shows elsewhere anyway: an area id that is one
+of `ids` (`areas.plans."07"`) and a repository that is `owner/name`
+(`content_repositories."<owner>/<name>".deploy_key`). The account checks against the system name
+the keys too (`accounts.build.home is not the home the system gives the build account
+(accounts.build.user), which is <the system's home>`), and the same for two builds' accounts.
+
 - Required keys present, unknown keys refused.
 - `format = 3` (0.3.0). A `format = 1` config (0.1.0's) or a `format = 2` config (0.2.x's) is
   refused before any other key is read, with one message that names every change to make, in the
@@ -750,9 +803,9 @@ upgrade as a whole, with the package, is in
 - **Deploy keys (0.3.0).** `[build] deploy_key` and each `[content_repositories]` entry's
   `deploy_key` are valid `ssh-<alias>` credential ids (letters, digits and `._-`, not starting with
   `.`, not a name ssh reads in `~/.ssh`), and **no alias serves two repositories**. The refusals name
-  the key: `build.deploy_key: "<alias>" is not a host alias: …`, and
-  `content_repositories."<repo>".deploy_key: "<alias>" serves both build.deploy_key and this
-  repository; GitHub accepts a deploy key on one repository only, so give each its own`. A content
+  the key, never the alias: `build.deploy_key is not a host alias: …`, and
+  `content_repositories."<repo>".deploy_key is build.deploy_key's alias too; GitHub accepts a
+  deploy key on one repository only, so give each its own`. A content
   repository's entry that is not a table `{ checkout = "…", deploy_key = "…" }` is refused saying so.
 - **`[content_repositories]` names** are `owner/name`; the build's own repository is refused there
   (its key is `[build] deploy_key`), and so are two names that differ only in letter case.

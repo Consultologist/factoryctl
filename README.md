@@ -17,6 +17,15 @@ sudo apt update && sudo apt install factoryctl
 
 The full steps, with `gh`'s repository, are in [docs/08-distribution.md](docs/08-distribution.md).
 
+## Upgrade
+
+Stop every build first: the package refuses to upgrade while one runs. Each release's own steps are
+in [docs/08-distribution.md](docs/08-distribution.md), "Upgrading from …", and in its changelog
+(`/usr/share/doc/factoryctl/changelog.Debian.gz`). **0.3.0 changes the config's format:** a
+`format = 2` config is converted by hand, and `sudo factoryctl init tool` writes factoryctl's own
+settings before any build runs again ([Upgrading from 0.2.2 to
+0.3.0](docs/08-distribution.md#upgrading-from-022-to-030)).
+
 ## Licence
 
 `AGPL-3.0-or-later`: see `LICENSE`.

@@ -27,7 +27,7 @@ pub const CONFIG_FORMAT: u32 = 3;
 pub const COMMIT: &str = env!("FACTORYCTL_COMMIT");
 pub const DATE: &str = env!("FACTORYCTL_DATE");
 
-/// The one line: `factoryctl 0.2.2 (<commit>, built <date>; tested with Claude Code <a>, <b>)`.
+/// The one line: `factoryctl 0.3.0 (<commit>, built <date>; tested with Claude Code <a>, <b>)`.
 pub fn line() -> String {
     format!(
         "factoryctl {} ({COMMIT}, built {DATE}; tested with Claude Code {})",
@@ -44,6 +44,7 @@ pub fn json() -> serde_json::Value {
         "tested_claude_code": crate::claude_version::newest().version,
         "tested_claude_codes": TESTED_CLAUDE_CODE.iter().map(|t| t.version).collect::<Vec<_>>(),
         "config_format": CONFIG_FORMAT,
+        "tool_config_format": crate::config::tool::TOOL_FORMAT,
         "event_format": EVENT_FORMAT,
     })
 }

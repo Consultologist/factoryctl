@@ -1,4 +1,4 @@
-//! Steps 8 to 12 and 14: factoryctl's own steps, from the build's config to the template.
+//! factoryctl's own steps of a build: the config (step 2), then steps 8 to 11 and the template.
 
 use super::{Check, DeployKey, Line, Step, Values, doc, shell_quote};
 use crate::config::CREDENTIALS_ROOT;
@@ -84,7 +84,7 @@ fn credentials_step(v: &Values) -> Step {
         .any(|k| v.credentials.contains(&format!("ssh-{}", k.alias)))
     {
         lines.push(text(&format!(
-            "The gh api blocks below, and step 9's gh api meta, run in the admin's shell on this server, with gh logged in as {} first (gh auth login); step 14 ends that login.",
+            "The gh api blocks below, and step 9's gh api meta, run in the admin's shell on this server, with gh logged in as {} first (gh auth login); the last GitHub step ends that login.",
             v.owner
         )));
     }
@@ -380,7 +380,7 @@ pub fn before_caches(v: &Values) -> Vec<Step> {
     ]
 }
 
-/// Step 13: the template's staged copy, and its first baseline.
+/// Step 14 (13 without the caches step): the template's staged copy, and its first baseline.
 pub fn template(v: &Values) -> Step {
     let n = v.q(&v.build);
     let mut lines = vec![
@@ -661,7 +661,7 @@ mod tests {
         let v = fixture_values();
         assert!(has(
             &step8(&v),
-            "with gh logged in as owner first (gh auth login); step 14"
+            "with gh logged in as owner first (gh auth login); the last GitHub step ends that login"
         ));
         assert!(has(&step9(&v), "gh api meta needs gh logged in"));
     }
@@ -1093,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn step_12_sits_between_11_and_13() {
+    fn caches_sit_between_the_tool_step_and_the_template() {
         let mut v = fixture_values();
         v.read_only_sources = vec!["/opt/pw".to_string()];
         let t: Vec<String> = crate::setup::steps(&v)
@@ -1104,7 +1104,8 @@ mod tests {
             .iter()
             .position(|x| x == "Caches and toolchains, root-owned")
             .unwrap();
-        assert_eq!(t[i12 - 1], "The session units");
+        assert_eq!(t[i12 - 1], "factoryctl's own settings, and its journal");
+        assert_eq!(t[i12 - 2], "The session units");
         assert_eq!(t[i12 + 1], "The template, and its first baseline");
     }
 }

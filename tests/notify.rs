@@ -40,6 +40,7 @@ fn notifies_table() {
                 exit_code: 0,
                 reason: SessionEndReason::Finished,
                 detail: String::new(),
+                usage: None,
             },
             false,
         ),
@@ -60,6 +61,10 @@ fn notifies_table() {
                 pr: 1,
                 merge_sha: "s".into(),
                 head_sha: "h".into(),
+                pins: vec![],
+                pins_unknown: false,
+                pins_refused: false,
+                totals: None,
             },
             true,
         ),
@@ -79,6 +84,7 @@ fn notifies_table() {
                 exit_code: 0,
                 reason: RunEndReason::Built,
                 detail: String::new(),
+                totals: None,
             },
             true,
         ),
@@ -106,6 +112,22 @@ fn notifies_table() {
         (
             "config_accept_withdrawn",
             Event::ConfigAcceptWithdrawn {},
+            true,
+        ),
+        // 0.3.0 (#94, R28).
+        (
+            "config_accepted_unjournaled",
+            Event::ConfigAcceptedUnjournaled {},
+            true,
+        ),
+        // 0.3.0 (#94): the driver notifies the first of each session only.
+        (
+            "journal_missed",
+            Event::JournalMissed {
+                area: "07".into(),
+                request: "session".into(),
+                detail: "journal full".into(),
+            },
             true,
         ),
         // 0.3.0 (#72): logged only.

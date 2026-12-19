@@ -286,7 +286,7 @@ fn missing_build_user_refused() {
     };
     let (r, _) = run(&env, &base, &users, None);
     let e = r.unwrap_err();
-    assert!(e.contains("builder"), "{e}");
+    assert!(e.contains("accounts.build.user"), "{e}");
     assert!(!socket(&base).exists());
     assert!(!service(&base).exists());
 }

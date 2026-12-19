@@ -12,6 +12,8 @@ use crate::session::{DOCTOR_REFUSED, SessionStarter};
 use crate::state::{StatePaths, read_accept_request};
 
 const NAME: &str = "session service";
+/// The row for a decision the root step could not write to factoryctl's journal (0.3.0, #94).
+pub const JOURNAL_ROW: &str = "journal entry";
 
 /// The session service's rows: one `session service` line; when it answered, the build user's
 /// lines as they came, indented, and one `build user's side` line.
@@ -46,13 +48,28 @@ pub fn driver_rows(
             return;
         }
     }
-    match starter.doctor(b) {
+    let (answer, unjournaled) = starter.doctor_noted(b);
+    match answer {
         Ok((lines, code)) => {
             r.pass(
                 NAME,
                 "the root step answered ready (the template and the repositories match the \
                  baseline)",
             );
+            // The root step's decision on this request is not in factoryctl's journal (0.3.0,
+            // #94): its own line, before anything of the build user's, so trusted.
+            if let Some(why) = unjournaled {
+                r.warn(
+                    JOURNAL_ROW,
+                    &format!(
+                        "the root step's decision on this doctor request was not written to \
+                         factoryctl's journal: {why}; sudo factoryctl doctor {b} checks the rows \
+                         {} and {}",
+                        super::journal::SOCKET_ROW,
+                        super::journal::SETTINGS_ROW
+                    ),
+                );
+            }
             for line in &lines {
                 r.indented(line);
             }

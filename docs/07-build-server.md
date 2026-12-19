@@ -299,6 +299,82 @@ The container was privileged, with its own cgroup namespace; the server's own sy
 may differ in detail, so `doctor`'s "session service" check makes a test request on the server
 itself.
 
+### The root step's record
+
+**Decided (the owner, 2026-12-17; 0.3.0, #94).** The root step writes each decision, for every
+request on the socket (`session`, `update`, `doctor`), to factoryctl's own journal namespace
+`factoryctl`, whose socket only root can write to: the official record of what it decided, which
+neither the driver user nor a session can change. Where it and `driver.log` disagree about one, the
+journal is right. To read it, as root:
+
+```
+sudo journalctl --namespace=factoryctl SYSLOG_IDENTIFIER=factoryctl-root
+sudo journalctl --namespace=factoryctl FACTORYCTL_BUILD=<build> -o verbose
+```
+
+A plain `journalctl` does not show these entries. Each entry's `MESSAGE` is `<build>: <request>:
+<decision>`, with the accepted entries (at most 20, then `and N more entries`, as the accepted line
+names them) or the refusal's reason; its fields are `SYSLOG_IDENTIFIER=factoryctl-root`,
+`FACTORYCTL_ENTRY` (an id of its own), `FACTORYCTL_BUILD`, `FACTORYCTL_REQUEST` (`session`,
+`update`, `doctor`, or `unknown` when its line could not be peeked at within a second),
+`FACTORYCTL_AREA` (a session's), `FACTORYCTL_DECISION` (`ready`, `accepted`, `refused`),
+`FACTORYCTL_CHANGES` (an accept's count) and `PRIORITY` (6, or 4 for a refusal). Every value is
+escaped as a control line is, so no name can add a field; there is no secret and no file content in
+an entry (a build config refused is named, with the line or the key and the rule broken, never
+quoted: [05](05-configuration.md#validation-proposed)).
+
+The entry is sent as one datagram of journald's native protocol to
+`/run/systemd/journal.factoryctl/socket`, never waiting; then `journalctl --namespace=factoryctl
+--sync`, then a read of the entry by its id; 5 seconds in all. Only an entry found with the same
+message, under `factoryctl-root`, and with journald's own `_UID=0` counts as written. When it is
+not, the reply starts with `factoryctl: unjournaled <why>` ([04](04-commands.md#factoryctl-session)),
+and `stop_on_write_failure` in `/etc/factoryctl/factoryctl.toml` decides: `false`, the request goes
+on and the driver writes `journal_missed`, notified once per session; `true`, the root step refuses
+(`journal`), so the run stops before the session is counted. A refusal stays a refusal. A root step
+that does not run as root writes nothing. *To verify on the server* (systemd 259): that the root
+step reaches the namespace's socket and `journalctl --sync` under the session unit's mount view,
+and how long the write, the save and the read back take
+([`reference/systemd-notes.md`](../reference/systemd-notes.md#the-journal-namespace-factoryctl-facts-to-verify-on-the-server-030-94-ruling-r19)).
+
+**Where it lives, and its limits (0.3.0, #94).** The namespace is set up once per server: the
+package installs the socket's drop-in
+(`/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf`: `SocketMode=0600`,
+so only root writes to it, and `StopWhenUnneeded=no`, so it stays open), and `sudo factoryctl init
+tool` ([04](04-commands.md#factoryctl-init-tool)) writes `/etc/systemd/journald@factoryctl.conf`,
+then prints `sudo systemctl daemon-reload` and `sudo systemctl enable --now
+systemd-journald@factoryctl.socket` (and `sudo systemctl restart systemd-journald@factoryctl.service`
+when it already runs, since journald reads its settings when it starts). The journal is kept on
+disk (`Storage=persistent`, in `/var/log/journal/<machine-id>.factoryctl/`). A namespace does **not**
+follow the server's `journald.conf`, so `init tool` works its limits out:
+
+- it reads the server's own settings, drop-ins included, with `systemd-analyze --no-pager
+  cat-config systemd/journald.conf`, and takes the **stricter of each pair**: the smaller of
+  `[journal] max_megabytes` and the server's `SystemMaxUse=` as `SystemMaxUse=`, the shorter of
+  `[journal] keep_days` and the server's `MaxRetentionSec=` as `MaxRetentionSec=`. A limit set in
+  one place only counts; one set in neither is left out;
+- `SystemKeepFree=` is the server's (factoryctl has none of its own);
+- `MaxFileSec=1day`: a new file each day. **systemd deletes whole files**, so an entry goes only with
+  its file, and with one file a day an age is right to about a day;
+- `SystemMaxFiles=` is worked out so the count of files is never the limit that binds (journald
+  keeps 100 archived files by default, which with a file a day would cut a longer age short): the
+  most files that fit in the size (or the 4 GiB default cap) at the smallest file, 512 KiB (*to
+  verify*), or the age's days with today's file and nine rotated by size, whichever is more, plus
+  two, and never below 100 (ruling R16);
+- a server size of `0` (`SystemMaxUse=0`, `SystemKeepFree=0`) is not read as no limit (seen on
+  systemd 259.9: `SystemMaxUse=0` keeps nothing): `init tool` stops and names it (ruling R18). In
+  `factoryctl.toml`, `0` is refused for both `[journal]` limits: an age of `0` is systemd's "no
+  limit", a size of `0` a limit of nothing (ruling R32);
+- a line of the server's it cannot place in `[Journal]`, or a value it cannot read, stops it; it
+  never counts as unset.
+
+`init tool` shows each pair and its result before it writes. `doctor`'s `journal settings` row fails
+when the file is missing or a drop-in for the namespace exists, and warns when the file differs from
+what the server's limits and `factoryctl.toml` give now (the server's changed since): run `init tool`
+again. Its `journal socket` row checks the sockets are root's `0600`, and `journal entry` warns when a
+`doctor` request's entry was not written ([04](04-commands.md#factoryctl-doctor-build)). The facts still
+to verify on the server's systemd are in
+[`reference/systemd-notes.md`](../reference/systemd-notes.md#the-journal-namespace-factoryctl-facts-to-verify-on-the-server-030-94-ruling-r19).
+
 ### User namespaces stay restricted
 
 From 0.2.0 the session unit has `RestrictNamespaces=~user`: a session, and everything it starts,
@@ -610,13 +686,13 @@ To show running areas as herdr agents, a herdr adapter reads `factoryctl events`
 | **Neither token** | **write** on Administration, Workflows, Secrets or Actions, or any organisation permission | a token that can change rulesets or secrets would undo the rest. A token cannot report its own permissions (*confirmed*), so this is a setup step to follow, not something `doctor` can prove |
 | **Organisation approval** | an organisation can require its owners to approve a fine-grained token, by default (*confirmed*); until then the token reads public resources only | approve both tokens before the first run |
 | **`gh` uses SSH for git** | `git_protocol: ssh` in the template's gh configuration | git operations go through the deploy keys, never the token |
-| **Secrets in environments only** | in every repository the build pushes to, secrets live in environments whose deployment branches are limited to `main`; no repository-level secrets | a workflow file pushed to an area branch runs without reaching them ([06](06-safety.md#8-secrets-stay-out-of-the-sessions-reach)) |
-| **Rulesets** | `main` and the integration branch: pull request, required checks, block force pushes, **block deletion**; a **tag ruleset** blocking tag creation, update and deletion except for the owner | the deploy keys can push anything a ruleset does not stop |
+| **Secrets in environments only** | in every repository the build pushes to, secrets live in environments whose selected deployment rules are each one of: the base branch (`main`); a tag pattern, when that repository has the active tag ruleset on all tags; the integration branch, when the environment's only required reviewer is `[gate] owner` (**Decided (owner, 2026-12-17, 0.3.0)**, issue #68). No repository-level secrets. `doctor`'s `environments` row checks it, naming the environment, the rule found and the rule wanted | a workflow file pushed to an area branch runs without reaching them ([06](06-safety.md#8-secrets-stay-out-of-the-sessions-reach)) |
+| **Rulesets** | `main` and the integration branch: pull request, required checks, block force pushes, **block deletion**; a **tag ruleset** blocking tag creation, update and deletion except for the owner; since 0.3.0 (#96), on the build's own repository, a ruleset on the area branches (`[areas] branch` with `{area}` as `*`, e.g. `refs/heads/<build>-area-*`), enforcement active, no bypass but the repository admin role or the owner, that **blocks force pushes and nothing else** | the deploy keys can push anything a ruleset does not stop; on area branches, a force push could rewrite an area's work before the gate sees it, while a deletion rule would keep GitHub from deleting a merged area's branch and a required pull request or checks would stop the sessions' own pushes |
 | **Interaction limits** | the repository's interactions limited to collaborators while a build runs, for six months (the longest; limits expire, *confirmed*), renewed before they end (`doctor` warns a month ahead) | sessions read issue comments ([06](06-safety.md#9-comments-from-strangers)) |
 
 The M39 clone script (`clone-consultologist-repos.sh`) did the keys, aliases, rewriting and cloning
 for ten repositories, and printed the REST calls that register each key. `factoryctl setup <build>` prints the
-same steps (plan 4c, step 9 for the clones, step 8 for the keys and registering them, step 14 for the repository settings); the
+same steps (plan 4c, step 9 for the clones, step 8 for the keys and registering them, step 15 for the repository settings); the
 script stays the reference for what M39 did.
 
 **Each clone's origin uses its deploy-key alias** (**Decided (owner, 2026-12-15, 0.2.1)**, issue #46).
@@ -633,22 +709,39 @@ row reads `<checkout>/.git/HEAD` as data and fails when the checkout is on anoth
 `git -C <checkout> switch <base_branch>`.
 
 **"Automatically delete head branches" may be on** (Settings, General, Pull Requests;
-`delete_branch_on_merge`) (**Decided (owner, 2026-12-16, 0.2.2)**, issue #61). Area branches are then
-deleted after the gate merges them, and nothing needs them afterwards: every read of an area's branch
-comes before its merge, and the "built" check finds the merged pull request by its head's name
-(`merged_area_pr` in `github::area`: `pulls?state=closed&head=<owner>:<branch>`), which still finds it when the branch is
+`delete_branch_on_merge`) (**Decided (owner, 2026-12-16, 0.2.2)**, issue #61; the integration branch
+**Decided (owner, 2026-12-17, 0.3.0)**, issue #73). Area branches are then deleted after the gate
+merges them, and nothing needs them afterwards: every read of an area's branch comes before its
+merge, and the "built" check finds the merged pull request by its head's name (`merged_area_pr` in
+`github::area`: `pulls?state=closed&head=<owner>:<branch>`), which still finds it when the branch is
 gone (checked on GitHub on 2026-12-15: a merged pull request found by the name of its deleted
-branch, whose ref answers 404). `status` already shows a built area without a branch as normal. **The
-integration branch is the open question:** when the owner merges it into the base branch, the
-setting would delete it too, and whether the ruleset's `deletion` rule keeps it is *to verify*. If it
-does not, the integration branch is deleted, an open area pull request into it is closed with it
-(GitHub's handling of that is *to verify* too), and the owner has to reopen the work (`run` recreates the branch from the base branch, check 7, but not the
-pull request). **Until it is verified, don't merge the integration branch into the base branch in the
-middle of a build with the setting on**; at the end of a build it does not matter. The owner's pull
-request the other way, bringing the base branch into the integration branch, has the base branch as
-its head, the same open question; opening it from a helper branch made from the base branch, as
-Milestone 39 did (Consultologist-Blazor #1517, #1528), sidesteps it
-([03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)).
+branch, whose ref answers 404). `status` already shows a built area without a branch as normal.
+**The integration branch is kept** when the owner merges it into the base branch, **because** the
+branch ruleset's `deletion` rule covers it, which `run`'s check 9 and `doctor`'s `rulesets` row
+already require. Verified on 2026-12-16 on the test build (factoryctl 0.2.2, recorded on #61): with
+the setting on, the gate merged an area's pull request and GitHub deleted the area's branch, the
+"built" check still found the area and the run ended `built`; then the integration branch's pull
+request into the base branch merged, and the integration branch was kept. The base branch's own
+`deletion` rule keeps it in the same way when it is the head of the owner's pull request into the
+integration branch ([03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch);
+the same rule, though that merge was not the one run on the test build). That is why the rule
+matters: without it GitHub would delete the integration branch on that merge, an open area pull
+request into it would be closed or moved to another base (which one is *to verify*), and `run` would
+recreate the branch from the base branch (check 7) but not the pull request. No `deletion` rule may
+cover the area branches, or GitHub could not delete a merged area's branch.
+
+**The area branches' ruleset** (**Decided (the owner, 2026-12-17)**, issue #96). `setup` prints it in
+the build's own repository step, its pattern worked out from `[areas] branch`; `doctor`'s `area
+branches` row reads, for the branch of each area still to build, `GET repos/<repo>/rules/branches/<branch>`
+and each rule's ruleset (`GET repos/<repo>/rulesets/<id>`), as the `rulesets` row does: a `✗` without an
+active `non_fast_forward` (naming the pattern to add), with an active `pull_request`,
+`required_status_checks`, `update` or `creation` rule, or with someone else allowed to bypass it; a `!`
+with `deletion` (GitHub then keeps each merged area's branch), or when the token's answer has no
+`bypass_actors`. `run` does not refuse to start without it. *To verify* on the server (ruling F27):
+the answer of `rules/branches/<branch>` for a branch that does not exist yet (not run here); whether only active rulesets'
+rules are listed (an `evaluate` ruleset's were not, 2026-11-23, [GitHub notes](../reference/github-notes.md));
+and, with a deploy key, that a force push to an area branch is refused, a normal push works, and
+GitHub still deletes the branch after the merge.
 
 ### The two tokens' permissions
 

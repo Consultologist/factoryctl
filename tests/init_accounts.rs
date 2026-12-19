@@ -451,17 +451,17 @@ fn accounts_across_configs() {
         (
             "this driver is par's build user",
             other("driver", "driver2"),
-            Some("driver is the driver user of m39 and the build user of par"),
+            Some("accounts.driver.user of m39 is accounts.build.user of par"),
         ),
         (
             "this build user is par's driver user",
             other("builder2", "builder"),
-            Some("builder is the build user of m39 and the driver user of par"),
+            Some("accounts.build.user of m39 is accounts.driver.user of par"),
         ),
         (
             "a shared build user",
             other("builder", "driver2"),
-            Some("builder is the build user of both m39 and par"),
+            Some("accounts.build.user of m39 is accounts.build.user of par"),
         ),
     ];
     for (name, o, want) in rows {

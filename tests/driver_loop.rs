@@ -6,6 +6,7 @@ mod common;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -299,6 +300,7 @@ fn exited(code: i32) -> SessionRun {
     SessionRun {
         reply: SessionReply::Exited(code),
         accepted: None,
+        unjournaled: None,
     }
 }
 
@@ -466,6 +468,36 @@ fn gate(
     second: &str,
     conclusion: &str,
 ) {
+    gate_bare(gh, cfg, area, merge, second, conclusion);
+    // No submodule at the head (nor at the head some tests move it to), nor in a merge of it found
+    // afterwards.
+    common::pins::no_pins(gh, cfg, HEAD);
+    common::pins::no_pins(gh, cfg, HEAD2);
+    common::pins::merged_no_pins(gh, cfg, MERGE_SHA, HEAD);
+}
+
+/// [`gate`] without the answers for the submodule pins.
+fn gate_bare(
+    gh: &mut FakeGh,
+    cfg: &BuildConfig,
+    area: &str,
+    merge: Vec<Result<Value, GhError>>,
+    second: &str,
+    conclusion: &str,
+) {
+    // The heads' own commits (0.3.0, #100): with the integration branch at `HEAD`, as the scripts
+    // have it unless told otherwise, `HEAD2` is one commit on it; with it at the pins' newest
+    // commit, `HEAD` is one commit on the pins' merge base.
+    use common::commits::{listed, listing};
+    use common::pins::{INTEGRATION_HEAD, PIN_BASE};
+    listing(gh, cfg, HEAD, HEAD2, vec![listed(HEAD2, &[HEAD])]);
+    listing(
+        gh,
+        cfg,
+        INTEGRATION_HEAD,
+        HEAD,
+        vec![listed(HEAD, &[PIN_BASE])],
+    );
     let (n, pr) = (issue_no(area), pr_no(area));
     gh.on(
         Method::Get,
@@ -533,6 +565,13 @@ struct World {
     accepted: std::path::PathBuf,
     /// The folder holding the build's config, `m39.toml`, and nothing else.
     config_dir: std::path::PathBuf,
+    /// The tool's own config (0.3.0, #94), the test's: session logs kept ten years.
+    tool_config: std::path::PathBuf,
+}
+
+/// A tool config keeping the session logs `logs` says (the `[logs]` lines).
+fn tool_text(logs: &str) -> String {
+    format!("format = 1\n[logs]\n{logs}\n[journal]\nstop_on_write_failure = false\n")
 }
 
 /// The M39 fixture with `areas` as its areas, its state folder created.
@@ -543,7 +582,17 @@ fn world(areas: &[&str]) -> World {
     let protected = Protected::for_build(&cfg).unwrap();
     let paths = StatePaths::for_build(&cfg);
     paths.ensure().unwrap();
+    // The folder and the one above it are checked too: both the test's, 0755.
+    let tool_dir = tmp.path().join("tool/etc");
+    std::fs::create_dir_all(&tool_dir).unwrap();
+    for d in [tool_dir.parent().unwrap(), &tool_dir] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let tool_config = tool_dir.join("factoryctl.toml");
+    std::fs::write(&tool_config, tool_text("keep_days = 3650")).unwrap();
+    std::fs::set_permissions(&tool_config, std::fs::Permissions::from_mode(0o644)).unwrap();
     World {
+        tool_config,
         accepted: tmp.path().join("claude-version"),
         config_dir: tmp.path().join("etc"),
         _tmp: tmp,
@@ -618,6 +667,11 @@ fn run_with_tamper(
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     run_driver(&d, from)
 }
@@ -742,7 +796,11 @@ fn session_then_merge() {
             area: "07".into(),
             pr: 17,
             merge_sha: MERGE_SHA.into(),
-            head_sha: HEAD.into()
+            head_sha: HEAD.into(),
+            pins: vec![],
+            pins_unknown: false,
+            pins_refused: false,
+            totals: unknown(1),
         }));
     assert!(evs.iter().any(|e| e.event
         == Event::SessionEnded {
@@ -751,6 +809,7 @@ fn session_then_merge() {
             exit_code: 0,
             reason: factoryctl::events::SessionEndReason::Finished,
             detail: String::new(),
+            usage: None,
         }));
     let status = DriverStatus::read(&w.paths).unwrap().unwrap();
     assert_eq!(status.area.as_deref(), Some("07"));
@@ -896,6 +955,7 @@ fn session_stop_removes_file() {
             exit_code: 0,
             reason: RunEndReason::StopSession,
             detail: String::new(),
+            totals: unknown(1),
         }
     );
 }
@@ -944,6 +1004,7 @@ fn area_stop_waits_for_merge() {
             exit_code: 0,
             reason: RunEndReason::StopArea,
             detail: String::new(),
+            totals: unknown(2),
         }
     );
 }
@@ -990,6 +1051,7 @@ fn refused_exits_3_config_changed() {
         SessionRun {
             reply: SessionReply::Refused("~/.claude/settings.json changed".into()),
             accepted: None,
+            unjournaled: None,
         },
         &[],
     );
@@ -1029,6 +1091,7 @@ fn failed_session_waits() {
             Some(SessionRun {
                 reply: SessionReply::Closed,
                 accepted: None,
+                unjournaled: None,
             }),
             -1,
         ),
@@ -1419,6 +1482,7 @@ fn from_unknown_area_exits_5() {
             exit_code: 5,
             reason: RunEndReason::Setup,
             detail: "--from 99: not an area of build m39 (its areas: 07, 08)".into(),
+            totals: none_used(),
         }
     );
 }
@@ -1463,7 +1527,11 @@ fn merge_failed_retried_once() {
             area: "07".into(),
             pr: 17,
             merge_sha: MERGE_SHA.into(),
-            head_sha: HEAD.into()
+            head_sha: HEAD.into(),
+            pins: vec![],
+            pins_unknown: false,
+            pins_refused: false,
+            totals: none_used(),
         }));
     let sent = parts.notifier.sent.lock().unwrap().clone();
     assert!(
@@ -1735,6 +1803,7 @@ fn nonce_matches_config_accepted() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: accepted(NONCE, ".claude/settings.json"),
+            unjournaled: None,
         },
         &[],
     );
@@ -1822,6 +1891,7 @@ fn driver_removes_staged_copy_after_install() {
             SessionRun {
                 reply: SessionReply::Exited(0),
                 accepted: accepted(echoed, ".claude/settings.json"),
+                unjournaled: None,
             },
             &[],
         );
@@ -1900,6 +1970,7 @@ fn nonce_mismatch_needs_owner() {
             SessionRun {
                 reply: SessionReply::Exited(0),
                 accepted: accepted(NONCE, ".claude/settings.json"),
+                unjournaled: None,
             },
             &[],
         );
@@ -1931,6 +2002,7 @@ fn accepted_without_request_needs_owner() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: accepted(NONCE, ".claude/settings.json"),
+            unjournaled: None,
         },
         &[],
     );
@@ -1972,6 +2044,7 @@ fn accepted_request_not_removed_needs_owner() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: accepted(NONCE, ".claude/settings.json"),
+            unjournaled: None,
         },
         &[],
     );
@@ -2001,6 +2074,7 @@ fn late_refused_is_a_failed_session() {
         SessionRun {
             reply: SessionReply::LateRefused("no such area".into()),
             accepted: None,
+            unjournaled: None,
         },
         &[],
     );
@@ -2021,6 +2095,7 @@ fn late_refused_is_a_failed_session() {
             exit_code: -1,
             reason: factoryctl::events::SessionEndReason::Failed,
             detail: "the service said refused: no such area (unverified)".into(),
+            usage: None,
         }
     );
     assert!(!names(&w).contains(&"stopped_for_owner".to_string()));
@@ -2577,6 +2652,7 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: accepted(NONCE, ".claude/settings.json"),
+            unjournaled: None,
         },
         &[],
     );
@@ -2724,6 +2800,7 @@ fn interrupted_run(i: Interrupt) -> SessionRun {
     SessionRun {
         reply: SessionReply::Interrupted(i),
         accepted: None,
+        unjournaled: None,
     }
 }
 
@@ -2772,6 +2849,7 @@ fn abort_during_session_skips_the_gate() {
             exit_code: -1,
             reason: SessionEndReason::Aborted,
             detail: String::new(),
+            usage: None,
         }
     );
     assert_eq!(
@@ -2780,6 +2858,7 @@ fn abort_during_session_skips_the_gate() {
             exit_code: 0,
             reason: RunEndReason::StopAbort,
             detail: String::new(),
+            totals: unknown(1),
         }
     );
     assert!(!names(&w).contains(&"area_built".to_string()));
@@ -2816,6 +2895,7 @@ fn signal_during_session() {
             exit_code: 1,
             reason: RunEndReason::Interrupted,
             detail: String::new(),
+            totals: unknown(1),
         }
     );
     assert_eq!(
@@ -3070,6 +3150,11 @@ fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts:
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -3276,6 +3361,11 @@ fn run_keep(w: &World, gh: &FakeGh, starter: &dyn SessionStarter, parts: &Parts)
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -3316,6 +3406,7 @@ fn only_a_finished_session_reads_a_ruling() {
                 SessionRun {
                     reply: reply.clone(),
                     accepted: None,
+                    unjournaled: None,
                 },
                 &["{\"type\":\"result\"}"],
             );
@@ -3460,6 +3551,7 @@ fn saved_before_use() {
             Ok(UpdateRun {
                 accepted: None,
                 answer: Ok(Updated::Current),
+                unjournaled: None,
             })
         }
         fn session(
@@ -4201,14 +4293,17 @@ fn a_decided_stop_is_not_held_by_the_login_check() {
     next.push_doctor_run(DoctorRun {
         accepted: None,
         result: Err(DoctorFailure::Failed("cannot connect".into())),
+        unjournaled: None,
     });
     next.push_doctor_run(DoctorRun {
         accepted: None,
         result: Err(DoctorFailure::Failed("cannot connect".into())),
+        unjournaled: None,
     });
     next.push_doctor_run(DoctorRun {
         accepted: None,
         result: Err(DoctorFailure::Failed("cannot connect".into())),
+        unjournaled: None,
     });
     let w2_got = run_keep(&w, &gh, &next, &Parts::good());
     assert_eq!(w2_got, end(3, RunEndReason::Owner));
@@ -4224,6 +4319,7 @@ fn a_decided_stop_is_not_held_by_the_login_check() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: accepted(NONCE, "~/.claude/settings.json"),
+            unjournaled: None,
         },
         &[],
     );
@@ -5232,6 +5328,7 @@ fn the_stop_names_failed_checks() {
         Some(DoctorRun {
             accepted: None,
             result: Ok((lines, 1)),
+            unjournaled: None,
         }),
         false,
     );
@@ -5247,6 +5344,7 @@ fn the_stop_names_failed_checks() {
         Some(DoctorRun {
             accepted: None,
             result: Ok((vec!["✓ signing".into()], 0)),
+            unjournaled: None,
         }),
         false,
     );
@@ -5255,6 +5353,7 @@ fn the_stop_names_failed_checks() {
         Some(DoctorRun {
             accepted: None,
             result: Ok((vec!["✗ invented: x".into()], 1)),
+            unjournaled: None,
         }),
         false,
     );
@@ -5263,6 +5362,7 @@ fn the_stop_names_failed_checks() {
         Some(DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::Failed("no socket".into())),
+            unjournaled: None,
         }),
         false,
     );
@@ -5271,6 +5371,7 @@ fn the_stop_names_failed_checks() {
         Some(DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::TimedOut),
+            unjournaled: None,
         }),
         false,
     );
@@ -5286,6 +5387,7 @@ fn the_stop_names_failed_checks() {
                 received: RECEIVED.into(),
             }),
             result: Ok((vec![], 0)),
+            unjournaled: None,
         }),
         true,
     );
@@ -5364,6 +5466,7 @@ fn stop_during_the_diagnosis() {
         starter.inner.push_doctor_run(DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::Interrupted(i)),
+            unjournaled: None,
         });
         if i == Interrupt::Abort {
             write_stop(&w.paths, StopMode::Abort).unwrap();
@@ -5765,6 +5868,11 @@ fn run_notified(
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -6095,6 +6203,11 @@ fn run_down_at(
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     let end = run_driver(&d, None);
     (end, down.seen.into_inner())
@@ -6368,6 +6481,11 @@ fn outage_waits_share_the_cap() {
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     let got = run_driver(&d, None);
     assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
@@ -6493,6 +6611,11 @@ fn claude_and_github_both_down() {
         log: &log,
         mode: Mode::Foreground,
         config_dir: &w.config_dir,
+        usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     let got = run_driver(&d, None);
     let seen = down.seen.into_inner();
@@ -6548,7 +6671,7 @@ fn merge_outage() {
     ];
     let mut bad = Vec::new();
     for (name, e) in failures {
-        for back in ["ours", "another", "not merged"] {
+        for back in ["ours", "another", "not merged", "elsewhere"] {
             let row = format!("{name}, {back}");
             let w = world(&["07"]);
             let mut gh = FakeGh::new();
@@ -6562,6 +6685,12 @@ fn merge_outage() {
             let read_back = match back {
                 "ours" => pr17(&w.cfg, HEAD, Some(true)),
                 "another" => pr17(&w.cfg, HEAD2, Some(true)),
+                // Retargeted between the gate's last read and its merge call (final review I3).
+                "elsewhere" => {
+                    let mut v = pr17(&w.cfg, HEAD, Some(true));
+                    v["base"]["ref"] = json!("main");
+                    v
+                }
                 _ => pr17(&w.cfg, HEAD, Some(false)),
             };
             gh.on(Method::Get, &pr, Ok(read_back));
@@ -6596,6 +6725,10 @@ fn merge_outage() {
                                 pr: 17,
                                 merge_sha: MERGE_SHA.into(),
                                 head_sha: HEAD.into(),
+                                pins: vec![],
+                                pins_unknown: false,
+                                pins_refused: false,
+                                totals: none_used(),
                             }
                     });
                     let labelled = calls
@@ -6611,6 +6744,24 @@ fn merge_outage() {
                         || reason != OwnerReason::GithubError
                         || !detail.contains("someone else merged it")
                         || puts.len() != 1
+                    {
+                        bad.push(format!("{row}: {got:?} {reason:?} {detail}"));
+                    }
+                }
+                "elsewhere" => {
+                    let (reason, detail) = owner_event(&w);
+                    let labelled = calls
+                        .iter()
+                        .any(|(m, p, _)| *m == Method::Post && p.ends_with("/issues/47/labels"));
+                    let built = events(&w)
+                        .iter()
+                        .any(|e| matches!(e.event, Event::AreaBuilt { .. }));
+                    if got != end(3, RunEndReason::Owner)
+                        || reason != OwnerReason::MergedElsewhere
+                        || !detail.contains("into main, not into the integration branch m39-build")
+                        || puts.len() != 1
+                        || labelled
+                        || built
                     {
                         bad.push(format!("{row}: {got:?} {reason:?} {detail}"));
                     }
@@ -6632,6 +6783,51 @@ fn merge_outage() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The gate's merge went into another branch (final review I3, ruling R36): the pull request was
+/// retargeted after the gate's last read, and GitHub's merge call pins only the head. The read
+/// after the merge sees it: the run stops for the owner (`merged_elsewhere`) and the area is not
+/// marked built.
+#[test]
+fn a_merge_into_another_base_stops_and_is_not_marked() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    // The gate reads the detail three times before its merge call (gate_passes answers the
+    // first); then once after it.
+    let pr = format!("{R}/pulls/17");
+    for _ in 0..2 {
+        gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, None)));
+    }
+    let mut moved = pr17(&w.cfg, HEAD, Some(true));
+    moved["base"]["ref"] = json!("main");
+    gh.on(Method::Get, &pr, Ok(moved));
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::MergedElsewhere, "{detail}");
+    assert!(
+        detail.contains("PR #17 was merged at head")
+            && detail.contains("into main, not into the integration branch m39-build"),
+        "{detail}"
+    );
+    let calls = gh.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|(m, p, _)| *m == Method::Post && p.ends_with("/issues/47/labels")),
+        "the area was labelled built"
+    );
+    assert!(
+        !events(&w)
+            .iter()
+            .any(|e| matches!(e.event, Event::AreaBuilt { .. })),
+        "area_built was written"
+    );
+    assert!(!OwnerReason::MergedElsewhere.advice().is_empty());
 }
 
 /// Refused merges (decision 18): a 401 stops at once; a 405 twice for the same head stops
@@ -6900,6 +7096,7 @@ fn login_answer(changed: &[(&str, &str)]) -> DoctorRun {
     DoctorRun {
         accepted: None,
         result: Ok((lines, i32::from(!changed.is_empty()))),
+        unjournaled: None,
     }
 }
 
@@ -6978,6 +7175,7 @@ fn login_check_after_every_end() {
             SessionRun {
                 reply: reply.clone(),
                 accepted: None,
+                unjournaled: None,
             },
             &[],
         );
@@ -7078,6 +7276,7 @@ fn login_check_network() {
         starter.push_doctor_run(DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::TimedOut),
+            unjournaled: None,
         });
     }
     let got = run_keep(&w, &gh, &starter, &Parts::good());
@@ -7220,6 +7419,7 @@ fn login_check_carries_an_accept_request() {
             received: RECEIVED.into(),
         }),
         result: login_answer(&[]).result,
+        unjournaled: None,
     };
     // Written during the wait.
     let w = world(&["07"]);
@@ -7293,6 +7493,7 @@ fn login_check_refusals() {
         result: Err(DoctorFailure::Refused(
             "the build user's configuration changed: ~/.claude/settings.json".into(),
         )),
+        unjournaled: None,
     });
     run_keep(&w, &gh, &starter, &Parts::good());
     let (reason, detail) = owner_event(&w);
@@ -7312,6 +7513,7 @@ fn login_check_refusals() {
         result: Err(DoctorFailure::Refused(
             "user_manager: the build user builder lingers".into(),
         )),
+        unjournaled: None,
     });
     let mut lingering = common::no_user_manager();
     lingering.linger = Ok(true);
@@ -7334,6 +7536,7 @@ fn login_check_refusals() {
         starter.push_doctor_run(DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::LateRefused("SECRET-REASON".into())),
+            unjournaled: None,
         });
     }
     run_keep(&w, &gh, &starter, &Parts::good());
@@ -7620,6 +7823,7 @@ fn config_accepted_received_comes_from_the_drivers_clock() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: accepted(NONCE, ".claude/settings.json"),
+            unjournaled: None,
         },
         &[],
     );
@@ -7813,6 +8017,7 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
             Ok(UpdateRun {
                 accepted: None,
                 answer: Ok(Updated::FetchFailed("no route to host".into())),
+                unjournaled: None,
             }),
         ),
         (
@@ -7820,6 +8025,7 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
             Ok(UpdateRun {
                 accepted: None,
                 answer: Err("no route to host".into()),
+                unjournaled: None,
             }),
         ),
         (
@@ -7831,6 +8037,7 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
             Ok(UpdateRun {
                 accepted: None,
                 answer: Ok(Updated::NotMoved("no route to host".into())),
+                unjournaled: None,
             }),
         ),
     ];
@@ -8064,6 +8271,24 @@ fn update_refused_by_the_root_step() {
         ("several_builds: two configs", OwnerReason::SeveralBuilds),
         ("user_manager: builder lingers", OwnerReason::UserManager),
         ("groups: shared", OwnerReason::Config),
+        // 0.3.0, #94: the tool's own config cannot be used (final review M-15).
+        (
+            "tool_config: /etc/factoryctl/factoryctl.toml: [logs] is missing",
+            OwnerReason::Config,
+        ),
+        // 0.3.0, #94: `stop_on_write_failure = true` and the entry not written: the run stops
+        // before the session is counted.
+        (
+            "journal: the root step's decision could not be written to factoryctl's journal: no \
+             journal socket",
+            OwnerReason::Journal,
+        ),
+        // A refusal not written to the journal stays its own refusal.
+        (
+            "several_builds: two configs (this decision was not written to factoryctl's \
+             journal: no journal socket)",
+            OwnerReason::SeveralBuilds,
+        ),
     ] {
         let (w, gh) = one_session();
         write_accept_request(&w.paths);
@@ -8132,6 +8357,7 @@ fn update_spends_the_accept_request() {
         starter.push_update_run(Ok(UpdateRun {
             accepted: accepted(NONCE, ".claude/settings.json"),
             answer,
+            unjournaled: None,
         }));
         starter.push_session(exited(0), &[]);
         let got = run(&w, gh, &starter, &Parts::good(), None);
@@ -8165,6 +8391,7 @@ fn update_accepting_another_request_stops() {
     starter.push_update_run(Ok(UpdateRun {
         accepted: accepted(NONCE, ".claude/settings.json"),
         answer: Ok(Updated::Current),
+        unjournaled: None,
     }));
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(3, RunEndReason::Owner));
@@ -8217,6 +8444,7 @@ fn stop_between_two_updates() {
             Ok(UpdateRun {
                 accepted: None,
                 answer: Ok(Updated::FetchFailed("down".into())),
+                unjournaled: None,
             }),
             behind(),
         ),
@@ -8225,6 +8453,7 @@ fn stop_between_two_updates() {
             Ok(UpdateRun {
                 accepted: None,
                 answer: Ok(Updated::Current),
+                unjournaled: None,
             }),
             Err(TamperFailure::Unreachable("down".into())),
         ),
@@ -8388,6 +8617,7 @@ fn move_logged_beside_a_foreign_accept() {
     starter.push_update_run(Ok(UpdateRun {
         accepted: accepted(NONCE, ".claude/settings.json"),
         answer: Ok(moved()),
+        unjournaled: None,
     }));
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(3, RunEndReason::Owner));
@@ -8693,8 +8923,10 @@ fn area_start_bounds_later_sessions() {
     let got = run(&w, gh, &starter, &parts, None);
     assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
     assert_eq!(starter.calls().len(), 3);
+    // The first check too (plan 2's carried C1): the commit is read before the update, so the
+    // area's first worktree check is bounded by it as well.
     let head = Some(HEAD.to_string());
-    assert_eq!(bounds(&parts), [None, head.clone(), head]);
+    assert_eq!(bounds(&parts), [head.clone(), head.clone(), head]);
     let text = counts_text(&w);
     assert!(
         text.contains(&format!("integration_at_start = \"{HEAD}\"")),
@@ -8810,9 +9042,174 @@ fn area_start_not_read_stops() {
     assert_eq!(reason, OwnerReason::GithubError);
     assert!(detail.contains("forbidden"), "{detail}");
     assert!(starter.calls().is_empty());
+    // Read before the update (C1): no update request was sent.
+    assert_eq!(starter.update_count(), 0);
     assert_eq!(used(&w, "07"), 1);
     assert_eq!(w.clock.sleeps()[..2], [MINUTE, MINUTE]);
     assert!(!counts_text(&w).contains("integration_at_start"));
+}
+
+/// Plan 2's carried C1: `sessions.toml` deleted (only the admin can) reads as empty counts. The
+/// next worktree check is still bounded, by the integration branch's newest commit read before
+/// the update, and that commit is recorded: never a check without its bound.
+#[test]
+fn deleted_counts_still_bound_the_next_check() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    // The area had sessions, but the file that said so is gone.
+    let _ = std::fs::remove_file(w.paths.counts());
+    assert!(!w.paths.counts().exists());
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(bounds(&parts)[0], Some(HEAD.to_string()));
+    let text = counts_text(&w);
+    assert!(
+        text.contains(&format!("integration_at_start = \"{HEAD}\"")),
+        "{text}"
+    );
+}
+
+/// The integration branch's newest commit moves while the update runs (the owner merges into it):
+/// the commit recorded is the one read before the update, older than or equal to the one the
+/// update fetched, so where the area's first session started is never newer than its record
+/// (plan 2's carried C1). An area with sessions from before records were kept, so the check of
+/// the base branch before a first session, which reads the same branch, does not run.
+#[test]
+fn area_start_is_read_before_the_update() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 2;
+    std::fs::write(w.paths.counts(), "[areas.\"07\"]\nused = 1\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let moved = Cell::new(false);
+    let mover = MergeAtUpdate {
+        inner: &starter,
+        moved: &moved,
+    };
+    run_moving(&w, gh, &mover, &parts, &moved);
+    assert_eq!(starter.calls().len(), 1);
+    assert!(moved.get());
+    let text = counts_text(&w);
+    assert!(
+        text.contains(&format!("integration_at_start = \"{HEAD}\"")),
+        "{text}"
+    );
+    assert!(!text.contains(HEAD2), "{text}");
+}
+
+/// A starter whose `update` is when the owner merges into the integration branch: `moved` is set
+/// as it is called.
+struct MergeAtUpdate<'a> {
+    inner: &'a FakeStarter,
+    moved: &'a Cell<bool>,
+}
+
+impl SessionStarter for MergeAtUpdate<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.moved.set(true);
+        self.inner.update(build, watch, now)
+    }
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        body: &Body,
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<SessionRun, StartError> {
+        self.inner.session(build, area, body, log, watch, now)
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> DoctorRun {
+        self.inner.doctor_watched(build, watch, now)
+    }
+}
+
+/// GitHub as [`run`] answers it, but the integration branch is at [`HEAD2`] once `moved` is set.
+struct MovingBranch<'a> {
+    inner: &'a dyn Gh,
+    moved: &'a Cell<bool>,
+}
+
+impl Gh for MovingBranch<'_> {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        if self.moved.get() && method == Method::Get && path == format!("{R}/branches/m39-build") {
+            return Ok(json!({"commit": {"sha": HEAD2}}));
+        }
+        self.inner.call(method, path, fields)
+    }
+    fn comments_page(
+        &self,
+        vars: &factoryctl::github::comments::CommentsVars,
+    ) -> Result<Value, GhError> {
+        self.inner.comments_page(vars)
+    }
+}
+
+/// [`run`] with the integration branch moving at the update ([`MovingBranch`]).
+fn run_moving(
+    w: &World,
+    gh: FakeGh,
+    starter: &dyn SessionStarter,
+    parts: &Parts,
+    moved: &Cell<bool>,
+) -> RunEnd {
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let sessions = Cell::new(0);
+    let staged = Staged {
+        gh: &gh,
+        fake: &gh,
+        sessions: &sessions,
+    };
+    let moving = MovingBranch {
+        inner: &staged,
+        moved,
+    };
+    let starter = CountSessions {
+        inner: starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &moving,
+        clock: &w.clock,
+        starter: &starter,
+        notifier: &parts.notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        config_dir: &w.config_dir,
+        usage_missed: Default::default(),
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
+        journal_told: Default::default(),
+    };
+    run_driver(&d, None)
 }
 
 // ---- 0.3.0, plan 2, Task 7: the approved plan before every session ----
@@ -9691,6 +10088,7 @@ fn a_failed_session_reads_no_plan() {
         let run = SessionRun {
             reply,
             accepted: None,
+            unjournaled: None,
         };
         starter.push_session(run, &[]);
         run_keep(&w, &gh, &starter, &Parts::good());
@@ -10735,4 +11133,1086 @@ fn base_change_comes_after_the_plan() {
     let parts = parts_with(vec![Err(TamperFailure::Problems(vec!["changed".into()]))]);
     run(&w, gh, &finishing(1), &parts, None);
     assert_eq!(owner_event(&w).0, OwnerReason::Tamper);
+}
+
+// ---- submodule pins in `area_built` (0.3.0, plan 3, Task 1: #66) ----
+
+const PIN_REPO: &str = "Consultologist/consultologist-package-format";
+const PIN_AT: &str = "external/package-format";
+const PIN_OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PIN_NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const PIN_MODULES: &[u8] = b"[submodule \"external/package-format\"]\n\tpath = external/package-format\n\turl = git@github.com:Consultologist/consultologist-package-format.git\n";
+
+/// The merge `MERGE_SHA` of `HEAD` moved `PIN_AT` from `PIN_OLD` to `PIN_NEW`, which is at the head
+/// of the content repository's integration branch.
+fn pin_moved(gh: &mut FakeGh, cfg: &BuildConfig) {
+    use common::pins::{compare, file, merged, status, sub};
+    merged(
+        gh,
+        cfg,
+        MERGE_SHA,
+        HEAD,
+        vec![sub(PIN_AT, PIN_OLD)],
+        vec![sub(PIN_AT, PIN_NEW), file(".gitmodules", PIN_MODULES)],
+        &[PIN_MODULES],
+    );
+    common::pins::integration(
+        gh,
+        cfg,
+        vec![sub(PIN_AT, PIN_NEW), file(".gitmodules", PIN_MODULES)],
+    );
+    common::pins::branch_at(gh, PIN_REPO, &cfg.integration_branch, PIN_NEW);
+    compare(gh, PIN_REPO, PIN_NEW, PIN_NEW, status("identical", 0));
+    compare(gh, PIN_REPO, PIN_OLD, PIN_NEW, status("ahead", 0));
+}
+
+/// The one `area_built` of `w`'s log, and its text.
+fn the_area_built(w: &World) -> (Event, String) {
+    let built: Vec<Envelope> = events(w)
+        .into_iter()
+        .filter(|e| matches!(e.event, Event::AreaBuilt { .. }))
+        .collect();
+    assert_eq!(built.len(), 1, "{built:?}");
+    let text = factoryctl::events::render_text(&built[0]);
+    (built[0].event.clone(), text)
+}
+
+fn pin_event(pins_unknown: bool) -> Event {
+    Event::AreaBuilt {
+        area: "07".into(),
+        pr: 17,
+        merge_sha: MERGE_SHA.into(),
+        head_sha: HEAD.into(),
+        pins: if pins_unknown {
+            vec![]
+        } else {
+            vec![factoryctl::gate::pins::Pin {
+                path: PIN_AT.into(),
+                repository: PIN_REPO.into(),
+                from: Some(PIN_OLD.into()),
+                to: PIN_NEW.into(),
+            }]
+        },
+        pins_unknown,
+        pins_refused: false,
+        totals: none_used(),
+    }
+}
+
+/// The gate's merge: `area_built` names the pin it moved, one line of text each with GitHub's
+/// compare link.
+#[test]
+fn area_built_names_the_pins_a_merge_moved() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    pin_moved(&mut gh, &w.cfg);
+    gate_bare(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![merged_ok()],
+        "src/b.rs",
+        "success",
+    );
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let (event, text) = the_area_built(&w);
+    assert_eq!(event, pin_event(false));
+    assert!(
+        text.ends_with(&format!(
+            "\n  {PIN_AT} ({PIN_REPO}): {PIN_OLD} to {PIN_NEW}, https://github.com/{PIN_REPO}/compare/{PIN_OLD}...{PIN_NEW}"
+        )),
+        "{text}"
+    );
+}
+
+/// A merge found afterwards and marked then (no open PR, a merged one without the built label):
+/// its pins are read from the merge and named the same way; when they cannot be read, the event
+/// says so.
+#[test]
+fn area_built_names_the_pins_of_a_merge_found_afterwards() {
+    for readable in [true, false] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+        gh.on(
+            Method::Get,
+            &pulls_path(&w.cfg, "07", "open"),
+            Ok(json!([])),
+        );
+        built_on_github(&mut gh, &w.cfg, "07");
+        let merged = json!({"number": 17, "merge_commit_sha": MERGE_SHA, "head": {"sha": HEAD}});
+        gh.on(Method::Get, &format!("{R}/pulls/17"), Ok(merged));
+        for to in ["labels", "comments"] {
+            gh.on(
+                Method::Post,
+                &format!("{R}/issues/47/{to}"),
+                Ok(json!({"id": 1})),
+            );
+        }
+        if readable {
+            pin_moved(&mut gh, &w.cfg);
+        }
+        let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+        assert_eq!(got, end(0, RunEndReason::Built), "{readable}");
+        let (event, text) = the_area_built(&w);
+        assert_eq!(event, pin_event(!readable), "{readable}");
+        let want = if readable {
+            format!("https://github.com/{PIN_REPO}/compare/{PIN_OLD}...{PIN_NEW}")
+        } else {
+            "the submodule pins it moved could not be read".to_string()
+        };
+        assert!(text.contains(&want), "{text}");
+    }
+}
+
+/// A merge whose answer was lost, read back as the gate's (owed, then marked): its pins are read from
+/// the merge, as for any merge found afterwards.
+#[test]
+fn area_built_names_the_pins_of_an_owed_merge() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    pin_moved(&mut gh, &w.cfg);
+    gate_bare(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![Err(down_err(GhErrorKind::Unreachable)), merged_ok()],
+        "src/b.rs",
+        "success",
+    );
+    let pr = format!("{R}/pulls/17");
+    for _ in 0..2 {
+        gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, None)));
+    }
+    gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, Some(true))));
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let (event, _) = the_area_built(&w);
+    assert_eq!(event, pin_event(false));
+}
+
+// ---- 0.3.0, #100: a merge with a squash for the pull request's own commits ----
+
+/// A commit of the pull request's that changes `CLAUDE.md`, which `HEAD` puts back.
+const SQUASH_C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+
+/// The integration branch at the pins' newest commit, and the head's own commits: `SQUASH_C1`,
+/// which changes the owner's `CLAUDE.md`, and `HEAD`, which puts it back. Scripted before the gate,
+/// so these answers come first.
+fn put_back(gh: &mut FakeGh, cfg: &BuildConfig) {
+    use common::commits::{listed, listing};
+    use common::pins::{INTEGRATION_HEAD, PIN_BASE, file, merged, tree};
+    let claude = file("CLAUDE.md", b"the owner's\n");
+    let at_head = vec![claude.clone(), file("src/a.rs", b"a change\n")];
+    common::pins::integration(gh, cfg, at_head.clone());
+    merged(gh, cfg, MERGE_SHA, HEAD, vec![claude], at_head, &[]);
+    tree(
+        gh,
+        cfg,
+        SQUASH_C1,
+        vec![file("CLAUDE.md", b"a session's\n")],
+    );
+    listing(
+        gh,
+        cfg,
+        INTEGRATION_HEAD,
+        HEAD,
+        vec![listed(SQUASH_C1, &[PIN_BASE]), listed(HEAD, &[SQUASH_C1])],
+    );
+}
+
+fn squash_event() -> Event {
+    let at = |commit: &str| factoryctl::events::Squashed {
+        commit: commit.into(),
+        path: "CLAUDE.md".into(),
+    };
+    Event::MergedSquashed {
+        area: "07".into(),
+        pr: 17,
+        commits: vec![at(SQUASH_C1), at(HEAD)],
+    }
+}
+
+/// The merge methods the gate's merge calls used.
+fn methods(gh: &FakeGh) -> Vec<String> {
+    gh.calls()
+        .into_iter()
+        .filter(|(m, p, _)| *m == Method::Put && p.ends_with("/merge"))
+        .flat_map(|(_, _, f)| f)
+        .filter(|(k, _)| k == "merge_method")
+        .map(|(_, v)| v)
+        .collect()
+}
+
+/// The gate squashes the pull request: `merged_squashed` names each commit and path, then
+/// `area_built` follows.
+#[test]
+fn merged_squashed_comes_before_area_built() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    put_back(&mut gh, &w.cfg);
+    gate_bare(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![merged_ok()],
+        "src/b.rs",
+        "success",
+    );
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(methods(&gh), ["squash"]);
+    let all = events(&w);
+    let at = all
+        .iter()
+        .position(|e| e.event == squash_event())
+        .unwrap_or_else(|| panic!("{all:?}"));
+    assert!(
+        matches!(all[at + 1].event, Event::AreaBuilt { .. }),
+        "{all:?}"
+    );
+    let text = factoryctl::events::render_text(&all[at]);
+    assert!(
+        text.contains(&format!(
+            "PR #17 merged with a squash, since its own commits changed and put back what it may \
+             not change (2 changes):\n  CLAUDE.md in {SQUASH_C1}\n  CLAUDE.md in {HEAD}"
+        )),
+        "{text}"
+    );
+}
+
+/// A squash whose answer was lost, read back as the gate's: `merged_squashed` is written once, when
+/// the merge is found made.
+#[test]
+fn merged_squashed_for_an_owed_merge() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    put_back(&mut gh, &w.cfg);
+    gate_bare(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![Err(down_err(GhErrorKind::Unreachable)), merged_ok()],
+        "src/b.rs",
+        "success",
+    );
+    let pr = format!("{R}/pulls/17");
+    for _ in 0..2 {
+        gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, None)));
+    }
+    gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, Some(true))));
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(methods(&gh), ["squash"]);
+    let all = events(&w);
+    let squashes: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e.event, Event::MergedSquashed { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(squashes.len(), 1, "{all:?}");
+    assert_eq!(all[squashes[0]].event, squash_event());
+    assert!(
+        matches!(all[squashes[0] + 1].event, Event::AreaBuilt { .. }),
+        "{all:?}"
+    );
+}
+
+// ---- tokens and cost (0.3.0, #82) ----
+
+/// A `result` line in 2.1.330's shape with these figures.
+fn result_with(input: u64, cost_usd: f64) -> String {
+    format!(
+        "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"total_cost_usd\":{cost_usd},\"usage\":{{\"input_tokens\":{input},\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"output_tokens\":3}},\"modelUsage\":{{\"claude-sonnet-5-5\":{{\"costUSD\":{cost_usd}}}}}}}"
+    )
+}
+
+fn usage_with(input: u64, cost_usd: f64) -> factoryctl::state::Usage {
+    factoryctl::state::Usage {
+        input,
+        output: 3,
+        cache_read: 2,
+        cache_written: 1,
+        cost_usd,
+        models: vec!["claude-sonnet-5-5".into()],
+        more_models: 0,
+    }
+}
+
+/// The run's start, as the events and `usage.json` give it.
+const THIS_RUN: &str = "2026-11-23T12:00:00Z";
+const EARLIER_RUN: &str = "2026-11-20T08:00:00Z";
+
+/// Area 07: a failed session, the wait, a finished one, the merge; `usage.json` holds `before`
+/// first. Returns the run's end.
+fn two_sessions(w: &World, first: &[&str], second: &[&str]) -> RunEnd {
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(1), first);
+    starter.push_session(exited(0), second);
+    run(w, gh, &starter, &Parts::good(), None)
+}
+
+fn session_usages(w: &World) -> Vec<Option<factoryctl::state::Usage>> {
+    events(w)
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::SessionEnded { usage, .. } => Some(usage),
+            _ => None,
+        })
+        .collect()
+}
+
+fn area_totals(w: &World) -> Option<factoryctl::state::Totals> {
+    events(w)
+        .into_iter()
+        .find_map(|e| match e.event {
+            Event::AreaBuilt { totals, .. } => Some(totals),
+            _ => None,
+        })
+        .expect("an area_built event")
+}
+
+fn run_totals(w: &World) -> Option<factoryctl::state::Totals> {
+    match last_event(w) {
+        Event::RunEnded { totals, .. } => totals,
+        other => panic!("want run_ended, got {other:?}"),
+    }
+}
+
+/// `session_ended` has each session's figures from the last `result` line of its log, kept in
+/// `usage.json` with its area and run; `area_built` totals the area across runs, `run_ended` the
+/// run across areas; a session whose log has no `result` line is unknown, never zero.
+#[test]
+fn usage_per_session_area_and_run() {
+    use factoryctl::state::{SessionUsage, Totals, Usage, UsageRecord};
+    let w = world(&["07"]);
+    let earlier = vec![
+        SessionUsage {
+            area: "07".into(),
+            session: 1,
+            run: EARLIER_RUN.into(),
+            usage: None,
+        },
+        SessionUsage {
+            area: "08".into(),
+            session: 1,
+            run: EARLIER_RUN.into(),
+            usage: Some(usage_with(1000, 9.0)),
+        },
+    ];
+    UsageRecord {
+        format: 1,
+        sessions: earlier.clone(),
+    }
+    .save(&w.paths)
+    .unwrap();
+    let (a, b) = (result_with(10, 0.5), result_with(20, 1.0));
+    let got = two_sessions(&w, &[&a, "factoryctl: exit 1"], &[&b]);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(
+        session_usages(&w),
+        [Some(usage_with(10, 0.5)), Some(usage_with(20, 1.0))]
+    );
+    let record = UsageRecord::load(&w.paths).unwrap();
+    let mut want = earlier;
+    for (n, input, cost) in [(1, 10, 0.5), (2, 20, 1.0)] {
+        want.push(SessionUsage {
+            area: "07".into(),
+            session: n,
+            run: THIS_RUN.into(),
+            usage: Some(usage_with(input, cost)),
+        });
+    }
+    assert_eq!(record.sessions, want);
+    let both = Usage {
+        input: 30,
+        output: 6,
+        cache_read: 4,
+        cache_written: 2,
+        cost_usd: 1.5,
+        models: vec!["claude-sonnet-5-5".into()],
+        more_models: 0,
+    };
+    assert_eq!(
+        area_totals(&w),
+        Some(Totals {
+            sessions: 3,
+            unknown: 1,
+            usage: both.clone(),
+        })
+    );
+    assert_eq!(
+        run_totals(&w),
+        Some(Totals {
+            sessions: 2,
+            unknown: 0,
+            usage: both,
+        })
+    );
+    // The notification of `area_built` says it too.
+    let text: Vec<String> = events(&w)
+        .iter()
+        .map(factoryctl::events::render_text)
+        .collect();
+    assert!(
+        text.iter().any(|t| t.contains("area 07: built")
+            && t.contains("the area's 3 sessions, 1 of them unknown")),
+        "{text:?}"
+    );
+}
+
+/// A session that ended without a `result` line (killed, the socket closed) is unknown: no
+/// figures in its `session_ended`, `null` in `usage.json`, counted as unknown in the totals.
+#[test]
+fn usage_unknown_without_a_result_line() {
+    use factoryctl::state::{Totals, UsageRecord};
+    let w = world(&["07"]);
+    let b = result_with(20, 1.0);
+    let got = two_sessions(&w, &["{\"type\":\"system\",\"subtype\":\"init\"}"], &[&b]);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(session_usages(&w), [None, Some(usage_with(20, 1.0))]);
+    let record = UsageRecord::load(&w.paths).unwrap();
+    assert_eq!(record.sessions.len(), 2);
+    assert_eq!(record.sessions[0].usage, None);
+    let want = Some(Totals {
+        sessions: 2,
+        unknown: 1,
+        usage: usage_with(20, 1.0),
+    });
+    assert_eq!(area_totals(&w), want);
+    assert_eq!(run_totals(&w), want);
+}
+
+/// A run with no session has no figures to total: `run_ended` says none, not unknown.
+#[test]
+fn usage_of_a_run_without_sessions() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![issue(&w.cfg, "07", &[&w.cfg.labels.built])]],
+    );
+    built_on_github(&mut gh, &w.cfg, "07");
+    let got = run(&w, gh, &FakeStarter::new(), &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(run_totals(&w), Some(factoryctl::state::Totals::default()));
+}
+
+/// A `usage.json` that cannot be read or written is noted in the session's log and stops
+/// nothing: the session's own event keeps its figures, and the totals that cannot be read are
+/// left out, never shown as zero. The file is left as it was.
+#[test]
+fn usage_file_failures_stop_nothing() {
+    for row in [
+        "not JSON",
+        "another format",
+        "a folder",
+        "cannot be written",
+    ] {
+        let w = world(&["07"]);
+        let file = w.paths.usage();
+        let tmp = file.with_file_name(format!("usage.json.tmp-{}", std::process::id()));
+        match row {
+            "not JSON" => std::fs::write(&file, "{").unwrap(),
+            "another format" => std::fs::write(&file, "{\"format\":2,\"sessions\":[]}").unwrap(),
+            "a folder" => std::fs::create_dir(&file).unwrap(),
+            // The atomic write's temporary file cannot be made: the file reads as no sessions.
+            _ => std::fs::create_dir(&tmp).unwrap(),
+        }
+        let before = std::fs::read(&file).ok();
+        let (a, b) = (result_with(10, 0.5), result_with(20, 1.0));
+        let got = two_sessions(&w, &[&a], &[&b]);
+        assert_eq!(got, end(0, RunEndReason::Built), "row {row}");
+        assert_eq!(
+            session_usages(&w),
+            [Some(usage_with(10, 0.5)), Some(usage_with(20, 1.0))],
+            "row {row}"
+        );
+        assert_eq!(std::fs::read(&file).ok(), before, "row {row}");
+        for n in [0, 1] {
+            let log = w.paths.session_log(
+                "07",
+                parse_time(THIS_RUN).unwrap() + time::Duration::hours(n),
+            );
+            let text = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                text.contains(
+                    "factoryctl-driver: the session's tokens and cost could not be kept in"
+                ) && text.contains("usage.json"),
+                "row {row}: {text}"
+            );
+        }
+        if row == "cannot be written" {
+            // Ruling R15: the two sessions whose figures could not be kept count as unknown, never
+            // left out.
+            let missed = unknown(2);
+            assert_eq!(area_totals(&w), missed, "row {row}");
+            assert_eq!(run_totals(&w), missed, "row {row}");
+            std::fs::remove_dir(&tmp).unwrap();
+        } else {
+            assert_eq!(area_totals(&w), None, "row {row}");
+            assert_eq!(run_totals(&w), None, "row {row}");
+        }
+    }
+}
+
+/// The totals of a run or an area without sessions.
+fn none_used() -> Option<factoryctl::state::Totals> {
+    Some(factoryctl::state::Totals::default())
+}
+
+/// The totals of `n` sessions whose logs had no `result` line that could be read.
+fn unknown(n: u32) -> Option<factoryctl::state::Totals> {
+    Some(factoryctl::state::Totals {
+        sessions: n,
+        unknown: n,
+        usage: Default::default(),
+    })
+}
+
+/// Ruling R15: a session whose figures could not be kept counts as unknown in the area's and the
+/// run's totals, beside the sessions that were kept; the file holds only those.
+#[test]
+fn usage_not_kept_counts_as_unknown() {
+    use factoryctl::state::{Totals, UsageRecord};
+    let w = world(&["07"]);
+    let tmp = w
+        .paths
+        .usage()
+        .with_file_name(format!("usage.json.tmp-{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    // Writable again during the wait after the first session.
+    let again = tmp.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || std::fs::remove_dir(&again).unwrap()));
+    let (a, b) = (result_with(10, 0.5), result_with(20, 1.0));
+    let got = two_sessions(&w, &[&a], &[&b]);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let record = UsageRecord::load(&w.paths).unwrap();
+    assert_eq!(record.sessions.len(), 1);
+    assert_eq!(record.sessions[0].session, 2);
+    let want = Some(Totals {
+        sessions: 2,
+        unknown: 1,
+        usage: usage_with(20, 1.0),
+    });
+    assert_eq!(area_totals(&w), want);
+    assert_eq!(run_totals(&w), want);
+}
+
+// ---- old session logs (0.3.0, #94) ----
+
+/// A session log of `area` in the world's `logs/`, started `days` before the clock's now, holding
+/// `body`: its path.
+fn old_log(w: &World, area: &str, days: i64, body: &str) -> std::path::PathBuf {
+    let started = w.clock.now() - time::Duration::days(days);
+    let p = w.paths.session_log(area, started);
+    std::fs::write(&p, body).unwrap();
+    p
+}
+
+fn logs_removed(w: &World) -> Vec<(u64, u64, String)> {
+    events(w)
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::LogsRemoved {
+                files,
+                bytes,
+                detail,
+            } => Some((*files, *bytes, detail.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// At the start of a run (after the look), after each merge and at the end of the run: an area no
+/// longer listed goes by age at once, a listed area's logs only once it is built, and the young and
+/// the unbuilt stay. Only names factoryctl writes, plain files directly in `logs/`: the rest stays.
+#[test]
+fn old_logs_go_at_the_start_and_after_a_merge() {
+    let w = world(&["07"]);
+    std::fs::write(&w.tool_config, tool_text("keep_days = 30")).unwrap();
+    let unlisted = old_log(&w, "99", 40, "abc");
+    let old_07 = old_log(&w, "07", 40, "hello");
+    let young_07 = old_log(&w, "07", 1, "x");
+    // Not factoryctl's names, a link named as a log, and the state's own files: never deleted.
+    let logs = w.paths.logs();
+    let outside = w.paths.dir.join("outside.jsonl");
+    std::fs::write(&outside, "keep").unwrap();
+    let link = w
+        .paths
+        .session_log("98", w.clock.now() - time::Duration::days(50));
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    std::fs::write(logs.join("notes.txt"), "x").unwrap();
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &["{\"type\":\"result\"}"]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let n = names(&w);
+    let at = |name: &str| n.iter().position(|x| x == name).unwrap();
+    let removed: Vec<usize> = n
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| *x == "logs_removed")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(removed.len(), 2, "{n:?}");
+    // The first before the session, the second after the merge; none at the end (nothing left).
+    assert!(
+        at("run_started") < removed[0] && removed[0] < at("session_started"),
+        "{n:?}"
+    );
+    assert!(
+        at("area_built") < removed[1] && removed[1] < at("run_ended"),
+        "{n:?}"
+    );
+    assert_eq!(
+        logs_removed(&w),
+        [(1, 3, String::new()), (1, 5, String::new())]
+    );
+    assert!(!unlisted.exists() && !old_07.exists());
+    assert!(young_07.exists());
+    assert!(link.symlink_metadata().is_ok());
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+    assert!(logs.join("notes.txt").exists());
+    assert!(w.paths.driver_log().exists());
+    // The session's own log is young: it stays.
+    assert!(w.paths.session_log("07", w.clock.now()).exists());
+}
+
+/// `0` keeps every log until the whole build is finished, then the run that finishes it deletes
+/// them all, the session's own included; `driver.log` stays.
+#[test]
+fn zero_deletes_every_log_when_the_run_finishes_the_build() {
+    for logs_line in [
+        "keep_days = 0",
+        "max_megabytes = 0",
+        "keep_days = 0\nmax_megabytes = 9",
+    ] {
+        let w = world(&["07"]);
+        std::fs::write(&w.tool_config, tool_text(logs_line)).unwrap();
+        let old_07 = old_log(&w, "07", 400, "hello");
+        let unlisted = old_log(&w, "99", 400, "abc");
+        let mut gh = FakeGh::new();
+        issues(
+            &mut gh,
+            &w.cfg,
+            vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+        );
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &["{\"type\":\"result\"}"]);
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(0, RunEndReason::Built), "{logs_line}");
+        // Nothing at the start: an area is left.
+        let n = names(&w);
+        assert_eq!(
+            n.iter().filter(|x| *x == "logs_removed").count(),
+            1,
+            "{logs_line}: {n:?}"
+        );
+        let removed = logs_removed(&w);
+        assert_eq!(removed[0].0, 3, "{logs_line}: {removed:?}");
+        assert!(!old_07.exists() && !unlisted.exists(), "{logs_line}");
+        assert!(
+            !w.paths.session_log("07", w.clock.now()).exists(),
+            "{logs_line}"
+        );
+        assert!(w.paths.driver_log().exists());
+    }
+}
+
+/// `0` with an area left deletes nothing by it: a run that does not finish the build keeps every
+/// log, an area no longer listed included.
+#[test]
+fn zero_with_an_area_left_deletes_nothing() {
+    let w = world(&["07", "08"]);
+    std::fs::write(&w.tool_config, tool_text("keep_days = 0")).unwrap();
+    let old_07 = old_log(&w, "07", 400, "hello");
+    let unlisted = old_log(&w, "99", 400, "abc");
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![issue(&w.cfg, "07", &[&w.cfg.labels.built])]],
+    );
+    built_on_github(&mut gh, &w.cfg, "07");
+    let starter = FakeStarter::new();
+    // Area 08's run stops for the owner: no session left.
+    let mut w = w;
+    w.cfg.sessions.max_sessions = 0;
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got.code, 4, "{:?}", names(&w));
+    assert!(logs_removed(&w).is_empty(), "{:?}", names(&w));
+    assert!(old_07.exists() && unlisted.exists());
+}
+
+/// A file that cannot be deleted is logged, and the run goes on.
+#[test]
+fn a_log_that_cannot_be_deleted_stops_nothing() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let w = world(&["07"]);
+    std::fs::write(&w.tool_config, tool_text("keep_days = 30")).unwrap();
+    let unlisted = old_log(&w, "99", 40, "abc");
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![issue(&w.cfg, "07", &[&w.cfg.labels.built])]],
+    );
+    built_on_github(&mut gh, &w.cfg, "07");
+    let logs = w.paths.logs();
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let got = run(&w, gh, &FakeStarter::new(), &Parts::good(), None);
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(got, end(0, RunEndReason::Built));
+    // Tried at the start and again at the end of the run that finished the build.
+    let removed = logs_removed(&w);
+    assert_eq!(removed.len(), 2, "{removed:?}");
+    let name = unlisted.file_name().unwrap().to_string_lossy().to_string();
+    for (files, bytes, detail) in &removed {
+        assert_eq!((*files, *bytes), (0, 0));
+        assert!(
+            detail.starts_with("1 file could not be deleted: ") && detail.contains(&name),
+            "{removed:?}"
+        );
+    }
+    assert!(unlisted.exists());
+}
+
+/// The tool's own config is read again before each clean-up: missing, or not the right owner's,
+/// nothing is deleted, `driver.log` says so, and the run goes on.
+#[test]
+fn no_tool_config_deletes_nothing_and_says_so() {
+    for broken in ["missing", "unknown key", "group-writable", "secret"] {
+        let w = world(&["07"]);
+        let unlisted = old_log(&w, "99", 4000, "abc");
+        match broken {
+            "missing" => std::fs::remove_file(&w.tool_config).unwrap(),
+            "unknown key" => {
+                std::fs::write(&w.tool_config, tool_text("keep_days = 1\nkeep = 2")).unwrap()
+            }
+            // Ruling R21: the bad line's value is never repeated.
+            "secret" => std::fs::write(&w.tool_config, common::tool_toml_with_secret()).unwrap(),
+            _ => {
+                std::fs::write(&w.tool_config, tool_text("keep_days = 1")).unwrap();
+                std::fs::set_permissions(&w.tool_config, std::fs::Permissions::from_mode(0o664))
+                    .unwrap();
+            }
+        }
+        let mut gh = FakeGh::new();
+        issues(
+            &mut gh,
+            &w.cfg,
+            vec![vec![issue(&w.cfg, "07", &[&w.cfg.labels.built])]],
+        );
+        built_on_github(&mut gh, &w.cfg, "07");
+        let got = run(&w, gh, &FakeStarter::new(), &Parts::good(), None);
+        assert_eq!(got, end(0, RunEndReason::Built), "{broken}");
+        let removed = logs_removed(&w);
+        // At the start and at the end of the run that finished the build: both say so.
+        assert_eq!(removed.len(), 2, "{broken}: {removed:?}");
+        for (files, bytes, detail) in &removed {
+            assert_eq!((*files, *bytes), (0, 0), "{broken}");
+            assert!(
+                detail.starts_with(
+                    "no session log was deleted: factoryctl's own config cannot be used"
+                ) && detail.contains("sudo factoryctl init tool"),
+                "{broken}: {detail}"
+            );
+        }
+        assert!(unlisted.exists(), "{broken}");
+        let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
+        assert!(!log.contains(common::SECRET), "{broken}: {log}");
+    }
+}
+
+/// A step after a session still owed: the run that cannot finish it deletes nothing at its start.
+#[test]
+fn no_clean_up_with_a_step_after_a_session_owed() {
+    let w = world(&["07"]);
+    std::fs::write(&w.tool_config, tool_text("keep_days = 30")).unwrap();
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect to the session socket: refused");
+    starter.push_session_err("cannot connect to the session socket: refused");
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert!(w.paths.after_session().exists());
+    // Owed now: a log of an area no longer listed, old enough to go.
+    let unlisted = old_log(&w, "99", 40, "abc");
+    let before = logs_removed(&w).len();
+    let next = FakeStarter::new();
+    for _ in 0..3 {
+        next.push_doctor_run(DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::Failed("cannot connect".into())),
+            unjournaled: None,
+        });
+    }
+    let got = run_keep(&w, &gh, &next, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert!(w.paths.after_session().exists());
+    assert_eq!(logs_removed(&w).len(), before);
+    assert!(unlisted.exists());
+}
+
+#[test]
+fn logs_removed_reads_and_renders() {
+    let e = Event::LogsRemoved {
+        files: 3,
+        bytes: 1536 * 1024,
+        detail: String::new(),
+    };
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(
+        v,
+        json!({"event": "logs_removed", "files": 3, "bytes": 1572864})
+    );
+    assert_eq!(serde_json::from_value::<Event>(v).unwrap(), e);
+    let text = factoryctl::events::render_text(&Envelope {
+        format: 1,
+        time: "2026-12-18T00:00:00Z".into(),
+        build: "m39".into(),
+        run: "2026-12-18T00:00:00Z".into(),
+        event: Event::LogsRemoved {
+            files: 1,
+            bytes: 10,
+            detail: "1 file could not be deleted: x".into(),
+        },
+    });
+    assert!(
+        text.ends_with(
+            "old session logs deleted: 1 file, 10 bytes: 1 file could not be deleted: x"
+        ),
+        "{text}"
+    );
+    assert!(!factoryctl::notify::notifies(&e));
+}
+
+// ---- 0.3.0, #94: the root step's decisions in the journal ----
+
+/// A session's reply whose root step's decision was not written to the journal.
+fn unjournaled(reply: SessionReply, why: &str) -> SessionRun {
+    SessionRun {
+        reply,
+        accepted: None,
+        unjournaled: Some(why.to_string()),
+    }
+}
+
+/// The notifications of `journal_missed` sent.
+fn journal_notices(parts: &Parts) -> usize {
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    sent.iter()
+        .filter(|(_, m)| m.contains("was not written to factoryctl's journal"))
+        .count()
+}
+
+/// With `stop_on_write_failure = false` the root step's line goes on after `unjournaled`: the
+/// session starts, each request not written is an event (the update, the session, the doctor
+/// after it), and the owner is notified once per session.
+#[test]
+fn journal_missed_is_notified_once_per_session() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 2;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    for _ in 0..2 {
+        starter.push_update_run(Ok(UpdateRun {
+            accepted: None,
+            answer: Ok(Updated::Current),
+            unjournaled: Some("no journal socket".into()),
+        }));
+        starter.push_session(unjournaled(SessionReply::Exited(0), "journal full"), &[]);
+        let mut doctor = common::fixture_rows_pass();
+        doctor.unjournaled = Some("not saved".into());
+        starter.push_doctor_run(doctor);
+    }
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 2);
+    assert_eq!(used(&w, "07"), 2);
+    let missed: Vec<(String, String)> = events(&w)
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::JournalMissed {
+                area,
+                request,
+                detail,
+            } => {
+                assert_eq!(area, "07");
+                Some((request, detail))
+            }
+            _ => None,
+        })
+        .collect();
+    let one = [
+        ("update".to_string(), "no journal socket".to_string()),
+        ("session".to_string(), "journal full".to_string()),
+        ("doctor".to_string(), "not saved".to_string()),
+    ];
+    assert_eq!(missed, [one.clone(), one].concat());
+    assert_eq!(journal_notices(&parts), 2);
+    let logs = session_logs(&w);
+    assert_eq!(
+        logs.matches("factoryctl-driver: the root step's decision on the session request was not written to factoryctl's journal: journal full").count(),
+        2,
+        "{logs}"
+    );
+}
+
+/// A session refused as `journal` (the entry not written with `true`): the run stops for it.
+#[test]
+fn session_refused_as_journal_stops() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::Refused("journal: not written: journal full".into()),
+            accepted: None,
+            unjournaled: None,
+        },
+        &[],
+    );
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Journal);
+    assert!(detail.contains("journal full"), "{detail}");
+    assert!(!OwnerReason::Journal.advice().is_empty());
+    assert_eq!(count_of(&w, "journal_missed"), 0);
+    // R29 (3): the session never started, so it is given back: the run stops before it counts.
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(used(&w, "07"), 0);
+    assert!(!w.paths.after_session().exists());
+}
+
+/// R28: the root step used the accept request and recorded its baseline, then could not write
+/// its entry with `true`, so it refused. The driver says so (`config_accepted_unjournaled`), never
+/// that the request was not used; the request is spent, and the run stops as `journal`.
+#[test]
+fn accept_used_but_not_journaled() {
+    let (w, gh) = one_session();
+    write_accept_request(&w.paths);
+    let starter = FakeStarter::new();
+    starter.push_update_run(Err(StartError::Refused(format!(
+        "journal: the root step's decision could not be written to factoryctl's journal, and \
+         stop_on_write_failure = true in /etc/factoryctl/factoryctl.toml, so nothing starts; the \
+         new baseline was recorded all the same, using accept request {NONCE} (a new accept \
+         config says no change): journal full"
+    ))));
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::Journal);
+    assert_eq!(count_of(&w, "config_accepted_unjournaled"), 1);
+    assert_eq!(count_of(&w, "config_accept_withdrawn"), 0);
+    assert!(!w.paths.accept_config().exists());
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        sent.iter()
+            .any(|(_, m)| m.contains("the accept request is used")),
+        "{sent:?}"
+    );
+    assert_no_session(&w, &starter, "accept used");
+    // Another request's nonce is not this one: withdrawn, as before.
+    let (w, gh) = one_session();
+    write_accept_request(&w.paths);
+    let starter = FakeStarter::new();
+    starter.push_update_run(Err(StartError::Refused(format!(
+        "journal: not written; using accept request {} (x): journal full",
+        "f".repeat(32)
+    ))));
+    let parts = Parts::good();
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(count_of(&w, "config_accepted_unjournaled"), 0);
+    assert_eq!(count_of(&w, "config_accept_withdrawn"), 1);
+}
+
+/// R29 (1): a `journal_missed` is written even when spending the accept request then stops the
+/// run (here an accept for a request the driver did not give).
+#[test]
+fn journal_missed_before_a_failed_spend() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::Exited(0),
+            accepted: accepted(NONCE, "~/.gitconfig (changed)"),
+            unjournaled: Some("journal full".into()),
+        },
+        &[],
+    );
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::Config);
+    assert_eq!(count_of(&w, "journal_missed"), 1);
+
+    // The update's, the same.
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update_run(Ok(UpdateRun {
+        accepted: accepted(NONCE, "~/.gitconfig (changed)"),
+        answer: Ok(Updated::Current),
+        unjournaled: Some("journal full".into()),
+    }));
+    let parts = Parts::good();
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(owner_event(&w).0, OwnerReason::Config);
+    assert_eq!(count_of(&w, "journal_missed"), 1);
+}
+
+/// R29 (2): a retry loop that starts no session (GitHub down at the tamper check) notifies the
+/// journal's miss once, not at each update; the session that then starts is the same one.
+#[test]
+fn journal_missed_once_across_retries() {
+    let (mut w, gh) = one_session();
+    w.cfg.sessions.limit_wait_hours = 100;
+    let starter = FakeStarter::new();
+    for _ in 0..4 {
+        starter.push_update_run(Ok(UpdateRun {
+            accepted: None,
+            answer: Ok(Updated::Current),
+            unjournaled: Some("no journal socket".into()),
+        }));
+    }
+    starter.push_session(
+        unjournaled(SessionReply::Exited(0), "no journal socket"),
+        &[],
+    );
+    let down = || Err(TamperFailure::Unreachable("down".into()));
+    let parts = parts_with(vec![down(), down(), down(), Ok(current(&[]))]);
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{:?}", names(&w));
+    assert_eq!(starter.update_count(), 4);
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(count_of(&w, "journal_missed"), 5);
+    assert_eq!(journal_notices(&parts), 1);
 }

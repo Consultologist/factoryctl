@@ -1,5 +1,9 @@
 #![allow(dead_code)]
 
+pub mod commits;
+pub mod links;
+pub mod pins;
+
 use factoryctl::config::{BuildConfig, HomeLookup, load_build};
 use factoryctl::session::{
     Body, Interrupt, Ruling, SessionRun, SessionStarter, StartError, UpdateRun, Updated,
@@ -72,6 +76,36 @@ pub fn fixture_build_declared(tmp: &Path) -> BuildConfig {
     load_build(&dir, "m39").unwrap()
 }
 
+/// The tool's own config (0.3.0, #94), the design's example values.
+/// A made-up value that looks like a secret (ruling R21): a tool config refusal never shows it.
+#[allow(dead_code)]
+pub const SECRET: &str = "sk-ant-api03-MADEUPSECRETVALUE0000";
+
+/// A tool config whose fourth line holds [`SECRET`] as a value of the wrong type.
+#[allow(dead_code)]
+pub fn tool_toml_with_secret() -> String {
+    format!(
+        "format = 1\n\n[logs]\nkeep_days = \"{SECRET}\"\n\n[journal]\nstop_on_write_failure = false\n"
+    )
+}
+
+pub const TOOL_TOML: &str = "format = 1\n\n[logs]\nkeep_days = 90\nmax_megabytes = 1024\n\n[journal]\nkeep_days = 365\nmax_megabytes = 64\nstop_on_write_failure = false\n";
+
+/// [`TOOL_TOML`] at `<dir>/etc/factoryctl/factoryctl.toml`, as `init tool` writes it: the
+/// folders 0755 and the file 0644, the test's own.
+pub fn tool_config_in(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = dir.join("etc/factoryctl");
+    fs::create_dir_all(&folder).unwrap();
+    for d in [dir.join("etc"), folder.clone()] {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let f = folder.join("factoryctl.toml");
+    fs::write(&f, TOOL_TOML).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+    f
+}
+
 /// A watch that never interrupts: for session calls in tests that do not stop them.
 pub fn no_watch() -> Option<Interrupt> {
     None
@@ -140,6 +174,7 @@ impl FakeStarter {
         self.push_update_run(Ok(UpdateRun {
             accepted: None,
             answer,
+            unjournaled: None,
         }));
     }
 
@@ -276,6 +311,7 @@ impl SessionStarter for FakeStarter {
             .unwrap_or(Ok(UpdateRun {
                 accepted: None,
                 answer: Ok(Updated::Current),
+                unjournaled: None,
             }))
     }
 
@@ -304,6 +340,7 @@ impl SessionStarter for FakeStarter {
                     result: Err(factoryctl::session::DoctorFailure::Failed(
                         "FakeStarter: cannot connect to the session socket".into(),
                     )),
+                    unjournaled: None,
                 };
             }
             return fixture_rows_pass();
@@ -313,6 +350,7 @@ impl SessionStarter for FakeStarter {
             result: self
                 .doctor(build)
                 .map_err(factoryctl::session::DoctorFailure::Failed),
+            unjournaled: None,
         }
     }
 
@@ -347,6 +385,7 @@ pub fn fixture_rows_pass() -> factoryctl::session::DoctorRun {
     factoryctl::session::DoctorRun {
         accepted: None,
         result: Ok((FIXTURE_ROWS.iter().map(|r| format!("✓ {r}")).collect(), 0)),
+        unjournaled: None,
     }
 }
 

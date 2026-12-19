@@ -10,17 +10,19 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{BuildConfig, load_build};
 use crate::doctor::drop::{clean_command, driver_account, drop_to, own_exe};
-use crate::doctor::sys::{BoundedGh, SystemUsers, UserInfo, Users, drain, end_group, still_runs};
+use crate::doctor::sys::{
+    BoundedGh, SpawnFail, SystemUsers, UserInfo, Users, drain, end_group, spawn_within, still_runs,
+};
 use crate::github::Gh;
 use crate::guard::CONFIG_DIR;
 use crate::protected::Pattern;
-use crate::service::escape_controls;
+use crate::service::escape_text;
 use crate::session::{MAX_BODY, json_len};
 use crate::state::{RunLock, StateError, lock};
 use crate::tamper::{NotRead, branch_head, file_in, head_commit, head_tree, is_commit};
@@ -351,8 +353,10 @@ pub fn helper_main(build: &str, ask: &Ask) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Its `gh` stays in this process's group, so root's kill of the group ends it too.
     let gh = BoundedGh {
         timeout: GH_LIMIT,
+        own_group: false,
         ..BoundedGh::new()
     };
     let dir = lock::dir_for(uid);
@@ -506,9 +510,19 @@ pub fn hold(mut cmd: Command, ask: &Ask, limit: Duration) -> Result<Held, String
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("the helper could not be started as the driver user: {e}"))?;
+    // The start counts in the limit: a child stopped before it runs its program holds the spawn.
+    let begun = Instant::now();
+    let child = spawn_within(cmd, limit).map_err(|why| match why {
+        SpawnFail::TimedOut => format!(
+            "the helper could not be started as the driver user in {} s. Nothing was changed. \
+             Try again",
+            limit.as_secs()
+        ),
+        SpawnFail::Failed(e) => {
+            format!("the helper could not be started as the driver user: {e}")
+        }
+    })?;
+    let left = limit.saturating_sub(begun.elapsed());
     let mut helper = Helper(Some(child));
     let pipes = helper
         .0
@@ -518,7 +532,7 @@ pub fn hold(mut cmd: Command, ask: &Ask, limit: Duration) -> Result<Held, String
         return Err("the helper was started without its pipes".to_string());
     };
     let stderr = drain(stderr, STDERR_KEEP);
-    let line = match read_answer(stdout).recv_timeout(limit) {
+    let line = match read_answer(stdout).recv_timeout(left) {
         Ok(Said::Line(line)) => line,
         Ok(Said::Nothing) => {
             let ended =
@@ -531,7 +545,7 @@ pub fn hold(mut cmd: Command, ask: &Ask, limit: Duration) -> Result<Held, String
             let said = stderr.recv_timeout(END_WAIT).unwrap_or_default();
             let said = match said.trim() {
                 "" => String::new(),
-                text => format!(": {}", escape_controls(text)),
+                text => format!(": {}", escape_text(text)),
             };
             return Err(format!(
                 "the helper ended without an answer ({ended}){said}"
@@ -564,14 +578,15 @@ pub fn hold(mut cmd: Command, ask: &Ask, limit: Duration) -> Result<Held, String
 }
 
 /// The answer in `line`, when it is one to `ask` that may be used. What is only ever shown (the
-/// paths that differ, every reason) has its control characters escaped; a refusal is an `Err`.
+/// paths that differ, every reason) is raw text, escaped as [`escape_text`] escapes it, a backslash
+/// too; a refusal is an `Err`.
 fn check_answer(ask: &Ask, line: &[u8]) -> Result<Answer, String> {
     let answer: Answer = serde_json::from_slice(line).map_err(|e| {
-        let e = escape_controls(&e.to_string());
+        let e = escape_text(&e.to_string());
         format!("the helper's answer cannot be understood: {e}")
     })?;
     match (ask, answer) {
-        (_, Answer::Refused(why)) => Err(escape_controls(&why)),
+        (_, Answer::Refused(why)) => Err(escape_text(&why)),
         (Ask::Lock, Answer::Locked) => Ok(Answer::Locked),
         (Ask::Plan { .. }, Answer::Plan { commit, text }) => {
             if !is_commit(&commit) {
@@ -588,8 +603,8 @@ fn check_answer(ask: &Ask, line: &[u8]) -> Result<Answer, String> {
                 names,
             },
         ) => Ok(Answer::Protected {
-            differ: differ.iter().map(|p| escape_controls(p)).collect(),
-            not_compared: not_compared.map(|why| escape_controls(&why)),
+            differ: differ.iter().map(|p| escape_text(p)).collect(),
+            not_compared: not_compared.map(|why| escape_text(&why)),
             names,
         }),
         _ => Err("the helper answered another question than the one asked".to_string()),

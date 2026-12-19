@@ -1,0 +1,74 @@
+# A format 2 build config, 0.2.2's (tests/fixtures/m39.toml at v0.2.2), for the package test's
+# upgrade_from_0_2_2 row. One change: [home] credentials lists the deploy keys in the order 0.3.0
+# works them out (the build's, then the content repositories' by name), so the units 0.2.2 renders
+# from it are the ones 0.3.0 renders from its format 3 form, tests/fixtures/m39.toml.
+format = 2
+
+[accounts]
+build = { user = "builder", home = "/home/builder" }
+driver = { user = "driver", home = "/home/driver" }
+
+[build]
+title = "Milestone 39: specVersion 31"
+repository = "Consultologist/Consultologist-Blazor"
+checkout = "/home/builder/Projects/Consultologist-Blazor"
+worktrees = "/home/builder/Projects/worktrees"
+base_branch = "main"
+runbook = "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"
+
+[areas]
+ids = ["00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13"]
+issue_title_prefix = "M39 build, area {area}:"
+
+[labels]
+needs_decision = "needs-decision"
+
+[gate]
+owner = "owner"
+session_account = "session-bot"
+required_checks = ["test"]
+accepted_conclusions = ["success", "skipped", "neutral"]
+merge_method = "merge"
+check_minutes = 120
+
+[tamper]
+folder_links = "refuse"
+submodules = "refuse"
+
+[protected]
+extra = []
+
+[guard]
+forbid_commands = ["az"]
+plugins = ["superpowers@claude-plugins-official"]
+
+[sessions]
+max_sessions = 8
+wait_minutes = 60
+limit_wait_hours = 192
+claude_args = []
+
+[home]
+credentials = ["claude-token", "gh-token", "signing-key", "ssh-blazor", "ssh-agents", "ssh-package-format", "ssh-provenance"]
+deploy_keys = { "Consultologist/Consultologist-Blazor" = "blazor", "Consultologist/consultologist-package-format" = "package-format", "Consultologist/consultologist-agents" = "agents", "Consultologist/consultologist-provenance" = "provenance" }
+binds = ["/home/builder/Projects"]
+read_only_binds = {}
+
+[content_repositories]
+"Consultologist/consultologist-package-format" = "/home/builder/Projects/consultologist-package-format"
+"Consultologist/consultologist-agents" = "/home/builder/Projects/consultologist-agents"
+"Consultologist/consultologist-provenance" = "/home/builder/Projects/consultologist-provenance"
+
+[notify]
+method = "ntfy"
+ntfy_topic = "test-topic"
+ntfy_server = "https://ntfy.sh"
+silent_hours = 6
+
+[doctor]
+checks = [
+  { name = "playwright-browser", command = "ls -d ~/.cache/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup" },
+]
+
+[paths]
+state = "/home/driver/.local/state/factoryctl"

@@ -513,6 +513,7 @@ pub fn prompt(cfg: &BuildConfig, area: &str, body: &Body) -> String {
                  the spec or another ruling, record a block."
             ));
         }
+        text.push_str(skill_choice(cfg));
         return text;
     };
     text.push_str(&format!(
@@ -540,7 +541,21 @@ pub fn prompt(cfg: &BuildConfig, area: &str, body: &Body) -> String {
          the difference in the pull request. If a ruling conflicts with the standing rules, the \
          guard or another ruling, record a block."
     ));
+    text.push_str(skill_choice(cfg));
     text
+}
+
+/// The prompt's last paragraph, from `[sessions] stop_on_skill_choice` (#77): what to do when a
+/// skill asks for a choice or an approval, in the design's words.
+fn skill_choice(cfg: &BuildConfig) -> &'static str {
+    if cfg.sessions.stop_on_skill_choice {
+        "\n\nWhen a skill asks for a choice or an approval, first follow the rulings, the plan and \
+         the runbook; where they say to stop, record a block; otherwise record a block."
+    } else {
+        "\n\nWhen a skill asks for a choice or an approval, first follow the rulings, the plan and \
+         the runbook; where they say to stop, record a block; otherwise take the skill's \
+         recommended choice and record it in the pull request."
+    }
 }
 
 /// Where the session runs (the checkout) and its command line, `claude` being the program run;

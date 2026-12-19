@@ -187,17 +187,17 @@ fn roles_across_configs() {
         (
             "this driver is another's build user",
             vec![other("par", "driver", "driver2")],
-            Some(&["driver", "par", "build user"]),
+            Some(&["accounts.driver.user of m39", "par", "build user"]),
         ),
         (
             "this build user is another's driver",
             vec![other("par", "builder2", "builder")],
-            Some(&["builder", "par", "driver"]),
+            Some(&["accounts.build.user of m39", "par", "driver"]),
         ),
         (
             "a shared build user",
             vec![other("par", "builder", "driver2")],
-            Some(&["builder", "par", "build user"]),
+            Some(&["accounts.build.user of m39", "par", "build user"]),
         ),
     ];
     let mut failures = Vec::new();

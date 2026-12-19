@@ -632,6 +632,10 @@ fn built(area: &str, pr: u64) -> Event {
         pr,
         merge_sha: "abc1234".into(),
         head_sha: "def5678".into(),
+        pins: vec![],
+        pins_unknown: false,
+        pins_refused: false,
+        totals: None,
     }
 }
 
@@ -904,6 +908,7 @@ fn events_passes_json_through() {
                     exit_code: 0,
                     reason: RunEndReason::Built,
                     detail: String::new(),
+                    totals: None,
                 },
             ),
         ],
@@ -944,6 +949,7 @@ fn events_current_run_may_be_an_ended_only_run() {
                 exit_code: 5,
                 reason: RunEndReason::Setup,
                 detail: String::new(),
+                totals: None,
             },
         )],
     );
@@ -961,6 +967,7 @@ fn events_current_run_may_be_an_ended_only_run() {
                 exit_code: 5,
                 reason: RunEndReason::Setup,
                 detail: String::new(),
+                totals: None,
             },
         )],
     );
@@ -1226,6 +1233,17 @@ fn status_gh(fx: &Fx) -> FakeGh {
 
 /// [`status_gh`] without the branches' trees.
 fn status_gh_alone(fx: &Fx) -> FakeGh {
+    let mut gh = status_gh_areas(fx);
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/compare/main...m39-build"),
+        Ok(json!({"behind_by": 0, "ahead_by": 5})),
+    );
+    gh
+}
+
+/// [`status_gh_alone`] without the comparison of the base and the integration branch.
+fn status_gh_areas(fx: &Fx) -> FakeGh {
     let mut gh = FakeGh::new();
     gh.on(
         Method::Get,
@@ -1270,15 +1288,16 @@ fn status_gh_alone(fx: &Fx) -> FakeGh {
     );
     gh.on(
         Method::Get,
-        &format!("{REPO}/compare/main...m39-build"),
-        Ok(json!({"behind_by": 0, "ahead_by": 5})),
-    );
-    gh.on(
-        Method::Get,
         &format!("{REPO}/compare/m39-build...m39-area-01"),
         Ok(json!({"behind_by": 2, "ahead_by": 3})),
     );
     gh
+}
+
+fn status_json_of(fx: &Fx, gh: &FakeGh) -> Value {
+    let mut out = Vec::new();
+    status::run(&fx.env(), gh, "tester", true, PLAIN, &mut out).unwrap();
+    serde_json::from_slice(&out).unwrap()
 }
 
 fn status_json(fx: &Fx, gh: FakeGh) -> Value {
@@ -1309,6 +1328,7 @@ fn status_json_shape() {
         "2026-11-23T08:00:00Z",
         vec![("2026-11-23T09:00:00Z", built("00", 12))],
     );
+    status_usage(&fx);
     let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let got = status_json(&fx, status_gh(&fx));
     assert_eq!(
@@ -1332,6 +1352,15 @@ fn status_json_shape() {
                     "02": {"used_minutes": 0, "left_minutes": 192 * 60 + 60}
                 },
                 "last_event": "2026-11-23 09:00:00Z  area 00: built, PR #12 merged as abc1234 (head def5678)",
+                "usage": {
+                    "00": {"sessions": 1, "unknown": 0, "usage": {
+                        "input": 100, "output": 50, "cache_read": 1000, "cache_written": 200,
+                        "cost_usd": 2.5, "models": ["claude-sonnet-5-5"]}},
+                    "01": {"sessions": 2, "unknown": 1, "usage": {
+                        "input": 10, "output": 5, "cache_read": 100, "cache_written": 20,
+                        "cost_usd": 0.25, "models": ["claude-haiku-5"]}},
+                    "02": {"sessions": 1, "unknown": 1, "usage": null}
+                },
                 "unreadable": {}
             },
             "areas": [
@@ -1353,6 +1382,166 @@ fn status_json_shape() {
                 "error": null
             }
         })
+    );
+}
+
+/// `usage.json` for the status tests: area 00 one session, 01 two, one of them unknown, 02 one
+/// unknown, and an area that is not the build's, which is not shown.
+fn status_usage(fx: &Fx) {
+    use factoryctl::state::{SessionUsage, Usage, UsageRecord};
+    let used = |n: u64, cost_usd: f64, model: &str| Usage {
+        input: n,
+        output: n / 2,
+        cache_read: n * 10,
+        cache_written: n * 2,
+        cost_usd,
+        models: vec![model.into()],
+        more_models: 0,
+    };
+    let entry = |area: &str, session, usage| SessionUsage {
+        area: area.into(),
+        session,
+        run: "2026-11-23T08:00:00Z".into(),
+        usage,
+    };
+    UsageRecord {
+        format: 1,
+        sessions: vec![
+            entry("00", 1, Some(used(100, 2.5, "claude-sonnet-5-5"))),
+            entry("01", 1, None),
+            entry("01", 2, Some(used(10, 0.25, "claude-haiku-5"))),
+            entry("02", 1, None),
+            entry("99", 1, Some(used(7, 7.0, "claude-x"))),
+        ],
+    }
+    .save(&fx.paths)
+    .unwrap();
+}
+
+/// 0.3.0 (#82): each area's tokens and cost, with its sessions that are unknown, and what the cost
+/// is; none recorded is said so, and a file that cannot be read is said, never shown as none.
+#[test]
+fn status_shows_usage() {
+    let fx = status_fx();
+    fx.paths.ensure().unwrap();
+    let text = |fx: &Fx| {
+        let mut out = Vec::new();
+        status::run(&fx.env(), &status_gh(fx), "tester", false, PLAIN, &mut out).unwrap();
+        string(out)
+    };
+    let head = "Tokens and cost (Claude Code's own estimate at list prices; under a subscription \
+                nothing is billed by it):";
+    let got = text(&fx);
+    assert!(got.contains(&format!("{head}\n  none recorded\n")), "{got}");
+    status_usage(&fx);
+    let got = text(&fx);
+    let want = format!(
+        "{head}\n  00  1 session: 100 input, 50 output, 1000 cache read and 200 cache written \
+         tokens, $2.50 (claude-sonnet-5-5)\n  01  2 sessions, 1 of them unknown: 10 input, 5 \
+         output, 100 cache read and 20 cache written tokens, $0.25 (claude-haiku-5)\n  02  1 \
+         session, all unknown\n"
+    );
+    assert!(got.contains(&want), "{got}");
+    assert!(!got.contains("claude-x"), "{got}");
+    std::fs::write(fx.paths.usage(), "{").unwrap();
+    let got = text(&fx);
+    assert!(
+        got.contains("Tokens and cost: could not read: ") && got.contains("usage.json"),
+        "{got}"
+    );
+    let json = status_json(&fx, status_gh(&fx));
+    assert!(json["driver"]["usage"].is_null(), "{json}");
+    let why = json["driver"]["unreadable"]["usage"].as_str().unwrap();
+    assert!(why.contains("usage.json"), "{json}");
+}
+
+/// Carried from plan 2 (C6a): an integration branch not made yet has no protected files to report,
+/// and its comparison is said to be unreadable; the rest of the status stays.
+#[test]
+fn status_without_an_integration_branch() {
+    let fx = status_fx();
+    let mut gh = status_gh_areas(&fx);
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/branches/main"),
+        Ok(json!({"commit": {"sha": BASE_AT}})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/branches/m39-build"),
+        Err(factoryctl::github::GhError {
+            status: Some(404),
+            message: "Branch not found".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
+        }),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/compare/main...m39-build"),
+        Err(factoryctl::github::GhError {
+            status: Some(404),
+            message: "Not Found".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
+        }),
+    );
+    let got = status_json_of(&fx, &gh);
+    assert_eq!(
+        got["base_changes"],
+        json!({"files": [], "error": null}),
+        "{got}"
+    );
+    assert!(got["integration"]["behind_by"].is_null(), "{got}");
+    assert!(
+        got["integration"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Not Found"),
+        "{got}"
+    );
+    assert_eq!(got["areas"][0]["state"], "built", "{got}");
+    let mut out = Vec::new();
+    status::run(&fx.env(), &gh, "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    assert!(
+        text.contains("Protected files changed on main that m39-build does not have: none"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Integration branch m39-build: could not read: "),
+        "{text}"
+    );
+    // No tree was read.
+    assert!(
+        !gh.calls().iter().any(|(_, p, _)| p.contains("/git/")),
+        "{:?}",
+        gh.calls()
+    );
+}
+
+/// Carried from plan 2 (C6a): protected paths that cannot be worked out from the config are said,
+/// never shown as no change; nothing is read for them, and the rest of the status stays.
+#[test]
+fn status_when_the_protected_paths_cannot_be_worked_out() {
+    let mut fx = status_fx();
+    fx.cfg.protected_extra = vec!["src/*.rs".into()];
+    let gh = status_gh(&fx);
+    let got = status_json_of(&fx, &gh);
+    assert!(got["base_changes"]["files"].is_null(), "{got}");
+    let error = got["base_changes"]["error"].as_str().unwrap();
+    assert!(error.contains("protected.extra \"src/*.rs\""), "{got}");
+    assert_eq!(got["integration"]["ahead_by"], 5, "{got}");
+    assert_eq!(got["areas"][1]["state"], "in_progress", "{got}");
+    assert!(
+        !gh.calls().iter().any(|(_, p, _)| p.contains("/git/")),
+        "{:?}",
+        gh.calls()
+    );
+    let mut out = Vec::new();
+    status::run(&fx.env(), &gh, "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    assert!(
+        text.contains("that m39-build does not have: could not read: protected.extra"),
+        "{text}"
     );
 }
 
@@ -2303,6 +2492,8 @@ fn foreground_wiring() {
         &format!("{R}/pulls/17/merge"),
         Ok(json!({"sha": HEAD, "merged": true})),
     );
+    common::pins::no_pins(&mut gh, cfg, HEAD);
+    common::commits::one_commit(&mut gh, cfg, HEAD);
     gh.on(
         Method::Post,
         &format!("{R}/issues/47/labels"),
@@ -2318,6 +2509,7 @@ fn foreground_wiring() {
         SessionRun {
             reply: SessionReply::Exited(0),
             accepted: None,
+            unjournaled: None,
         },
         &["{\"type\":\"result\"}"],
     );
@@ -2327,6 +2519,22 @@ fn foreground_wiring() {
         .unwrap()
         .with_echo(move |l| sink.lock().unwrap().push(l.to_string()));
     let protected = Protected::for_build(&fx.cfg).unwrap();
+    // The tool's own config (0.3.0, #94): its folder and file the test's, written by no other.
+    let tool_dir = fx._tmp.path().join("tool/etc");
+    std::fs::create_dir_all(&tool_dir).unwrap();
+    let tool_config = tool_dir.join("factoryctl.toml");
+    std::fs::write(
+        &tool_config,
+        "format = 1\n[logs]\nkeep_days = 3650\n[journal]\nstop_on_write_failure = false\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for d in [tool_dir.parent().unwrap(), &tool_dir] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::set_permissions(&tool_config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     let d = Driver {
         gh: &gh,
         clock: &WiringClock,
@@ -2340,6 +2548,11 @@ fn foreground_wiring() {
         log: &log,
         mode: Mode::Background,
         config_dir: &fx._tmp.path().join("etc"),
+        usage_missed: Default::default(),
+        tool_config: &tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
+        built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let disabled = Mutex::new(0);
@@ -3051,6 +3264,7 @@ fn setup_failure_after_the_lock_is_recorded() {
                 detail: "The session socket did not answer doctor; Cannot read the rules on \
                          branch main"
                     .to_string(),
+                totals: Some(factoryctl::state::Totals::default()),
             },
             "row {row}"
         );
@@ -3341,7 +3555,7 @@ fn a_config_changed_while_the_run_starts_is_refused() {
             let events = fx.events();
             assert!(
                 matches!(&events[..], [e] if matches!(&e.event,
-                    Event::RunEnded { exit_code: 5, reason: RunEndReason::Setup, detail }
+                    Event::RunEnded { exit_code: 5, reason: RunEndReason::Setup, detail, .. }
                         if detail.starts_with(CHANGED))),
                 "{case}: {events:?}"
             );

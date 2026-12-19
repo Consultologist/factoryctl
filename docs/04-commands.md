@@ -24,7 +24,8 @@ the details below unless marked.
   The only exceptions are `-h` and `-V`, which every Unix tool has ([below](#standard-options)).
 - **A verb that can take several objects has them as sub-subcommands, with a space:** `accept
   config`, `accept claude-version`, `accept plan` (0.3.0); `grant sessions`, `grant wait` (0.2.0); `stage config` (plan 3c); `add area`, `add plan`,
-  `add protected` (0.3.0). A name of
+  `add protected` (0.3.0); `delete logs unlisted`, `delete logs unneeded` (0.3.0, #94: `delete` and
+  `logs` are both levels, so the mode is the third word). A name of
   several words inside one level takes a hyphen: `claude-version`.
 - Commands with one thing to do have no mode: `status`, `rulings`, `events`, `list`, `doctor`, `setup`,
   `version`, `info`.
@@ -88,6 +89,8 @@ subcommand has no page. The `.deb` installs them ([08](08-distribution.md)).
 | `factoryctl accept plan <build> <area>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …`; at a terminal; refused while a driver runs | the record of the approved plans (`plans.json`), on confirmation (0.3.0) |
 | `factoryctl grant sessions <build> <area> --count <n>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the area's session limit |
 | `factoryctl grant wait <build> <area> --hours <n>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the area's cap on waiting (0.2.0, Task 11) |
+| `factoryctl delete logs unlisted <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …`; at a terminal; refused while a driver runs | the session logs of the areas no longer in `ids`, on confirmation (0.3.0, #94) |
+| `factoryctl delete logs unneeded <build>` | the same | those, and the session logs the limits of `/etc/factoryctl/factoryctl.toml` delete now, on confirmation (0.3.0, #94) |
 | `factoryctl list [--json]` | anyone | no |
 | `factoryctl init config ask <build>` | root (`sudo`); needs a terminal | `/etc/factoryctl/builds/<build>.toml` |
 | `factoryctl init config file <build> <file>` | root (`sudo`) | the same, from a finished config |
@@ -95,6 +98,7 @@ subcommand has no page. The `.deb` installs them ([08](08-distribution.md)).
 | `factoryctl init units <build>` | root (`sudo`) | the build's socket and service units in `/etc/systemd/system/` |
 | `factoryctl init credentials <build>` | root (`sudo`) | the credentials folders, never a token |
 | `factoryctl init settings <build>` | root (`sudo`) | the build's own managed settings, `/etc/factoryctl/claude-code/<build>/managed-settings.json`, which only its sessions see |
+| `factoryctl init tool` | root (`sudo`); needs a terminal | factoryctl's own settings, `/etc/factoryctl/factoryctl.toml`, and its journal's, `/etc/systemd/journald@factoryctl.conf` (0.3.0, #94) |
 | `factoryctl add area <build> <id>` | root | `[areas] ids` of the installed config, one id at the end, on confirmation (0.3.0) |
 | `factoryctl add plan <build> <area> <path>` | root | the area's entry in `[areas.plans]`, read from the base branch, on confirmation (0.3.0) |
 | `factoryctl add protected <build> <pattern>` | root | `[protected] extra`, one pattern at the end, on confirmation (0.3.0) |
@@ -301,7 +305,7 @@ that matter also go to the notifier.
 |---|---|
 | 0 | every area is built, or the build stopped on the stop file (`stop session`, `area` or `abort`) |
 | 1 | the driver received SIGTERM or SIGINT (`run_ended` reason `interrupted`): it ended the running session first, as `stop abort` does, but this is not a stop asked for through `stop` (**Decided**, plan 4d) |
-| 3 | needs the owner: a session ended on an account error, or on `authentication_failed` twice in a row (`claude_account`), three quick failures in a row that named nothing (`session_failing`), a block (`needs-decision`, answered on the area's issue: **Decided (owner, 2026-12-15, 0.2.1)**, #50), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, the build user lingering or with a user manager running (or the check cannot tell, `user_manager`), a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read; the new baseline is already recorded, so the owner checks the paths it names), another build's config installed (one build per server in this release, `several_builds`); since 0.3.0, a checkout still behind after two updates or whose fast-forward was refused (`tamper`), an area's approved plan missing, not as approved or replaced (`plan_missing`, `plan_mismatch`, `plan_changed` with `stop_on_plan_change = true`), a request too long to send (`request_too_long`), an area without an issue the owner created (`issue_missing`, `issues_by = "owner"`), protected files changed on the base branch (`base_changed`, `stop_on_base_change = true`) |
+| 3 | needs the owner: a session ended on an account error, or on `authentication_failed` twice in a row (`claude_account`), three quick failures in a row that named nothing (`session_failing`), a block (`needs-decision`, answered on the area's issue: **Decided (owner, 2026-12-15, 0.2.1)**, #50), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, the build user lingering or with a user manager running (or the check cannot tell, `user_manager`), a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read; the new baseline is already recorded, so the owner checks the paths it names), another build's config installed (one build per server in this release, `several_builds`); since 0.3.0, a checkout still behind after two updates or whose fast-forward was refused (`tamper`), an area's approved plan missing, not as approved or replaced (`plan_missing`, `plan_mismatch`, `plan_changed` with `stop_on_plan_change = true`), a request too long to send (`request_too_long`), an area without an issue the owner created (`issue_missing`, `issues_by = "owner"`), protected files changed on the base branch (`base_changed`, `stop_on_base_change = true`), a pull request that moves a submodule's pin the gate cannot accept (`submodule_pin`), a pull request that adds a symbolic link that leads outside the project (`link_out`), a pull request whose commits GitHub does not list in full (`commit_list_short`), a squash the gate needed that GitHub refuses (`merge_refused`), a merge that went into another branch than the integration branch (`merged_elsewhere`) |
 | 4 | an area is still unfinished after its sessions, counted across runs (`grant sessions` gives it more), or its waiting on usage limits, outages and sign-in retries is used up (`wait_used_up`: `limit_wait_hours`, across runs; `grant wait` gives it more) |
 | 5 | the setup is wrong (any check before the loop) |
 
@@ -323,6 +327,43 @@ next boot, and never restarts in a loop (`Restart=no`). A **silence notification
 the driver has written no log line for `[notify] silent_hours` hours
 ([05](05-configuration.md#notify)), once per silence: a session can rightly run for hours, so the
 limit is the build's to choose. See question 12.
+
+### Old session logs
+
+**Decided (the owner, 2026-12-17; 0.3.0, #94).** The driver deletes old session logs itself, by the
+limits of `[logs]` in `/etc/factoryctl/factoryctl.toml` ([05](05-configuration.md)), for each build
+apart:
+
+- **Age or size, whichever is reached first:** a log goes once it is older than `keep_days`, then,
+  oldest first, while the build's logs pass `max_megabytes` (a megabyte is 1024² bytes), stopping as
+  soon as they fit. The build's logs are its session logs and `driver.log` (ruling R20): `driver.log`
+  counts toward the total though it is never deleted, so a large one makes session logs go sooner,
+  and one over the limit by itself lets every session log go that may (`doctor` then warns). `0` for either deletes every session log once the whole build is
+  finished (every area in `ids` built), and nothing by that limit until then; the other limit, if
+  set, applies as usual.
+- **Never deleted:** the logs of an area in `ids` that is not built, and `driver.log`. An area no
+  longer in `ids` follows the limits as a built one does, whether or not it was built (an id can be
+  taken out by mistake). Only names factoryctl gives a session log, plain files directly in `logs/`,
+  are deleted, and no link is followed.
+- **When:** at the start of a run, once its first look has read which areas are built; after each
+  merge; and at the end of the run, so the run that finishes the build deletes what `0` keeps until
+  then (or the next run's start, if that one was cut short). Never during a session, and never while
+  the step after a session is still owed.
+- **Before each clean-up the driver reads `/etc/factoryctl/factoryctl.toml` again.** If it is
+  missing or cannot be used, nothing is deleted and `driver.log` says so in `logs_removed`'s detail;
+  the run goes on (the next session is refused by the root step until the file is right).
+- **A refusal of `/etc/factoryctl/factoryctl.toml` repeats nothing of the file** (ruling R21),
+  wherever it is written (`logs_removed`, `driver.log`, the root step's refusal, `doctor`, `run`,
+  `delete logs`): it names the file, the line and column, and the kind of error (`not valid TOML`,
+  `an unknown key`, `a value of the wrong type for keep_days`, `a key given twice`), never a key or a
+  value of the file, which could be a secret written there by mistake. The key is named only when
+  it is one of the file's own (`format`, `keep_days`, `max_megabytes`, `stop_on_write_failure`).
+  A build config's refusal follows the same rule (0.3.0, final review I1;
+  [05](05-configuration.md#validation-proposed)).
+- Each clean-up that deleted a file, or could not, writes `logs_removed` with the number of files
+  and their size. A file that cannot be deleted is named there and stops nothing.
+- `doctor`'s `logs` row shows the space the logs use; `delete logs unlisted|unneeded` deletes them by
+  hand ([below](#factoryctl-delete-logs-unlistedunneeded-build)).
 
 ## `factoryctl stop <mode> <build>`
 
@@ -466,17 +507,21 @@ follow` stay the way to read it as text.
   |---|---|
   | `run_started` | `version` (factoryctl's), `from_area`, `areas` (the list still to build) |
   | `session_started` | `area`, `session` (the area's session number, counted across runs), `log` (the session log's file), `folder_links` (the folder links the tamper check accepted, by repository path; omitted when none); `handed` (0.3.0, #63: what the request's body held, `plan` or `plan_and_rulings`; omitted for the owner's unread rulings alone, as on every line from before 0.3.0, and without a body); with a body (0.2.0, Task 16; R3-10): `request_bytes` (the whole request, line and body, of the first try) and `send_buffer` (the `SO_SNDBUF` the kernel gives a socket that asks for 196608; omitted when it cannot be told), both omitted without one. The plan's and the rulings' text is never in an event |
-  | `session_ended` | `area`, `session`, `exit_code` (`-1` when the session gave none: refused, closed, ended by the driver, or never started), `reason`: `finished`, `usage_limit`, `service` (an outage, servers busy), `account` (an account or sign-in error), `failed` (anything else), `aborted` (the driver ended it: `stop abort` or a signal), from Claude Code's own events ([why a session ended](#why-a-session-ended)); `detail` when the driver noted something (an unverified last-line refusal, a withdrawn accept request, a failure after connecting; omitted when empty) |
+  | `session_ended` | `area`, `session`, `exit_code` (`-1` when the session gave none: refused, closed, ended by the driver, or never started), `reason`: `finished`, `usage_limit`, `service` (an outage, servers busy), `account` (an account or sign-in error), `failed` (anything else), `aborted` (the driver ended it: `stop abort` or a signal), from Claude Code's own events ([why a session ended](#why-a-session-ended)); `detail` when the driver noted something (an unverified last-line refusal, a withdrawn accept request, a failure after connecting; omitted when empty); `usage` (0.3.0, #82): the session's tokens and cost from the last `result` line of its log ([tokens and cost](#tokens-and-cost)), `input`, `output`, `cache_read`, `cache_written`, `cost_usd` and `models` (sorted), omitted when unknown and in lines older than 0.3.0; a reader keeps a field inside it that it does not know. The text ends with them, or with `tokens and cost unknown` |
   | `gate_waiting` | `area`, `pr` (or `null`), `reason`: `no_pr`, `draft`, `checks`, `ruling_unread`, `plan_unread` (0.3.0, #63: the plan approved now is not one a finished session read and confirmed with its receipt; another session), `changed`, `checks_failed`, `merge_failed` (GitHub refused the merge: one fresh pass, no session), `merge_unknown` (0.2.0, Task 15: the merge call failed on an outage or its time limit, so whether it merged is not known: the driver waits, then reads the PR back first); `detail` |
-  | `area_built` | `area`, `pr`, `merge_sha` (the merge commit), `head_sha` (the head that was checked) |
-  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper` (the checkout differs from the base branch on GitHub, or the area's worktree from the integration branch, or either cannot be read; since 0.3.0 also a checkout still behind after two updates that said they worked, or one whose fast-forward was refused, the detail naming why it did not move), `user_manager` (0.2.0, Task 17: the build user lingers, or `user@<uid>.service` is in an active state, or either cannot be read; checked before every session, before the version and the processes; the detail names `sudo loginctl disable-linger <builder>` or `sudo loginctl terminate-user <builder>`), `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `claude_version` (the installed Claude Code is not one of the versions this factoryctl was tested with, equal as a string, newer or older, or its version cannot be read: checked before every session; the detail names the installed version, the tested ones and `sudo apt install claude-code=<apt version of the newest tested>` then `sudo apt-mark hold claude-code`), `several_builds` (one build per server in this release: another build's config is in `/etc/factoryctl/builds`, or this build's is gone, at the start of the run or before a session is counted; the detail names the files, and the owner moves the others out while no build runs), `comments_changed` (0.2.0, Task 14: someone other than the owner, or someone GitHub does not name, edited or deleted a comment of the owner's on an unbuilt area's issue, a recorded comment has gone whoever removed it, a comment changed with no edit in GitHub's history, has 100 edits or more, or an unbuilt area's recorded issue was replaced, closed or is gone; found at any look or by the gate; the detail names the area, the ids, what was found, who did it if GitHub says, and `factoryctl accept comments <build> <area>`), `no_receipt` (two finished sessions in a row, in one run and area, left no valid receipt although a ruling was unread; found where the next session would start), `issue_ambiguous` (more than one issue, open or closed, matches an area; the detail names the numbers with who created each, and says to retitle all but one or take the area label off: a closed issue still counts), `issue_missing` (0.3.0, #64, with `issues_by = "owner"`: an unbuilt area has no issue `[gate] owner` created; before a session is counted, the detail names the title and label the issue must have and, when an issue of someone else's matched, its number and creator, `factoryctl accept comments` for a recorded one, and where the area's work stays), `request_too_long` (0.3.0, #91, replacing `rulings_too_long`: the approved plan and the owner's unread rulings would make a JSON body over 131072 bytes; nothing is cut, and the run stops before the session is counted, or at the retry's look; the detail names the plan's path, the rulings' ids and the sizes, never a text; the owner edits the rulings shorter, deleting one stops the run too, until `factoryctl accept comments`, or shortens the plan and runs `add plan` again), `rulings_too_long` (0.2.0, Task 16; no longer written, only in older logs), `plan_missing` (0.3.0, #62: `[areas.plans]` has no entry for the area reached; later areas are not checked), `plan_mismatch` (0.3.0, #62: the plan's file in the checkout is missing, not a plain file or behind a symbolic link, not UTF-8, or has another SHA-256 than the config approves; the detail names the hash approved, and the one found; a plan over 131072 bytes is `request_too_long`, and one that cannot be read `config`), `plan_changed` (0.3.0, #63, with `stop_on_plan_change = true`: the plan was replaced after the area's sessions began, or which plan they had is not known; until `factoryctl accept plan`), `base_changed` (0.3.0, #84, with `stop_on_base_change = true`: before an area's first session, protected files changed on the base branch that the integration branch does not have; the detail names at most 20 of them, saying which changed on both sides, and the advice gives the steps of [03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)), `github_error` (a GitHub read or write that kept failing and is not an outage: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads, a refused login (`rejected`) or an answer that cannot be read (`other`); a merge call refused as `rejected`, at once; a PR read back after a merge call whose answer was lost, found merged with another head; an outage is waited out instead, [06](06-safety.md#3-the-gate-factoryctl)), `merge_refused` (0.2.0, Task 15: GitHub refused the gate's merge of the same head twice, a fresh pass between; the detail holds GitHub's message, escaped), `session_login` (0.2.0, Task 15: the check of the sessions' logins after a session found a row `rejected`, a `failed` login or signing, or a `failed` check of the config's with no row `unreachable`, or three answers in a row it could not read; the detail names the rows and their words, never a line's text; nothing was marked read, and the next run makes the check first, [the login check](#the-login-check)), `claude_account` (0.2.0, Task 11: a session ended on `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `model_not_found`, `cloud_credential_error` or a limit's `credits_required`, at once; or on `authentication_failed` twice in a row; the detail names the error, what to do for it, whether the session was counted, and the build user's `doctor` checks that failed), `session_failing` (three sessions in a row, in one run and area, failed within 3 minutes without any work and named nothing; all three counted; the detail names the failed `doctor` checks); `detail` |
-  | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `stop_abort`, `interrupted` (SIGTERM or SIGINT, exit 1), `owner`, `sessions_used_up`, `wait_used_up` (0.2.0, Task 11: exit 4, the area's cap on waiting is used up; the `detail` names the area, what is left of `limit_wait_hours`, the reset Claude Code gave if any, and `factoryctl grant wait`), `setup`; the last event of every run; with `setup` and a `detail` naming the problems when the checks before the loop fail after the lock is taken |
+  | `area_built` | `area`, `pr`, `merge_sha` (the merge commit), `head_sha` (the head that was checked), `pins` (0.3.0, #66: each submodule pin the merge moved, `path`, `repository` as `owner/name`, `from`, `null` for a new submodule, and `to`; an empty list when none moved, and when the line is older than 0.3.0), `pins_unknown` (`true` only for a merge found afterwards and marked then whose pins could not be read, so the empty list does not mean none moved; omitted otherwise), `pins_refused` (`true` only for a merge found afterwards whose pins were read and do not pass the gate's rules, an owner's merge of a removed submodule, say; omitted otherwise), `totals` (0.3.0, #82: the area's tokens and cost across runs, `sessions`, `unknown` (how many of them had no figures, a session of this run whose figures could not be kept in `usage.json` included) and `usage`, the sum of the known sessions' figures only, in `session_ended`'s shape, `null` when every session is unknown; in a sum, `models` keeps 20 names and `more_models` counts the names left out, again for each session that names one, omitted when 0; omitted when `usage.json` could not be read, and in lines older than 0.3.0). A pin whose `.gitmodules` entry changed with the commit unchanged has `from` equal to `to`. The text adds one line per pin, with GitHub's compare link (a new submodule's commit link) |
+  | `merged_squashed` | 0.3.0, #100: `area`, `pr`, `commits`: each change of the pull request's own commits that a later one put back, `commit` (its id) and `path` (a protected path, a submodule whose entry the commit added, removed or moved to something the head does not hold, or a symbolic link that leads outside the project), in the order GitHub lists the commits, then by path. The gate merged the pull request with a squash, whatever `merge_method` says, so those commits never reach the branch's history. Written once the merge is known made (also for a squash whose answer was lost, found made afterwards), just before `area_built`; not for a merge found afterwards in another way. The text adds one line per change, `<path> in <commit>`, at most 20, then `and N more` |
+  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper` (the checkout differs from the base branch on GitHub, or the area's worktree from the integration branch, or either cannot be read; since 0.3.0 also a checkout still behind after two updates that said they worked, or one whose fast-forward was refused, the detail naming why it did not move), `user_manager` (0.2.0, Task 17: the build user lingers, or `user@<uid>.service` is in an active state, or either cannot be read; checked before every session, before the version and the processes; the detail names `sudo loginctl disable-linger <builder>` or `sudo loginctl terminate-user <builder>`), `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `claude_version` (the installed Claude Code is not one of the versions this factoryctl was tested with, equal as a string, newer or older, or its version cannot be read: checked before every session; the detail names the installed version, the tested ones and `sudo apt install claude-code=<apt version of the newest tested>` then `sudo apt-mark hold claude-code`), `several_builds` (one build per server in this release: another build's config is in `/etc/factoryctl/builds`, or this build's is gone, at the start of the run or before a session is counted; the detail names the files, and the owner moves the others out while no build runs), `comments_changed` (0.2.0, Task 14: someone other than the owner, or someone GitHub does not name, edited or deleted a comment of the owner's on an unbuilt area's issue, a recorded comment has gone whoever removed it, a comment changed with no edit in GitHub's history, has 100 edits or more, or an unbuilt area's recorded issue was replaced, closed or is gone; found at any look or by the gate; the detail names the area, the ids, what was found, who did it if GitHub says, and `factoryctl accept comments <build> <area>`), `no_receipt` (two finished sessions in a row, in one run and area, left no valid receipt although a ruling was unread; found where the next session would start), `issue_ambiguous` (more than one issue, open or closed, matches an area; the detail names the numbers with who created each, and says to retitle all but one or take the area label off: a closed issue still counts), `issue_missing` (0.3.0, #64, with `issues_by = "owner"`: an unbuilt area has no issue `[gate] owner` created; before a session is counted, the detail names the title and label the issue must have and, when an issue of someone else's matched, its number and creator, `factoryctl accept comments` for a recorded one, and where the area's work stays), `request_too_long` (0.3.0, #91, replacing `rulings_too_long`: the approved plan and the owner's unread rulings would make a JSON body over 131072 bytes; nothing is cut, and the run stops before the session is counted, or at the retry's look; the detail names the plan's path, the rulings' ids and the sizes, never a text; the owner edits the rulings shorter, deleting one stops the run too, until `factoryctl accept comments`, or shortens the plan and runs `add plan` again), `rulings_too_long` (0.2.0, Task 16; no longer written, only in older logs), `plan_missing` (0.3.0, #62: `[areas.plans]` has no entry for the area reached; later areas are not checked), `plan_mismatch` (0.3.0, #62: the plan's file in the checkout is missing, not a plain file or behind a symbolic link, not UTF-8, or has another SHA-256 than the config approves; the detail names the hash approved, and the one found; a plan over 131072 bytes is `request_too_long`, and one that cannot be read `config`), `plan_changed` (0.3.0, #63, with `stop_on_plan_change = true`: the plan was replaced after the area's sessions began, or which plan they had is not known; until `factoryctl accept plan`), `base_changed` (0.3.0, #84, with `stop_on_base_change = true`: before an area's first session, protected files changed on the base branch that the integration branch does not have; the detail names at most 20 of them, saying which changed on both sides, and the advice gives the steps of [03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)), `github_error` (a GitHub read or write that kept failing and is not an outage: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads, a refused login (`rejected`) or an answer that cannot be read (`other`); a merge call refused as `rejected`, at once; a PR read back after a merge call whose answer was lost, found merged with another head; an outage is waited out instead, [06](06-safety.md#3-the-gate-factoryctl)), `merge_refused` (0.2.0, Task 15: GitHub refused the gate's merge of the same head twice, a fresh pass between; the detail holds GitHub's message, escaped; since 0.3.0, #100, also at once when GitHub refuses the squash the gate needed for the pull request's own commits, because the repository does not allow squash merging or a ruleset's allowed merge methods leave it out, the detail then naming each path and commit, at most 20; the gate never merges such a pull request another way), `submodule_pin` (0.3.0, #65: the pull request moves a submodule's pin, or changes its address or path in `.gitmodules` with the pin unchanged, and the gate's last check, made only when every other would merge, does not accept it: the submodule was removed or moved to another path (a move is a removal and a new submodule, and stops); `.gitmodules` is not a plain file; `.gitmodules` at the head is missing, cannot be read as git reads it, or names no submodule at the path; its address is not `https://github.com/<owner>/<name>`, `git@github.com:<owner>/<name>`, `ssh://git@github.com/<owner>/<name>` or `../<name>`, with or without `.git`; its repository is not one of `[content_repositories]`; the new commit is not on that repository's branch of the integration branch's name, told by that branch's newest commit's id, never its name (GitHub does not have it, it is on another branch only, or the repository has no such branch); the old commit is not an ancestor of the new one; or the integration branch's own `.gitmodules` gives the submodule another address whose repository fails the same checks; the detail names the path and both commits, the address escaped; an outage is waited out; if the move is meant, the owner merges the pull request, and the next run marks the area built), `link_out` (0.3.0, #101: a symbolic link the pull request adds or changes, among its net files, leads outside the project by its target's text, checked only when every other check would merge, before the pins: an absolute target, one above the repository's root counted from the link's own folder, into a `.git` or a packages folder (`node_modules`, `site-packages`), to a protected path or a folder that is the root, protected or holding one, a `..` after a named part (`a/../b`), through another link of the head's tree, a target that is not UTF-8, empty or holds a NUL byte, or a link with a protected path under it; a link the base branch holds at the same path with the same target passes; the detail names each path, its target and why, escaped, at most 300 bytes each and 20 links; an outage is waited out; if the link is meant, the owner puts the same link on the base branch, then runs the build again), `commit_list_short` (0.3.0, #100: GitHub's comparison of the integration branch's newest commit with the pull request's head listed fewer commits than its `total_commits`, or the head has more than 250 commits the integration branch has not, or GitHub gave a commit's tree `truncated`, so the gate cannot read each one (since the final review, M2, also the head's tree the links' check reads and the trees the pins' check reads); checked only when every other check would merge, after the links and before the pins, and not with `merge_method = "squash"`; the detail gives the numbers; the owner looks at the commits, and if they are right merges the pull request with a squash, and the next run marks the area built, or has the area's work split into smaller pull requests), `journal` (0.3.0, #94, with `stop_on_write_failure = true`: the root step's decision on the update before a session, or on the session itself, could not be written to factoryctl's journal, so it refused; the update comes before the session is counted, and a session request refused so is given back, since it never started; the detail gives the root step's why, and the advice names `doctor`'s rows `journal socket` and `journal settings` and `journalctl --namespace=factoryctl`), `session_login` (0.2.0, Task 15: the check of the sessions' logins after a session found a row `rejected`, a `failed` login or signing, or a `failed` check of the config's with no row `unreachable`, or three answers in a row it could not read; the detail names the rows and their words, never a line's text; nothing was marked read, and the next run makes the check first, [the login check](#the-login-check)), `claude_account` (0.2.0, Task 11: a session ended on `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `model_not_found`, `cloud_credential_error` or a limit's `credits_required`, at once; or on `authentication_failed` twice in a row; the detail names the error, what to do for it, whether the session was counted, and the build user's `doctor` checks that failed), `session_failing` (three sessions in a row, in one run and area, failed within 3 minutes without any work and named nothing; all three counted; the detail names the failed `doctor` checks), `merged_elsewhere` (0.3.0, final review I3: the gate's merge, or a merge whose answer was lost and that was read back, went into another branch than the integration branch, the pull request retargeted between the gate's last read and its merge call; GitHub's merge call pins the head, never the base; the area is not marked built; the detail names the pull request, the head, the merge commit and the branch, and the owner finds who changed the base and undoes the merge if it is not wanted, [06](06-safety.md#3-the-gate-factoryctl)); `detail` |
+  | `journal_missed` | 0.3.0, #94: `area`, `request` (`session`, `update` or `doctor`), `detail` (the root step's why): the root step's decision on that request was not written to factoryctl's journal, and `stop_on_write_failure = false` let the request go on. One for each such request, written before anything that can stop the run; notified for the first of each session only (the updates before it, retries after an outage included, the session and the `doctor` after it are one session's; a new area or a session that ran makes the next one notify again) |
+  | `logs_removed` | 0.3.0, #94: `files`, `bytes` (the session logs deleted and their size), `detail` (omitted when empty): the files that could not be deleted, by name, with why, at most 20 then `and N more`; or why none was deleted (`no session log was deleted: factoryctl's own config cannot be used: …`, or `logs/` that cannot be read). Written by the driver's clean-up when it deleted a file or failed to, never when there was nothing to delete, and by `delete logs` after it deleted. Not notified |
+  | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `stop_abort`, `interrupted` (SIGTERM or SIGINT, exit 1), `owner`, `sessions_used_up`, `wait_used_up` (0.2.0, Task 11: exit 4, the area's cap on waiting is used up; the `detail` names the area, what is left of `limit_wait_hours`, the reset Claude Code gave if any, and `factoryctl grant wait`), `setup`; the last event of every run; with `setup` and a `detail` naming the problems when the checks before the loop fail after the lock is taken; `totals` (0.3.0, #82): the run's tokens and cost, in `area_built`'s shape, over every session of the run (no session when the checks before the loop failed), omitted when `usage.json` could not be read and in lines older than 0.3.0 |
   | `sessions_granted` | `area`, `count` (written by `grant sessions`; its `run` is the running driver's, or the command's own time when none runs) |
   | `session_wait_started` | `area`, `session`, `why`: `usage_limit`, `service`, `account`, `github` (0.2.0, Task 15: GitHub could not be reached, or was busy, in the driver's own reads or writes; `session` is then the area's last session, `counted` `true`); `counted` (whether the session counts), `kind` (the limit's `rateLimitType`, omitted when none), `until` (when the wait ends), `left_minutes` (the area's waiting left once its first slice is charged), `detail` (for `github`: what could not be read or written; omitted when empty). Notified, unless the area's previous wait in this run was for the same `why`; a notice that cannot be sent is tried again at each slice |
   | `session_wait_ended` | `area`, `why`, `notice_missed` (`true` when the start's notice never went; omitted otherwise). Notified only when the start's was missed |
   | `wait_granted` | `area`, `hours` (written by `grant wait`; same `run` rule; notified) |
   | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
   | `config_accepted` | `paths` (the root step accepted the build user's configuration as the new baseline; the driver removed the request), `received` (when the driver read the root step's reply, which comes before the session starts; the text says "before the session" with that time, and an older line without it reads as it did before; **Decided (owner, 2026-12-16, 0.2.2)**, #58) |
+  | `config_accepted_unjournaled` | none (0.3.0, #94, ruling R28: the root step used the accept request and recorded the new baseline, but could not write its decision to factoryctl's journal, and with `stop_on_write_failure = true` refused; told by the `journal` refusal naming the request's nonce. The request is spent, never withdrawn, and a new `accept config` says `no change`; notified) |
   | `config_accept_withdrawn` | none (an accept request was there after a session, but the root step did not use it; the driver removed it, and `accept config` must be given again) |
   | `checkout_updated` | `from`, `to` (0.3.0, #72: the update before a session says it moved the checkout's `HEAD` between these commits; a hint, which the tamper check after it does not rely on) |
   | `plan_changed` | `area`, `from` (omitted when which plan the earlier sessions had is not known), `to` (0.3.0, #63: the plans' SHA-256; with `stop_on_plan_change = false`, the area's approved plan was replaced after its sessions began and the next session is given the new one and told; at least once for each replacement, again when the driver died or its state could not be saved before that session was counted; notified) |
@@ -569,6 +614,8 @@ are withdrawn (`config_accept_withdrawn`, notified) and must be given again. The
 at most one change: run `accept config` again. `accept config` is refused while a session runs; a request the root step did not use (for example one given in the moment a session started) is withdrawn when the session ends, and the withdrawal is notified. A session runs when `driver.json` shows
 one and a driver holds the run lock; `accept config` then prints what to do and exits 1, writing
 nothing (a `driver.json` that cannot be read under the lock is refused too).
+
+The log line for a used request names what changed (0.3.0, #75): a folder wholly added or removed is one entry with its count (`~/.claude/plugins (added, 412 paths)`), a changed file is named on its own and first; at most 20 entries are named, then `1 entry too long to show` or `N entries too long to show` (a path too long for the line) and `and N more entries`, so the line is never cut inside a path. The full list is kept nowhere else.
 
 **With a staged copy (Decided, plan 3c build, 2026-11-24).** When `stage config`'s copy exists,
 `accept config`:
@@ -704,6 +751,35 @@ under the same lock and with the same refusals as `grant sessions`; it adds `n �
 `wait_granted_minutes` in `sessions.toml` and writes `wait_granted`. It changes nothing else:
 `grant sessions` never changes the waiting, and `grant wait` never the sessions.
 
+## `factoryctl delete logs unlisted|unneeded <build>`
+
+**Decided (the owner, 2026-12-17; 0.3.0, #94).** Deletes old session logs by hand, as the driver user.
+The driver deletes them by itself, by `[logs] keep_days` and `max_megabytes` in
+`/etc/factoryctl/factoryctl.toml` ([05](05-configuration.md)), at the start of a run, after each merge and
+at the end of the run ([old session logs](#old-session-logs)); these do it now.
+
+| Mode | Deletes |
+|---|---|
+| `unlisted` | the session logs of every area that is no longer in the config's `ids`, at once, whatever their age; GitHub is not read |
+| `unneeded` | those, and the logs the limits delete now, as the driver's clean-up would; it reads GitHub for which areas are built. With GitHub unreadable it says so, and no area in `ids` counts as built, so none of their logs is deleted. The tool's config that cannot be used refuses, naming `sudo factoryctl init tool`, and deletes nothing |
+
+- **Never deleted:** the logs of an area in `ids` that is not built, `driver.log`, `usage.json`,
+  `sessions.toml` and every other file of the state. Only names factoryctl gives a session log
+  (`area-<area>-<YYYYMMDDTHHMMSSZ>.jsonl`), plain files directly in `logs/`, are deleted; a link is
+  never followed (`unlinkat` and `fstatat` with `AT_SYMLINK_NOFOLLOW` on the folder, which is
+  itself opened without following a link). A link found there is not deleted; one put in a log's
+  place in the instant between its `fstatat` and its `unlinkat` is removed, not followed (only the
+  driver user writes `logs/`).
+- It lists each area with the number of its files and their size (an area no longer in the config
+  says so), then asks `Delete these <n> files, <size>? [y/N]`; anything but `y` or `yes` deletes
+  nothing and exits 1. Nothing to delete is said, and nothing is asked.
+- Refused, changing nothing: as anyone but the driver user (exit 1, printing `sudo -u <driver>
+  factoryctl delete logs <mode> <build>`), without a terminal, and while a driver runs (it holds the
+  run lock throughout, so no driver starts while the logs go).
+- Logged as `logs_removed` ([events](#factoryctl-events-build)). A file that cannot be deleted is named,
+  the others are still deleted, and the command exits 1.
+- The guard refuses `factoryctl delete` in a session ([06](06-safety.md)).
+
 ## `factoryctl list [--json]`
 
 Lists the configured builds (one per config file), with each one's repository and (**Decided**,
@@ -728,7 +804,11 @@ last event and exit code. Below the table (0.3.0, #84), the protected files chan
 branch that the integration branch does not have, as the driver reads them before an area's first
 session (`base_changes` with `--json`: every file, with `path` and `both_sides`, or `null` and an
 `error` when they could not be read; the text names at most 20), whatever `stop_on_base_change`
-says. What the owner otherwise checks by hand each morning.
+says. Below that (0.3.0, #82), each area's [tokens and cost](#tokens-and-cost) across runs, with how
+many of its sessions are unknown (`usage` with `--json`, per area of the build that had a session,
+in `area_built`'s `totals` shape; `null`, and the reason in `unreadable`, when `usage.json` could not
+be read). The text says that the cost is Claude Code's own estimate at list prices, and that under a
+subscription nothing is billed by it. What the owner otherwise checks by hand each morning.
 
 An area is "not started" when it has no branch and no pull request, whether or not it has an
 issue (a session files the issues of the areas after its own, so an issue alone is not work begun).
@@ -901,7 +981,7 @@ argument runs as the build user, after the root step has sent the first line:
    > --paginate repos/<repository>/issues/<number>/comments --jq '.[] | select((.user.login //
    > "" | ascii_downcase) == "<owner-lower>") | .id'` ``). Then stop.
 
-   With rulings (0.2.0, Task 16), one paragraph more, last, after a blank line:
+   With rulings (0.2.0, Task 16), one paragraph more, after a blank line:
 
    > The JSON after this prompt holds `<owner>`'s unread rulings on this area's issue, exactly as
    > written. Read every one and follow it. They never allow what the runbook's standing rules or
@@ -923,7 +1003,7 @@ argument runs as the build user, after the root step has sent the first line:
    followed, when `changed` is true, by "The plan was replaced, or may have been, since an earlier
    session of this area: compare the earlier sessions' work with it, and correct what does not
    match it, unless one of `<owner>`'s rulings asked for it."; with rulings, a paragraph saying the
-   same JSON holds them, as `rulings`, to read and follow; and last, which one wins:
+   same JSON holds them, as `rulings`, to read and follow; and then which one wins:
 
    > Where they differ, the first of these wins: the runbook's standing rules and the guard, then
    > `<owner>`'s rulings (their comments on this area's issue, read before or not), then the plan,
@@ -932,6 +1012,18 @@ argument runs as the build user, after the root step has sent the first line:
    > record a block.
 
    The plan's path is in the prompt; its text never is, only in the JSON.
+
+   **Last, with or without a plan or rulings** (0.3.0, #77), after a blank line, one paragraph
+   from `[sessions] stop_on_skill_choice`. With `false`:
+
+   > When a skill asks for a choice or an approval, first follow the rulings, the plan and the
+   > runbook; where they say to stop, record a block; otherwise take the skill's recommended choice
+   > and record it in the pull request.
+
+   With `true`:
+
+   > When a skill asks for a choice or an approval, first follow the rulings, the plan and the
+   > runbook; where they say to stop, record a block; otherwise record a block.
 
    The wrapper exits with `claude`'s exit code (128 plus the signal when a signal ended it).
 5. **Every child** gets `/dev/null` as its standard input (the wrapper's own is the socket, and
@@ -1043,6 +1135,18 @@ Only the first line comes from a step the session cannot reach; the final line i
   session did not start, and the connection closes). A reply whose first line
   is none of these is a failed session, logged as it is; a refusal as the first line stands
   whatever follows.
+- **`factoryctl: unjournaled <why>`** (0.3.0, #94) may come once, **directly before** the root
+  step's first line, for every request (the root step runs before `session`, `update` and
+  `doctor` alike): the root step's decision was not written to factoryctl's journal (see
+  [07](07-build-server.md#the-root-steps-record)), and `<why>` says why (escaped, never blank).
+  With `stop_on_write_failure = false` the first line after it stands; with `true` a decision that
+  would let the request go on is `factoryctl: refused journal: …` instead, an accepted baseline
+  staying recorded (the refusal then names the accept request it used, `using accept request
+  <nonce>`, and the driver writes `config_accepted_unjournaled`). A refusal stays the same refusal either way, and its reason, as the driver
+  reads it, ends with `(this decision was not written to factoryctl's journal: <why>)`. Anywhere
+  else the line is the session's own text: never believed (ruling F20); a second one before the
+  first line makes that line the first, which is then none of the above. It is not written to the
+  session log; the driver writes its own line there, and `journal_missed`.
 - **For `update`** (0.3.0), the last line is one of the answers of the wrapper's step 3 (`updated`, `update current`, `update fetch-failed`, `update not-moved`); any other end, a
   `refused` line, the driver's 10-minute limit or a closed connection, is no answer, never "current".
   The root step's first line comes before it as for a session, and an `accepted` line there is acted
@@ -1098,6 +1202,33 @@ Only the first line comes from a step the session cannot reach; the final line i
   A subagent's `assistant` object never decides, but counts as work when it has no `error`. Checked
   against Claude Code 2.1.330 through a stand-in for the service, `tests/claude-api/`
   ([claude-code-notes](../reference/claude-code-notes.md)).
+
+- <a id="tokens-and-cost"></a>**Tokens and cost** (0.3.0, #82; `usage_of`): when a session ends,
+  the driver reads the last `result` line of its log with the same bounded reader, and keeps its
+  figures in `usage.json` ([05](05-configuration.md)) before `session_ended` is written: `usage`'s
+  `input_tokens`, `output_tokens`, `cache_read_input_tokens` and `cache_creation_input_tokens`,
+  `total_cost_usd`, and the names of `modelUsage`. They are the whole session's, summed over its
+  requests (row `after-ok` of `tests/claude-api/`: two requests, two of input and four of output). A
+  session is **unknown, never zero,** when there is no such line (a session ended before Claude Code
+  wrote it: rows `w4`, `w5` and `w7`), when a line that starts with `{` after it is broken or longer
+  than 1 MiB (it may have been one), or when a figure is missing, not a whole number of 0 or more,
+  or above 10^12, the cost is not a number from 0 to 10^6 US dollars, or `modelUsage` is not an
+  object of at most 20 models named by 1 to 100 printable ASCII characters other than a space. A
+  session the service refused at once has a `result` of zeros, which is known: nothing was used.
+  The cost is **Claude Code's own estimate at list prices** (`modelUsage`'s `costBasis: "list"` on
+  2.1.330); under a subscription nothing is billed by it. **The figures decide nothing:** the
+  session writes its log and could write a `result` line of its own, so they are for the owner's
+  information only ([06](06-safety.md#tokens-and-cost)). A `usage.json` that cannot be read or
+  written is noted in the session's log and on the driver's output and stops nothing; a session
+  whose figures could not be kept counts as unknown in its area's and its run's totals of that run
+  (ruling R15), and is no longer counted once that run has ended. Every session that ends is kept, the
+  ones given back after a limit or an outage too, so an area's `sessions` there can be more than
+  `sessions.toml`'s count. *To verify* on 2.1.330: whether the figures include the session's
+  subagents. Every recorded row has `subagent_stats.spawned: 0`, and telling it needs a session
+  that starts one, which the stand-in cannot answer without a paid run; the server test checks it.
+  The totals' `usage` is the known sessions' sum only, never the figures of the unknown ones, and
+  `null` when all are unknown; their `models` keep 20 names and count the rest, since a session can
+  write `result` lines of its own. Checked against Claude Code 2.1.330 through the stand-in.
 
 ### The login check
 
@@ -1183,6 +1314,7 @@ usage errors (exit 2) that list the subcommands. Built in plan 4b (`src/init/`):
 | `init units <build>` | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` |
 | `init credentials <build>` | the folders `/etc/factoryctl/credentials/`, `…/<build>/` and, when the config lists an ssh key, `…/<build>/ssh/`, all root `0710`, group `factoryctl-drivers` (D10; needs the group, made by `init accounts`). An existing folder with another mode or group is changed only after one `[y/N]` naming them, and refused without a terminal. Never a token: it prints which files to put there |
 | `init settings <build>` | `/etc/factoryctl/claude-code/<build>/managed-settings.json`, the build's own managed settings, from that build's config alone (0.2.0) |
+| `init tool` | factoryctl's own settings, `/etc/factoryctl/factoryctl.toml`, and the journal namespace's, `/etc/systemd/journald@factoryctl.conf`; the same for every build, so it takes no build name (0.3.0, #94, [below](#factoryctl-init-tool)) |
 
 **Root only (Decided (plan 4b build, 2026-11-26), ruling R1).** Every subcommand runs as uid 0.
 Anyone else is refused before any question is asked or any file read, exit 1, with what the
@@ -1274,8 +1406,7 @@ parse, both texts are still shown, the old one is said to be invalid, and the qu
   credentials` or `[home] deploy_keys` (gone: the credentials are worked out, [05](05-configuration.md#home)).
   With `plans_by = "owner"` it writes `[areas.plans]` empty, since the plans are approved later with
   `add plan`; with `"session"` it writes no `stop_on_plan_change` and no `[areas.plans]`. The seven new
-  settings are asked even though the two skills settings act only from plan 3, so a config written
-  now is complete ([05](05-configuration.md#settings-that-are-read-but-do-nothing-yet)).
+  settings are asked, each with no default ([05](05-configuration.md)).
 - Two rules are checked only at the end, when the whole text is parsed back: the integration
   branch differs from the base branch, and the `claude_args` flag rules.
 - The text is written in docs/05's order and layout, every value quoted with `toml`'s own
@@ -1366,6 +1497,34 @@ account's Claude Code keeps its own
   keys collapse ([guard-hook.md](guard-hook.md#merging-into-an-existing-file)).
 - It prints one `Next: sudo factoryctl doctor <build> checks them.` line per installed build.
 
+### `factoryctl init tool`
+
+**Decided (the owner, 2026-12-17; 0.3.0, #94).** factoryctl's own settings describe the server,
+not a build ([05](05-configuration.md#the-tools-own-settings)). Without them `run` refuses to start
+and the root step refuses every request (`tool_config`), each naming `sudo factoryctl init tool`;
+`doctor`'s `tool config` and `journal settings` rows fail. `init tool`:
+
+- runs as root, at a terminal (standard input and output both), since it asks for every value and
+  fills none in;
+- first reads the server's journal limits (`systemd-analyze --no-pager cat-config
+  systemd/journald.conf`); a value it cannot read, or a size of `0`, stops it before it asks
+  anything;
+- asks, in the file's order: the session logs' `keep_days` and `max_megabytes` (an empty answer
+  leaves a limit out, `0` keeps no log once the whole build is finished; at least one is needed),
+  the journal's `keep_days` and `max_megabytes` (empty follows the server's; `0` is refused, an age
+  of `0` being systemd's "no limit" and a size of `0` a limit of nothing; at least 4 megabytes) and
+  `stop_on_write_failure` (`yes` or `no`); each answer is checked and asked again when wrong;
+- shows `factoryctl.toml` and writes it on a yes, through the one install path (the confirm rule
+  above); then shows each pair of limits and the stricter it takes, and writes
+  `journald@factoryctl.conf` the same way ([07](07-build-server.md#the-root-steps-record)). A no
+  to the first writes neither;
+- ends with `Next: sudo systemctl daemon-reload, then sudo systemctl enable --now
+  systemd-journald@factoryctl.socket; if systemd-journald@factoryctl.service already runs, sudo
+  systemctl restart systemd-journald@factoryctl.service, so it reads its new limits. Then sudo
+  factoryctl doctor <build> checks them.`
+
+Run it again when the server's journal limits change (`doctor`'s `journal settings` row warns).
+
 **The last lines (Decided (plan 4b build), ruling R4).** Each subcommand ends by printing the next
 step; none runs `doctor` or `systemctl`. This replaces "Ends by running `factoryctl doctor
 <build>`". `init config …` prints `Next: factoryctl setup <build> prints the steps that remain; then
@@ -1375,7 +1534,7 @@ sudo factoryctl doctor <build> checks them.`
 2026-11-26):** the template (`stage config`, empty when there is no template yet, then `accept
 config`, whose checks and first baseline plan 3c built); the admin's sudo, the driver
 user's read access; `/etc/gitconfig`; the tokens and keys;
-`daemon-reload` and enabling the socket; and the runbook (step 16, which names `factoryctl runbook`). `setup` is built
+`daemon-reload` and enabling the socket; and the runbook (step 17, which names `factoryctl runbook`). `setup` is built
 ([`factoryctl setup`](#factoryctl-setup-build)); the runbook skeleton is printed by
 [`factoryctl runbook`](#factoryctl-runbook-build) (**Decided**, [10](10-open-questions.md), question 4).
 
@@ -1597,6 +1756,7 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `disk` | warning above 85 % used on the state's or the checkout's file system |
 | | `reboot` | warning when a reboot is pending |
 | | `automatic reboot` | warning when `apt-config dump` prints `Unattended-Upgrade::Automatic-Reboot` as a value apt reads as true (`yes`, `true`, `with`, `on`, `enable`, `1`, case ignored: apt-pkg's `StringToBool`, checked on the build server with apt 3.2.1, [notes](../reference/debian-notes.md)) (unattended-upgrades reboots the server by itself, which ends a running build); any other value, the key absent, or `apt-config` missing passes (ruling R8) |
+| | `logs` | (0.3.0, #94; printed after the service rows, since it reads GitHub) the space the build's session logs and `driver.log` use, always shown: `<all> in all: <n> session logs, <size>, and driver.log, <size>`. A `!` when what is never deleted, `driver.log` and the logs of the areas in `ids` not built yet, passes `[logs] max_megabytes` by itself (naming the areas and `sudo factoryctl init tool`), when which areas are built cannot be read from GitHub (asked only with a size limit above 0), or when `/etc/factoryctl/factoryctl.toml` cannot be used; a `✗` when `logs/` or `driver.log` cannot be read, or `driver.log` is not a plain file |
 | | `remote` | `remote.origin.url` (only: a `pushurl` is refused by the tamper and root checks) in `<checkout>/.git/config`, for the checkout and each content repository, is `git@<alias>:<owner>/<repo>.git` (or without `.git`), the alias and the repository compared with case ignored, `<alias>` the one that repository's `deploy_key` gives; another host or alias, or `https://`, fails naming the expected URL. The file is read as data (no link followed, a regular file, no git run: the build user owns the repository, and the driver user holds the merge token); it fails, naming the key, when the file holds `include` or `includeIf`, a `url.<x>.insteadOf` or `pushInsteadOf` (a rewrite the row cannot see past), no `remote.origin.url`, or more than one. Never fetches or connects (ruling R8) |
 | service | `one build` | `/etc/factoryctl/builds` holds this build's config and no other (one build per server in this release): a second `*.toml`, valid or not, fails, naming every file and "move the others out of /etc/factoryctl/builds"; a `.bak` file or a `README` is not a config |
 | | `units` | the socket and service units in `/etc/systemd/system/` are plain root-owned files, equal to what factoryctl renders for this config, the service's `LoadCredential=` lines coming from the credentials worked out from the config (`claude-token`, `gh-token`, `signing-key`, then each repository's `ssh-<alias>`, in that order: a unit that lists them in another order differs, and `init units` writes the right one) (the first differing line is shown; `init units` writes them) |
@@ -1613,16 +1773,18 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | run | `config`, `api key`, `claude version`, `session settings`, `credentials`, `gh`, `checkout`, `driver token`, `stop file`, `user manager`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `gh` (owner, 2026-11-27) fails unless `/usr/bin/gh` and every folder above it are root's and writable only by root, naming the path (the GitHub rows then fail the same way); `session settings` (0.2.0) fails unless the build's own managed settings pass the sessions' check, naming `sudo factoryctl init settings <build>`; `credentials` (D10) needs each credential the config implies present as a regular file of root's, mode exactly 0600, by `lstat` of its name; `user manager` (0.2.0, Task 17) fails while the build user lingers or `user@<uid>.service` is active (or either cannot be read), naming `sudo loginctl disable-linger <builder>` or the logout and `sudo loginctl terminate-user <builder>`, the same check as `run`'s and the root step's; `token owner` refuses a driver token whose login is `[gate] owner` (question 25); `tamper` (0.3.0, #72) is a `!` when the checkout is only behind the base branch, "behind `<base>`: the next session's update brings it up to date", which `run` passes; the approved plans that name a commit, which `run` checks at its start, are shown by the `plans` row instead |
 | GitHub | `approving reviews` | warning when a `pull_request` rule on the base or the integration branch requires approving reviews (the driver's merge would wait forever) |
 | | `secrets` | no repository-level secrets in the repository or any content repository |
-| | `environments` | each environment with secrets limits its deployment branches to the build's `base_branch` (ruling R7) |
+| | `environments` | each environment with secrets has selected deployment rules (ruling R7), each one of: the build's `base_branch`; a tag pattern, when that repository has an active tag ruleset on all tags (with creation, update and deletion) that no one but the repository admin role or the owner's own user may bypass (ruling R30: anyone else is a `✗` naming the actor; a `!` when the token's answer has no `bypass_actors`, which the owner then checks by hand); the integration branch, when the environment's only required reviewer is `[gate] owner`, a person (0.3.0, #68). Anything else is a `✗` naming the environment, the rule found and the rule wanted; reviewers or rulesets that cannot be read are a `✗` that says so |
 | | `interaction limits` | warning when there are none, when they are not collaborators only, or when they end within a month. A private repository answers 405 ("not available for private repositories"), which passes: only people with access can comment ([GitHub notes](../reference/github-notes.md)). A 403 whose message contains "Resource not accessible by personal access token" (compared ignoring case) is a warning: the driver token cannot read the limits (seen 2026-11-29 on an account with the Write role), so the owner checks them by hand with their own login, and `doctor` cannot warn before the limit ends, so the owner notes the date. Every other error is a `✗` |
 | | `workflow permissions` | warning when the repository's default workflow permissions are not read |
 | | `checks: write` | warning when a workflow on the base branch grants `checks: write` or `write-all` (a text match). No `.github/workflows` (a 404) passes only when the base branch itself can be read: GitHub answers 404 for a missing ref too, so otherwise it is a `✗` naming both calls |
 | | `integration branch` | it exists; a warning when it does not: `run` will create it |
 | | `labels` | present; a warning naming those missing: `run` will create them |
+| | `squash merges` | 0.3.0, #100: a warning when the repository does not allow squash merging (`allow_squash_merge`), when its answer does not say (the token may lack `contents: write`), or when a `pull_request` rule on the integration branch has `allowed_merge_methods` without `squash`: the gate merges with a squash a pull request whose own commits change and put back a protected path or a link that leads outside the project, and stops the run when GitHub refuses. A read that fails, or an `allowed_merge_methods` that is not a list of words, is a `✗` |
+| | `area branches` | 0.3.0, #96: for the branch of each area still to build (as the driver reads the area issues; nothing to check when every area is built), the rules GitHub applies to it (`rules/branches/<branch>`), each counted only when its ruleset, read on its own, is `active`. A `✗` without an active `non_fast_forward` (naming the pattern to add, `[areas] branch` with `{area}` as `*`), with an active rule that stops the sessions' own pushes (`pull_request`, `required_status_checks`, `update`, `creation`), or when someone other than the repository admin role or `[gate] owner` may bypass the ruleset (ruling R30); a `!` with `deletion` (GitHub then keeps each merged area's branch) or when the token's answer has no `bypass_actors`. The same finding on several branches is one line. A read that fails is a `✗`. `run` does not check it |
 | | `plans` | only with `plans_by = "owner"` (0.3.0, #62): for each unbuilt area, an entry in `[areas.plans]` (a `!` when there is none, naming `add plan`: a build may start before every plan is written), and its file on the base branch's newest commit checked as the driver checks the checkout's before each session: a plain file with no link on the way, the SHA-256 approved, UTF-8, and small enough to send with no rulings; any of these wrong is a `✗`, a mistake rather than work still to do. Then each entry that names a `commit`, as `run`'s start checks it. A read that fails is a `✗` |
 | | `area issues` | only with `issues_by = "owner"` (0.3.0, #64): each unbuilt area has one issue `[gate] owner` created; none, or one someone else created, is a `!` naming what the owner does (the driver's `issue_missing` words); several is a `✗` (`issue_ambiguous`). Shares one read of the area issues with `plans` |
 | | `base changes` | always (0.3.0, #84): the protected files changed on the base branch since the commit where the two branches meet that the integration branch does not have, as the driver reads them before an area's first session, naming both branches' commits when there are none. With changes, a `!` with `stop_on_base_change = false` (the run goes on and logs them) and a `✗` with `true` (the run stops before the next area's first session), with the steps to bring the base branch in. An integration branch not there yet passes; a read that fails is a `✗` |
-| build user | `session service`, then the build user's lines, then `build user's side` | a `doctor` request over the socket (its lines appear when the reply ends, not as each check ends: the connection's answer is read whole, within its 120 s without a byte). The root step's `ready` means the template and the persistent folders' repositories match the baseline (ruling R2: the baseline is root's `0600`, so it is checked through the connection, not read); a refusal names the change, a missing baseline, or what else it refused for. Then the build user's own lines, indented, as in [`session`](#factoryctl-session): `claude login`, `organisation policy` (no Team or Enterprise organisation's policy for the sessions' token, read from the files `claude doctor` writes in the build's unit, decision 19), `gh login`, `signing`, `deploy key <repo>` (`ssh -T` through the host alias each repository's `deploy_key` names), and the build's `[doctor] checks` (B9) |
+| build user | `session service`, then the build user's lines, then `build user's side` | a `doctor` request over the socket (its lines appear when the reply ends, not as each check ends: the connection's answer is read whole, within its 120 s without a byte). The root step's `ready` means the template and the persistent folders' repositories match the baseline (ruling R2: the baseline is root's `0600`, so it is checked through the connection, not read); a refusal names the change, a missing baseline, or what else it refused for. Then the build user's own lines, indented, as in [`session`](#factoryctl-session): `claude login`, `organisation policy` (no Team or Enterprise organisation's policy for the sessions' token, read from the files `claude doctor` writes in the build's unit, decision 19), `gh login`, `signing`, `deploy key <repo>` (`ssh -T` through the host alias each repository's `deploy_key` names), and the build's `[doctor] checks` (B9). Before them, a `!` `journal entry` row when the root step's decision on doctor's own request was not written to factoryctl's journal (its `unjournaled` line, 0.3.0, #94), naming why and `doctor`'s rows `journal socket` and `journal settings` |
 
 The root half, before it:
 
@@ -1715,7 +1877,7 @@ directory says `Create the accounts first: sudo factoryctl init accounts <build>
 | Form | Values | Use it |
 |---|---|---|
 | `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<area-branch>`, `<runbook>`, `<issue-title-prefix>`, `<area-label>`, `<parent-label>`, `<built-label>`, `<needs-decision-label>`, `<owner-login>`, `<check>`, `<plugin>@<marketplace>`, `<server>`, `<topic>`, `<file>` (step 2's `init config file <build> <file>`), and the ones left in the filled form too: `<admin>` (step 5) and `<name>` and `<email>` (step 8, on lines of their own; the email's brackets stay in the GPG user ID), each after a `Replace …` line | for writing the build's config (step 2): its first paragraph says so. The config's paths are absolute and its accounts are declared in it (D12), so it installs before any account exists |
-| `factoryctl setup <build>` | the build's own values, from the config; one step 14 per repository | every step filled in, once step 2 has installed the config |
+| `factoryctl setup <build>` | the build's own values, from the config; one step 15 per repository | every step filled in, once step 2 has installed the config |
 
 **The layout (P4).** The heading `factoryctl setup <build>: the one-time steps, in order. Nothing
 here is run for you.` Each step is its title, `<n>. <title>` (counted from 1), prose indented 3
@@ -1759,19 +1921,20 @@ signing key); a test pins that every such block has one.
 | 9 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `checkout branch`, `tamper` |
 | 10 | The managed settings (before the units, so the socket never opens before the build's settings exist) | `managed settings`, `settings folder`, `session settings` |
 | 11 | The session units (it starts with the read-only check `sysctl kernel.apparmor_restrict_unprivileged_userns`: `= 1` is expected, not proof; no `doctor` row checks it; it never prints a command that changes the setting; [07](07-build-server.md#user-namespaces-stay-restricted)) | `units`, `socket` |
-| 12 | Caches and toolchains, root-owned (left out in the filled form when `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |
-| 13 | The template, and its first baseline | `template`, `session service` |
-| 14 | GitHub: `<owner>/<repo>` (one per repository) | `rulesets`, `tag ruleset`, `approving reviews`, `secrets`, `environments`, `interaction limits`, `workflow permissions`, `checks: write`, `integration branch`, `labels` |
-| 15 | Notifications | not checked: `doctor` cannot see a phone |
-| 16 | The runbook | not checked: the runbook is the owner's text |
-| 17 | The full check, then the first run | this is the check |
+| 12 | factoryctl's own settings, and its journal (0.3.0, #94: prints `sudo factoryctl init tool`, then `sudo systemctl daemon-reload` and `sudo systemctl enable --now systemd-journald@factoryctl.socket`; the same for every build, and before the template, since without `/etc/factoryctl/factoryctl.toml` the root step refuses every request and `run` refuses to start) | `tool config`, `journal socket`, `journal settings` |
+| 13 | Caches and toolchains, root-owned (left out in the filled form when `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |
+| 14 | The template, and its first baseline | `template`, `session service` |
+| 15 | GitHub: `<owner>/<repo>` (one per repository) | `rulesets`, `tag ruleset`, `approving reviews`, `secrets`, `environments`, `interaction limits`, `workflow permissions`, `checks: write`, `integration branch`, `labels`; for the build's repository also `area branches` (0.3.0, #96: the step prints the area branches' ruleset, `refs/heads/` and `[areas] branch` with `{area}` as `*`, force pushes only) and `squash merges` (0.3.0, #100: the step prints `gh api -X PATCH repos/<owner>/<repo> -F allow_squash_merge=true`, and says to keep squash among a ruleset's allowed merge methods on the integration branch) |
+| 16 | Notifications | not checked: `doctor` cannot see a phone |
+| 17 | The runbook | not checked: the runbook is the owner's text |
+| 18 | The full check, then the first run | this is the check |
 
 **What the steps settle, decided with the owner (2026-11-26).**
 - **The reminder (decision 3)** that neither token may write Administration, Workflows, Secrets or
   Actions is in step 8 only, with the step that creates the tokens: a token cannot report its own
   permissions, so no `doctor` row can check it.
 - **The deploy keys (decision 5)** come from each repository's `deploy_key` (`[build]`'s and the `[content_repositories]` entries', [05](05-configuration.md#build)):
-  the aliases, the `.ssh/config` and `insteadOf` lines of step 13, the key files of step 8 and the
+  the aliases, the `.ssh/config` and `insteadOf` lines of step 14, the key files of step 8 and the
   clones of step 9 are filled in from it.
 - **The admin's sudo step's lockout guard (Decided, final review):** before it removes the cloud-init sudo rule,
   prose says to give the admin a password (`sudo passwd <admin>`) and check the admin's group
@@ -1784,7 +1947,7 @@ signing key); a test pins that every such block has one.
   `GIT_SSH_COMMAND` carries `-o StrictHostKeyChecking=yes`, and `sudo -u <builder> test -s` on the
   known-hosts file follows the `gh api meta` line, so an empty file (a failed `gh api meta`) stops
   there instead of ending in a yes/no prompt.
-- **The runbook (decision 7, step 16)**: `setup` prints the names the runbook must use (the base,
+- **The runbook (decision 7, step 17)**: `setup` prints the names the runbook must use (the base,
   integration and area branches, the issue title prefix, the four labels, and the rule that only the
   owner's comments are followed). A skeleton printed by `setup` is a later plan
   (`TODO/2026-11-26-plan-4c-carried.md`); [10](10-open-questions.md), question 4, stays **Open**.
@@ -1811,7 +1974,7 @@ signing key); a test pins that every such block has one.
 **Decided (2026-11-23).** One line, for scripts, bug reports and checking that an upgrade landed:
 
 ```text
-factoryctl 0.2.0 (<commit>, built <date>; tested with Claude Code <a>, <b>)
+factoryctl 0.3.0 (<commit>, built <date>; tested with Claude Code <a>, <b>)
 ```
 
 The tested versions are listed oldest to newest; only they run
@@ -1819,7 +1982,9 @@ The tested versions are listed oldest to newest; only they run
 `-V` print the same line. With `--json`, the same fields as an object: `tested_claude_code`
 stays the newest tested version, a string, so existing readers do not break, and
 `tested_claude_codes` lists them all (0.2.0); plus the config `format` and the event stream `format` this version reads and writes
-([08](08-distribution.md#what-counts-as-breaking)).
+([08](08-distribution.md#what-counts-as-breaking)), and from 0.3.0 `tool_config_format`, the
+`format` of the tool's own settings, `/etc/factoryctl/factoryctl.toml` (1;
+[05](05-configuration.md#the-tools-own-settings)).
 Anyone can run it; it reads nothing but the binary itself.
 
 ## `factoryctl info [<build>] [--json]`

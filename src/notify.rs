@@ -92,12 +92,15 @@ pub fn notifies(e: &Event) -> bool {
             | Event::ConfigAcceptRequested { .. }
             | Event::ConfigAccepted { .. }
             | Event::ConfigAcceptWithdrawn { .. }
+            | Event::ConfigAcceptedUnjournaled { .. }
             | Event::PlanChanged { .. }
             | Event::PlanAccepted { .. }
             | Event::BaseChanged { .. }
             | Event::CommentsUpdated { .. }
             | Event::CommentsAccepted { .. }
             | Event::RulingsAfterMerge { .. }
+            // Once per session: the driver says when (0.3.0, #94).
+            | Event::JournalMissed { .. }
     )
 }
 

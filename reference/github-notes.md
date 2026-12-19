@@ -211,3 +211,55 @@ message inside GitHub's JSON is never taken for one.
 Seen again in the container test on 2026-12-03 (rows G1, [systemd-notes](systemd-notes.md#the-login-checks-rows-2026-12-03-020-task-15)): the
 no-DNS and closed-port lines, word for word. *To verify:* the server's `gh` gives the same lines; a real secondary rate limit (its status and
 message); and that every failure of a GraphQL call reaches stdout as JSON.
+
+## A pull request's own commits, 2026-12-18 (0.3.0, #100)
+
+Read in GitHub's REST documentation on 2026-12-18, not run (no call against a real repository):
+
+| Endpoint | What the docs say |
+|---|---|
+| `GET pulls/<n>/commits` | "Lists a maximum of 250 commits for a pull request. To receive a complete commit list for pull requests with more than 250 commits, use the List commits endpoint." |
+| `GET compare/<base>...<head>` | Without `per_page` or `page`, "the returned list is limited to 250 commits"; "To process a response with a large number of commits, use a query parameter (per_page or page) to paginate the results" (`per_page` at most 100); `total_commits` is a required number; "The list of changed files is only shown on the first page of results", up to 300 files for the whole comparison |
+| `GET commits/<ref>` | a commit's `files`: over 300, pagination link headers "up to a limit of 3000 files"; nothing said about a merge commit's list or which parent it is against |
+| `GET repos/<owner>/<repo>` | `allow_squash_merge`; "To view merge-related settings, you must have the contents:read and contents:write permissions" |
+| a ruleset's `pull_request` rule | `allowed_merge_methods`: "Array of allowed merge methods. Allowed values include `merge`, `squash`, and `rebase`. At least one option must be enabled." (documented under creating a ruleset; `rules/branches/<branch>` gives the rule without a schema) |
+| `PUT pulls/<n>/merge` | `merge_method` `merge`, `squash` or `rebase`; 405 "if merge cannot be performed", 409 "if sha was provided and pull request head did not match" |
+
+So factoryctl does not use a commit's file list, whose merge-commit meaning the docs do not give:
+it lists the commits with `compare/<integration branch's newest commit id>...<head>`, 100 a page,
+checks the count against `total_commits`, and compares each commit's tree (`git/trees`, which
+says when it is `truncated` and gives modes, so links too) with each parent's. It reads at most 250
+commits, GitHub's own limit for a pull request's list, and stops for the owner above that.
+
+*To verify on the server:* that `compare` pages 100 commits a page past 250, with `total_commits` on
+every page, and in which order; that a squash refused by the repository's setting, and by a ruleset's
+`allowed_merge_methods`, answers 405 (factoryctl stops on any refusal that is not a moved head or a
+refused login); that `allow_squash_merge` is in the driver token's answer; and that
+`rules/branches/<branch>` carries `allowed_merge_methods` in a `pull_request` rule's `parameters`.
+
+## Environments' deployment rules and reviewers, 2026-12-18 (0.3.0, #68)
+
+Not read in GitHub's documentation for this change and not run: the network was not used. What
+`doctor`'s `environments` row relies on, each *to verify on GitHub* (the owner's server test) unless
+a row above already holds it:
+
+| Fact relied on | Where it would be | State |
+|---|---|---|
+| `GET repos/<repo>/environments` lists each environment with `name`, `deployment_branch_policy` (`null`, or `protected_branches` and `custom_branch_policies`) | REST, "Deployment environments" | used since 0.1.0; an empty answer seen 2026-11-24 (above) |
+| `GET …/environments/<env>/deployment-branch-policies` gives `branch_policies`, each with `name` and `type` `branch` or `tag` | REST, "Deployment branch policies" | *to verify* (a rule without a `type` is read as a branch, as before) |
+| each environment in the list carries `protection_rules`, and a `required_reviewers` rule lists `reviewers`, each a `type` (`User` or `Team`) and a `reviewer` (a user's `login`, a team's `slug`) | REST, "Get an environment" | *to verify*, and that the driver token (Actions: read) gets them; a row that cannot read them fails |
+| a deployment waits for **one** of the listed required reviewers, any of them | Actions, "Deployments and environments", required reviewers | *to verify*; it is why the owner must be the only one |
+| the tag ruleset check reads `rulesets?includes_parents=true` and each ruleset, as `run`'s `tag ruleset` check does | REST, "Rules", "Rulesets" | as above (2026-11-21) |
+| a ruleset's own answer has `bypass_actors`, each an `actor_type` (`Integration`, `OrganizationAdmin`, `RepositoryRole`, `Team`, `DeployKey`, and a user's type) and an `actor_id` (`null` for some types); the repository admin role is `RepositoryRole` with `actor_id` 5; a user's actor is `User` with the user's id, as `GET users/<login>` gives it | REST, "Rulesets" (`bypass_actors`), "Users" | *to verify*, all of it; seen only that the owner's (an admin's) answer includes `bypass_actors` (2026-11-23, above). `doctor` warns when the field is missing (ruling R30) |
+
+## The area branches' rules, 2026-12-18 (0.3.0, #96)
+
+Not run, and GitHub's documentation was not read for this change (no network). `doctor`'s `area
+branches` row relies on these; each is *to verify on GitHub* (the owner's server test, ruling F27):
+
+| Fact relied on | State |
+|---|---|
+| `GET repos/<repo>/rules/branches/<branch>` answers, for a branch not pushed yet, the rules that would apply to that name | *to verify* |
+| only active rulesets' rules are listed | confirmed in the docs and for `evaluate` (2026-11-21, 2026-11-23, above); `doctor` reads each ruleset's `enforcement` anyway |
+| a branch ruleset with `non_fast_forward` alone refuses a deploy key's force push, allows its normal push, and lets "Automatically delete head branches" delete the branch after its merge | *to verify* (a ruleset with `non_fast_forward` among others refused a force push, 2026-11-21, above) |
+

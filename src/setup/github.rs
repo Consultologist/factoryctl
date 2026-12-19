@@ -10,7 +10,7 @@ fn cmd(c: String) -> Line {
     Line::Command(c)
 }
 
-/// Step 14 for repository number `i` of `n`.
+/// Step 15 (14 without the caches step) for repository number `i` of `n`.
 fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
     let limits = v.q(&format!("repos/{repo}/interaction-limits"));
     let perms = v.q(&format!("repos/{repo}/actions/permissions/workflow"));
@@ -37,21 +37,37 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
             v.integration,
             v.required_checks.join(", ")
         )),
-        text("- a tag ruleset blocking creation, update and deletion for all but the owner;"),
+        text("- a tag ruleset on all tags blocking creation, update and deletion, which no one but the repository admin role or the owner may bypass (doctor sees the bypass list only with an admin's token, so check it here);"),
         text(&format!(
-            "- secrets only in environments whose deployment branches are {};",
-            v.base
+            "- secrets only in environments whose deployment rules are each {}, a tag pattern (the tag ruleset above keeps sessions from making tags), or {} with {} as the environment's only required reviewer;",
+            v.base, v.integration, v.owner
         )),
         text(&format!(
             "- no workflow on {} granting checks: write or write-all.",
             v.base
         )),
-        text(&format!(
-            "\"Automatically delete head branches\" may be on: area branches are not needed after their merge. Whether the deletion rule keeps {} when it is merged into {} is to verify, so until then don't merge {} into {} in the middle of a build with it on.",
-            v.integration, v.base, v.integration, v.base
-        )),
     ]);
     if i == 0 {
+        lines.insert(
+            lines.len() - 2,
+            text(&format!(
+                "- a branch ruleset on {} ([areas] branch with {{area}} as *), enforcement active, which no one but the repository admin role or the owner may bypass (doctor sees the bypass list only with an admin's token, so check it here), blocking force pushes and nothing else: no deletion rule, so GitHub can delete a merged area's branch, and no required pull request or checks, so sessions can push;",
+                area_branches_pattern(&v.area_branch)
+            )),
+        );
+        lines.push(text(&format!(
+            "\"Automatically delete head branches\" may be on: GitHub deletes each area branch after the gate merges it, and nothing needs it afterwards; the deletion rule of the ruleset on {i} keeps {i} when it is merged into {}.",
+            v.base,
+            i = v.integration
+        )));
+        lines.push(text(&format!(
+            "The gate merges with a squash a pull request whose own commits change and put back a protected path or a link that leads outside the project, whatever merge_method says, and stops the run when GitHub refuses. So allow squash merging, and keep squash among the allowed merge methods of any ruleset on {}:",
+            v.integration
+        )));
+        lines.push(cmd(format!(
+            "gh api -X PATCH {} -F allow_squash_merge=true",
+            v.q(&format!("repos/{repo}"))
+        )));
         lines.push(text(
             "factoryctl run creates the integration branch and the labels when they are missing.",
         ));
@@ -65,22 +81,33 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
             v.q(&v.owner)
         )));
     }
+    let mut rows = vec![
+        "rulesets",
+        "tag ruleset",
+        "approving reviews",
+        "secrets",
+        "environments",
+        "interaction limits",
+        "workflow permissions",
+        "checks: write",
+        "integration branch",
+        "labels",
+    ];
+    if i == 0 {
+        rows.push("squash merges");
+        rows.push("area branches");
+    }
     Step {
         title: format!("GitHub: {repo}"),
         lines,
-        check: Check::Rows(vec![
-            "rulesets",
-            "tag ruleset",
-            "approving reviews",
-            "secrets",
-            "environments",
-            "interaction limits",
-            "workflow permissions",
-            "checks: write",
-            "integration branch",
-            "labels",
-        ]),
+        check: Check::Rows(rows),
     }
+}
+
+/// The ruleset pattern of the area branches (#96): `refs/heads/` and `[areas] branch` with each
+/// `{area}` as `*`.
+pub fn area_branches_pattern(branch: &str) -> String {
+    format!("refs/heads/{}", branch.replace("{area}", "*"))
 }
 
 fn notifications(v: &Values) -> Step {
@@ -196,18 +223,106 @@ mod tests {
         ));
     }
 
+    /// #73: the setting may be on, verified; the integration branch is kept by its ruleset's
+    /// deletion rule. Said for the build's own repository only: content repositories have no area
+    /// pull requests.
     #[test]
     fn github_step_names_automatic_branch_deletion() {
-        let v = fixture_values();
-        for s in steps(&v).iter().take(4) {
+        for v in [fixture_values(), Values::placeholders()] {
+            let all = steps(&v);
+            let s = &all[0];
             assert!(has(s, "\"Automatically delete head branches\" may be on"));
             assert!(has(
                 s,
                 &format!(
-                    "don't merge {} into {} in the middle of a build",
-                    v.integration, v.base
+                    "the deletion rule of the ruleset on {i} keeps {i} when it is merged into {}",
+                    v.base,
+                    i = v.integration
                 )
             ));
+            for s in &all {
+                assert!(!has(s, "is to verify"), "{}", s.title);
+                assert!(!has(s, "don't merge"), "{}", s.title);
+            }
+        }
+        let v = fixture_values();
+        for s in &steps(&v)[1..4] {
+            assert!(!has(s, "Automatically delete head branches"), "{}", s.title);
+        }
+    }
+
+    /// #96: the build's own repository gets the area branches' ruleset, its pattern `[areas]
+    /// branch` with `{area}` as `*`, wherever the id is; the content repositories do not.
+    #[test]
+    fn github_step_names_the_area_branches_ruleset() {
+        for (branch, pattern) in [
+            ("{area}-work", "refs/heads/*-work"),
+            ("m39-area-{area}", "refs/heads/m39-area-*"),
+            ("a-{area}-b", "refs/heads/a-*-b"),
+        ] {
+            let mut v = fixture_values();
+            v.area_branch = branch.to_string();
+            let all = steps(&v);
+            assert!(
+                has(
+                    &all[0],
+                    &format!(
+                        "- a branch ruleset on {pattern} ([areas] branch with {{area}} as *), enforcement active, which no one but the repository admin role or the owner may bypass (doctor sees the bypass list only with an admin's token, so check it here), blocking force pushes and nothing else:"
+                    )
+                ),
+                "{branch}"
+            );
+            assert!(matches!(&all[0].check, Check::Rows(r) if r.contains(&"area branches")));
+            for s in &all[1..4] {
+                assert!(!has(s, "refs/heads/"), "{}", s.title);
+                assert!(!matches!(&s.check, Check::Rows(r) if r.contains(&"area branches")));
+            }
+        }
+        assert_eq!(area_branches_pattern("x-{area}-{area}"), "refs/heads/x-*-*");
+        let p = steps(&Values::placeholders());
+        assert!(has(&p[0], "refs/heads/<area-branch>"), "{:?}", p[0].lines);
+    }
+
+    /// R30: who may bypass the tag ruleset is the owner's to check, since doctor may not see it.
+    #[test]
+    fn github_step_says_who_may_bypass_the_tag_ruleset() {
+        for s in steps(&fixture_values()).iter().take(4) {
+            assert!(has(
+                s,
+                "which no one but the repository admin role or the owner may bypass (doctor sees \
+                 the bypass list only with an admin's token, so check it here)"
+            ));
+        }
+    }
+
+    /// #68: an environment's secrets may be deployed from the base branch, a tag pattern under the
+    /// tag ruleset, or the integration branch with the owner as its only required reviewer.
+    #[test]
+    fn github_step_names_the_deployments_allowed() {
+        let v = fixture_values();
+        for s in steps(&v).iter().take(4) {
+            assert!(has(
+                s,
+                "- secrets only in environments whose deployment rules are each main, a tag pattern \
+                 (the tag ruleset above keeps sessions from making tags), or m39-build with owner \
+                 as the environment's only required reviewer;"
+            ));
+        }
+    }
+
+    #[test]
+    fn the_build_repository_allows_squash_merges() {
+        let v = fixture_values();
+        let all = steps(&v);
+        assert!(has(
+            &all[0],
+            "gh api -X PATCH repos/Consultologist/Consultologist-Blazor -F allow_squash_merge=true"
+        ));
+        assert!(has(&all[0], "allowed merge methods"));
+        assert!(matches!(&all[0].check, Check::Rows(r) if r.contains(&"squash merges")));
+        for s in &all[1..4] {
+            assert!(!has(s, "allow_squash_merge"));
+            assert!(!matches!(&s.check, Check::Rows(r) if r.contains(&"squash merges")));
         }
     }
 

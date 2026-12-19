@@ -7,6 +7,7 @@ pub mod accept_plan;
 pub mod accept_version;
 pub mod add;
 pub mod add_helper;
+pub mod delete;
 pub mod grant;
 pub mod info;
 pub mod list;

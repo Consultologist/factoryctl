@@ -52,9 +52,15 @@ signing key: a project holds no key and no write access to it.
   `/etc/claude-code/managed-settings.json` come through the upgrade unchanged. A fourth container
   installs 0.2.0 (`build-release.sh v0.2.0`), checks the same refusal and (`upgrade_from_0_2_0`) that a
   0.2.0 server's format-2 build config, credentials folder, baseline and build managed settings
-  come through to 0.2.1 unchanged. A fifth installs 0.2.1 (`build-release.sh v0.2.1`), checks the same
+  come through unchanged. A fifth installs 0.2.1 (`build-release.sh v0.2.1`), checks the same
   refusal and (`upgrade_from_0_2_1`) that a 0.2.1 server's format-2 build config, credentials folder,
-  format-3 baseline and build managed settings come through to 0.2.2 unchanged
+  format-3 baseline and build managed settings come through to the new version unchanged. A
+  sixth installs 0.2.2 (`build-release.sh v0.2.2`), checks the same refusal and
+  (`upgrade_from_0_2_2`) that a 0.2.2 server's accounts, format-2 build config, credentials folder,
+  format-3 baseline, managed settings and session units come through unchanged; then that `doctor`
+  names the config's conversion, and once the config is converted, `init tool`; and that 0.3.0's
+  `init units` and `init settings` find the units and the managed settings unchanged
+  ([below](#upgrading-from-022-to-030)). `tests/package/README.md` lists every row.
 
 ## Releases
 
@@ -260,10 +266,11 @@ number; a fix raises the patch number.
 - **Before 1.0, the minor number does the major number's job:** `0.2.0` for a breaking change,
   `0.1.1` for a fix. Semantic versioning allows anything in a `0.x` minor release; factoryctl uses
   the stricter reading. **1.0** is the release the first build after M39 has run on.
-- **Three version numbers, each moving on its own:** the tool's (semantic), the config's `format`
-  and the event stream's `format`. A new config `format` always comes with a major release; most
-  releases change neither format. `factoryctl version --json` and `factoryctl info` show all three
-  ([04](04-commands.md#factoryctl-version---json)).
+- **Four version numbers, each moving on its own:** the tool's (semantic), the build config's
+  `format`, the event stream's `format` and, from 0.3.0, the `format` of the tool's own settings
+  (`/etc/factoryctl/factoryctl.toml`). A new config `format` always comes with a major release; most
+  releases change no format. `factoryctl version --json` shows all four
+  ([04](04-commands.md#factoryctl-version---json)); `factoryctl info` shows the tool's version.
 
 ### Upgrading: stop every build first
 
@@ -339,8 +346,8 @@ changelog entry (`/usr/share/doc/factoryctl/changelog.Debian.gz`) repeats them.
    writable by group or others), name it in `[home] playwright_browsers_path`, and step 9 writes it
    into the session's unit as `PLAYWRIGHT_BROWSERS_PATH`. `doctor`'s `playwright browsers` row checks
    it.
-7. **Trim the template** (setup's step "The template, and its first baseline", 12, or 13 when
-   the caches step is printed): as the driver user, `factoryctl stage config
+7. **Trim the template** (setup's step "The template, and its first baseline", 13, or 14 when
+   the caches step is printed, from 0.3.0): as the driver user, `factoryctl stage config
    <build>`, then in the staged copy leave in `.claude/settings.json` only `model` (a string), with no
    `env` and no `enabledPlugins` (the build's managed settings enable `[guard] plugins`); in
    `.claude.json` only `hasCompletedOnboarding` and `projects.<checkout>.hasTrustDialogAccepted`;
@@ -465,55 +472,125 @@ it before the session, with the time its reply arrived, and `info` and `doctor` 
 
 ### Upgrading from 0.2.2 to 0.3.0
 
-**Decided (owner, 2026-12-17, 0.3.0); plan 3 completes this section.** 0.3.0 is built in four
-plans and is released when all four are merged; what follows is what plans 1 and 2 settle. **0.3.0
-changes the config's format** (`format = 3`), so the upgrade needs one step that 0.2.1 and 0.2.2 did
-not: **the config is converted by hand, with no build running.** 0.3.0 refuses a `format = 2` config
-with one message that names every change, and
-[Converting a format 2 config](05-configuration.md#converting-a-format-2-config) gives the steps with
-one config before and after. In short:
+**Decided (owner, 2026-12-17, 0.3.0).** 0.3.0 changes the config's format (`format = 3`) and adds
+factoryctl's own settings, so the upgrade has steps that 0.2.1 and 0.2.2 did not: the config is
+converted by hand, `init tool` writes the server's settings, and two settings are made on GitHub.
+Until they are done the build is refused, never unguarded: a `format = 2` config stops `run`,
+`doctor` and the guard (which then refuses every tool call), and without
+`/etc/factoryctl/factoryctl.toml` `run` refuses to start and the root step refuses every request.
+**The managed settings, the unit templates and the baseline's format (3) do not change:** the package
+test (`upgrade_from_0_2_2`, `units_unchanged`, `settings_unchanged`, [above](#ci-on-every-pull-request))
+upgrades a 0.2.2 server whose units and managed settings 0.2.2's own `init` wrote, converts its
+config, and 0.3.0's `init units` and `init settings` find both unchanged. So there is **no `init
+settings` and no `accept config`**, and `init units` only in the one case of step 4. The release's
+changelog entry (`/usr/share/doc/factoryctl/changelog.Debian.gz`) repeats these steps. Upgrade
+between areas if you can ([below](#a-build-under-way)). With **no build running**, in this order:
 
-1. With **no build running** ([stop every build](#upgrading-stop-every-build-first)),
-   `sudo apt install factoryctl`.
-2. Convert the config: the three keys that move or go (`[home] deploy_keys` and `credentials`, and
-   each content repository's entry becoming a table), the settings to add, and `format = 3`, as the
-   conversion's steps list them (the refusal message names every one); then
-   `sudo factoryctl init config file <build> <file>`.
-3. If the old `[home] credentials` listed the credentials in another order than
-   `claude-token`, `gh-token`, `signing-key`, the build's alias, then the content repositories' by
-   name: `sudo factoryctl init units <build>`, then `sudo systemctl daemon-reload`.
-4. `sudo factoryctl doctor <build>`.
+1. **No build running** ([stop every build](#upgrading-stop-every-build-first)); the `preinst`
+   refuses the upgrade while a `run`, a `session` or an active session unit is found.
+2. `sudo apt update && sudo apt install factoryctl`. `claude-code` stays held at `2.1.330-1`:
+   0.3.0 tests the same single version.
+3. **Convert the config**, as [Converting a format 2 config](05-configuration.md#converting-a-format-2-config)
+   says, with one config before and after: each deploy key moves to its repository (`[build]
+   deploy_key`, each `[content_repositories]` entry a table), `[home] deploy_keys` and `credentials`
+   go, the new settings are added (`stop_on_base_change`, `issues_by`, `plans_by`, with `plans_by =
+   "owner"` also `stop_on_plan_change` and `[areas.plans]`, `skills_refused`,
+   `stop_on_skill_choice`), and `format = 3`. 0.3.0's refusal of the old config names every one of
+   these (`sudo factoryctl doctor <build>` prints it). Then `sudo factoryctl init config file
+   <build> <file>`, which shows the difference and asks.
+4. **The units, only if the credentials were in another order.** The credentials now load in a fixed
+   order: `claude-token`, `gh-token`, `signing-key`, the build's alias, then the content
+   repositories' by name. If the old `[home] credentials` listed them otherwise, `sudo factoryctl
+   init units <build>` shows the session unit's `LoadCredential=` lines moving and asks; then `sudo
+   systemctl daemon-reload`. Otherwise it says both units are unchanged, and nothing is needed.
+5. **factoryctl's own settings and its journal** (#94; setup's step 12): `sudo factoryctl init tool`
+   at a terminal ([04](04-commands.md#factoryctl-init-tool)) asks for the session logs' limits, the
+   journal's and `stop_on_write_failure`, then writes `/etc/factoryctl/factoryctl.toml` and
+   `/etc/systemd/journald@factoryctl.conf`. Then, as it prints, `sudo systemctl daemon-reload` (which
+   reads the package's new drop-in for the namespace's socket) and `sudo systemctl enable --now
+   systemd-journald@factoryctl.socket`.
+6. **On GitHub, as the owner** (setup's GitHub step for the build's repository prints both):
+   - **the area branches' ruleset** (#96): a branch ruleset on `refs/heads/<area-branch>`
+     (`[areas] branch` with `{area}` as `*`), enforcement active, blocking force pushes and nothing
+     else (no deletion rule, so GitHub can delete a merged area's branch; no required pull request
+     or checks, so sessions can push), which no one but the repository admin role or the owner may
+     bypass. `doctor`'s `area branches` row checks it for each area still to build; the driver's
+     token sees a ruleset's bypass list only when it is an admin's, so where it cannot, the row warns
+     (`!`) and the owner checks the list by hand in the repository's settings. `run` does not
+     refuse to start without it. The same bypass rule now applies to the tag ruleset: a bypass actor
+     other than the repository admin role or the owner fails `tag ruleset`, and a list the token
+     cannot see warns;
+   - **squash merging** (#100): `gh api -X PATCH repos/<owner>/<repo> -F allow_squash_merge=true`,
+     and squash kept among the allowed merge methods of any ruleset on the integration branch
+     (`doctor`'s `squash merges` row). The gate merges with a squash a pull request whose own
+     commits change and put back a protected path, whatever `merge_method` says, and stops
+     (`merge_refused`) when GitHub refuses.
 
-The baseline's format stays 3 and the managed settings and unit templates do not change, so there is
-**no `accept config`** for plan 1's or plan 2's changes.
+   An environment's deployment rules may now also be a tag pattern, or the integration branch with
+   the owner as the only required reviewer (#68): a rule that passed before still passes.
+7. **The runbook.** With `plans_by = "owner"` every session owes a receipt, with or without the
+   owner's comments, and the prompt says so; a runbook written from 0.2.x's skeleton says to post
+   one only when the owner has commented ("never post one otherwise"), and the runbook ranks above
+   the prompt, so obedient sessions would end each run as `no_receipt`. Change that rule to post the
+   receipt line the prompt gives at the end of every session (`factoryctl runbook <build>` prints
+   it, [04](04-commands.md#factoryctl-runbook-build)), on the base branch, before the first run. With
+   `plans_by = "session"` nothing changes. Any runbook: the guard now allows `gh` only from a list
+   ([06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)), so a step that asks a
+   session to close an issue or a pull request, remove a label, change a pull request's base, or
+   run `gh` behind another word (`timeout 60 gh …`, `GH_PAGER=cat gh …`) must be rewritten
+   (drop the wrapper; `--jq` or `| cat` instead of `GH_PAGER=cat`).
+8. **`sudo factoryctl doctor <build>`**: every row passes. The new rows are `tool config`, `journal
+   socket`, `journal settings`, `journal entry` (a warning only), `logs` (the space the logs use),
+   `area branches`, `squash merges`, `base changes`, and `plans` and `area issues` (each only when
+   its setting asks); `tamper` shows a checkout only behind as a `!`. Where GitHub refuses the
+   driver token, `workflow permissions` and `interaction limits` may still warn (`!`), and `area
+   branches` and `tag ruleset` when the bypass list cannot be seen: check those as the owner.
 
-**What plan 2 changes for an upgrade** (approved plans and the base branch; the upgrade steps
-themselves are plan 3's):
+Then start the build.
 
-- **A runbook in a build with approved plans needs one change**. With `plans_by =
-  "owner"` every session owes a receipt, with or without the owner's comments, and the prompt says
-  so; a runbook written from 0.2.x's skeleton says to post one only when the owner has commented,
-  "never post one otherwise", and the runbook ranks above the prompt, so obedient sessions would end
-  each run as `no_receipt`. Change that rule to post the receipt line the prompt gives at the end of
-  every session (`factoryctl runbook <build>` prints it,
-  [04](04-commands.md#factoryctl-runbook-build)), on the base branch, before the first run. With
-  `plans_by = "session"` nothing changes.
+#### A build under way
+
+- **Upgrade between areas.** An area that already had sessions before the upgrade has no record of
+  where it started: `sessions.toml` marks it `unrecorded`, and its next session is checked without
+  that bound, **once** (bounding it would stop every area caught mid-way by an upgrade as
+  `tamper`); that session records the integration branch's newest commit, read before its update,
+  which bounds every later one ([06](06-safety.md#6-the-tamper-check-before-every-session)). If its
+  worktree was already behind (the owner merged into the integration branch during the area), the
+  session after that stops (`tamper`) until the area branch is rebased onto the integration branch,
+  or deleted with its worktree.
 - **Switching a build in progress** to `plans_by = "owner"` or `issues_by = "owner"` changes what
-  the area in progress meets (a stop, or a session told that its plan may have changed): [03](03-build-model.md#approved-plans-and-the-owners-issues) says what to
-  do.
+  the area in progress meets (a stop, or a session told that its plan may have changed):
+  [03](03-build-model.md#approved-plans-and-the-owners-issues) says what to do.
 - **No manual fast-forward of the checkout:** the update before each session does it, and a
   checkout only behind the base branch is not tampering
   ([03](03-build-model.md#a-protected-change-on-the-base-branch)).
-- **Upgrade between areas.** An area that already had sessions before the upgrade has no record of
-  where it started; its next session records the integration branch's newest commit. If its
-  worktree was already behind (the owner merged into the integration branch during the area), the
-  session after that stops (`tamper`) until the area branch is rebased onto the integration branch,
-  or deleted with its worktree ([06](06-safety.md)).
-- **`doctor` gains** the rows `plans`, `area issues` (each only when its setting asks) and `base
-  changes`, and its `tamper` row shows a checkout only behind as a `!`
-  ([04](04-commands.md#factoryctl-doctor-build)).
 
-Plan 3 adds the rest of the section: the upgrade steps, and what the package test proves
-(`upgrade_from_0_2_2`). Until then the two skills settings are read and checked but do nothing
-([05](05-configuration.md#settings-that-are-read-but-do-nothing-yet)): no release is made from
-`main` in this state.
+#### What changes, nothing to do
+
+- **`status`** gives each area's tokens and cost across runs, and `run_ended` the run's: Claude
+  Code's own estimate at list prices (nothing is billed by it under a subscription), advisory, a
+  session without figures counted as unknown, never as zero ([04](04-commands.md#tokens-and-cost)).
+- **The log** (`log show|follow`, `watch text`): the accepted-baseline line names at most 20
+  entries, an added or removed folder as one (`~/.claude/plugins (added, 412 paths)`), then `and N
+  more`; `session_ended` ends with the session's tokens and cost; `area_built` adds a line for each
+  submodule pin the merge moved, with GitHub's compare link; and new lines: `merged_squashed` (the
+  commits a squash kept out), `logs_removed`, `journal_missed`, `checkout_updated`, and with
+  approved plans `plan_changed`, `plan_accepted` and `base_changed`
+  ([04](04-commands.md#factoryctl-events-build)).
+- **Stop reasons.** New: `submodule_pin`, `link_out` and `commit_list_short` (the gate's last
+  checks), `merged_elsewhere` (a merge that went into another branch than the integration branch),
+  `journal` (with `stop_on_write_failure = true`), `issue_missing`, `plan_missing`,
+  `plan_mismatch`, `plan_changed`, `base_changed` and `request_too_long` (which replaces
+  `rulings_too_long`). Wider: `tamper` (also a checkout still behind after two updates that said they
+  worked), `merge_refused` (also a squash GitHub refused). The root step's new refusals are
+  `tool_config` and `journal`; `run` checks `tool config` before it starts.
+- **The guard refuses more**: an unreadable `git`, `gh` or `factoryctl` subcommand (#88), every `gh`
+  command outside the list (#97), more ways of writing a file, a `Skill` of `[guard]
+  skills_refused`, and the `LSP` tool's operations outside its read list; each refusal names the
+  rule ([06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)).
+- **Old session logs are deleted** by `[logs]`, at the start of a run, after each merge and at its
+  end, never an unbuilt listed area's nor `driver.log` ([04](04-commands.md#old-session-logs)).
+- **Each request to the session service takes about half a second more**: the root step writes its
+  decision to the journal, has it saved and reads it back (517 to 537 ms in the container test,
+  systemd 259.9; ruling R34; to measure on the server), against the 5 seconds it allows. A
+  connection that sends no request line now also waits up to 1 second for it.

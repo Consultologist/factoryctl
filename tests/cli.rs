@@ -10,7 +10,7 @@ fn version_prints_name_and_version() {
     let out = bin().arg("version").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.starts_with("factoryctl 0.2.2"), "got {stdout:?}");
+    assert!(stdout.starts_with("factoryctl 0.3.0"), "got {stdout:?}");
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn version_line_shape() {
     assert!(out.status.success());
     let line = String::from_utf8(out.stdout).unwrap();
     let re = regex::Regex::new(
-        r"^factoryctl 0\.2\.2 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code \d+\.\d+\.\d+(, \d+\.\d+\.\d+)*\)\n$",
+        r"^factoryctl 0\.3\.0 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code \d+\.\d+\.\d+(, \d+\.\d+\.\d+)*\)\n$",
     )
     .unwrap();
     assert!(re.is_match(&line), "got {line:?}");
@@ -108,10 +108,12 @@ fn version_json_has_formats() {
     let out = bin().args(["version", "--json"]).output().unwrap();
     assert!(out.status.success());
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["version"], "0.2.2");
+    assert_eq!(v["version"], "0.3.0");
     assert!(v["commit"].is_string() && v["date"].is_string());
     assert!(v["tested_claude_code"].is_string());
     assert_eq!(v["config_format"], 3);
+    // The tool's own config, /etc/factoryctl/factoryctl.toml, has a format of its own (0.3.0, #94).
+    assert_eq!(v["tool_config_format"], 1);
     assert_eq!(v["event_format"], 1);
 }
 
@@ -241,7 +243,7 @@ fn info_json_runs() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["factoryctl"]["version"], "0.2.2");
+    assert_eq!(v["factoryctl"]["version"], "0.3.0");
 }
 
 #[test]
@@ -260,6 +262,7 @@ fn init_alone_lists_its_subcommands() {
     assert!(text.contains("units"), "got {text:?}");
     assert!(text.contains("credentials"), "got {text:?}");
     assert!(text.contains("settings"), "got {text:?}");
+    assert!(text.contains("tool"), "got {text:?}");
 }
 
 #[test]
@@ -341,6 +344,37 @@ fn init_settings_as_non_root_says_sudo() {
     assert!(
         err.contains("/etc/factoryctl/claude-code/m39/managed-settings.json"),
         "got {err:?}"
+    );
+}
+
+/// `init tool` (0.3.0, #94): root only, with the run-as-root wording naming both files.
+#[test]
+fn init_tool_as_non_root_says_sudo() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let out = bin().args(["init", "tool"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("run it with sudo"), "got {err:?}");
+    assert!(
+        err.contains("/etc/factoryctl/factoryctl.toml")
+            && err.contains("/etc/systemd/journald@factoryctl.conf"),
+        "got {err:?}"
+    );
+}
+
+/// `init tool` takes no build: one is a usage error.
+#[test]
+fn init_tool_takes_no_build() {
+    let out = bin().args(["init", "tool", "m39"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let (ok, help) = help_of(&["init".to_string()]);
+    assert!(ok);
+    assert!(
+        help.lines().any(|l| l.trim_start().starts_with("tool ")),
+        "{help}"
     );
 }
 
@@ -478,11 +512,12 @@ fn who_may_run(name: &str) -> Option<&'static str> {
         | "watch raw" | "stop session" | "stop area" | "stop clear" | "stop status"
         | "stop abort" | "stage config" | "grant sessions" | "grant wait" => DRIVER,
         "accept config" => "(run as the driver user, at a terminal when a staged copy exists)",
-        "accept comments" | "accept plan" => {
+        "accept comments" | "accept plan" | "delete logs unlisted" | "delete logs unneeded" => {
             "(run as the driver user, at a terminal, with no driver running)"
         }
         "init units" | "init credentials" | "init settings" | "add area" | "add plan"
         | "add protected" => "(run as root)",
+        "init tool" => "(run as root, at a terminal)",
         "init config ask" | "init config file" | "init accounts" => "run as root",
         "status" => "run as the driver user (the GitHub part needs only gh)",
         "rulings" => "run as the driver user (it needs only gh)",
@@ -540,4 +575,27 @@ fn accept_plan_help_and_usage() {
     );
     let out = bin().args(["accept", "plan", "m39"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+
+/// `delete logs unlisted|unneeded <build>` (0.3.0, #94): the first three-word commands, each
+/// taking exactly one build; `delete` and `delete logs` alone are usage errors.
+#[test]
+fn delete_logs_takes_one_build() {
+    for args in [
+        &["delete"][..],
+        &["delete", "logs"],
+        &["delete", "logs", "unlisted"],
+        &["delete", "logs", "unneeded"],
+        &["delete", "logs", "unlisted", "m39", "m40"],
+        &["delete", "logs", "all", "m39"],
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+    assert!(
+        documented_commands()
+            .iter()
+            .any(|p| p == &["delete", "logs", "unlisted"] || p == &["delete", "logs", "unneeded"]),
+        "docs/04's table has no delete logs"
+    );
 }

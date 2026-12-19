@@ -214,6 +214,8 @@ pub(crate) fn with_real_preflight<T>(
         tool_root: Path::new("/"),
         tool_owner: 0,
         users: &crate::doctor::sys::SystemUsers,
+        tool_config: Path::new(crate::config::tool::TOOL_CONFIG),
+        tool_config_owner: 0,
     };
     f(&p)
 }
@@ -589,6 +591,11 @@ fn foreground_inner(
             Mode::Foreground
         },
         config_dir: Path::new(CONFIG_DIR),
+        usage_missed: Default::default(),
+        tool_config: Path::new(crate::config::tool::TOOL_CONFIG),
+        tool_config_owner: 0,
+        built_seen: Default::default(),
+        journal_told: Default::default(),
     };
     run_with(&d, from.as_deref(), lock)
 }

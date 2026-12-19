@@ -1,5 +1,5 @@
 use factoryctl::events::*;
-use factoryctl::state::StatePaths;
+use factoryctl::state::{StatePaths, Totals, Usage};
 use std::os::unix::fs::PermissionsExt;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -15,6 +15,19 @@ fn env(event: Event) -> Envelope {
         build: "m39".into(),
         run: "2026-11-23T10:00:00Z".into(),
         event,
+    }
+}
+
+/// Made-up figures of a session (0.3.0, #82).
+fn used(input: u64, cost_usd: f64) -> Usage {
+    Usage {
+        input,
+        output: input * 4,
+        cache_read: input * 3,
+        cache_written: input * 2,
+        cost_usd,
+        models: vec!["claude-haiku-5".into(), "claude-sonnet-5-5".into()],
+        more_models: 0,
     }
 }
 
@@ -109,9 +122,23 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 exit_code: 0,
                 reason: SessionEndReason::UsageLimit,
                 detail: String::new(),
+                usage: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_ended","area":"07","session":3,"exit_code":0,"reason":"usage_limit"}"#,
-            "2026-11-23 10:15:00Z  area 07: session 3 ended, exit 0, usage_limit",
+            "2026-11-23 10:15:00Z  area 07: session 3 ended, exit 0, usage_limit; tokens and cost unknown",
+        ),
+        (
+            "session_ended_usage",
+            Event::SessionEnded {
+                area: "07".into(),
+                session: 3,
+                exit_code: 0,
+                reason: SessionEndReason::Finished,
+                detail: "a note".into(),
+                usage: Some(used(10, 1.25)),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_ended","area":"07","session":3,"exit_code":0,"reason":"finished","detail":"a note","usage":{"input":10,"output":40,"cache_read":30,"cache_written":20,"cost_usd":1.25,"models":["claude-haiku-5","claude-sonnet-5-5"]}}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 ended, exit 0, finished: a note; 10 input, 40 output, 30 cache read and 20 cache written tokens, $1.25 (claude-haiku-5, claude-sonnet-5-5)",
         ),
         (
             "gate_waiting_pr",
@@ -142,9 +169,32 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 pr: 12,
                 merge_sha: "abc123".into(),
                 head_sha: "def456".into(),
+                pins: vec![],
+                pins_unknown: false,
+                pins_refused: false,
+                totals: None,
             },
-            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456"}"#,
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456","pins":[]}"#,
             "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456)",
+        ),
+        (
+            "area_built_totals",
+            Event::AreaBuilt {
+                area: "07".into(),
+                pr: 12,
+                merge_sha: "abc123".into(),
+                head_sha: "def456".into(),
+                pins: vec![],
+                pins_unknown: false,
+                pins_refused: false,
+                totals: Some(Totals {
+                    sessions: 3,
+                    unknown: 1,
+                    usage: used(10, 1.25),
+                }),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456","pins":[],"totals":{"sessions":3,"unknown":1,"usage":{"input":10,"output":40,"cache_read":30,"cache_written":20,"cost_usd":1.25,"models":["claude-haiku-5","claude-sonnet-5-5"]}}}"#,
+            "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456); the area's 3 sessions, 1 of them unknown: 10 input, 40 output, 30 cache read and 20 cache written tokens, $1.25 (claude-haiku-5, claude-sonnet-5-5)",
         ),
         (
             "stopped_for_owner",
@@ -163,9 +213,54 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 exit_code: 3,
                 reason: RunEndReason::SessionsUsedUp,
                 detail: String::new(),
+                totals: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":3,"reason":"sessions_used_up"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 3, sessions_used_up",
+        ),
+        (
+            "run_ended_totals",
+            Event::RunEnded {
+                exit_code: 0,
+                reason: RunEndReason::Built,
+                detail: String::new(),
+                totals: Some(Totals {
+                    sessions: 1,
+                    unknown: 0,
+                    usage: Usage {
+                        models: vec![],
+                        ..used(0, 0.0)
+                    },
+                }),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":1,"unknown":0,"usage":{"input":0,"output":0,"cache_read":0,"cache_written":0,"cost_usd":0.0,"models":[]}}}"#,
+            "2026-11-23 10:15:00Z  run ended, exit 0, built; the run's 1 session: 0 input, 0 output, 0 cache read and 0 cache written tokens, $0.00",
+        ),
+        (
+            "run_ended_unknown_totals",
+            Event::RunEnded {
+                exit_code: 0,
+                reason: RunEndReason::Built,
+                detail: String::new(),
+                totals: Some(Totals {
+                    sessions: 2,
+                    unknown: 2,
+                    usage: Usage::default(),
+                }),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":2,"unknown":2,"usage":null}}"#,
+            "2026-11-23 10:15:00Z  run ended, exit 0, built; the run's 2 sessions, all unknown",
+        ),
+        (
+            "run_ended_no_session",
+            Event::RunEnded {
+                exit_code: 0,
+                reason: RunEndReason::Built,
+                detail: String::new(),
+                totals: Some(Totals::default()),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":0,"unknown":0,"usage":{"input":0,"output":0,"cache_read":0,"cache_written":0,"cost_usd":0.0,"models":[]}}}"#,
+            "2026-11-23 10:15:00Z  run ended, exit 0, built; no session in the run",
         ),
         (
             "run_ended_setup",
@@ -173,6 +268,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 exit_code: 5,
                 reason: RunEndReason::Setup,
                 detail: "the session socket did not answer; a stop is pending".into(),
+                totals: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":5,"reason":"setup","detail":"the session socket did not answer; a stop is pending"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 5, setup: the session socket did not answer; a stop is pending",
@@ -267,6 +363,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 exit_code: 4,
                 reason: RunEndReason::WaitUsedUp,
                 detail: "area 07: used up".into(),
+                totals: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":4,"reason":"wait_used_up","detail":"area 07: used up"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 4, wait_used_up: area 07: used up",
@@ -293,6 +390,12 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             "2026-11-23 10:15:00Z  the accept request was not used and was withdrawn: give `accept config` again",
         ),
         (
+            "config_accepted_unjournaled",
+            Event::ConfigAcceptedUnjournaled {},
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accepted_unjournaled"}"#,
+            "2026-11-23 10:15:00Z  build user's configuration accepted as the new baseline (the accept request is used), but the root step's decision was not written to factoryctl's journal, so it refused",
+        ),
+        (
             "checkout_updated",
             Event::CheckoutUpdated {
                 from: "1111111111111111111111111111111111111111".into(),
@@ -300,6 +403,16 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"checkout_updated","from":"1111111111111111111111111111111111111111","to":"2222222222222222222222222222222222222222"}"#,
             "2026-11-23 10:15:00Z  checkout updated from 1111111111111111111111111111111111111111 to 2222222222222222222222222222222222222222",
+        ),
+        (
+            "journal_missed",
+            Event::JournalMissed {
+                area: "07".into(),
+                request: "update".into(),
+                detail: "no journal socket at /run/systemd/journal.factoryctl/socket".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"journal_missed","area":"07","request":"update","detail":"no journal socket at /run/systemd/journal.factoryctl/socket"}"#,
+            "2026-11-23 10:15:00Z  area 07: the root step's decision on the update request was not written to factoryctl's journal: no journal socket at /run/systemd/journal.factoryctl/socket",
         ),
         (
             "plan_changed",
@@ -417,6 +530,29 @@ fn base_changed_names_twenty_files() {
     assert!(serde_json::to_string(&e).unwrap().contains("24"));
 }
 
+/// A path is raw text from GitHub: a backslash in it is escaped too, so a name holding the four
+/// characters `\x0a` never reads as an escaped line break, nor a tab as a space.
+#[test]
+fn base_changed_escapes_a_backslash() {
+    for (path, want) in [
+        ("a\\x0a", "a\\x5cx0a"),
+        ("a\n", "a\\x0a"),
+        ("a\tb", "a\\x09b"),
+        ("a\\", "a\\x5c"),
+        ("plain/CLAUDE.md", "plain/CLAUDE.md"),
+    ] {
+        let e = env(Event::BaseChanged {
+            area: "07".into(),
+            files: vec![BaseChange {
+                path: path.into(),
+                both_sides: false,
+            }],
+        });
+        let text = factoryctl::events::render_text(&e);
+        assert!(text.ends_with(&format!(": {want}")), "{path:?}: {text}");
+    }
+}
+
 /// 0.3.0 (#84): the stop's advice gives the steps of docs/03, "Bringing the base branch into the
 /// integration branch".
 #[test]
@@ -473,6 +609,9 @@ fn reason_words() {
         (OwnerReason::IssueMissing, "issue_missing"),
         (OwnerReason::ClaudeAccount, "claude_account"),
         (OwnerReason::SessionFailing, "session_failing"),
+        (OwnerReason::SubmodulePin, "submodule_pin"),
+        (OwnerReason::LinkOut, "link_out"),
+        (OwnerReason::Journal, "journal"),
     ];
     for (r, w) in owner {
         assert_eq!(
@@ -566,6 +705,7 @@ fn log_appends_lines_mode_0600_and_tracks_last_time() {
         exit_code: 0,
         reason: RunEndReason::Built,
         detail: String::new(),
+        totals: None,
     };
     log.write_at(t("2026-11-23T10:15:00Z"), run_end.clone())
         .unwrap();
@@ -585,6 +725,7 @@ fn log_appends_lines_mode_0600_and_tracks_last_time() {
         exit_code: 0,
         reason: RunEndReason::Built,
         detail: String::new(),
+        totals: None,
     })
     .unwrap();
     let (events, skipped) = read_events(&p.driver_log()).unwrap();
@@ -836,4 +977,210 @@ fn handed_from_the_body() {
     ] {
         assert_eq!(Body { plan, rulings }.handed(), want);
     }
+}
+
+// ---- submodule pins in `area_built` (0.3.0, plan 3, Task 1: #66) ----
+
+const OLD_PIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NEW_PIN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn built_with(pins: Vec<Pin>, pins_unknown: bool) -> Envelope {
+    env(Event::AreaBuilt {
+        area: "07".into(),
+        pr: 12,
+        merge_sha: "abc123".into(),
+        head_sha: "def456".into(),
+        pins,
+        pins_unknown,
+        pins_refused: false,
+        totals: None,
+    })
+}
+
+fn pin(path: &str, from: Option<&str>) -> Pin {
+    Pin {
+        path: path.into(),
+        repository: "Consultologist/consultologist-package-format".into(),
+        from: from.map(str::to_string),
+        to: NEW_PIN.into(),
+    }
+}
+
+/// `pins` in the JSON: path, repository, from (`null` for a new submodule) and to, each pin.
+#[test]
+fn area_built_pins_json() {
+    let e = built_with(
+        vec![pin("external/pf", Some(OLD_PIN)), pin("external/new", None)],
+        false,
+    );
+    let json = serde_json::to_string(&e).unwrap();
+    assert_eq!(
+        json,
+        format!(
+            r#"{{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456","pins":[{{"path":"external/pf","repository":"Consultologist/consultologist-package-format","from":"{OLD_PIN}","to":"{NEW_PIN}"}},{{"path":"external/new","repository":"Consultologist/consultologist-package-format","from":null,"to":"{NEW_PIN}"}}]}}"#
+        )
+    );
+    let back: Envelope = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, e);
+}
+
+/// A line from before 0.3.0, without `pins`, still reads: no pin, none unknown.
+#[test]
+fn area_built_without_pins_still_reads() {
+    let line = r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456"}"#;
+    let back: Envelope = serde_json::from_str(line).unwrap();
+    assert_eq!(back, built_with(vec![], false));
+}
+
+/// The text: one line per pin under the event's, with GitHub's compare link (a new submodule's
+/// commit link), the path escaped.
+#[test]
+fn area_built_pins_text() {
+    let e = built_with(
+        vec![
+            pin("external/pf", Some(OLD_PIN)),
+            pin("external/new", None),
+            pin("external/a\u{1b}b", Some(OLD_PIN)),
+        ],
+        false,
+    );
+    let text = render_text(&e);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456), 3 submodule pins moved:",
+            &format!(
+                "  external/pf (Consultologist/consultologist-package-format): {OLD_PIN} to {NEW_PIN}, https://github.com/Consultologist/consultologist-package-format/compare/{OLD_PIN}...{NEW_PIN}"
+            ),
+            &format!(
+                "  external/new (Consultologist/consultologist-package-format): new at {NEW_PIN}, https://github.com/Consultologist/consultologist-package-format/commit/{NEW_PIN}"
+            ),
+            &format!(
+                "  external/a\\x1bb (Consultologist/consultologist-package-format): {OLD_PIN} to {NEW_PIN}, https://github.com/Consultologist/consultologist-package-format/compare/{OLD_PIN}...{NEW_PIN}"
+            ),
+        ]
+    );
+}
+
+/// A merge found afterwards whose pins could not be read says so, never "none moved".
+#[test]
+fn area_built_pins_unknown() {
+    let e = built_with(vec![], true);
+    let json = serde_json::to_string(&e).unwrap();
+    assert!(
+        json.ends_with(r#""pins":[],"pins_unknown":true}"#),
+        "{json}"
+    );
+    assert_eq!(serde_json::from_str::<Envelope>(&json).unwrap(), e);
+    assert_eq!(
+        render_text(&e),
+        "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456); the \
+         submodule pins it moved could not be read"
+    );
+}
+
+/// `submodule_pin`: the word, and what the owner does.
+#[test]
+fn submodule_pin_reason() {
+    let line = r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"stopped_for_owner","area":"07","pr":12,"reason":"submodule_pin","detail":"why"}"#;
+    let read: Envelope = serde_json::from_str(line).unwrap();
+    assert!(matches!(
+        &read.event,
+        Event::StoppedForOwner {
+            reason: OwnerReason::SubmodulePin,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_string(&read).unwrap(), line);
+    let a = OwnerReason::SubmodulePin.advice();
+    for want in [
+        "content repository",
+        "merge the pull request yourself",
+        "run the build again",
+    ] {
+        assert!(a.contains(want), "no {want:?} in {a}");
+    }
+}
+
+/// A merge found afterwards whose pins were read and do not pass the gate's rules (an owner's merge
+/// of a removal, say) says so: neither "none moved" nor "could not be read".
+#[test]
+fn area_built_pins_refused() {
+    let e = env(Event::AreaBuilt {
+        area: "07".into(),
+        pr: 12,
+        merge_sha: "abc123".into(),
+        head_sha: "def456".into(),
+        pins: vec![],
+        pins_unknown: false,
+        pins_refused: true,
+        totals: None,
+    });
+    let json = serde_json::to_string(&e).unwrap();
+    assert!(
+        json.ends_with(r#""pins":[],"pins_refused":true}"#),
+        "{json}"
+    );
+    assert_eq!(serde_json::from_str::<Envelope>(&json).unwrap(), e);
+    assert_eq!(
+        render_text(&e),
+        "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456); the \
+         submodule pins it moved were read and do not pass the gate's rules"
+    );
+}
+
+/// `link_out` (0.3.0, #101): the word, and what the owner does.
+#[test]
+fn link_out_reason() {
+    let line = r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"stopped_for_owner","area":"07","pr":12,"reason":"link_out","detail":"why"}"#;
+    let read: Envelope = serde_json::from_str(line).unwrap();
+    assert!(matches!(
+        &read.event,
+        Event::StoppedForOwner {
+            reason: OwnerReason::LinkOut,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_string(&read).unwrap(), line);
+    let a = OwnerReason::LinkOut.advice();
+    for want in [
+        "symbolic link",
+        "path, its target and why",
+        "on the base branch yourself",
+        "run the build again",
+    ] {
+        assert!(a.contains(want), "no {want:?} in {a}");
+    }
+}
+
+/// The figures inside events read leniently (0.3.0, #82, review Minor 3): a field a later version
+/// adds to them does not make the line unreadable.
+#[test]
+fn usage_in_events_reads_fields_added_later() {
+    let line = r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456","pins":[],"totals":{"sessions":1,"unknown":0,"later":true,"usage":{"input":1,"output":2,"cache_read":3,"cache_written":4,"cost_usd":0.5,"models":["m"],"later":7}}}"#;
+    let e: Envelope = serde_json::from_str(line).unwrap();
+    match e.event {
+        Event::AreaBuilt {
+            totals: Some(t), ..
+        } => assert_eq!((t.sessions, t.usage.input, t.usage.cost_usd), (1, 1, 0.5)),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// More than 20 models across sessions (review Minor 2): the first 20 names are kept, the rest
+/// counted, so a session's own `result` lines cannot make an event line grow without a bound.
+#[test]
+fn usage_models_capped_in_text() {
+    let mut u = Usage::default();
+    for n in 0..25 {
+        u.add(&Usage {
+            models: vec![format!("m{n:02}")],
+            ..Usage::default()
+        });
+    }
+    assert_eq!(u.models.len(), 20);
+    assert_eq!(u.more_models, 5);
+    let text = usage_text(&u);
+    assert!(text.ends_with("m19, and 5 more)"), "{text}");
 }

@@ -134,16 +134,37 @@ user's deploy key could push straight to the integration branch around the gate,
 tag. **`run` refuses to start without them** (exit 5), and `doctor` checks them. A rule counts only
 when its ruleset's `enforcement` is `active` (an `evaluate` ruleset enforces nothing); each ruleset
 is read on its own to tell. **Accepted limit:** a ruleset's `bypass_actors` are visible only to an
-admin, so `run` and `doctor` cannot see a bypass; that the branch rulesets have none, and the tag
-ruleset only the owner, is a step `setup` prints. (**Decided (A6):** `deletion` and the tag ruleset
+admin, so `run` cannot see a bypass; that the branch rulesets have none, and the tag
+ruleset only the owner, is a step `setup` prints. Since 0.3.0 (ruling R30), `doctor` reads
+`bypass_actors` where a ruleset's answer has them, for the tag ruleset an environment's tag rule
+relies on (#68) and for the area branches' ruleset (#96): empty, or only the repository admin role
+or `[gate] owner`'s own user, passes; anyone else is a `✗` naming the actor; a list it cannot read is
+a `✗`; and with no `bypass_actors` in the answer (a token that is not an admin's) a `!` says the owner
+checks them by hand. (**Decided (A6):** `deletion` and the tag ruleset
 are new; M39 required only `pull_request`, `required_status_checks` and `non_fast_forward`.)
 
 **Tested** on a throwaway public repository on the Free plan (2026-11-21): with a branch ruleset
 (`deletion`, `non_fast_forward`, `pull_request`) and a tag ruleset (`creation`, `update`, `deletion`,
 all tags), a write deploy key was refused a tag, deleting the branch, a direct push and a force
 push, each with `GH013: Repository rule violations`. Without a ruleset, the same key deleted a
-branch: **area branches are unprotected**, so a session could delete one. That loses no merged work
-(the integration branch is protected), and the guard refuses branch deletion; it is accepted.
+branch. **Area branches** have, since 0.3.0, **a ruleset that blocks force pushes and nothing else**
+(**Decided (the owner, 2026-12-17)**, #96): one ruleset on the build's own repository, for `[areas]
+branch` with `{area}` as `*` (for example `refs/heads/<build>-area-*`), enforcement active, which no
+one but the repository admin role or `[gate] owner` may bypass, with only `non_fast_forward`. So a
+force push that got past the guard is refused by GitHub. **Deleting the branch and pushing it again
+is not:** the ruleset has no `deletion` rule, or GitHub could not delete a merged area's branch
+("Automatically delete head branches", [07](07-build-server.md#github-access)), and no `creation`
+rule, nor a required pull request or checks (nor `update`), or sessions could not push, their first
+push included. So a command that got past the guard could still delete an area branch and push a
+rewritten one under the same name: the area's unmerged work on it can be lost that way (an open
+pull request from it is closed), though no merged work (the integration branch is protected). It is
+an accepted limit ([section 4](#4-the-guard-factoryctl-guard-a-claude-code-hook)'s accepted limits): the gate still
+judges whatever pull request is opened, every commit of it included (#100), and the guard refuses
+branch deletion (`git push --delete`, a `:<branch>` refspec) as far as it reads the command. Content repositories need nothing new: sessions push their
+integration branches there, which have a ruleset already. `setup` prints the ruleset; `doctor`'s
+`area branches` row checks it for the branch of each area still to build, with the bypass rule above
+(ruling R30); **`run` does not refuse to start without it**: the base and integration branches keep
+their own checks, and an area's work is still held by the gate.
 
 ### 3. The gate (factoryctl)
 
@@ -163,6 +184,9 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | the area's one issue (decision 17) has no comment of the owner's changed or removed by anyone else (**0.2.0, Task 14**) | stop: the owner is needed (`comments_changed`, `issue_ambiguous`) |
 | every comment of the owner's on the area issue is **the same**, exactly, as one a session that finished has read (**0.2.0, Task 14**, replacing B1's "no owner comment newer than the last session's start") | another session, which reads the ruling |
 | with `plans_by = "owner"`, the area's plan **approved now** is one a session that finished read and confirmed with its receipt, and no plan given since a replacement is still unread (**0.3.0, #63**, [below](#approved-plans)); read from `plans.json` again just before the merge | another session (`plan_unread`); a record that cannot be read stops (`config`) |
+| no symbolic link it adds or changes (mode `120000`, its net files, read from GitHub's tree of its head, each target the blob's text) leads outside the project: an absolute target, one above the repository's root counted from the link's own folder, one into a `.git` or a packages folder, to a protected path or a folder that is the root, protected or holding one, one with a `..` after a named part, one through another link of the head's tree, or a link with a protected path under it; a link the base branch's newest commit holds at the same path with the same target passes (**0.3.0, #101**, below); checked only when every rule above would merge, before the pins | stop: the owner is needed (`link_out`); an outage is waited out |
+| none of its own commits (those the integration branch's newest commit, told by its id, cannot reach, listed by GitHub's comparison) changes a protected path, or adds or changes a symbolic link that leads outside the project by the rules above, or a submodule entry (added, removed or moved) to something the head does not hold (R12), against every one of its parents (a merge commit counts for what it changes against all its parents, so what a session merged in from the integration branch is the owner's); the net change holds none, so such a change was put back (**0.3.0, #100**, below); checked only when every rule above would merge, after the links and before the pins; not made with `merge_method = "squash"` | merged **with a squash**, whatever `merge_method` says, and `merged_squashed` names each commit and path; a list GitHub cuts short, of more than 250 commits, or a commit's tree GitHub cuts short, stops (`commit_list_short`); a squash GitHub refuses, for any reason, stops at once (`merge_refused`, naming the commits); an outage is waited out |
+| every submodule pin it moves (mode `160000`, its head against its merge base with the integration branch, from GitHub's trees) is of a repository in `[content_repositories]`, read from `.gitmodules` at the head, its new commit on that repository's branch of the integration branch's name and its old commit an ancestor of the new one; the same for a submodule whose `.gitmodules` address or path changed; no submodule removed or moved (**0.3.0, #65**, below); checked last, only when every rule above would merge | stop: the owner is needed (`submodule_pin`); an outage is waited out |
 | GitHub merges **exactly the head SHA that was checked** (`sha=` on the merge call) | another session |
 
 - **The head SHA:** a push between the check and the merge makes GitHub refuse the merge, rather
@@ -176,6 +200,91 @@ factoryctl merges an area's pull request only when **all** of these hold:
   seen either; since 0.2.0 the driver looks at the comments once more when it marks the area built
   and reports any owner comment not marked read in a notified `rulings_after_merge` event (R3-7). A PR retargeted to another base is not found by the lookup, which filters on base
   and head, and counts as no open PR.
+- **Submodule pins (0.3.0, #65, #66):** sessions push to the content
+  repositories directly, ungated, and the build's repository pins those commits. A pin to a commit
+  never pushed, to one on another branch only (gone when that branch is), or to one older than the
+  pin it replaces (dropping an earlier area's work) is caught by no other check. An address in
+  `.gitmodules` is understood as `https://github.com/<owner>/<name>`, `git@github.com:<owner>/<name>`,
+  `ssh://git@github.com/<owner>/<name>` or `../<name>` (the build's owner), with or without `.git`,
+  the name compared with `[content_repositories]` whatever its letter case; any other form stops,
+  and so does a `.gitmodules` the gate cannot read exactly as git does (a quoted or escaped value, a
+  continued line, two values for one key, whitespace other than a space or a tab). A changed
+  address or path in `.gitmodules` with the pin unchanged is checked as a moved pin; a submodule
+  removed, or moved to another path, stops. "On the integration branch" is told by that branch's
+  newest commit's id, read first, never by its name, so a tag of the same name changes nothing. The
+  integration branch's own `.gitmodules` is read too: where it gives a submodule another address,
+  that repository must pass the same checks. `area_built` names each pin the merge moved, with
+  GitHub's compare link; for a merge found afterwards they are read from the merge commit's first
+  parent and recorded, not checked (`pins_unknown` when they cannot be read, `pins_refused` when they
+  were read and do not pass the gate's rules). *To verify:* that the driver token can compare commits in every
+  content repository.
+- **Links a pull request adds (0.3.0, #101):** the tamper check stops before a session on a link in
+  the area's worktree that leads out of it, unless the base branch holds that same link; but a link
+  the gate merged is in the integration branch's history for good, and in the base branch's after
+  the final merge, where the tamper check takes it as the owner's. So the gate judges each link the
+  pull request adds or changes by its target's text, with the worktree's rules for a link to
+  nothing, from one function (`tamper::by_its_text`), so the two judge a link's text alike. Seeing
+  only the text, never the disk where sessions run, and judging only the links the pull request
+  lists, the gate adds rules of its own: every absolute target stops (`/usr` and `/opt` too, which
+  the worktree accepts); so does a target above the root (the worktree passes a link to nothing
+  outside it); a `..` after a named part (`a/../b`), which on disk climbs from wherever that part
+  leads, so that a later pull request making the part a link would turn a link already merged
+  outward without the gate judging it again (a target's leading `..` climb through the link's own
+  folders, which git keeps real); a way through another link of the head's tree, which the gate
+  cannot follow; a target that is not UTF-8, empty or holds a NUL byte; and a link with a
+  protected path under it wherever it leads. The detail names each path, its target and why,
+  escaped, at most 300 bytes each and 20 links. **Limits:** a link added in one commit and removed
+  in a later one is not in the net files (the check of the pull request's own commits, below, finds
+  it, #100); and links inside a submodule's own repository are
+  not seen by this check, which reads only the build's repository (the pins' rules cover which of
+  its commits is used). Each link is judged against the head's tree, while GitHub merges into the
+  integration branch, which can hold a link the head does not (the owner's, brought in after the
+  area's branch was made): a session's link through it (`y -> o/sub`, with the owner's `o -> docs`)
+  passes here and reaches only what the owner's link already reaches; the tamper check of the
+  area's worktree against the integration branch resolves it on disk and stops before the next
+  session. Paths are compared letter for letter, as on the server's file systems: on a clone whose
+  file system folds letter case (macOS, Windows), which runs no sessions, `.GIT` would be `.git`
+  and a link `A` would lead the folder `a/`, which this check takes as other names.
+- **A pull request's own commits (0.3.0, #100):** the rules above read the net change, so a session
+  can change a protected file, or plant a link that leads out, in one commit and put it back in a
+  later one. With a merge commit or a rebase both commits would enter the integration branch's
+  history for good, and the base branch's after the final merge, where anything that trusts "this
+  commit is in the branch's history" (a checkout of an old commit, a `git bisect`, a revert) can be
+  handed it. So, last but the pins, the gate reads the integration branch's newest commit's id, lists
+  the commits the head has and that commit has not (`compare/<id>...<head>`, 100 a page), and compares
+  each one's tree on GitHub with each of its parents' trees: a path whose entry differs from every
+  parent's is the commit's own change. Such a change to a protected path, a submodule entry it adds,
+  removes or moves to something the head does not hold (R12: a pin moved to a commit the session
+  chose and moved back, which the pins' check of the net change never sees; a pin moved once and
+  left is the net change's, checked by the pins' rules, and is no reason to squash), or a link it adds or
+  changes that leads outside the project by [the links' rules](#3-the-gate-factoryctl) (a link the
+  base branch holds at the same path with the same target is the owner's), makes the gate merge the
+  pull request with a **squash**, whatever `merge_method` says: the single commits never reach the
+  branch, and the build does not stop for a mistake the session put right. The session cannot remove
+  such a commit itself: that takes a force push, which the guard refuses. `merged_squashed` names
+  each commit and path, before `area_built`, once the merge is known made (also for a squash whose
+  answer was lost and that was found made afterwards). With `merge_method = "squash"` nothing is read.
+  A list shorter than GitHub's `total_commits`, of more than 250 commits (GitHub's own limit for a
+  pull request's list; the gate reads no more one by one), or a commit's tree GitHub cuts short
+  (`truncated`: too many files for one answer; also the head's tree the links' check reads, and the
+  trees the pins' check reads, final review M2), stops for the owner (`commit_list_short`), whose
+  advice is to read the commits and merge the pull request by hand with a squash, or to split the
+  area's work into smaller pull requests;
+  an answer that cannot be used (no total, a commit listed twice, the head missing, an id that is not
+  a commit's) is a failed read, never "nothing found". When GitHub refuses the squash (the repository
+  does not allow squash merging, or a ruleset's allowed merge methods leave it out) the run stops at
+  once (`merge_refused`, the detail naming the commits): another pass would only squash again, and
+  nothing is merged another way. This holds for every refusal that is not a moved head or a refused
+  login, including a 405 that only means GitHub has not finished working out whether the pull request
+  can be merged: the owner then runs the build again. `doctor`'s `squash merges` row warns when squash merging is not
+  allowed, and `setup` prints the setting. **Limits:** a merge found afterwards (a merge whose answer
+  was lost in an earlier run, or the owner's) has no `merged_squashed` line, since which commits it
+  squashed is not recorded. **Cost:** two reads per distinct commit, listed or a parent outside the
+  list (the commit, then its whole tree), each once: about 500 for a pull request of 250 commits,
+  made only when every other check would merge, on each such pass. A tree is held only while a
+  commit not yet looked at still needs it, as itself or as a parent, and the head's throughout: in a
+  line of commits that is the head's, the commit's and its parent's, about three whole trees of the
+  repository at once; a commit that many others name as a parent is held until the last of them.
 - **Renames** were an M39 review finding: a PR that moves a protected file elsewhere changes it as
   surely as one that edits it.
 - **The file list's limit:** GitHub's PR files endpoint returns at most 3000 files (*confirmed*). A
@@ -192,7 +301,28 @@ factoryctl merges an area's pull request only when **all** of these hold:
   GitHub's default list (`filter=latest`) drops a failed attempt once its job is re-run, so a re-run
   that passes still merges; a workflow's `GITHUB_TOKEN` with `checks: write` can post a run under a
   required check's name, beside the real one (both *tested* 2026-11-23). So no workflow in a build's
-  repositories grants `checks: write` (a step `setup` prints).
+  repositories grants `checks: write` (a step `setup` prints). Nor should a workflow that runs a
+  session's code hold `pull-requests: write` or `contents: write`: with it, that code could change
+  a pull request's base, or merge, while the gate is not looking (final review I3).
+- **The merge pins the head, not the base (final review I3, ruling R36).** GitHub's merge call takes
+  the head the gate checked (`sha`), but nothing names the base: a pull request retargeted in the
+  time between the gate's last read of it and its merge call (one GitHub round trip) is merged into
+  its new base. A session cannot do it (none runs during the gate, and the guard refuses a base
+  change); anything else holding pull-request write could (a person, or a workflow running a
+  session's code with `pull-requests: write`). So after every merge GitHub reports, the gate reads
+  the pull request again: a base that is not the integration branch stops the run for the owner
+  at once (`merged_elsewhere`), naming the branch and the merge commit, and the area is not marked
+  built; a read that fails stops it too (`github_error`), and a later run marks the area built only
+  from a pull request merged into the integration branch. A merge whose answer was lost is read
+  back the same way. **Accepted limit:** this detects the merge; it does not prevent it, since the
+  merge API has nothing to pin a base with. The base branch's ruleset
+  ([2](#2-branch-and-tag-rulesets-github)) still holds: a merge into it must come through a pull
+  request with its required checks passed. It requires no approving review (`doctor`'s
+  `approving reviews` row warns when a rule on the base or the integration branch does), so it
+  does not stop the driver's token from merging a pull request
+  retargeted to `main` in that window; what does is that nothing but a person or such a workflow
+  can retarget it, and the stop above tells the owner at once. Undoing such a merge is the
+  owner's.
 - **Rulings:** the owner posts rulings as comments on the area issue; a session reads them only when
   it starts ([m39-run-lessons](../reference/m39-run-lessons.md#rulings-and-timing)). The gate holds the
   merge until every owner comment is the same as one a finished session read, so the next session
@@ -241,7 +371,8 @@ factoryctl merges an area's pull request only when **all** of these hold:
   limit) stops for the owner at once (`github_error`, naming the merge). Any other refusal (a 405, a
   409 that is not a moved head) gets one fresh pass with no session; if the gate decides to merge
   the same head again and it is refused again, the run stops (`merge_refused`, with GitHub's message,
-  escaped). A 409 because the head moved is the gate's `changed`, then one fresh pass. **No session
+  escaped); a squash the gate needed for the pull request's own commits (#100) that is refused stops
+  at once. A 409 because the head moved is the gate's `changed`, then one fresh pass. **No session
   starts because a merge failed.**
 - **Marking built after an outage (R3-9).** The label keeps its three tries (adding it twice changes
   nothing); the `Built:` comment is never posted again blindly: after a marking outage the driver
@@ -421,25 +552,51 @@ session is #69. **What is left, accepted:**
 tool Claude Code adds later, or an MCP server's tool, is checked rather than missed (`*` matches
 every tool, MCP tools included: *confirmed*). The guard
 allows a fixed list of tools known to change nothing (`Read`, `Grep`, `Glob`, `WebSearch`,
-`WebFetch`, `TodoWrite`, `Task`, `Skill`, and an MCP server's read tools: names starting `get_`,
-`list_` or `search_`; the exact list is **Proposed**), checks the tools below, and **refuses every
+`WebFetch`, `TodoWrite`, `Task`, `Skill` unless its skill is refused (below), `LSP` for its nine
+reading operations only, matched by
+name (`goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`,
+`goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`; a missing,
+empty, unknown or non-string `operation`, and `rename`, are refused), and an MCP server's read
+tools: names starting `get_`, `list_` or `search_`; the exact list is **Proposed**), checks the tools below, and **refuses every
 other tool**. The GitHub MCP server's write tools (`merge_pull_request`, `push_files`,
 `create_or_update_file`, `create_branch`, …) are refused that way. `PreToolUse` hooks also run for
 tool calls inside subagents (*confirmed*).
 
+**Skills (0.3.0, #77).** A `Skill` call whose `skill` is missing, empty, not a string or not a
+plain skill's name is refused, whatever the lists hold: a plain name is `<skill>` or
+`<plugin>:<skill>`, each part ASCII letters, digits and `._-`, the part before the `:` possibly
+`<folder>/<folder>`, no part `.` or `..`. Spaces, a leading `/`, a second `:` and any other
+character are refused outright rather than tidied, since Claude Code may tidy such a name into a
+listed one. A plain name is then compared with each entry of `[guard] skills_refused` (of any
+loaded build), letter case folded, and refused when it equals the entry, when its part after `:`
+equals a bare entry (a bare entry refuses that skill of every plugin and folder), or when it equals
+the entry's part after `:` (in case Claude Code accepts the short form): with
+`superpowers:brainstorming` listed, `superpowers:brainstorming`, `Brainstorming` and
+`brainstorming` are refused, `superpowers:writing-plans` and `apps/superpowers:brainstorming` are
+not; with `brainstorming` listed, `x:brainstorming` is refused too. With an empty list every plain
+name is allowed. The refusal names the skill (escaped) and the setting. **Its limits:** the guard
+sees only a `Skill` call, so a refused skill's instructions can still reach a session by a `Read`
+of its `SKILL.md` (allowed) that the session then follows, by a subagent (`Task`, `Agent`) whose
+definition preloads skills (2.1.352's text holds "Preloading skill '"; on 2.1.330 *to verify*), or
+by the same skill installed under another plugin or folder name; the prompt's sentence below and
+the runbook cover what the guard cannot.
+What a session does when a skill asks for a choice is the prompt's, from `[sessions]
+stop_on_skill_choice` ([03](03-build-model.md#one-area-start-to-finish)). The input key `skill` is
+checked on Claude Code 2.1.352; on 2.1.330 *to verify* (#74).
+
 | Refused | How it is recognised |
 |---|---|
 | an edit tool (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) on a protected path | the tool's `file_path` / `notebook_path` matches a protected pattern (see "Paths" below) |
-| a shell command that writes to a protected path | it mentions a protected path **and** a writing command: `>` (not `2>`), `tee`, `sed -i`, `perl -i`, `mv`, `cp`, `rm`, `truncate`, `chmod`, `patch`, `git add/mv/rm/checkout/restore/apply/am` |
+| a shell command that writes to a protected path | it mentions a protected path **and** a writing command: `>` (not `2>`), `tee`, `sed -i`, `perl -i`, `mv`, `cp`, `rm`, `truncate`, `chmod`, `patch`, `touch`, `ln`, `install`, `dd`, `rsync`, `unlink`, `mkdir`, `git add/mv/rm/checkout/restore/apply/am/reset/stash`; and since 0.3.0 (#97, the owner's list of 2026-12-18) `sort -o`/`--output`, `curl -o`/`-O`/`--output`, `wget`, `awk -i inplace`, `ruby -i`, `prettier --write`/`-w`, `eslint --fix`, `dotnet format`, `find … -delete`, find's `-fprint`, `-fprint0`, `-fprintf` and `-fls` (they write the file they name), `shred`, `rmdir`, `sponge`, `tar -x` (and `tar xf`), `unzip`, and `ed` and `ex` as words anywhere in the command (a command word cannot be told apart from wrappers such as `timeout -s KILL 5 ed`; measured cost about one prose over-refusal each). A long option counts from its shortest unambiguous prefix, as GNU getopt reads it (`sort --o`, `curl --out`, `gawk --i`, `tar --ext` and `--ge`, `sed --i`), and ends at a blank, `=` or any shell terminator (`sed s/a/b/ CLAUDE.md --in-place; true`) |
 | merging | `gh pr merge`, or `pulls/<n>/merge` in an API call |
-| tags and releases | `git tag`, `git push … --tags` or `refs/tags/`, `gh release` |
+| tags and releases | `git tag`, `git push … --tags` or `refs/tags/`, `gh release` (but `gh release view` and `list`, 0.3.0) |
 | force pushes | `git push` with `--force`, `--force-with-lease`, `-f`, or a `+` refspec. `git send-pack` and `git subtree push` count as `git push`, in this row and in every other one about it |
 | deleting branches (**new, A6**) | `git push` with `--delete`, `-d`, or a `:<branch>` refspec; `--mirror` |
 | pushing to the base branch | `git push` naming the configured base branch (`main`/`master`) |
 | pushing to the integration branch (**new, A6**) | `git push` naming the configured integration branch (it moves only through the gate's merges) |
 | a push whose branches cannot be seen | `git send-pack --stdin`, which reads them from its input |
 | moving branches through the API | `gh api … git/refs` with a method other than GET, one the guard cannot read (`-X "$M"`), or any field flag (`-f`, `-F`, `--field`, `--raw-field`, `--input`) |
-| driving the build (**new, A1**) | `factoryctl run`, `stop`, `stage`, `accept`, `grant`, `add` and `session` (question 17; `stage`: Decided, plan 3c build, 2026-11-24; `add`: Decided (owner, 2026-12-17, 0.3.0), which includes `add-helper`), and opening the session socket |
+| driving the build (**new, A1**) | `factoryctl run`, `stop`, `stage`, `accept`, `grant`, `add`, `delete` and `session` (question 17; `stage`: Decided, plan 3c build, 2026-11-24; `add`: Decided (owner, 2026-12-17, 0.3.0), which includes `add-helper`; `delete`: Decided (owner, 2026-12-17, 0.3.0, #94)), and opening the session socket |
 | cloud CLIs | `[guard] forbid_commands` (M39: `az`) |
 
 The guard pattern-matches shell text, so a determined agent can fool it (an alias, a variable, a
@@ -509,6 +666,11 @@ guard; they do not replace it.
 | moving a protected ref with plumbing | `git update-ref` naming `refs/tags/`, the base branch or the integration branch (read over the whole command: it can take refs on `--stdin`) |
 | merging or moving refs through GraphQL | `gh api … graphql` with `mergePullRequest`, `enablePullRequestAutoMerge`, `mergeBranch`, `updateRef`, `updateRefs`, `createRef` or `deleteRef` |
 | a subcommand the guard cannot read (rule 12) | `git`, `gh` or `factoryctl` (also `gh pr`, `gh alias`, `git remote` and `git subtree`) whose subcommand is an expansion or a brace list, after any options. Reasoning and option lists: below |
+| the session's GitHub token named (rule 13; 0.3.0, #97; Decided, the owner, 2026-12-18) | `GH_TOKEN` or `GITHUB_TOKEN` as a word anywhere in the command (`$GH_TOKEN`, `${GITHUB_TOKEN:-x}`, `printenv GH_TOKEN`, `os.environ["GH_TOKEN"]`), or `${!prefix*}`/`${!prefix@}` with a prefix of either name: GitHub is reached through `gh`, whose commands the guard reads, not with the token in another program (`curl -H "Authorization: Bearer $GH_TOKEN" …`) |
+| a program that runs another with words of its own (0.3.0, #97; Decided, the owner, 2026-12-18) | `xargs`, `parallel`, and `find … -exec`, `-execdir`, `-ok` or `-okdir`, may run only `grep`, `egrep`, `fgrep`, `cat`, `wc`, `head`, `tail`, `ls`, `stat`, `file`, `sha1sum`, `sha256sum`, `md5sum`, `du`, `basename`, `dirname`, `echo`, `printf`, `jq`, `true` and `test` (`RUNNER_ALLOWED`), which only read: what they run takes words from their input or the files found, which the guard never sees. A wrapper (`env`, `timeout`, `nice`, `nohup`, `stdbuf`, `command`, `exec`, `sudo`, `setsid`, `time`), a placeholder (`-I R`, `{}`), an expansion, any other program, an option of theirs the guard does not know, and `parallel` with no command (it runs its arguments) are refused. `rg` is not in the list: it takes `--pre` from its input or from `RIPGREP_CONFIG_PATH`, and an assignment of `RIPGREP_CONFIG_PATH` anywhere is refused. A word of the reader's that cannot be read is refused, and every action of a `find` is checked up to the `;` or `+` that ends it (R27). `xargs` with no command runs `echo` and is allowed |
+| what a command is given on its input (0.3.0, #97; Decided, the owner, 2026-12-18) | a here-string's word and a here-document's body are checked as a command, as `bash -c` is (`bash <<< 'gh issue close 7'`), unless the whole input, its line continuations joined (outside single quotes and the bodies of here-documents whose marker is quoted, as bash joins them), is one simple command whose program is a known non-shell, with nothing else: its first line holds no `;`, `&`, `\|`, `(`, `)`, `{`, `}` or backtick, escaped or not, and every later line is a body of that line's here-documents (R27). So `bash -s \;cat <<< …`, `cat <<< … \⏎\| bash`, `{⏎cat <<< …⏎} \| bash` and `exec > >(bash)⏎cat <<< …` are read. Known non-shells (`NOT_SHELLS` in `src/guard/shell.rs`): `cat`, `tee`, `grep`, `wc`, `head`, `tail`, `jq`, `sort`, `echo`, `printf`, `read`, `git`, `gh`, `python3`, `node` and the like; the program is the line's first word, quotes and backslashes removed and assignments skipped. `done`, `sed` and `awk` are not in the list, since a loop's body, sed's `e` and awk's `system` can run commands. One that holds an expansion where the shell expands it is refused, since the guard cannot read it (`bash <<< "$cmd"`, `frob <<EOF … $x … EOF`). A line's here-documents take their bodies in the operators' order, and one whose marker never comes is refused. Commands nested more than 16 deep (here-documents, `-c`, `eval`) are refused (R26) |
+| what a shell's `-c` or `eval` runs (0.3.0, #97, R26, R27) | every shell (`bash`, `sh`, `dash`, `zsh`, `ksh`, `rbash`, `ash`, `mksh`, `yash`, `fish`, `posh`, `csh`, `tcsh`) and command-string runner (`busybox` with a shell applet, other applets refused; `flock -c`, `watch` (not `gh run watch` when `gh`, `run` and `watch` are the first three words of one simple command, with only blanks or a backslash-newline between them: that is gh's own), `su -c`, `runuser -c`, `script -c`, `env -S`, each such option as a word of its own) is found twice: named anywhere in the command as written, also after a backtick, `$(`, `(`, a quote or `=`; and as any word of a simple command in the guard's own reading of the shell's words, quotes and backslashes removed, line continuations joined, `$'…'` decoded (`bas''h`, `"bash"`, `$'\x62ash'`), and redirections left out (`bash 2>/dev/null -c …`). That reading is close to the shell's, not the same: it skips no comment and no here-document body, and a `'` inside double quotes misleads it (limit 13). Each has its command string read: the shell's argv is modelled (`-o`, `+o`, `-O`, `+O`, `--rcfile`, `--init-file` take a value; `--` ends the options; `-c` alone, in a cluster or fish's `--command`), and an option it does not know, or a `-c` with no string, is refused. That string, and `eval`'s words, read from the command as written with their inner quotes, are checked as a command by every rule, the gh allow list included. One that holds a `$` or a backtick outside single quotes cannot be read and is refused (`bash -c "$cmd"`, `eval "$(frob)"`). A string given in a form not modelled here is accepted limit 13 |
+| a `gh` command off the allow list (0.3.0, #97; Decided, the owner, 2026-12-18) | every `gh` but those listed in "The allow list for `gh`" below, and every `gh api` call but a read or a listed write |
 
 **What a shell rule reads.** Most shell rules (all but rules 1 and 12) read the command as five
 texts, and any of them can refuse. Rule 1 (a redirection's target) and the check of a target for a
@@ -557,8 +719,85 @@ refused 29 more than the old one and allowed none that the old one refused.
 **The rule for what is fixed (Decided, the owner, 2026-12-17).** A way past the guard is closed when
 a session could write it in ordinary work, or when the fix is a line or a list in code already
 there. A form that needs a deliberate construction is named in "Accepted limits" below instead.
-Behind it stand the session's token, which cannot merge, the rulesets (layer 2) and, planned for
-0.3.0's plan 3 (#96, not built yet), GitHub's block on force pushes to area branches.
+Behind it stand the session's token, which cannot merge, the rulesets (layer 2) and, since 0.3.0
+(#96), GitHub's block on force pushes to area branches.
+
+**The allow list for `gh` (0.3.0, #97; Decided, the owner, 2026-12-18).** A session may run only
+these `gh` commands; every other one is refused, and the refusal names the list:
+
+- `pr view|list|checks|diff|status|create|comment|edit|ready`, `issue
+  view|list|status|create|comment|edit`, `run view|list|watch`, `workflow view|list`, `label
+  list|create`, `release view|list`, `repo view`, `search` (any), `status`, `auth status`, `alias
+  list`, `version`, `help`, and gh's own `--version`, `--help` and `-h` as the **last word**, right
+  after `gh`, a group or a subcommand (`gh pr --help`). Anywhere else the command is read as usual:
+  `-h` is not help in `gh auth`, `gh config` and `gh repo`, where some subcommands take it for
+  `--hostname` (gh 2.46.0's manual pages), so `gh auth -h <host> logout` is `gh auth logout`;
+- `gh auth status` without `-t`/`--show-token` (in any spelling, in a cluster of short options, or
+  anywhere after `gh` in a `gh auth` command), which prints the token;
+- `gh` only as the **first word of its command** (after `;`, `&&`, `|`, a newline, or inside
+  `$(…)`). In the careful reading a `gh` after another word of its command is refused, whatever
+  follows (`xargs gh …`, `find -exec gh …`, `parallel gh …`, `timeout 60 gh …`, `GH_PAGER=cat gh
+  …`, `which gh`): that program may give it words the guard never sees (Decided, the owner, 2026-12-18: it stays refused, with no exemption for
+  wrappers). The way around it: drop the wrapper and run `gh` itself, and use `--jq` or `| cat`
+  instead of `GH_PAGER=cat`;
+- `gh pr edit` and `gh issue edit` without `--remove-label` (a label is only added), and `gh pr
+  edit` without `--base`/`-B` (a pull request's base is set when it is created);
+- `gh api` with GET, anywhere (fields with `-X GET` are a query). GraphQL is read by its raw path:
+  cut at its first `?` or `#`, without a scheme and host and leading or trailing `/`, a path that
+  is exactly `graphql` in any case (`graphql`, `/graphql`, its full address, `GraphQL/`,
+  `graphql?x`) is GraphQL, whatever the method. Any other path that names `graphql`,
+  percent-decoded (`x/../graphql`, `graphql;x`, `repos/o/r/issues/7?x=graphql`), is refused as
+  ambiguous, so a REST write never reaches the GraphQL checks alone; and any `gh api` path holding
+  an encoded `/`, `?`, `#`, `;` or `.` (`%2F`, `%3F`, `%23`, `%3B`, `%2E`, any case) is refused,
+  since it could move where GitHub cuts the path. A call is GraphQL only when every path
+  word is exactly `graphql`; one beside any other path word is refused as ambiguous, and GraphQL
+  takes only GET and POST. The blunt reading splits a quoted value into words. There, beside a word
+  naming `graphql`, only the `query` field's later words, up to the next option, are taken as its
+  value; another field whose value splits into more than one word is refused (R27); every
+  other word must be plainly `graphql` (cut at `?` or `#`, trimmed of `/`, in any case, holding
+  none of `?`, `#`, `.` or `%`), and at least one must be, or the call is refused as ambiguous: an
+  allow list, so no REST path can stand beside it, and a `graphql` inside a value does not make a
+  REST call GraphQL. And beside a word naming `graphql`, no path word there, a value's words
+  included, may hold a `/`, have a REST write's shape, or be unreadable (S24). Its cost: `graphql` written after a header or a field there, or as a full
+  address or with `?`, is refused when the blunt reading reads it. **Any `gh api` command with
+  `mutation` in any word, in any case, in either reading, is refused**, whatever its path or
+  method (S19), so no position has to decide it. GraphQL
+  runs only with its query written out (`-f query='…'`) and without `mutation`. On any path, a query field
+  holding `mutation` is refused, and so is one that cannot be read: from a file (`-F query=@…`,
+  `@-`), from a variable, or with no value; so is `--input` on GraphQL. A method override is refused: a header whose
+  name holds `method` (`X-HTTP-Method-Override`, any case, `-H` or `--header`), a header whose name
+  cannot be read, and a `_method` field;
+- `gh api` writes only `POST repos/<owner>/<repo>/` + `issues`, `issues/<n>/comments`,
+  `issues/<n>/labels`, `issues/<n>/sub_issues` (the runbook files sub-issues), `labels` or `pulls`,
+  and `PATCH …/issues/<n>` or `…/pulls/<n>`; `<owner>` and `<repo>` may be gh's own `{owner}` and
+  `{repo}`, which gh fills in from the checkout. Never `state` other than `open` (closing is the
+  owner's), never `labels` in a PATCH (that replaces them), never `base` in a PATCH of a pull
+  request. A value may come from a file (`-F body=@file`); a body from `--input` is refused, since
+  the guard cannot read it. A write whose path holds an expansion is refused, with the advice to
+  write it out or use `repos/{owner}/{repo}/…`; so is a path with `//`, `%`, `?`, `..` or anything
+  else not in that list (`pulls/12/%6Derge`, `git//refs`).
+
+A subcommand, an option, a method, a write's path, or a write's field name that the guard cannot
+read is refused. The options before the subcommand are read with rule 12's lists, and those before
+`api` count as `gh api`'s own (`gh -X DELETE api …`). Like rule 12, the allow list reads every word
+that names `gh`, wherever it stands, in the careful reading and in the blunt one; in the careful
+one a `gh` that is not its command's first word is refused (above). The careful reading's words are read strictly. The blunt reading
+splits a quoted value into words (`-f body='a b'`), so there the group and the subcommand are the
+first words that are one of gh's (gh 2.46.0's manual pages), an unknown `gh api` option is passed
+over, and a write needs one listed path among its words. The gate checks a pull request's base
+itself: it stops for the owner when a pull request is not into the integration branch (table rows
+`retargeted_base_needs_owner` in `tests/gate_decide.rs` and `expected_branches_from_config` in
+`tests/gate_run.rs`).
+
+**Measured (2026-12-18):** on 43,133 real commands from the owner's laptop sessions, the guard with
+the allow list and the new writers refused 616 more than before and allowed 39 more, each of them a
+`gh release view` or `list`, on the owner's word. Of the 616: about 300 are writes through `gh api`
+the owner chose to refuse (a path from a variable, closing an issue, a path not on the list, a body
+from `--input`, a GraphQL mutation), about 60 are `gh` commands off the list (logging in and out,
+running a workflow, secrets, re-running a run, cloning), 8 are commands that name a protected path
+and use a new writer elsewhere, and about 220 are text that names `gh` followed by a word that is no
+gh command: this project's own Rust code and notes written through here-documents (`let gh = …`).
+Those are over-refusals, below.
 
 **Rule 11 gives one of three reasons,** by what it matched: aliases and push settings ("git aliases
 and push settings hide what a command does"); where a push goes, `git remote` included ("this
@@ -592,8 +831,8 @@ under every build user's home.
   (`<worktree>/.claude -> /x`, then a write to `/x/settings.json`);
 - what shell text hides. The older limits: globs (`rm CLAUDE.*`), a protected path named from a
   folder other than the repository root, a path reached through `cd`, variables elsewhere than in a
-  subcommand, aliases defined outside the command, scripts, and GraphQL or API bodies read from a
-  file (the list in `src/guard/shell.rs`). The forms below each need a deliberate construction; by
+  subcommand, aliases defined outside the command, and scripts (the list in `src/guard/shell.rs`;
+  a GraphQL query or an API body from a file is refused since 0.3.0, by the allow list for `gh`). The forms below each need a deliberate construction; by
   the rule for what is fixed (above) they are named, not closed. Each is an example made up for this
   list:
   1. arguments made by an expansion or braces (`git push --fo$(true)rce`, `git push origin
@@ -627,15 +866,56 @@ under every build user's home.
      (`echo x > $(case a in a) echo CLAUDE.md;; esac)`);
   8. an expansion as the subcommand of `git subtree` after its `-P x`, which rule 12 reads as git's
      own `-P`, without a value (`git subtree -P x $c origin main`);
+  9. a program's own code (0.3.0, #97; Decided, the owner, 2026-12-18): `python3 -c "open('CLAUDE.md',
+     'w')…"`, Python from a here-document or standard input, `node -e`. On the 2026-12-18 count,
+     `python -c` was common (several hundred commands, a few dozen of them writing a file) and
+     Python from a here-document far more so; refusing them would refuse ordinary work, and the
+     text cannot show what the code writes;
+  10. a push whose arguments hold a bare variable (`git push origin $b`, `git push "${args[@]}"`;
+      Decided, the owner, 2026-12-18): about 2 in 100 real pushes on that count, so refusing them
+      would refuse ordinary work. A whole argument that is an expansion is still read as a command;
+  11. `gh` arguments made by an expansion: an expansion that becomes options (`a='-X DELETE'; gh api
+      $a/…`, `gh pr edit 1 $flags`), and, inside a quoted command, an option's value with a blank
+      before the group (`bash -c 'gh -H "a b" frob …'`), where the blunt reading passes over words
+      until one of gh's groups;
+  12. a program that reads its own environment (Python, Node, a compiled tool), and `env`,
+      `printenv` or `export -p` with no name, which print every variable, can use or show the
+      session's token without naming it, and so reach GitHub outside the allow list. The token's
+      own permissions (issues and pull requests write, contents and metadata read, on the build's
+      repositories only; layer 1) are the real bound;
+  13. a command string the guard does not find (Decided, the owner, 2026-12-18 (Option C)). The
+      allow list for `gh` is read from the command as written, and from the command strings the
+      guard finds. A command string given to a shell or a runner in a form the guard does not
+      model can reach GitHub outside the list: clustered options (`su -lc`, `script -qc`, `env
+      -iS`, fish's `-C`); a `<<` inside quotes, in a comment or after an escape, which the guard
+      takes for a here-document, so the lines after it are not read as commands; a `$(…)` inside
+      the body of a here-document whose marker is not quoted, given to a known non-shell; a
+      program name made by an expansion (`${SHELL} -c`), or by the shell from its own arguments
+      inside the string (`sh -c 'g$0 …' h`); a word the guard's reading of the words places
+      wrongly, after a comment or in a here-document's body holding a quote, or after a `'` inside
+      double quotes (the reading skips neither comments nor here-document bodies); and shells and
+      runners outside its lists (`ksh93`, `sg -c`, `xterm -e`); and a shell reading its commands
+      from another program's output, through a pipe (`printf 'git push -%s' f | bash`, `echo
+      <base64> | base64 -d | bash`, `rev <<< … | bash`), as with a here-string or here-document
+      fed to a shell: the text the shell runs is made when the command runs, never written in it
+      (final review M3, ruling R38). The same is already true of `python -c`
+      with the session's token (limit 12). The bound is the token's permissions (it cannot merge;
+      no Contents write, no Actions, no Secrets), the rulesets (layer 2) and the gate;
 - commands that set a branch's upstream (`git branch -u`, `--track`, `git push -u`). They are
   allowed because sessions rely on them: the runbook's `git worktree add -b` tracks the integration
   branch. Git's default push mode will not push to a differently named upstream, and a push to the
   base or integration branch by any route is refused by its ruleset (layer 2);
 - a repository the session creates elsewhere (bare or not), with its own configuration, and pushes
   from. No text rule can follow that. The rulesets (layer 2) hold on the base and integration
-  branches and on tags; **area branches have no ruleset behind them**: a force push there that
-  got past the guard would stand. GitHub's block on force pushes to area branches is planned for
-  0.3.0 (plan 3, #96; not built yet).
+  branches and on tags, and since 0.3.0 (#96) GitHub refuses a force push to an area branch, which
+  `doctor`'s `area branches` row checks (`run` does not). **Deleting an area branch and pushing it
+  again is not refused by GitHub** (the area branches' ruleset has no `deletion` or `creation`
+  rule, so that GitHub can delete a merged area's branch and sessions can push a new one; [section
+  2](#2-branch-and-tag-rulesets-github)): a command that got past the guard could so rewrite an
+  area's unmerged work, or drop it. What still bounds it: the guard refuses branch deletion
+  (`git push --delete`, a `:<branch>` refspec) as far as it reads the command, no merged work is
+  lost (the integration branch is protected), and the gate judges whatever pull request is opened,
+  reading every commit of it (#100);
 
 **Accepted over-refusals.** The guard refuses some harmless commands, because reading the text
 cannot tell them apart:
@@ -652,6 +932,27 @@ cannot tell them apart:
   `--repo` (`gh pr view 1 "$f" --repo o/git` is allowed; checked);
 - a forbidden command's name inside `<…>` in quotes (`echo "usage: <az login>"`), or alone in
   backticks;
+- text that names `gh` followed by a word that is not an allowed gh command (`let gh = …` in code
+  written through a here-document, `-m "fix: gh output is parsed"`) is refused by the allow list.
+  Write the file with the Write tool, and pass a message or a body with `-F <file>` or
+  `--body-file`;
+- prose that names `ed` or `ex` as a word beside a protected path (`git log --grep ex CLAUDE.md`);
+- a command that names a protected path and uses one of 0.3.0's writers on another file (`sort -o
+  /tmp/x CLAUDE.md`, `curl -o /tmp/x https://…/CLAUDE.md`), as for the older writers;
+- gh's `--help` or `-h` anywhere but as the last word (`gh issue close --help 7`) is read as the
+  command it is in;
+- a command that names `gh` after its first word, in the careful reading: `which gh`, `command -v
+  gh`, `timeout 60 gh run watch 1`, `GH_PAGER=cat gh pr view 1` and prose in a here-document
+  (`we use gh to …`). Run `gh` as the command itself (`gh --version`, `gh run watch 1`);
+- `xargs`, `parallel` or `find -exec` running anything but a listed reader (`git ls-files | xargs
+  git add`, `find . -exec rm {} +`, `xargs -n1 sed -i …`), and `xargs` or `parallel` named in prose
+  before a word that is not one. Run the command directly, or pass the files another way;
+- a here-document whose marker is not quoted and whose body holds `$` or a backtick, given to a
+  command not in `NOT_SHELLS`, or on a line with a separator or a pipe (`bash <<EOF … $HOME … EOF`,
+  `cat <<EOF | grep x`): quote the marker (`<<'EOF'`), or put the here-document on a line of its own; and a
+  here-string or here-document given to such a command whose text reads as a refused command;
+- a command that names `GH_TOKEN` or `GITHUB_TOKEN` in text (`grep -r GH_TOKEN src/`) is refused
+  by rule 13;
 - a protected file named inside the expansion of another target
   (`> /tmp/$(basename CLAUDE.md).out`).
 
@@ -921,7 +1222,7 @@ files group-readable) and compares them with GitHub's copy:
   leads still passes when the commit compared holds the same link, mode and target, and either it
   leads to a path compared where it lies (`GEMINI.md -> CLAUDE.md`) or the **base branch's** newest
   commit holds it too: the integration branch alone is no proof that a link is the owner's, since it
-  also holds what areas merged, and the gate does not look at links. A worktree that is behind stops
+  also holds what areas merged, and the gate judges a link only by its text (since 0.3.0, #101, [above](#3-the-gate-factoryctl)). A worktree that is behind stops
   when it still holds such a link after the owner changed or removed it on the base branch. **What the
   owner accepts by committing such a link to the base branch** (a link out of the worktree, or into a
   packages folder): what is there now is never compared, and a folder link above a protected path
@@ -934,9 +1235,14 @@ files group-readable) and compares them with GitHub's copy:
   session, with none counted, the driver records the integration branch's newest commit in the
   area's state (`sessions.toml`, `integration_at_start`), saved before the session is counted, and
   from then on a worktree is behind only when its merge base is that commit or comes after it on the
-  first-parent line; an older one stops (`tamper`), naming both commits and saying to rebase the
-  area's branch onto the integration branch, or to delete it and its worktree. A record that is gone
-  or is not a commit id stops the run (`config`) before the worktree is looked at, never "behind".
+  first-parent line. The commit is read **before** the update request (since 0.3.0's plan 3, plan 2's
+  carried C1), so an owner's merge into the integration branch while the update runs never makes the
+  record newer than where the session starts, and with nothing recorded and none counted it bounds
+  that check too, so a `sessions.toml` the admin deleted never lets a check run without a bound (an
+  area whose worktree is then behind that commit stops once, as below). An older merge base stops
+  (`tamper`), naming both commits and saying to rebase the area's branch onto the integration
+  branch, or to delete it and its worktree. A record that is gone or is not a commit id stops the
+  run (`config`) before the worktree is looked at, never "behind".
   An area that had sessions before the record was kept (an upgrade during an area) is recorded at its
   next session, whose worktree is not bounded, with a line in that session's log. **What it costs:**
   an area whose branch the owner deliberately based on an older commit stops once, and the owner
@@ -1535,7 +1841,9 @@ the session's own). git, gh, ssh and gpg do not need them.
 #### The root step's decision
 
 **Decided (plan 3b build, 2026-11-23/24; plan 3c build, 2026-11-24).** It checks first that it
-runs as root, that `FACTORYCTL_BUILD` is set and the build's config loads, that whoever connected
+runs as root, that `FACTORYCTL_BUILD` is set and the build's config loads, that factoryctl's own
+settings (`/etc/factoryctl/factoryctl.toml`, root's, [05](05-configuration.md#the-tools-own-settings))
+load (0.3.0, #94: otherwise `tool_config`, before anything is acted on), that whoever connected
 is the build's driver user or root (`SO_PEERCRED`; 0.2.0, Task 16, review B4: before anything is
 acted on, a pending accept request included), that the build user has a
 home, shares no group with the driver user, and neither lingers nor has a user manager (0.2.0, Task
@@ -1587,6 +1895,25 @@ home, shares no group with the driver user, and neither lingers nor has a user m
   The line is at most 4096 bytes with its `\n`, cut between two characters or escapes and ended
   with `…`. At most 20 paths or problems are named, then `and N more`. Paths in the
   home are shown as `~/…`.
+- **The record (0.3.0, #94; Decided, the owner, 2026-12-17).** Each decision, on every request
+  (`session`, `update`, `doctor`), is also written to the journal namespace `factoryctl`, the
+  official record of what the root step decided: where it and `driver.log` disagree, the journal is
+  right. Its sockets are root's alone (`0600`, the package's drop-in), so neither the driver user
+  nor a session can add an entry or fill the journal to push others out; it holds no secret and no
+  file content. Each entry is read back before it counts as written, and `stop_on_write_failure`
+  decides what a missing one does. It is read with `sudo journalctl --namespace=factoryctl`; a
+  plain `journalctl` does not show it. How it is sent, read back and limited is in
+  [07](07-build-server.md#the-root-steps-record). *To verify on the server:* what the build user
+  and the driver user can do through the namespace's varlink socket `io.systemd.journal`, which
+  the drop-in does not cover (root `0666` in the container on systemd 259.9; journald answers their
+  `Rotate` with `PermissionDenied`; its other methods were not tried; ruling R33). Judged from
+  systemd's design (final review M1, ruling R37; each point *to verify* on 259): journald's varlink
+  methods (`Synchronize`, `Rotate`, `FlushToVar`, `RelinquishVar`) neither write nor read an entry
+  nor change a limit, and entries go only through the three sockets above; so the worst a session
+  can do there is make journald sync again and again, slowing the root step's 5-second read-back,
+  which with `stop_on_write_failure = true` ends as a refusal (failing closed), and with `false` as
+  an entry not found and the run going on. No drop-in for the varlink socket ships until its unit's
+  name on 259 is checked on the server.
 - **The baseline's folder and file.** `/var/lib/factoryctl/` must be a root-owned folder, not a
   link, mode `0700` (created so if missing, as the `.deb` creates it, [08](08-distribution.md));
   `/var/lib/factoryctl/<build>/` a root-owned folder, not a link, mode
@@ -1660,9 +1987,9 @@ helper killed.
   before the file is replaced, root checks that the helper still runs and that the file is still the
   text it edited.
 - **What a wrong answer could do:** a plan's text that is not the base branch's would pin another
-  hash than the file's, and the owner is shown the path and the hash, not the text. When plan 2
-  is built the driver compares the checkout's file with the hash before every session, so the
-  mismatch stops the run (`plan_mismatch`); until then nothing uses a plan's hash. A wrong
+  hash than the file's, and the owner is shown the path and the hash, not the text. The driver
+  compares the checkout's file with the hash before every session (since plan 2), so the
+  mismatch stops the run (`plan_mismatch`). A wrong
   answer for `add protected` (the files that differ, or what the pattern names) changes what is shown,
   or refuses the edit because the pattern names a folder; root's own checks of the pattern stand
   whatever it says, and the owner is asked before the file is replaced.
@@ -1691,8 +2018,17 @@ So the route that remains is the project's own CI: a workflow that runs the sess
 test`, a build script) while a repository secret is in its environment hands the secret to that
 code. The gate would refuse the PR later, but the workflow has already run. So:
 - each repository a build pushes to (the repository and every content repository) keeps its secrets
-  only in **environments limited to `main`** (deployment branch rules), never as repository-level
-  or organisation-level secrets available to every branch;
+  only in **environments whose deployment rules keep sessions' code out** (deployment branch and
+  tag rules), never as repository-level or organisation-level secrets available to every branch.
+  Each rule is one of (**Decided (owner, 2026-12-17, 0.3.0)**, issue #68): the base branch (`main`);
+  a tag pattern, when that repository has the active tag ruleset on all tags (layer 2), so no
+  session can make the tag; or the integration branch, when the environment's only required
+  reviewer is `[gate] owner`: sessions' work reaches it, through the gate or, in a content
+  repository, by a direct push, so a deployment from it waits for the owner's approval. GitHub lets
+  any one listed reviewer approve, so another person or a team beside the owner fails. Any other
+  rule fails `doctor`'s `environments` row, naming the environment, the rule found and the rule
+  wanted. *To verify* on the server: that the driver token's answer for an environment lists its
+  required reviewers (`protection_rules`); a row that cannot read them fails;
 - an environment's secrets reach only jobs that name the environment, and deployment branch rules
   keep other branches from deploying to it (*confirmed*, available for public repositories on the
   Free plan). **Tested:** a job naming an environment limited to `main` was rejected on another
@@ -1781,6 +2117,18 @@ GitHub outage the driver meets itself is waited out within the same cap (Task 15
 [layer 3](#3-the-gate-factoryctl)). `doctor`'s check before a stop
 cannot prove that the Claude token is accepted (`claude auth status` answers the same for a token
 the service refuses, Task 12).
+
+### Tokens and cost
+
+**0.3.0, #82.** The tokens and the cost in `session_ended`, `area_built`, `run_ended` and `status`
+are Claude Code's own report, in the last `result` line of the session's log
+([04](04-commands.md#tokens-and-cost)). The session runs as the build user and can write any line
+in that log, a `result` line of its own too, so the figures are **for the owner's information
+only: nothing is decided on them.** No limit, wait, count or merge reads them, and a failure to read
+or keep them never stops a run. A figure that is negative, fractional, too large or not a number
+makes the session unknown, never zero, and a model's name is kept only when it is plain, so no
+control character reaches an event or a terminal from it. The cost is an estimate at list prices;
+under a subscription nothing is billed by it.
 
 ## What factoryctl does not protect against
 

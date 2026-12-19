@@ -1,9 +1,10 @@
 //! The checks `run` makes before its loop (docs/04 `run`, "Before the loop", checks 1 to 11;
 //! exit 5 when any fails). Each problem is named with what to do about it.
 //!
-//! Order: the config and the user (check 1); the run lock (check 2), whose failure ends the
-//! checks at once so that a second driver reads and changes nothing; whether the config is still
-//! the one the run read before it held the lock, which ends them too; then every other check,
+//! Order: the config and the user (check 1), with the tool's own config (0.3.0, #94); the run
+//! lock (check 2), whose failure ends the checks at once so that a second driver reads and
+//! changes nothing; whether the config is still the one the run read before it held the lock,
+//! which ends them too; then every other check,
 //! collecting every failure; and only when all of them passed, the two that write to GitHub
 //! (the integration branch, check 7, and the labels, check 11). Nothing is written to the state
 //! folder: the driver writes there only once preflight has returned the lock. A refusal after the
@@ -166,6 +167,11 @@ pub struct Preflight<'a> {
     /// The accounts and their groups: the build user must share no group with the driver user
     /// and not be in `factoryctl-drivers` (R2-8).
     pub users: &'a dyn crate::doctor::sys::Users,
+    /// The tool's own config, [`TOOL_CONFIG`](crate::config::tool::TOOL_CONFIG) in production
+    /// (0.3.0, #94): without a valid one `run` does not start.
+    pub tool_config: &'a Path,
+    /// Who the tool's config and its folders must belong to: 0 in production.
+    pub tool_config_owner: u32,
 }
 
 /// Why the checks refused the run.
@@ -375,11 +381,14 @@ const CHECKS: &[Check] = &[
 
 /// The name of check 1's problems (the config's trust and the user).
 const CONFIG: &str = "config";
+/// The name of the tool config's problems, checked with check 1 (0.3.0, #94).
+const TOOL_CONFIG_CHECK: &str = "tool config";
 
 /// The names, in order, for doctor to print a ✓ for each check without problems: `config`,
-/// then the `read_only` entries of `CHECKS` (a test holds the two equal).
+/// `tool config`, then the `read_only` entries of `CHECKS` (a test holds the two equal).
 pub const READ_ONLY_CHECKS: &[&str] = &[
     "config",
+    "tool config",
     "api key",
     "claude version",
     "session settings",
@@ -434,6 +443,12 @@ pub fn read_only_checks(
             warning: false,
         })
         .collect();
+    named.extend(tool_config(p).into_iter().map(|problem| Named {
+        check: TOOL_CONFIG_CHECK,
+        problem,
+        transient: false,
+        warning: false,
+    }));
     let found = make(CHECKS.iter().filter(|c| c.read_only), p, env);
     named.extend(found.problems);
     named.extend(found.warnings);
@@ -498,7 +513,8 @@ pub fn preflight(
     let cfg = p.cfg;
     // 1. Not trusted, or not the driver user: nothing further is meaningful, and the lock
     // folder is the driver user's.
-    let problems = config_and_user(p, meta);
+    let mut problems = config_and_user(p, meta);
+    problems.extend(tool_config(p));
     if !problems.is_empty() {
         return Err(Refusal::before_lock(problems));
     }
@@ -640,6 +656,15 @@ fn config_and_user(p: &Preflight, meta: &dyn ConfigMeta) -> Vec<String> {
         problems.push(e);
     }
     problems
+}
+
+/// The tool's own config is there and valid (0.3.0, #94), checked as the root step and `doctor`
+/// check it: its problem, naming `sudo factoryctl init tool`, or none.
+fn tool_config(p: &Preflight) -> Vec<String> {
+    match crate::config::tool::load_tool_owned(p.tool_config, p.tool_config_owner) {
+        Ok(_) => Vec::new(),
+        Err(e) => vec![format!("{}.", crate::config::tool::refusal(&e))],
+    }
 }
 
 /// `path` (the config or one of its folders) is owned by root and writable by neither its group
@@ -875,7 +900,16 @@ fn sessions_side(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems:
             return;
         }
     }
-    match p.starter.doctor(b) {
+    let (answer, unjournaled) = p.starter.doctor_noted(b);
+    // The root step's decision on this request is not in factoryctl's journal (0.3.0, #94): said
+    // on the driver's output; a session's requests say it again if it still fails, and notify.
+    if let Some(why) = unjournaled {
+        eprintln!(
+            "factoryctl: the root step's decision on run's doctor request was not written to \
+             factoryctl's journal: {why}"
+        );
+    }
+    match answer {
         Ok((_, 0)) => {}
         Ok((lines, code)) => problems.push(format!(
             "The build user's side of doctor failed (exit {code}):\n  {}\nFix what it names; \
@@ -1061,11 +1095,11 @@ fn session_counts(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems
 mod tests {
     use super::*;
 
-    /// `READ_ONLY_CHECKS` is `config` and the read-only entries of `CHECKS`, in order, so
-    /// doctor's ✓ lines name exactly the checks made.
+    /// `READ_ONLY_CHECKS` is `config`, `tool config` and the read-only entries of `CHECKS`, in
+    /// order, so doctor's ✓ lines name exactly the checks made.
     #[test]
     fn read_only_names_match_the_list() {
-        let mut names = vec![CONFIG];
+        let mut names = vec![CONFIG, TOOL_CONFIG_CHECK];
         names.extend(CHECKS.iter().filter(|c| c.read_only).map(|c| c.name));
         assert_eq!(names, READ_ONLY_CHECKS);
     }

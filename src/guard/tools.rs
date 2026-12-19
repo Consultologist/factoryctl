@@ -20,7 +20,21 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "TodoWrite",
     "Task",
     "Agent",
-    "Skill",
+];
+
+/// The `LSP` tool's operations that only read (code navigation). Checked on Claude Code 2.1.352;
+/// there is no `rename` among them, and any other operation is refused.
+/// Changing this list is a reviewed change.
+pub const LSP_READ_OPERATIONS: &[&str] = &[
+    "goToDefinition",
+    "findReferences",
+    "hover",
+    "documentSymbol",
+    "workspaceSymbol",
+    "goToImplementation",
+    "prepareCallHierarchy",
+    "incomingCalls",
+    "outgoingCalls",
 ];
 
 /// The MCP servers whose read tools are allowed (M39: the GitHub MCP server,
@@ -205,6 +219,70 @@ fn check_bash(
     ShellRules::for_builds(&all, homes)?.check(command)
 }
 
+/// An `LSP` call is allowed only for an `operation` named in `LSP_READ_OPERATIONS`, matched exactly.
+fn check_lsp(event: &HookEvent) -> Result<(), String> {
+    let op = string_input(event, "operation")?;
+    if LSP_READ_OPERATIONS.contains(&op) {
+        Ok(())
+    } else {
+        Err(format!(
+            "LSP: {op:?} is not a read operation the guard allows"
+        ))
+    }
+}
+
+/// A skill's name the guard can compare (Ruling R13): `<skill>` or `<plugin>:<skill>`, each part
+/// ASCII letters, digits and `. _ -`, the part before the `:` possibly `<folder>/<folder>`, none
+/// of `.` or `..`. Anything else (spaces, a leading `/`, a second `:`, a control character,
+/// another letter) is refused outright rather than tidied: Claude Code may tidy it into a listed
+/// name.
+fn plain_skill(name: &str) -> bool {
+    let part_ok = |p: &str| {
+        !p.is_empty()
+            && p != "."
+            && p != ".."
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    match name.split_once(':') {
+        Some((plugin, skill)) => plugin.split('/').all(part_ok) && part_ok(skill),
+        None => part_ok(name),
+    }
+}
+
+/// A `Skill` call (#77, Ruling R13) is refused when its `skill` cannot be read or is not
+/// [`plain_skill`], whatever the lists hold; and, letter case folded, when for an entry of any
+/// loaded build's `[guard] skills_refused` it equals the entry, its part after `:` equals the entry
+/// (a bare entry refuses that skill of every plugin and folder), or it equals the entry's part
+/// after `:` (in case Claude Code accepts the short form).
+fn check_skill(event: &HookEvent, builds: &[BuildConfig]) -> Result<(), String> {
+    let name = string_input(event, "skill")?;
+    if !plain_skill(name) {
+        return Err(format!(
+            "Skill: {name:?} is not a plain skill's name (letters, digits and . _ - only, one : at \
+             most, / only between folders before it)"
+        ));
+    }
+    let called = name.to_ascii_lowercase();
+    let called_skill = called.split_once(':').map(|(_, s)| s);
+    for b in builds {
+        let hit = b.skills_refused.iter().find(|entry| {
+            let entry = entry.to_ascii_lowercase();
+            let entry_skill = entry.split_once(':').map(|(_, s)| s);
+            called == entry
+                || called_skill == Some(entry.as_str())
+                || entry_skill == Some(called.as_str())
+        });
+        if let Some(listed) = hit {
+            return Err(format!(
+                "Skill: {name:?} is in [guard] skills_refused of build {} ({listed})",
+                b.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The guard's decision on one event. With no builds at all, everything is refused.
 pub fn decide(event: &HookEvent, builds: &[BuildConfig], homes: &dyn HomeLookup) -> Decision {
     let tool = event.tool_name.as_str();
@@ -217,6 +295,10 @@ pub fn decide(event: &HookEvent, builds: &[BuildConfig], homes: &dyn HomeLookup)
         Ok(())
     } else if let Some(key) = edit_path_key(tool) {
         check_edit(event, key, builds, homes)
+    } else if tool == "LSP" {
+        check_lsp(event)
+    } else if tool == "Skill" {
+        check_skill(event, builds)
     } else if tool == "Bash" {
         check_bash(event, builds, homes)
     } else {

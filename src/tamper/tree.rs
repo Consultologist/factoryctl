@@ -33,7 +33,7 @@ pub fn branch_tree(
 /// [`branch_tree`] with the [`branch_head`] answer it was read from, each error with whether it
 /// is waited out (a GitHub call that failed as unreachable or busy, 0.2.0, Task 15); an answer
 /// that cannot be used never is.
-pub(super) fn branch_tree_read(
+pub(crate) fn branch_tree_read(
     gh: &dyn Gh,
     repo: &str,
     branch: &str,
@@ -62,6 +62,9 @@ pub(crate) fn head_commit(branch: &str, head: &Value) -> Result<String, String> 
         .map(str::to_string)
         .ok_or_else(|| format!("GitHub's answer for branch {branch} has no commit sha"))
 }
+
+/// The words of an error for a tree GitHub cut short (`truncated`), which a caller may tell apart.
+pub(crate) const TRUNCATED: &str = "is truncated";
 
 /// Whether `s` is a commit's SHA-1 as git writes it: 40 lower-case hex digits.
 pub(crate) fn is_commit(s: &str) -> bool {
@@ -107,8 +110,18 @@ pub fn tree_of(
                 e.kind.waits(),
             )
         })?;
-    if tree.get("truncated") != Some(&Value::Bool(false)) {
-        return Err(shape(format!("GitHub's tree of {what} is truncated")));
+    // Only `true` is a tree cut short; a missing or non-boolean `truncated` is an answer that
+    // cannot be used. Both are errors: never a tree read in part.
+    match tree.get("truncated") {
+        Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Err(shape(format!("GitHub's tree of {what} {TRUNCATED}")));
+        }
+        _ => {
+            return Err(shape(format!(
+                "GitHub's tree of {what} has no boolean \"truncated\""
+            )));
+        }
     }
     let items = tree
         .get("tree")

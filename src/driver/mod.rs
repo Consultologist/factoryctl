@@ -40,6 +40,7 @@ use crate::events::{
     WaitWhy, render_text, rfc3339,
 };
 use crate::fingerprint::{collect_tree, content_hash, normalised};
+use crate::gate::commits::Squashed;
 use crate::gate::run::Clock;
 use crate::github::Gh;
 use crate::github::area::area_branch;
@@ -91,6 +92,71 @@ pub struct Driver<'a> {
     /// The build configs' folder, `/etc/factoryctl/builds` in production: it must hold this
     /// build's config only, checked at the start of the run and before each session is counted.
     pub config_dir: &'a Path,
+    /// The sessions of this run whose figures could not be kept in `usage.json`, by area: counted
+    /// as unknown in the area's and the run's totals (0.3.0, #82, ruling R15). Start it empty.
+    pub usage_missed: UsageMissed,
+    /// The tool's own config, [`TOOL_CONFIG`](crate::config::tool::TOOL_CONFIG) in production, read
+    /// again before each clean-up of the session logs (0.3.0, #94, ruling F19).
+    pub tool_config: &'a Path,
+    /// Who must own it: 0 but in tests.
+    pub tool_config_owner: u32,
+    /// The areas known built: the last look's, and those merged since (0.3.0, #94). Start it empty.
+    pub built_seen: BuiltSeen,
+    /// Whether a `journal_missed` was notified for the session under way, or the one about to
+    /// start (0.3.0, #94): once per session. Start it empty.
+    pub journal_told: JournalTold,
+}
+
+/// The area whose next session, or the session under way, has notified a `journal_missed` (0.3.0,
+/// #94): set when one is notified, cleared when a session that started ends. So a retry loop that
+/// starts no session (an outage) notifies once, until a session starts or the area changes.
+#[derive(Debug, Default)]
+pub struct JournalTold(std::cell::RefCell<Option<String>>);
+
+/// The areas known built, for the clean-up of the session logs (0.3.0, #94): `None` until a look
+/// has read them, so no clean-up is made before one.
+#[derive(Debug, Default)]
+pub struct BuiltSeen(std::cell::RefCell<Option<std::collections::BTreeSet<String>>>);
+
+impl BuiltSeen {
+    /// What a look found built: it replaces what was known.
+    pub(crate) fn looked(&self, built: std::collections::BTreeSet<String>) {
+        *self.0.borrow_mut() = Some(built);
+    }
+
+    /// `area` was merged in this run.
+    fn merged(&self, area: &str) {
+        if let Some(b) = self.0.borrow_mut().as_mut() {
+            b.insert(area.to_string());
+        }
+    }
+
+    fn get(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.0.borrow().clone()
+    }
+}
+
+/// The sessions of a run whose figures could not be kept, by area (ruling R15).
+#[derive(Debug, Default)]
+pub struct UsageMissed(std::cell::RefCell<std::collections::BTreeMap<String, u32>>);
+
+impl UsageMissed {
+    fn note(&self, area: &str) {
+        let mut m = self.0.borrow_mut();
+        let n = m.entry(area.to_string()).or_default();
+        *n = n.saturating_add(1);
+    }
+
+    fn of(&self, area: &str) -> u32 {
+        self.0.borrow().get(area).copied().unwrap_or(0)
+    }
+
+    fn all(&self) -> u32 {
+        self.0
+            .borrow()
+            .values()
+            .fold(0, |a, n| a.saturating_add(*n))
+    }
 }
 
 /// How a run ended: its exit code and the `run_ended` reason.
@@ -163,6 +229,7 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
             exit_code: i32::from(end.code),
             reason: end.reason.clone(),
             detail,
+            totals: run_totals(d),
         },
     );
     status.last_exit = Some(i32::from(end.code));
@@ -245,11 +312,94 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
             }
             Ok(None) => looked(d, first, status, &mut last_why)?,
         }
+        // The session logs, once the look has said which areas are built (0.3.0, #94).
+        clean_logs(d, &[])?;
     }
     for area in todo {
         run_area(d, area, status)?;
     }
+    // The end of the run that built every area from `from` on: each of them is built.
+    clean_logs(d, todo)?;
     Ok(())
+}
+
+/// The clean-up of the session logs (0.3.0, #94): at the start of a run, after each merge (`merged`
+/// names the area) and at the end of the run (`merged` names every area it went through). Never with
+/// a step after a session still owed, nor before a look has read which areas are built. The tool's
+/// own config is read again first: one that cannot be used deletes nothing, and `driver.log` says
+/// so. A file that cannot be deleted is named in `logs_removed`, and stops nothing; nothing deleted
+/// and nothing failed writes nothing.
+fn clean_logs(d: &Driver, merged: &[String]) -> Step {
+    use crate::state::prune::{driver_log_bytes, log_files, remove, to_delete};
+    if !matches!(after::load(d.paths), Ok(None)) {
+        return Ok(());
+    }
+    let Some(mut built) = d.built_seen.get() else {
+        return Ok(());
+    };
+    built.extend(merged.iter().cloned());
+    let said = |detail: String| Event::LogsRemoved {
+        files: 0,
+        bytes: 0,
+        detail,
+    };
+    let tool = match crate::config::tool::load_tool_owned(d.tool_config, d.tool_config_owner) {
+        Ok(t) => t,
+        Err(e) => {
+            return emit(
+                d,
+                said(format!(
+                    "no session log was deleted: {}",
+                    crate::config::tool::refusal(&e)
+                )),
+            );
+        }
+    };
+    let logs = match log_files(d.paths) {
+        Ok(l) => l,
+        Err(e) => {
+            return emit(
+                d,
+                said(format!(
+                    "no session log was deleted: {} cannot be read: {e}",
+                    d.paths.logs().display()
+                )),
+            );
+        }
+    };
+    let driver_log = match driver_log_bytes(d.paths) {
+        Ok(b) => b,
+        Err(e) => return emit(d, said(format!("no session log was deleted: {e}"))),
+    };
+    let ids = &d.cfg.areas.ids;
+    let finished = ids.iter().all(|id| built.contains(id));
+    let gone = to_delete(
+        &logs,
+        driver_log,
+        ids,
+        &built,
+        finished,
+        &tool,
+        d.clock.now(),
+    );
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let done = remove(&d.paths.logs(), &gone);
+    emit(
+        d,
+        Event::LogsRemoved {
+            files: done.files,
+            bytes: done.bytes,
+            detail: done.failed_text(),
+        },
+    )
+}
+
+/// After `area` was merged in this run: it is known built, and the session logs are cleaned up.
+fn after_merge(d: &Driver, area: &str) -> Step {
+    d.built_seen.merged(area);
+    clean_logs(d, &[])
 }
 
 /// The config folder holds this build's config and no other (one build per server in this
@@ -302,8 +452,13 @@ fn look_record(d: &Driver, area: &str) -> Step<Result<crate::state::comments::Ar
 /// 15): the first thing done when the loop comes round again, after the stop file and the look.
 #[derive(Debug, Clone)]
 enum Pending {
-    /// The merge call of PR `pr` at the head the gate approved: read back first.
-    Merge { pr: u64, head_sha: String },
+    /// The merge call of PR `pr` at the head the gate approved: read back first. `squashed`: what
+    /// the merge, if it was made, squashed; written as `merged_squashed` once it is found made.
+    Merge {
+        pr: u64,
+        head_sha: String,
+        squashed: Vec<Squashed>,
+    },
     /// PR `pr` merged (head `head_sha`, as `merge_sha`); the marking of `issue` is unfinished.
     Marking {
         issue: u64,
@@ -334,9 +489,28 @@ enum Owed {
 fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
     use crate::github::writes::{mark_built, mark_missing};
     let (issue, pr, merge_sha, head_sha, fresh) = match p {
-        Pending::Merge { pr, head_sha } => {
+        Pending::Merge {
+            pr,
+            head_sha,
+            squashed,
+        } => {
             match area::merged_back(d.gh, d.clock, d.cfg, pr, &head_sha) {
                 Ok(area::MergedBack::NotMerged) => return Ok(Owed::NotMerged),
+                Ok(area::MergedBack::Elsewhere { base, merge_sha }) => {
+                    return owner_pr(
+                        d,
+                        area,
+                        OwnerReason::MergedElsewhere,
+                        Some(pr),
+                        crate::gate::run::merged_elsewhere(
+                            pr,
+                            &head_sha,
+                            &merge_sha,
+                            &base,
+                            &d.cfg.integration_branch,
+                        ),
+                    );
+                }
                 Ok(area::MergedBack::Another { head_sha: other }) => {
                     return owner_pr(
                         d,
@@ -351,6 +525,8 @@ fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
                     );
                 }
                 Ok(area::MergedBack::Ours { merge_sha }) => {
+                    // The merge is made: what it squashed is said now, once.
+                    squashed_event(d, area, pr, squashed)?;
                     let issue = match tried(d.clock, || {
                         crate::github::area::area_issues(d.gh, d.cfg, area)
                     }) {
@@ -370,7 +546,11 @@ fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
                         }
                         Err(e) if e.kind.waits() => {
                             return Ok(Owed::Outage(
-                                Pending::Merge { pr, head_sha },
+                                Pending::Merge {
+                                    pr,
+                                    head_sha,
+                                    squashed: Vec::new(),
+                                },
                                 format!("finding the issue of area {area}: {e}"),
                             ));
                         }
@@ -393,6 +573,7 @@ fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
                         Pending::Merge {
                             pr,
                             head_sha: head_sha.clone(),
+                            squashed,
                         },
                         format!("reading PR #{pr} back after its merge call: {e}"),
                     ));
@@ -449,8 +630,27 @@ fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
     }
 }
 
-/// Writes `area_built` for a merge, then the rulings left unread: the area is done.
+/// Writes `merged_squashed` (0.3.0, #100) for PR `pr`, merged with a squash for the changes
+/// `squashed` of its own commits; nothing when there are none.
+fn squashed_event(d: &Driver, area: &str, pr: u64, squashed: Vec<Squashed>) -> Step {
+    if squashed.is_empty() {
+        return Ok(());
+    }
+    emit(
+        d,
+        Event::MergedSquashed {
+            area: area.to_string(),
+            pr,
+            commits: squashed,
+        },
+    )
+}
+
+/// Writes `area_built` for a merge settled after a wait, then the rulings left unread: the area is
+/// done. Its submodule pins are read from the merge (0.3.0, #66), and said to be unknown when they
+/// cannot be.
 fn built(d: &Driver, area: &str, pr: u64, merge_sha: String, head_sha: String) -> Step {
+    let read = crate::gate::pins::merged_pins(d.gh, d.cfg, &merge_sha, &head_sha);
     emit(
         d,
         Event::AreaBuilt {
@@ -458,6 +658,10 @@ fn built(d: &Driver, area: &str, pr: u64, merge_sha: String, head_sha: String) -
             pr,
             merge_sha,
             head_sha,
+            pins: read.pins,
+            pins_unknown: read.unknown,
+            pins_refused: read.refused,
+            totals: area_totals(d, area),
         },
     )?;
     // The record as the look left it: what was read before the merge.
@@ -465,7 +669,8 @@ fn built(d: &Driver, area: &str, pr: u64, merge_sha: String, head_sha: String) -
         Ok(r) => r.area(area),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
     };
-    rulings_after_merge(d, area, &record)
+    rulings_after_merge(d, area, &record)?;
+    after_merge(d, area)
 }
 
 /// One area, until it is built (`Ok`) or the run ends.
@@ -529,11 +734,33 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 pr,
                 merge_sha,
                 head_sha,
+                pins,
+                squashed,
+            } => {
+                squashed_event(d, area, pr, squashed)?;
+                emit(
+                    d,
+                    Event::AreaBuilt {
+                        area: area.to_string(),
+                        pr,
+                        merge_sha,
+                        head_sha,
+                        pins,
+                        pins_unknown: false,
+                        pins_refused: false,
+                        totals: area_totals(d, area),
+                    },
+                )?;
+                rulings_after_merge(d, area, &record)?;
+                return after_merge(d, area);
             }
-            | Next::Repaired {
+            Next::Repaired {
                 pr,
                 merge_sha,
                 head_sha,
+                pins,
+                pins_unknown,
+                pins_refused,
             } => {
                 emit(
                     d,
@@ -542,13 +769,22 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                         pr,
                         merge_sha,
                         head_sha,
+                        pins,
+                        pins_unknown,
+                        pins_refused,
+                        totals: area_totals(d, area),
                     },
                 )?;
                 rulings_after_merge(d, area, &record)?;
-                return Ok(());
+                return after_merge(d, area);
             }
             Next::NeedsOwner(r, pr, text) => return owner_pr(d, area, r, pr, text),
-            Next::MergedNotMarked { pr, detail } => {
+            Next::MergedNotMarked {
+                pr,
+                detail,
+                squashed,
+            } => {
+                squashed_event(d, area, pr, squashed)?;
                 return owner_pr(d, area, OwnerReason::GithubError, Some(pr), detail);
             }
             // GitHub could not be reached: no session, no merge; every read again after the wait.
@@ -562,6 +798,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 pr,
                 head_sha,
                 detail,
+                squashed,
             } => {
                 emit(
                     d,
@@ -572,7 +809,11 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                         detail: detail.clone(),
                     },
                 )?;
-                pending = Some(Pending::Merge { pr, head_sha });
+                pending = Some(Pending::Merge {
+                    pr,
+                    head_sha,
+                    squashed,
+                });
                 refused = None;
                 github_wait(d, area, &mut rows.last_why, status, detail)?;
                 continue;
@@ -583,7 +824,10 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 merge_sha,
                 head_sha,
                 detail,
+                squashed,
             } => {
+                // The merge is made: what it squashed is said now; only the marking is owed.
+                squashed_event(d, area, pr, squashed)?;
                 pending = Some(Pending::Marking {
                     issue,
                     pr,
@@ -766,12 +1010,31 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         Ok(_) => return Err(Halt::End(RunEndReason::SessionsUsedUp)),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
     };
+    // Nothing recorded and no session counted: the area's first session, or a `sessions.toml`
+    // the admin deleted.
+    let not_yet = start == crate::state::Start::NotYet;
     // How far behind the worktree may be (final review, I1): never unbounded where a record must
     // be, so a record that is gone or unreadable stops before the worktree is looked at.
     let since = match area_start::bound(d, area, start) {
         Ok(since) => since,
         Err(why) => return owner(d, area, OwnerReason::Config, why),
     };
+    // Where the area starts, with nothing recorded yet: the integration branch's newest commit,
+    // read before the update (plan 2's carried C1), so an owner's merge into it during the update
+    // never makes the record newer than where the session starts. With nothing recorded and no
+    // session counted, it bounds this check too, so a deleted `sessions.toml` never lets a check
+    // run without its bound. An area with sessions from before records were kept stays unbounded
+    // once, as before.
+    let at_start = match since {
+        Some(_) => None,
+        None => match area_start::newest(d) {
+            Ok(at) => Some(at),
+            Err(why) => return not_started(d, area, why, status, rows),
+        },
+    };
+    let bound = since
+        .clone()
+        .or_else(|| at_start.clone().filter(|_| not_yet));
     // 2 and 3: the build user's side, the update, the tamper check. GitHub not reached: waited
     // out, then the loop starts again at its top.
     let spent_in = d.paths.session_log(area, d.clock.now());
@@ -779,7 +1042,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         folder_links,
         not_updated,
         worktree,
-    } = match before_session(d, area, &spent_in, since.as_deref())? {
+    } = match before_session(d, area, &spent_in, bound.as_deref())? {
         Ok(ready) => ready,
         Err(why) => return not_started(d, area, why, status, rows),
     };
@@ -825,10 +1088,10 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     }
     // The commit the area starts from, recorded before its first session is counted (final
     // review, I1), or before the next one of an area that had sessions before records were kept.
-    let recorded_now = match since {
-        Some(_) => None,
-        None => match area_start::record(d, area) {
-            Ok(at) => (!first).then_some(at),
+    let recorded_now = match at_start {
+        None => None,
+        Some(at) => match area_start::record(d, area, &at) {
+            Ok(()) => (!first).then_some(at),
             Err(why) => return not_started(d, area, why, status, rows),
         },
     };
@@ -947,6 +1210,8 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     };
     let out = announced(d, &mut run, folder_links, status);
     session_over(d, status);
+    // The session started and ended: the next one's first `journal_missed` is notified again.
+    d.journal_told.0.replace(None);
     out
 }
 
@@ -1218,6 +1483,8 @@ fn plan_again(d: &Driver, run: &mut Run) -> Step<Result<(), (OwnerReason, String
 /// ended the session: the file is kept for the next run).
 fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
     let (area, n, log) = (run.area, run.n, run.log);
+    // The session's figures are read from its log, and kept in `usage.json`, as its end is
+    // written: once per session, after its last call (0.3.0, #82).
     let ended_with =
         |exit_code: i32, reason: SessionEndReason, detail: String| Event::SessionEnded {
             area: area.to_string(),
@@ -1225,6 +1492,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             exit_code,
             reason,
             detail,
+            usage: keep_usage(d, area, n, log),
         };
     // The session watches the same as every wait: a signal, or the stop file saying `abort`.
     let watch = || d.clock.interrupted();
@@ -1239,7 +1507,9 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
         .session(&d.cfg.name, area, &body, log, &watch, &|| now_text(d));
     let mut took = d.clock.monotonic().saturating_sub(t0);
     // Any accept request is spent by the call that just returned, before any retry.
-    let mut withdrawn = match spend_request(d, log, accepted_in(&result))? {
+    let spent = spend_request(d, log, accepted_in(&result), refused_in(&result))?;
+    journal_missed(d, area, "session", unjournaled_in(&result), log)?;
+    let mut withdrawn = match spent {
         Ok(w) => w,
         Err(e) => {
             session_over(d, status);
@@ -1314,7 +1584,9 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                         .starter
                         .session(&d.cfg.name, area, &body, log, &watch, &|| now_text(d));
                     took = d.clock.monotonic().saturating_sub(t0);
-                    match spend_request(d, log, accepted_in(&result))? {
+                    let spent = spend_request(d, log, accepted_in(&result), refused_in(&result))?;
+                    journal_missed(d, area, "session", unjournaled_in(&result), log)?;
+                    match spent {
                         Ok(w) if w.is_empty() => {}
                         Ok(w) => withdrawn = w,
                         Err(e) => {
@@ -1383,7 +1655,23 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
         // reason is the refusal's word, or a changed configuration (M2).
         SessionReply::Refused(why) => {
             emit(d, ended(NO_EXIT_CODE, SessionEndReason::Failed))?;
-            owner(d, area, refusal_reason(&why), why)
+            let reason = refusal_reason(&why);
+            // Its decision not written to the journal with `stop_on_write_failure = true` (0.3.0,
+            // #94, ruling R29): the session never started, so it is given back, and no step after
+            // it is owed. The run stops as before the session was counted.
+            if reason == OwnerReason::Journal {
+                let given = Counts::update(d.paths, |c| failed::give_back(d, c, area));
+                if let Err(e) = given {
+                    return owner(
+                        d,
+                        area,
+                        OwnerReason::Config,
+                        format!("{why}; the session could not be given back: {e}"),
+                    );
+                }
+                unsaved(d.paths);
+            }
+            owner(d, area, reason, why)
         }
         // Only a session that finished can mark rulings read (decision 9: it relies on the
         // exit line, which a session set on cheating could fake).
@@ -1443,16 +1731,103 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
     }
 }
 
+/// Session `n` of `area`'s tokens and cost, from the last `result` line of its `log`, appended to
+/// `usage.json` with the run (0.3.0, #82). Advisory: a file that cannot be read or written is noted
+/// in the session's log and on the driver's output, and stops nothing; the figures still go into
+/// `session_ended`.
+fn keep_usage(d: &Driver, area: &str, n: u32, log: &Path) -> Option<crate::state::Usage> {
+    let usage = crate::session::usage_of(log);
+    let entry = crate::state::SessionUsage {
+        area: area.to_string(),
+        session: n,
+        run: d.log.run().to_string(),
+        usage: usage.clone(),
+    };
+    if let Err(e) = crate::state::UsageRecord::append(d.paths, entry) {
+        let line = format!(
+            "the session's tokens and cost could not be kept in {}: {e}; the area's and the run's \
+             totals count it as unknown",
+            d.paths.usage().display()
+        );
+        note(log, &format!("factoryctl-driver: {line}"));
+        eprintln!("factoryctl: area {area}, session {n}: {line}");
+        d.usage_missed.note(area);
+    }
+    usage
+}
+
+/// The totals of the sessions in `usage.json` that `of` chooses (0.3.0, #82); `None`, printed, when
+/// the file cannot be read.
+fn usage_totals(
+    d: &Driver,
+    of: impl Fn(&crate::state::UsageRecord) -> crate::state::Totals,
+) -> Option<crate::state::Totals> {
+    match crate::state::UsageRecord::load(d.paths) {
+        Ok(record) => Some(of(&record)),
+        Err(e) => {
+            eprintln!("factoryctl: the sessions' tokens and cost cannot be read: {e}");
+            None
+        }
+    }
+}
+
+/// The area's totals across runs, for `area_built`, with its sessions of this run whose figures
+/// could not be kept as unknown.
+fn area_totals(d: &Driver, area: &str) -> Option<crate::state::Totals> {
+    usage_totals(d, |r| {
+        let mut t = r.area(area);
+        t.add_unknown(d.usage_missed.of(area));
+        t
+    })
+}
+
+/// The run's totals, for `run_ended`, with its sessions whose figures could not be kept as unknown.
+fn run_totals(d: &Driver) -> Option<crate::state::Totals> {
+    usage_totals(d, |r| {
+        let mut t = r.run(d.log.run());
+        t.add_unknown(d.usage_missed.all());
+        t
+    })
+}
+
 /// The reason to stop on for a refusal by the root step (its first line, trusted): its word
-/// ([`crate::session::refusal_word`]: `several_builds`, `user_manager`, `groups`, the last as
-/// `config`), or else a changed configuration, as for a session (0.2.0, Task 15, review M2).
+/// ([`crate::session::refusal_word`]: `several_builds`, `user_manager`, `journal` (0.3.0, #94),
+/// `groups` and `tool_config`, the last two as `config`), or else a changed configuration, as for a session (0.2.0, Task 15, review M2).
 fn refusal_reason(text: &str) -> OwnerReason {
     match crate::session::refusal_word(text) {
         Some("several_builds") => OwnerReason::SeveralBuilds,
         Some("user_manager") => OwnerReason::UserManager,
+        Some("journal") => OwnerReason::Journal,
         Some(_) => OwnerReason::Config,
         None => OwnerReason::ConfigChanged,
     }
+}
+
+/// The root step's decision on a `request` for `area` was not written to factoryctl's journal
+/// (`why`, its `unjournaled` line; 0.3.0, #94): a line in `log`, and `journal_missed`, notified
+/// for the first of a session only ([`JournalTold`]). Nothing when `why` is `None`. Called before
+/// anything that can stop the run, so it is never lost (ruling R29).
+fn journal_missed(d: &Driver, area: &str, request: &str, why: Option<&String>, log: &Path) -> Step {
+    let Some(why) = why else {
+        return Ok(());
+    };
+    note(
+        log,
+        &format!(
+            "factoryctl-driver: the root step's decision on the {request} request was not \
+             written to factoryctl's journal: {why}"
+        ),
+    );
+    let first = d.journal_told.0.borrow().as_deref() != Some(area);
+    let event = Event::JournalMissed {
+        area: area.to_string(),
+        request: request.to_string(),
+        detail: why.clone(),
+    };
+    if emit_as(d, event, Some(first))? && first {
+        d.journal_told.0.replace(Some(area.to_string()));
+    }
+    Ok(())
 }
 
 /// `first; second`, or `first` alone when `second` is empty.
@@ -1485,6 +1860,22 @@ fn result_end(result: &Result<SessionRun, StartError>, log: &Path) -> (i32, Sess
     }
 }
 
+/// The root step's refusal on a session call's connection (its first line).
+fn refused_in(result: &Result<SessionRun, StartError>) -> Option<&str> {
+    match result {
+        Ok(SessionRun {
+            reply: SessionReply::Refused(why),
+            ..
+        }) => Some(why),
+        _ => None,
+    }
+}
+
+/// The root step's `unjournaled` note on a session call's connection.
+fn unjournaled_in(result: &Result<SessionRun, StartError>) -> Option<&String> {
+    result.as_ref().ok().and_then(|r| r.unjournaled.as_ref())
+}
+
 /// What the root step accepted on a session call's connection.
 fn accepted_in(result: &Result<SessionRun, StartError>) -> Option<Accepted> {
     result.as_ref().ok().and_then(|r| r.accepted.clone())
@@ -1510,6 +1901,7 @@ fn spend_request(
     d: &Driver,
     log: &Path,
     accepted: Option<Accepted>,
+    refused: Option<&str>,
 ) -> Step<Result<String, String>> {
     let request = read_accept_request(&d.paths.accept_config());
     let existed = match remove_accept_request(d.paths) {
@@ -1546,6 +1938,29 @@ fn spend_request(
                  the driver did not give: the owner must check those paths",
                 a.paths
             )))
+        }
+        // The root step used the request and recorded its baseline, then refused because its
+        // entry could not be written to the journal (`stop_on_write_failure = true`; ruling R28):
+        // spent, not withdrawn, and said so.
+        None if existed
+            && refused
+                .and_then(crate::session::accept_used_unjournaled)
+                .is_some_and(|used| matches!(&request, Ok(Some(r)) if r.nonce == used)) =>
+        {
+            note(
+                log,
+                "factoryctl-driver: the root step used the accept request and recorded the new \
+                 baseline, but its decision was not written to factoryctl's journal, so it \
+                 refused",
+            );
+            emit(d, Event::ConfigAcceptedUnjournaled {})?;
+            if let Ok(Some(AcceptRequest {
+                staged: Some(hash), ..
+            })) = &request
+            {
+                remove_staged_copy(d.paths, hash, log);
+            }
+            Ok(Ok(String::new()))
         }
         None if existed => {
             let w = format!(
@@ -1642,6 +2057,8 @@ pub fn record_setup_failure(
         exit_code: 5,
         reason: RunEndReason::Setup,
         detail: problems.join("; "),
+        // The checks failed before any session.
+        totals: Some(crate::state::Totals::default()),
     };
     let written = paths
         .ensure()
@@ -1749,7 +2166,13 @@ fn before_session(
         let sent = d.starter.update(&d.cfg.name, &watch, &|| now_text(d));
         // Any accept request is spent by the call that just returned, as after a session.
         let accepted = sent.as_ref().ok().and_then(|r| r.accepted.clone());
-        let spent = spend_request(d, log, accepted)?;
+        let refused = match &sent {
+            Err(StartError::Refused(why)) => Some(why.as_str()),
+            _ => None,
+        };
+        let spent = spend_request(d, log, accepted, refused)?;
+        let unjournaled = sent.as_ref().ok().and_then(|r| r.unjournaled.as_ref());
+        journal_missed(d, area, "update", unjournaled, log)?;
         // Logged whatever stops the run next.
         if let Ok(UpdateRun {
             answer: Ok(Updated::Moved { from, to }),

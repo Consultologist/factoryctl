@@ -162,8 +162,33 @@ impl Script {
         }
     }
 
+    /// The script, with no submodule at either head nor at its merge base.
     fn fake(self, cfg: &BuildConfig) -> FakeGh {
-        let mut gh = FakeGh::new();
+        let mut gh = self.bare(cfg);
+        common::pins::no_pins(&mut gh, cfg, HEAD);
+        common::pins::no_pins(&mut gh, cfg, HEAD2);
+        gh
+    }
+
+    /// The script, without the pins' check's answers; each head's commits are one, the head
+    /// itself, on the pins' merge base.
+    fn bare(self, cfg: &BuildConfig) -> FakeGh {
+        let mut gh = self.bare_after(cfg, FakeGh::new());
+        common::commits::one_commit(&mut gh, cfg, HEAD);
+        common::commits::one_commit(&mut gh, cfg, HEAD2);
+        gh
+    }
+
+    /// The script, added to `gh` after what it holds, without the pins' check's answers nor a list
+    /// of commits: only the integration branch's newest commit, which the commits' check reads.
+    fn bare_after(self, cfg: &BuildConfig, gh: FakeGh) -> FakeGh {
+        let mut gh = gh;
+        branch_at(
+            &mut gh,
+            &cfg.repository,
+            &cfg.integration_branch,
+            common::pins::INTEGRATION_HEAD,
+        );
         gh.on(Method::Get, &pulls_path(cfg), self.prs);
         for d in self.details {
             gh.on(Method::Get, DETAIL, d);
@@ -244,6 +269,8 @@ fn merges_with_sha() {
             pr: 12,
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
+            pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(puts(&gh), [fields("merge", HEAD)]);
@@ -277,6 +304,8 @@ fn waits_then_merges() {
             pr: 12,
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
+            pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -324,6 +353,8 @@ fn runs_not_all_listed_waits() {
             pr: 12,
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
+            pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -370,6 +401,8 @@ fn head_moved_restarts() {
             pr: 12,
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD2.to_string(),
+            pins: vec![],
+            squashed: vec![],
         }
     );
     let read_new = gh
@@ -552,6 +585,53 @@ fn retargeted_before_merge_not_yet() {
     assert!(puts(&gh).is_empty());
 }
 
+/// Retargeted after the gate's last read, before its merge call (final review I3, ruling R36):
+/// GitHub's merge pins only the head, so the merge goes into the new base. The read after it sees
+/// that: the owner, never `Merged`.
+#[test]
+fn retargeted_during_the_merge_call_needs_owner() {
+    let (_t, cfg, protected) = m39();
+    let mut moved = detail(&cfg, HEAD);
+    moved["base"]["ref"] = json!("main");
+    let mut script = Script::good(&cfg);
+    script.details = vec![
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        Ok(moved),
+    ];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::MergedElsewhere, d)
+            if d.contains("PR #12 was merged at head")
+                && d.contains(
+                    "as merge-commit into main, not into the integration branch m39-build",
+                ) => {}
+        other => panic!("want merged_elsewhere, got {other:?}"),
+    }
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+}
+
+/// The read after a merge fails: the merge is not called made into the integration branch; the
+/// owner looks (a next run marks the area built only from a pull request merged into it).
+#[test]
+fn unread_after_the_merge_needs_owner() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.details = vec![
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        http(502, "Bad Gateway"),
+    ];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    github_error(&got, "PR #12 was merged at head");
+    github_error(&got, "which branch it went into");
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+}
+
 /// The re-read just before the merge fails once: no merge is attempted, the gate reads again at
 /// the next poll and merges.
 #[test]
@@ -573,6 +653,8 @@ fn reread_error_before_merge_retried() {
             pr: 12,
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
+            pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -594,6 +676,8 @@ fn gate_read_error_then_success_merges() {
             pr: 12,
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD.to_string(),
+            pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -797,6 +881,8 @@ fn head_moved_during_gather_regathers() {
             pr: 12,
             merge_sha: "merge-commit".to_string(),
             head_sha: HEAD2.to_string(),
+            pins: vec![],
+            squashed: vec![],
         }
     );
     assert_eq!(count(&gh, FILES), 2, "the files were not read again");
@@ -1253,9 +1339,15 @@ fn merge_call_rows() {
                     pr,
                     head_sha,
                     detail,
+                    squashed,
                 },
                 "unknown",
-            ) => *pr == 12 && head_sha == HEAD && detail.contains("whether it merged is not known"),
+            ) => {
+                *pr == 12
+                    && head_sha == HEAD
+                    && detail.contains("whether it merged is not known")
+                    && squashed.is_empty()
+            }
             (GateOutcome::NeedsOwner(OwnerReason::GithubError, d), "owner") => {
                 d.contains("was refused")
             }
@@ -1424,7 +1516,9 @@ fn plan_checked_again_just_before_the_merge() {
         };
         let clock = FakeClock::new();
         let got = run_gate(&gh, &clock, &cfg, &protected, AREA, &record(), &paths);
-        assert_eq!(gh.reads.get(), 3, "{name}");
+        // A merge is read once more after it, for its base (final review I3).
+        let reads = if name == "same" { 4 } else { 3 };
+        assert_eq!(gh.reads.get(), reads, "{name}");
         let right = match name {
             "same" => matches!(got, GateOutcome::Merged { .. }),
             "another" => matches!(got, GateOutcome::NotYet(WaitReason::PlanUnread, _)),
@@ -1432,5 +1526,1602 @@ fn plan_checked_again_just_before_the_merge() {
         };
         assert!(right, "{name}: {got:?}");
         assert_eq!(puts(&fake).len(), usize::from(name == "same"), "{name}");
+    }
+}
+
+// ---- submodule pins (0.3.0, plan 3, Task 1: #65, #66) ----
+
+use common::pins::{BRANCH_HEAD, PIN_BASE, branch_at, compare, file, status, sub, trees};
+use factoryctl::gate::pins::Pin;
+
+/// The content repository the fixture lists first.
+const PF: &str = "Consultologist/consultologist-package-format";
+/// A submodule's path in the build's repository.
+const AT: &str = "external/package-format";
+/// The pin before the PR, and the one it moves to.
+const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// `.gitmodules` naming `AT` at `url`.
+fn gitmodules(url: &str) -> Vec<u8> {
+    format!("[submodule \"{AT}\"]\n\tpath = {AT}\n\turl = {url}\n").into_bytes()
+}
+
+/// The usual address of `PF`.
+fn pf_modules() -> Vec<u8> {
+    gitmodules("https://github.com/Consultologist/consultologist-package-format.git")
+}
+
+/// The good script, with `base` at the merge base and `at_head` at the head, plus `.gitmodules`
+/// holding `modules` when it is given.
+fn pinned(
+    cfg: &BuildConfig,
+    base: Vec<Value>,
+    at_head: Vec<Value>,
+    modules: Option<&[u8]>,
+) -> FakeGh {
+    let mut gh = Script::good(cfg).bare(cfg);
+    let mut at_head = at_head;
+    let mut blobs: Vec<&[u8]> = Vec::new();
+    if let Some(m) = modules {
+        at_head.push(file(".gitmodules", m));
+        blobs.push(m);
+    }
+    trees(&mut gh, cfg, HEAD, base, at_head, &blobs);
+    gh
+}
+
+/// `to` is on `PF`'s integration branch: `identical` (its head) or behind it.
+fn on_branch(gh: &mut FakeGh, cfg: &BuildConfig, to: &str, identical: bool) {
+    on_branch_of(gh, cfg, PF, to, identical);
+}
+
+/// `to` is on `content`'s integration branch, compared with the branch's newest commit's id: `identical`
+/// (the pin is that commit) or behind it ([`BRANCH_HEAD`]).
+fn on_branch_of(gh: &mut FakeGh, cfg: &BuildConfig, content: &str, to: &str, identical: bool) {
+    let (newest, answer) = if identical {
+        (to, status("identical", 0))
+    } else {
+        (BRANCH_HEAD, status("ahead", 0))
+    };
+    branch_at(gh, content, &cfg.integration_branch, newest);
+    compare(gh, content, to, newest, answer);
+}
+
+/// `OLD` is an ancestor of `NEW`.
+fn forward(gh: &mut FakeGh) {
+    compare(gh, PF, OLD, NEW, status("ahead", 0));
+}
+
+fn moved_pin() -> Pin {
+    Pin {
+        path: AT.into(),
+        repository: PF.into(),
+        from: Some(OLD.into()),
+        to: NEW.into(),
+    }
+}
+
+fn merged_with(pins: Vec<Pin>) -> GateOutcome {
+    GateOutcome::Merged {
+        pr: 12,
+        merge_sha: "merge-commit".to_string(),
+        head_sha: HEAD.to_string(),
+        pins,
+        squashed: vec![],
+    }
+}
+
+/// Every call made to a content repository or for a tree.
+fn pin_reads(gh: &FakeGh) -> usize {
+    gh.calls()
+        .iter()
+        .filter(|(_, p, _)| p.contains("/git/") || p.contains("/compare/"))
+        .count()
+}
+
+/// The PRs that merge: no submodule, none moved (no `.gitmodules` read), a pin moved forward onto
+/// the content repository's integration branch or to its head, and a new submodule of a listed
+/// repository. Each merge carries the pins it moved.
+#[test]
+fn pins_that_merge() {
+    let (_t, cfg, protected) = m39();
+    let rows: Vec<(&str, FakeGh, Vec<Pin>)> = vec![
+        (
+            "no submodule",
+            pinned(
+                &cfg,
+                vec![file("README.md", b"a")],
+                vec![file("README.md", b"b")],
+                None,
+            ),
+            vec![],
+        ),
+        (
+            "none moved",
+            pinned(&cfg, vec![sub(AT, OLD)], vec![sub(AT, OLD)], None),
+            vec![],
+        ),
+        (
+            "moved forward, behind the branch's head",
+            {
+                let mut gh = pinned(
+                    &cfg,
+                    vec![sub(AT, OLD)],
+                    vec![sub(AT, NEW)],
+                    Some(&pf_modules()),
+                );
+                on_branch(&mut gh, &cfg, NEW, false);
+                forward(&mut gh);
+                gh
+            },
+            vec![moved_pin()],
+        ),
+        (
+            "moved forward, at the branch's head",
+            {
+                let mut gh = pinned(
+                    &cfg,
+                    vec![sub(AT, OLD)],
+                    vec![sub(AT, NEW)],
+                    Some(&pf_modules()),
+                );
+                on_branch(&mut gh, &cfg, NEW, true);
+                forward(&mut gh);
+                gh
+            },
+            vec![moved_pin()],
+        ),
+        (
+            "a new submodule of a listed repository",
+            {
+                let mut gh = pinned(&cfg, vec![], vec![sub(AT, NEW)], Some(&pf_modules()));
+                on_branch(&mut gh, &cfg, NEW, true);
+                gh
+            },
+            vec![Pin {
+                from: None,
+                ..moved_pin()
+            }],
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, gh, pins) in rows {
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        if got != merged_with(pins) {
+            bad.push(format!("{name}: {got:?}"));
+        }
+        if puts(&gh) != [fields("merge", HEAD)] {
+            bad.push(format!("{name}: not exactly one merge call"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// No pin moved: `.gitmodules` is never read.
+#[test]
+fn no_moved_pin_reads_no_gitmodules() {
+    let (_t, cfg, protected) = m39();
+    let gh = pinned(&cfg, vec![sub(AT, OLD)], vec![sub(AT, OLD)], None);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(got, merged_with(vec![]));
+    assert!(
+        !gh.calls().iter().any(|(_, p, _)| p.contains("/git/blobs/")),
+        "{:?}",
+        gh.calls()
+    );
+}
+
+/// Every address form the design understands, with or without `.git`, names the listed repository
+/// (GitHub's names are the same whatever their letter case).
+#[test]
+fn address_forms() {
+    let (_t, cfg, protected) = m39();
+    let mut bad = Vec::new();
+    for url in [
+        "https://github.com/Consultologist/consultologist-package-format",
+        "https://github.com/Consultologist/consultologist-package-format.git",
+        "git@github.com:Consultologist/consultologist-package-format",
+        "git@github.com:Consultologist/consultologist-package-format.git",
+        "ssh://git@github.com/Consultologist/consultologist-package-format",
+        "ssh://git@github.com/Consultologist/consultologist-package-format.git",
+        "../consultologist-package-format",
+        "../consultologist-package-format.git",
+        "https://github.com/consultologist/Consultologist-Package-Format.git",
+    ] {
+        let modules = gitmodules(url);
+        let mut gh = pinned(&cfg, vec![sub(AT, OLD)], vec![sub(AT, NEW)], Some(&modules));
+        on_branch(&mut gh, &cfg, NEW, true);
+        forward(&mut gh);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        if got != merged_with(vec![moved_pin()]) {
+            bad.push(format!("{url}: {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A stop for the owner (`submodule_pin`), naming the path, and both commits when there are two;
+/// never a merge call.
+fn pin_stop(
+    name: &str,
+    gh: &FakeGh,
+    cfg: &BuildConfig,
+    protected: &Protected,
+    want: &str,
+    bad: &mut Vec<String>,
+) {
+    let got = run(gh, &FakeClock::new(), cfg, protected);
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::SubmodulePin, d)
+            if d.contains(want) && d.contains(AT) && d.contains("PR #12") => {}
+        _ => bad.push(format!(
+            "{name}: want submodule_pin with {want:?}, got {got:?}"
+        )),
+    }
+    if !puts(gh).is_empty() {
+        bad.push(format!("{name}: a merge call was made"));
+    }
+}
+
+/// The PRs that stop for the owner, each naming the path and both commits: a commit GitHub does
+/// not have, one on another branch only, one older than the pin it replaces, a repository not in
+/// `[content_repositories]`, a removed submodule, no `.gitmodules`, a content repository without
+/// the integration branch.
+#[test]
+fn pins_that_stop() {
+    let (_t, cfg, protected) = m39();
+    let branch = cfg.integration_branch.clone();
+    let moved =
+        |modules: &[u8]| pinned(&cfg, vec![sub(AT, OLD)], vec![sub(AT, NEW)], Some(modules));
+    let not_found = || http(404, "Not Found");
+    let rows: Vec<(&str, FakeGh, String)> = vec![
+        (
+            "a commit GitHub does not have",
+            {
+                let mut gh = moved(&pf_modules());
+                branch_at(&mut gh, PF, &branch, BRANCH_HEAD);
+                compare(&mut gh, PF, NEW, BRANCH_HEAD, not_found());
+                gh.on(
+                    Method::Get,
+                    &format!("repos/{PF}/git/commits/{NEW}"),
+                    not_found(),
+                );
+                gh
+            },
+            format!("GitHub does not have commit {NEW}"),
+        ),
+        (
+            "a commit on another branch only",
+            {
+                let mut gh = moved(&pf_modules());
+                branch_at(&mut gh, PF, &branch, BRANCH_HEAD);
+                compare(&mut gh, PF, NEW, BRANCH_HEAD, status("diverged", 2));
+                gh.on(
+                    Method::Get,
+                    &format!("repos/{PF}/git/commits/{NEW}"),
+                    Ok(json!({"sha": NEW})),
+                );
+                gh
+            },
+            format!("{NEW} is not on {PF}'s branch {branch}"),
+        ),
+        (
+            "a commit older than the pin it replaces",
+            {
+                let mut gh = moved(&pf_modules());
+                on_branch(&mut gh, &cfg, NEW, false);
+                compare(&mut gh, PF, OLD, NEW, status("behind", 3));
+                compare(&mut gh, PF, NEW, OLD, status("ahead", 0));
+                gh
+            },
+            format!("{NEW} is older than {OLD}"),
+        ),
+        (
+            "apart from the pin it replaces",
+            {
+                let mut gh = moved(&pf_modules());
+                on_branch(&mut gh, &cfg, NEW, false);
+                compare(&mut gh, PF, OLD, NEW, status("diverged", 3));
+                compare(&mut gh, PF, NEW, OLD, status("diverged", 1));
+                gh
+            },
+            format!("{OLD} is not an ancestor of {NEW}"),
+        ),
+        (
+            "a repository not in [content_repositories]",
+            { moved(&gitmodules("https://github.com/Consultologist/elsewhere")) },
+            "Consultologist/elsewhere is not one of [content_repositories]".to_string(),
+        ),
+        (
+            "the build's own repository",
+            { moved(&gitmodules("../Consultologist-Blazor")) },
+            "Consultologist/Consultologist-Blazor is not one of [content_repositories]".to_string(),
+        ),
+        (
+            "a removed submodule",
+            { pinned(&cfg, vec![sub(AT, OLD)], vec![], Some(&pf_modules())) },
+            format!("removed (its pin was {OLD})"),
+        ),
+        (
+            "a submodule replaced by a file",
+            {
+                pinned(
+                    &cfg,
+                    vec![sub(AT, OLD)],
+                    vec![file(AT, b"x")],
+                    Some(&pf_modules()),
+                )
+            },
+            format!("removed (its pin was {OLD})"),
+        ),
+        (
+            "no .gitmodules",
+            { pinned(&cfg, vec![sub(AT, OLD)], vec![sub(AT, NEW)], None) },
+            "no .gitmodules".to_string(),
+        ),
+        (
+            ".gitmodules without the path",
+            { moved(b"[submodule \"other\"]\n\tpath = other\n\turl = ../consultologist-agents\n") },
+            "names no submodule at".to_string(),
+        ),
+        (
+            "a content repository without the integration branch",
+            {
+                let mut gh = moved(&pf_modules());
+                gh.on(
+                    Method::Get,
+                    &format!("repos/{PF}/branches/{branch}"),
+                    not_found(),
+                );
+                gh
+            },
+            format!("{PF} has no branch {branch}"),
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, gh, want) in rows {
+        pin_stop(name, &gh, &cfg, &protected, &want, &mut bad);
+        // Each stop with two commits names both.
+        if !name.contains("removed") && !name.contains("replaced") {
+            let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+            if let GateOutcome::NeedsOwner(_, d) = &got
+                && !(d.contains(OLD) && d.contains(NEW))
+            {
+                bad.push(format!("{name}: both commits not named: {d}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Any other form of address stops, and so does a `.gitmodules` that cannot be read plainly: the
+/// address is shown escaped.
+#[test]
+fn other_addresses_stop() {
+    let (_t, cfg, protected) = m39();
+    let mut bad = Vec::new();
+    for url in [
+        "https://gitlab.com/Consultologist/consultologist-package-format",
+        "git://github.com/Consultologist/consultologist-package-format",
+        "http://github.com/Consultologist/consultologist-package-format",
+        "https://github.com/Consultologist/consultologist-package-format/",
+        "https://github.com/Consultologist/consultologist-package-format.git/",
+        "https://user@github.com/Consultologist/consultologist-package-format",
+        "https://github.com/Consultologist/consultologist-package-format/tree/main",
+        "./consultologist-package-format",
+        "../../Consultologist/consultologist-package-format",
+        "../",
+        "..",
+        "/srv/git/consultologist-package-format",
+        "file:///srv/git/consultologist-package-format",
+        "git@github.com:/Consultologist/consultologist-package-format",
+        "github.com:Consultologist/consultologist-package-format",
+        "ssh://github.com/Consultologist/consultologist-package-format",
+        "https://github.com/Consultologist/.git",
+        "https://github.com/../consultologist-package-format",
+    ] {
+        let gh = pinned(
+            &cfg,
+            vec![sub(AT, OLD)],
+            vec![sub(AT, NEW)],
+            Some(&gitmodules(url)),
+        );
+        pin_stop(url, &gh, &cfg, &protected, url, &mut bad);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A `.gitmodules` the gate cannot read the way git does stops, never guessed at: a quoted or
+/// escaped value, a continued line, two addresses for one submodule, two submodules at one path,
+/// a malformed section, a path with no address.
+#[test]
+fn unreadable_gitmodules_stop() {
+    let (_t, cfg, protected) = m39();
+    let url = "https://github.com/Consultologist/consultologist-package-format";
+    let mut bad = Vec::new();
+    for (name, text) in [
+        (
+            "a quoted address",
+            format!("[submodule \"{AT}\"]\n\tpath = {AT}\n\turl = \"{url}\"\n"),
+        ),
+        (
+            "an escape",
+            format!("[submodule \"{AT}\"]\n\tpath = {AT}\n\turl = {url}\\\n"),
+        ),
+        (
+            "a continued line",
+            format!("[submodule \"{AT}\"]\n\tpath = {AT}\n\tbranch = main\\\n\turl = {url}\n"),
+        ),
+        (
+            "two addresses",
+            format!("[submodule \"{AT}\"]\n\tpath = {AT}\n\turl = {url}\n\turl = {url}\n"),
+        ),
+        (
+            "two submodules at one path",
+            format!(
+                "[submodule \"a\"]\n\tpath = {AT}\n\turl = {url}\n[submodule \"b\"]\n\tpath = {AT}\n\turl = {url}\n"
+            ),
+        ),
+        (
+            "an old-style section",
+            format!("[submodule.{AT}]\n\tpath = {AT}\n\turl = {url}\n"),
+        ),
+        (
+            "a key on the section's line",
+            format!("[submodule \"{AT}\"] path = {AT}\n\turl = {url}\n"),
+        ),
+        (
+            "no address",
+            format!("[submodule \"{AT}\"]\n\tpath = {AT}\n"),
+        ),
+        (
+            "not UTF-8",
+            format!("[submodule \"{AT}\"]\n\tpath = {AT}\n\turl = {url}\n\t# \u{0}\n"),
+        ),
+    ] {
+        let mut bytes = text.into_bytes();
+        if name == "not UTF-8" {
+            bytes.push(0xff);
+        }
+        let gh = pinned(&cfg, vec![sub(AT, OLD)], vec![sub(AT, NEW)], Some(&bytes));
+        pin_stop(name, &gh, &cfg, &protected, ".gitmodules", &mut bad);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// What `.gitmodules` may hold besides: comments, other sections and keys, letter case in key
+/// names, spaces around `=`.
+#[test]
+fn gitmodules_as_git_writes_it() {
+    let (_t, cfg, protected) = m39();
+    let text = format!(
+        "# a comment\n; another\n[core]\n\turl = elsewhere\n[submodule \"{AT}\"]\n\tPath={AT}\n\
+         \tURL = ../consultologist-package-format   # trailing\n\tbranch = main\n\n\
+         [submodule \"agents\"]\n\tpath = external/agents\n\turl = ../consultologist-agents\n"
+    );
+    let mut gh = pinned(
+        &cfg,
+        vec![sub(AT, OLD)],
+        vec![sub(AT, NEW)],
+        Some(text.as_bytes()),
+    );
+    on_branch(&mut gh, &cfg, NEW, true);
+    forward(&mut gh);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(got, merged_with(vec![moved_pin()]));
+}
+
+/// A path that holds a control character is shown escaped, never raw.
+#[test]
+fn a_path_is_shown_escaped() {
+    let (_t, cfg, protected) = m39();
+    let odd = "external/a\u{1b}[2Jb";
+    let gh = pinned(&cfg, vec![sub(odd, OLD)], vec![], None);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::SubmodulePin, d) => {
+            assert!(!d.contains('\u{1b}'), "{d}");
+            assert!(d.contains("external/a\\x1b[2Jb"), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An outage while the pins are read is waited out, as every read of the gate is: it merges once
+/// GitHub answers; at the last poll it is the driver's capped wait, and nothing is merged.
+#[test]
+fn pins_outage_is_waited_out() {
+    use factoryctl::github::GhErrorKind::Unreachable;
+    let (_t, mut cfg, protected) = m39();
+    let outage = || kinded(None, "error connecting to api.github.com", Unreachable);
+    let path = format!("{R}/compare/{}...{HEAD}?per_page=1", cfg.integration_branch);
+
+    let mut gh = Script::good(&cfg).bare(&cfg);
+    gh.on(Method::Get, &path, outage());
+    common::pins::no_pins(&mut gh, &cfg, HEAD);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert_eq!(got, merged_with(vec![]));
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
+
+    cfg.gate.check_minutes = 2;
+    let mut gh = Script::good(&cfg).bare(&cfg);
+    gh.on(Method::Get, &path, outage());
+    // The head's tree, which the links' check reads first (#101), and its parent's, which the check
+    // of its own commits reads (#100).
+    common::pins::tree(&mut gh, &cfg, HEAD, vec![]);
+    common::pins::tree(&mut gh, &cfg, PIN_BASE, vec![]);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    match &got {
+        GateOutcome::Unreachable(t) => assert!(t.contains("merge base"), "{t}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(puts(&gh).is_empty());
+
+    // In a content repository too.
+    let mut gh = pinned(
+        &cfg,
+        vec![sub(AT, OLD)],
+        vec![sub(AT, NEW)],
+        Some(&pf_modules()),
+    );
+    branch_at(&mut gh, PF, &cfg.integration_branch, BRANCH_HEAD);
+    compare(&mut gh, PF, NEW, BRANCH_HEAD, outage());
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(matches!(got, GateOutcome::Unreachable(_)), "{got:?}");
+    assert!(puts(&gh).is_empty());
+}
+
+/// A tree that cannot be read otherwise (truncated) is never "no pin moved".
+#[test]
+fn truncated_tree_never_merges() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 1;
+    let mut gh2 = Script::good(&cfg).bare(&cfg);
+    gh2.on(
+        Method::Get,
+        &format!("{R}/compare/{}...{HEAD}?per_page=1", cfg.integration_branch),
+        Ok(json!({"merge_base_commit": {"sha": PIN_BASE}})),
+    );
+    common::pins::tree(&mut gh2, &cfg, PIN_BASE, vec![]);
+    gh2.on(
+        Method::Get,
+        &format!("{R}/git/commits/{HEAD}"),
+        Ok(json!({"tree": {"sha": "t-head"}})),
+    );
+    gh2.on(
+        Method::Get,
+        &format!("{R}/git/trees/t-head?recursive=1"),
+        Ok(json!({"truncated": true, "tree": []})),
+    );
+    let got = run(&gh2, &FakeClock::new(), &cfg, &protected);
+    // The links' check reads the head's tree first: a tree cut short stops for the owner at once
+    // (final review M2), never read again until the time runs out.
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::CommitListShort, d)
+            if d.contains("PR #12") && d.contains("truncated") => {}
+        other => panic!("want commit_list_short, got {other:?}"),
+    }
+    assert!(puts(&gh2).is_empty());
+}
+
+/// The pins' check's tree of the merge base cut short stops for the owner too (final review M2).
+#[test]
+fn truncated_merge_base_tree_stops() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 1;
+    // With a squash the commits' check reads nothing, so the pins' check is the one that reads
+    // the merge base's tree.
+    cfg.gate.merge_method = MergeMethod::Squash;
+    let mut gh2 = Script::good(&cfg).bare(&cfg);
+    common::pins::tree(&mut gh2, &cfg, HEAD, vec![]);
+    gh2.on(
+        Method::Get,
+        &format!("{R}/compare/{}...{HEAD}?per_page=1", cfg.integration_branch),
+        Ok(json!({"merge_base_commit": {"sha": PIN_BASE}})),
+    );
+    gh2.on(
+        Method::Get,
+        &format!("{R}/git/commits/{PIN_BASE}"),
+        Ok(json!({"tree": {"sha": "t-base"}})),
+    );
+    gh2.on(
+        Method::Get,
+        &format!("{R}/git/trees/t-base?recursive=1"),
+        Ok(json!({"truncated": true, "tree": []})),
+    );
+    let clock = FakeClock::new();
+    let got = run(&gh2, &clock, &cfg, &protected);
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::CommitListShort, d)
+            if d.contains("PR #12") && d.contains(PIN_BASE) && d.contains("truncated") => {}
+        other => panic!("want commit_list_short, got {other:?}"),
+    }
+    assert!(puts(&gh2).is_empty());
+    assert!(clock.sleeps().is_empty(), "{:?}", clock.sleeps());
+}
+
+/// The pins are the last check: while anything else would not merge (checks running here), no
+/// tree is read.
+#[test]
+fn pins_read_only_when_all_else_would_merge() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 2;
+    let mut script = Script::good(&cfg);
+    script.runs = vec![(runs_path(HEAD), Ok(pending()))];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(
+        matches!(got, GateOutcome::NotYet(WaitReason::Checks, _)),
+        "{got:?}"
+    );
+    assert_eq!(pin_reads(&gh), 0, "{:?}", gh.calls());
+}
+
+// ---- round 1: `.gitmodules` changes (R6), the branch's commit id (R9), the reader, more rows ----
+
+use common::pins::trees_with;
+
+/// The second content repository the fixture lists.
+const AGENTS: &str = "Consultologist/consultologist-agents";
+
+/// The good script with the trees given in full, `.gitmodules` included where the caller puts it;
+/// the integration branch's newest commit holds `integration` (the head's tree when `None`).
+fn with_trees(
+    cfg: &BuildConfig,
+    base: Vec<Value>,
+    at_head: Vec<Value>,
+    integration: Option<Vec<Value>>,
+    blobs: &[&[u8]],
+) -> FakeGh {
+    let mut gh = Script::good(cfg).bare(cfg);
+    let integration = integration.unwrap_or_else(|| at_head.clone());
+    trees_with(&mut gh, cfg, HEAD, base, at_head, integration, blobs);
+    gh
+}
+
+fn modules_at(path: &str, url: &str) -> Vec<u8> {
+    format!("[submodule \"{path}\"]\n\tpath = {path}\n\turl = {url}\n").into_bytes()
+}
+
+/// R6: a `.gitmodules` change with the pin unchanged is checked as a moved pin: an address now of a
+/// repository not listed stops; one of another listed repository whose integration branch holds the
+/// pin merges and is named; a renamed section with the same address and pin merges, naming nothing;
+/// a changed path, a new section and an unreadable new `.gitmodules` are judged as well.
+#[test]
+fn gitmodules_changes_are_checked() {
+    let (_t, cfg, protected) = m39();
+    let pf = pf_modules();
+    let elsewhere = gitmodules("https://github.com/Consultologist/elsewhere");
+    let agents = gitmodules("../consultologist-agents");
+    let renamed = format!(
+        "[submodule \"renamed\"]\n\tpath = {AT}\n\turl = https://github.com/Consultologist/consultologist-package-format.git\n"
+    )
+    .into_bytes();
+    let moved_path = modules_at("external/other", "../consultologist-package-format");
+    let bad = b"[submodule \"x\"] path = y\n".to_vec();
+    let same = |m: &[u8]| {
+        (
+            vec![sub(AT, OLD), file(".gitmodules", &pf)],
+            vec![sub(AT, OLD), file(".gitmodules", m)],
+        )
+    };
+    let unchanged = |repo: &str| Pin {
+        path: AT.into(),
+        repository: repo.into(),
+        from: Some(OLD.into()),
+        to: OLD.into(),
+    };
+    let mut bad_rows = Vec::new();
+
+    // Stops.
+    for (name, (base, head), blobs, want) in [
+        (
+            "an address now of a repository not listed",
+            same(&elsewhere),
+            vec![&pf[..], &elsewhere[..]],
+            "Consultologist/elsewhere is not one of [content_repositories]",
+        ),
+        (
+            "a changed path, the same pin",
+            same(&moved_path),
+            vec![&pf[..], &moved_path[..]],
+            "names no submodule at this path",
+        ),
+        (
+            "a new .gitmodules that cannot be read",
+            same(&bad),
+            vec![&pf[..], &bad[..]],
+            ".gitmodules at",
+        ),
+    ] {
+        let gh = with_trees(&cfg, base, head, None, &blobs);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        match &got {
+            GateOutcome::NeedsOwner(OwnerReason::SubmodulePin, d) if d.contains(want) => {}
+            other => bad_rows.push(format!("{name}: {other:?}")),
+        }
+        if !puts(&gh).is_empty() {
+            bad_rows.push(format!("{name}: merged"));
+        }
+    }
+
+    // Merges.
+    let rows: Vec<(&str, FakeGh, Vec<Pin>)> = vec![
+        (
+            "an address now of another listed repository that has the pin",
+            {
+                let (base, head) = same(&agents);
+                let mut gh = with_trees(&cfg, base, head, None, &[&pf, &agents]);
+                on_branch_of(&mut gh, &cfg, AGENTS, OLD, true);
+                gh
+            },
+            vec![unchanged(AGENTS)],
+        ),
+        (
+            "a section renamed, the same address and pin",
+            {
+                let (base, head) = same(&renamed);
+                with_trees(&cfg, base, head, None, &[&pf, &renamed])
+            },
+            vec![],
+        ),
+        (
+            "a new section for a pin that had none",
+            {
+                let mut gh = with_trees(
+                    &cfg,
+                    vec![sub(AT, OLD)],
+                    vec![sub(AT, OLD), file(".gitmodules", &pf)],
+                    None,
+                    &[&pf],
+                );
+                on_branch(&mut gh, &cfg, OLD, true);
+                gh
+            },
+            vec![unchanged(PF)],
+        ),
+    ];
+    for (name, gh, pins) in rows {
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        if got != merged_with(pins.clone()) {
+            bad_rows.push(format!("{name}: {got:?}"));
+        }
+        if pins.is_empty()
+            && gh
+                .calls()
+                .iter()
+                .any(|(_, p, _)| p.contains("consultologist-"))
+        {
+            bad_rows.push(format!("{name}: a content repository was read"));
+        }
+    }
+    assert!(bad_rows.is_empty(), "{bad_rows:#?}");
+}
+
+/// R9: "on the integration branch" is told by the branch's newest commit's id, never by its name: a
+/// tag (or branch) named like it that holds the pin changes nothing.
+#[test]
+fn the_branch_is_compared_by_its_commit_id() {
+    let (_t, cfg, protected) = m39();
+    let branch = cfg.integration_branch.clone();
+    let mut gh = pinned(
+        &cfg,
+        vec![sub(AT, OLD)],
+        vec![sub(AT, NEW)],
+        Some(&pf_modules()),
+    );
+    // What a name would say, if it were asked: a tag of that name at the pin.
+    compare(&mut gh, PF, NEW, &branch, status("identical", 0));
+    branch_at(&mut gh, PF, &branch, BRANCH_HEAD);
+    compare(&mut gh, PF, NEW, BRANCH_HEAD, status("diverged", 2));
+    gh.on(
+        Method::Get,
+        &format!("repos/{PF}/git/commits/{NEW}"),
+        Ok(json!({"sha": NEW})),
+    );
+    let mut bad = Vec::new();
+    pin_stop(
+        "a tag named like the branch",
+        &gh,
+        &cfg,
+        &protected,
+        "is not on",
+        &mut bad,
+    );
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(
+        !gh.calls()
+            .iter()
+            .any(|(_, p, _)| p.contains(&format!("...{branch}"))),
+        "{:?}",
+        gh.calls()
+    );
+}
+
+/// The reader trims only what git trims: a no-break space (or any other whitespace) in a key or a
+/// value stops.
+#[test]
+fn other_whitespace_in_gitmodules_stops() {
+    let (_t, cfg, protected) = m39();
+    let url = "../consultologist-package-format";
+    let mut bad = Vec::new();
+    for (name, text) in [
+        (
+            "after a value",
+            format!("[submodule \"{AT}\"]\n\tpath = {AT}\n\turl = {url}\u{a0}\n"),
+        ),
+        (
+            "before a key",
+            format!("[submodule \"{AT}\"]\n\tpath = {AT}\n\u{a0}url = {url}\n"),
+        ),
+        (
+            "a line separator after a path",
+            format!("[submodule \"{AT}\"]\n\tpath = {AT}\u{2028}\n\turl = {url}\n"),
+        ),
+    ] {
+        let gh = pinned(
+            &cfg,
+            vec![sub(AT, OLD)],
+            vec![sub(AT, NEW)],
+            Some(text.as_bytes()),
+        );
+        pin_stop(name, &gh, &cfg, &protected, ".gitmodules", &mut bad);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A `.gitmodules` that is not a plain file stops in words about `.gitmodules`, never a plan's.
+#[test]
+fn gitmodules_not_a_plain_file() {
+    let (_t, cfg, protected) = m39();
+    let mut bad = Vec::new();
+    // A link to a file inside the project, which the check of the head's own commits reads (#100).
+    let link = json!({"path": ".gitmodules", "mode": "120000", "type": "blob",
+                      "sha": factoryctl::tamper::git_blob_sha(b"x")});
+    let odd =
+        json!({"path": ".gitmodules", "mode": "100600", "type": "blob", "sha": "dd".repeat(20)});
+    for (name, entry) in [
+        ("a link", link),
+        ("a submodule", sub(".gitmodules", OLD)),
+        ("of an unknown mode", odd),
+        ("a folder", file(".gitmodules/x", b"x")),
+    ] {
+        let gh = with_trees(
+            &cfg,
+            vec![sub(AT, OLD)],
+            vec![sub(AT, NEW), entry],
+            None,
+            &[b"x"],
+        );
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        match &got {
+            GateOutcome::NeedsOwner(OwnerReason::SubmodulePin, d)
+                if d.contains(".gitmodules") && d.contains("plain file") && !d.contains("plan") => {
+            }
+            other => bad.push(format!("{name}: {other:?}")),
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Several submodules in one pull request: two good ones are both carried, in order; one good and
+/// one not stops, naming the bad one.
+#[test]
+fn several_submodules() {
+    let (_t, cfg, protected) = m39();
+    const AT2: &str = "external/agents";
+    let two = |second: &str| {
+        let mut m = pf_modules();
+        m.extend(modules_at(AT2, second));
+        m
+    };
+    let good = two("../consultologist-agents");
+    let mut gh = pinned(
+        &cfg,
+        vec![sub(AT, OLD), sub(AT2, OLD)],
+        vec![sub(AT, NEW), sub(AT2, NEW)],
+        Some(&good),
+    );
+    on_branch(&mut gh, &cfg, NEW, true);
+    forward(&mut gh);
+    on_branch_of(&mut gh, &cfg, AGENTS, NEW, true);
+    compare(&mut gh, AGENTS, OLD, NEW, status("ahead", 0));
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    let second = Pin {
+        path: AT2.into(),
+        repository: AGENTS.into(),
+        ..moved_pin()
+    };
+    // In path order: external/agents comes first.
+    assert_eq!(got, merged_with(vec![second, moved_pin()]));
+
+    let bad_one = two("../elsewhere");
+    let mut gh = pinned(
+        &cfg,
+        vec![sub(AT, OLD), sub(AT2, OLD)],
+        vec![sub(AT, NEW), sub(AT2, NEW)],
+        Some(&bad_one),
+    );
+    on_branch(&mut gh, &cfg, NEW, true);
+    forward(&mut gh);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::SubmodulePin, d) => {
+            assert!(d.contains(&format!("submodule {AT2}")), "{d}");
+            assert!(d.contains("Consultologist/elsewhere"), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(puts(&gh).is_empty());
+}
+
+/// A submodule moved to another path stops, as a removal of the old one.
+#[test]
+fn a_moved_submodule_stops() {
+    let (_t, cfg, protected) = m39();
+    let modules = modules_at("external/moved", "../consultologist-package-format");
+    let gh = pinned(
+        &cfg,
+        vec![sub(AT, OLD)],
+        vec![sub("external/moved", OLD)],
+        Some(&modules),
+    );
+    let mut bad = Vec::new();
+    pin_stop("moved", &gh, &cfg, &protected, "was removed", &mut bad);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A failure of the reads in a content repository keeps its kind: an outage is waited out, any other
+/// error is a GitHub error for the owner at the end of `check_minutes`; never a merge.
+#[test]
+fn content_read_failures_keep_their_kind() {
+    use factoryctl::github::GhErrorKind::{Other, Rejected, Unreachable};
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 2;
+    let branch = cfg.integration_branch.clone();
+    let branches = format!("repos/{PF}/branches/{branch}");
+    let commits = format!("repos/{PF}/git/commits/{NEW}");
+    let mut bad = Vec::new();
+    for (name, path, answer, outage) in [
+        (
+            "the branch, 403",
+            &branches,
+            kinded(Some(403), "Forbidden", Rejected),
+            false,
+        ),
+        (
+            "the branch, unreachable",
+            &branches,
+            kinded(None, "down", Unreachable),
+            true,
+        ),
+        (
+            "the commit, 422",
+            &commits,
+            kinded(Some(422), "Unprocessable", Other),
+            false,
+        ),
+        (
+            "the commit, unreachable",
+            &commits,
+            kinded(None, "down", Unreachable),
+            true,
+        ),
+    ] {
+        let mut gh = pinned(
+            &cfg,
+            vec![sub(AT, OLD)],
+            vec![sub(AT, NEW)],
+            Some(&pf_modules()),
+        );
+        if path == &commits {
+            branch_at(&mut gh, PF, &branch, BRANCH_HEAD);
+            compare(&mut gh, PF, NEW, BRANCH_HEAD, status("diverged", 1));
+        }
+        gh.on(Method::Get, path, answer);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        let ok = matches!(
+            (&got, outage),
+            (GateOutcome::Unreachable(_), true)
+                | (GateOutcome::NeedsOwner(OwnerReason::GithubError, _), false)
+        );
+        if !ok || !puts(&gh).is_empty() {
+            bad.push(format!("{name}: {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The integration branch's own `.gitmodules`: a submodule whose address there differs from the
+/// pull request's is checked with both, and each must pass.
+#[test]
+fn the_integration_branchs_address_is_checked_too() {
+    let (_t, cfg, protected) = m39();
+    let pf = pf_modules();
+    let integration = |m: &[u8]| Some(vec![sub(AT, OLD), file(".gitmodules", m)]);
+
+    let elsewhere = gitmodules("https://github.com/Consultologist/elsewhere");
+    let mut gh = with_trees(
+        &cfg,
+        vec![sub(AT, OLD)],
+        vec![sub(AT, NEW), file(".gitmodules", &pf)],
+        integration(&elsewhere),
+        &[&pf, &elsewhere],
+    );
+    on_branch(&mut gh, &cfg, NEW, true);
+    forward(&mut gh);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::SubmodulePin, d) => {
+            assert!(d.contains("Consultologist/elsewhere is not one of"), "{d}");
+            assert!(d.contains("on the integration branch"), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(puts(&gh).is_empty());
+
+    let agents = gitmodules("../consultologist-agents");
+    let mut gh = with_trees(
+        &cfg,
+        vec![sub(AT, OLD)],
+        vec![sub(AT, NEW), file(".gitmodules", &pf)],
+        integration(&agents),
+        &[&pf, &agents],
+    );
+    on_branch(&mut gh, &cfg, NEW, true);
+    forward(&mut gh);
+    on_branch_of(&mut gh, &cfg, AGENTS, NEW, true);
+    compare(&mut gh, AGENTS, OLD, NEW, status("ahead", 0));
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(got, merged_with(vec![moved_pin()]));
+}
+
+// Links a pull request adds (0.3.0, #101).
+
+use common::links::{base_branch, link};
+
+/// The good script, with the PR listing `listed` (and `src/a.rs`), the head's tree holding `links`
+/// (each can be read) beside `src/a.rs`, and the base branch holding `base`; no submodule anywhere.
+fn linked(cfg: &BuildConfig, listed: &[&str], links: &[(&str, &[u8])], base: Vec<Value>) -> FakeGh {
+    linked_after(cfg, listed, links, base, &|_| {})
+}
+
+/// [`linked`], with the answers `first` scripts served before the usual ones for the same paths.
+fn linked_after(
+    cfg: &BuildConfig,
+    listed: &[&str],
+    links: &[(&str, &[u8])],
+    base: Vec<Value>,
+    first: &dyn Fn(&mut FakeGh),
+) -> FakeGh {
+    let mut s = Script::good(cfg);
+    let mut names: Vec<Value> = listed.iter().map(|p| json!({"filename": p})).collect();
+    names.push(json!({"filename": "src/a.rs"}));
+    let mut d = detail(cfg, HEAD);
+    d["changed_files"] = json!(names.len());
+    s.details = vec![Ok(d)];
+    s.files = Ok(Value::Array(names));
+    let mut gh = s.bare(cfg);
+    first(&mut gh);
+    let mut at_head = vec![file("src/a.rs", b"a")];
+    at_head.extend(links.iter().map(|(p, t)| link(p, t)));
+    let targets: Vec<&[u8]> = links.iter().map(|(_, t)| *t).collect();
+    trees(&mut gh, cfg, HEAD, vec![], at_head, &targets);
+    base_branch(&mut gh, cfg, base);
+    gh
+}
+
+/// Every call that reads the pins (the merge base, a content repository).
+fn pins_read(gh: &FakeGh) -> bool {
+    gh.calls().iter().any(|(_, p, _)| p.contains("/compare/"))
+}
+
+/// Each kind of target #101 names stops for the owner (`link_out`), naming the path, the target and
+/// why; nothing is merged and the pins are not read.
+#[test]
+fn links_out_stop() {
+    let (_t, cfg, protected) = m39();
+    let mut bad = Vec::new();
+    for (path, target, why) in [
+        ("docs/notes", "/home/builder", "its target is absolute"),
+        (
+            "tools/cfg",
+            "../../.git/config",
+            "it leads above the repository's root",
+        ),
+        ("x", ".git/config", "it leads into a .git directory"),
+        (
+            "x",
+            "web/node_modules/a",
+            "it leads into web/node_modules/a, among installed packages",
+        ),
+        (
+            "docs/x",
+            "../CLAUDE.md",
+            "it leads to the protected path CLAUDE.md",
+        ),
+    ] {
+        let gh = linked(&cfg, &[path], &[(path, target.as_bytes())], vec![]);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        let named = format!(
+            "PR #12 adds a symbolic link that leads outside the project: {path} -> {target} ({why}"
+        );
+        match &got {
+            GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) if d.starts_with(&named) => {}
+            other => bad.push(format!("{path} -> {target}: {other:?}")),
+        }
+        if !puts(&gh).is_empty() || pins_read(&gh) {
+            bad.push(format!("{path} -> {target}: merged, or the pins were read"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Several links that lead out are all named, in path order; one inside is not.
+#[test]
+fn links_out_are_all_named() {
+    let (_t, cfg, protected) = m39();
+    let gh = linked(
+        &cfg,
+        &["b", "a", "c"],
+        &[("a", b"/etc"), ("b", b"../up"), ("c", b"src/a.rs")],
+        vec![],
+    );
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NeedsOwner(
+            OwnerReason::LinkOut,
+            "PR #12 adds symbolic links that lead outside the project: a -> /etc (its target is \
+             absolute); b -> ../up (it leads above the repository's root)"
+                .to_string()
+        )
+    );
+}
+
+/// A relative link inside the project merges, and so does a link the base branch holds at the same
+/// path with the same target; the same path with another target stops.
+#[test]
+fn links_inside_or_the_owners_merge() {
+    let (_t, cfg, protected) = m39();
+    let gh = linked(&cfg, &["lib/x"], &[("lib/x", b"../src/a.rs")], vec![]);
+    assert_eq!(
+        run(&gh, &FakeClock::new(), &cfg, &protected),
+        merged_with(vec![])
+    );
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+
+    let python: &[u8] = b"/usr/bin/python3";
+    let gh = linked(
+        &cfg,
+        &["venv/python"],
+        &[("venv/python", python)],
+        vec![link("venv/python", python)],
+    );
+    assert_eq!(
+        run(&gh, &FakeClock::new(), &cfg, &protected),
+        merged_with(vec![])
+    );
+
+    let gh = linked(
+        &cfg,
+        &["venv/python"],
+        &[("venv/python", python)],
+        vec![link("venv/python", b"/usr/bin/python3.12")],
+    );
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
+            assert!(
+                d.contains("venv/python -> /usr/bin/python3 (its target is absolute)"),
+                "{d}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(puts(&gh).is_empty());
+}
+
+/// A target with odd bytes is shown escaped, a backslash too: no raw control character reaches the
+/// owner, and a long one is cut.
+#[test]
+fn odd_targets_are_shown_escaped() {
+    let (_t, cfg, protected) = m39();
+    let target: &[u8] = b"/a\nb\x1b[2J\\x0a\xff";
+    let gh = linked(&cfg, &["x\ty"], &[("x\ty", target)], vec![]);
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
+            assert!(
+                d.contains("x\\x09y -> /a\\x0ab\\x1b[2J\\x5cx0a\\xff ("),
+                "{d}"
+            );
+            assert!(!d.chars().any(|c| c.is_control()), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let long = format!("/{}", "a".repeat(400));
+    let gh = linked(&cfg, &["x"], &[("x", long.as_bytes())], vec![]);
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
+            assert!(d.contains(&format!("x -> /{}… (", "a".repeat(299))), "{d}");
+            assert!(!d.contains(&"a".repeat(301)), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A read of the link's blob, the head's tree or the base branch that fails keeps its kind: an
+/// outage is waited out (merged once GitHub answers; the driver's wait at the last poll), anything
+/// else ends in `github_error`; never "no link leads out".
+#[test]
+fn link_reads_that_fail() {
+    use factoryctl::github::GhErrorKind::{Other, Unreachable};
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 1;
+    let target: &[u8] = b"../out";
+    let blob = format!("{R}/git/blobs/{}", factoryctl::tamper::git_blob_sha(target));
+    let base = format!("{R}/branches/{}", cfg.base_branch);
+    let outage = || kinded(None, "error connecting to api.github.com", Unreachable);
+    let mut bad = Vec::new();
+    for (name, path, answer, waits) in [
+        ("blob, outage", blob.clone(), outage(), true),
+        (
+            "blob, not found",
+            blob.clone(),
+            kinded(Some(404), "Not Found", Other),
+            false,
+        ),
+        (
+            "blob, no content",
+            blob.clone(),
+            Ok(json!({"encoding": "none"})),
+            false,
+        ),
+        ("base branch, outage", base.clone(), outage(), true),
+        (
+            "base branch, refused",
+            base.clone(),
+            kinded(Some(403), "no", Other),
+            false,
+        ),
+    ] {
+        // At both polls of the minute.
+        let gh = linked_after(&cfg, &["x"], &[("x", target)], vec![], &|gh| {
+            gh.on(Method::Get, &path, answer.clone());
+            gh.on(Method::Get, &path, answer.clone());
+        });
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        let ok = matches!(
+            (&got, waits),
+            (GateOutcome::Unreachable(_), true)
+                | (GateOutcome::NeedsOwner(OwnerReason::GithubError, _), false)
+        );
+        if !ok || !puts(&gh).is_empty() {
+            bad.push(format!("{name}: {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+
+    // An outage that ends within check_minutes: the link is judged then.
+    cfg.gate.check_minutes = 5;
+    let gh = linked_after(&cfg, &["x"], &[("x", target)], vec![], &|gh| {
+        gh.on(Method::Get, &blob, outage());
+    });
+    let clock = FakeClock::new();
+    match run(&gh, &clock, &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
+            assert!(d.contains("x -> ../out"), "{d}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
+}
+
+/// A file list cut short stops (`short_file_list`) before any link is read (F10).
+#[test]
+fn short_file_list_stops_before_the_links() {
+    let (_t, cfg, protected) = m39();
+    let mut s = Script::good(&cfg);
+    s.files = Ok(json!([{"filename": "x"}]));
+    let mut gh = s.bare(&cfg);
+    trees(
+        &mut gh,
+        &cfg,
+        HEAD,
+        vec![],
+        vec![link("x", b"/etc")],
+        &[b"/etc"],
+    );
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::ShortFileList, d) => {
+            assert!(d.contains("lists 1 of 2 files"), "{d}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!gh.calls().iter().any(|(_, p, _)| p.contains("/git/")));
+}
+
+/// The links are checked before the pins (F2): a PR with a link out and a pin the gate cannot accept
+/// stops on the link.
+#[test]
+fn links_before_pins() {
+    let (_t, cfg, protected) = m39();
+    let mut s = Script::good(&cfg);
+    s.files = Ok(json!([{"filename": "x"}, {"filename": AT}]));
+    let mut gh = s.bare(&cfg);
+    trees(
+        &mut gh,
+        &cfg,
+        HEAD,
+        vec![sub(AT, OLD)],
+        vec![sub(AT, NEW), link("x", b"/etc")],
+        &[b"/etc"],
+    );
+    base_branch(&mut gh, &cfg, vec![]);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(
+        matches!(&got, GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) if d.contains("x -> /etc")),
+        "{got:?}"
+    );
+    assert!(!pins_read(&gh));
+}
+
+/// A plain file on the base branch that the pull request turns into a link of the same text is
+/// not the owner's link: it stops.
+#[test]
+fn a_file_turned_into_a_link_stops() {
+    let (_t, cfg, protected) = m39();
+    let target: &[u8] = b"/etc/passwd";
+    let gh = linked(
+        &cfg,
+        &["notes"],
+        &[("notes", target)],
+        vec![json!({"path": "notes", "mode": "100644", "type": "blob",
+                    "sha": factoryctl::tamper::git_blob_sha(target)})],
+    );
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
+            assert!(
+                d.contains("notes -> /etc/passwd (its target is absolute)"),
+                "{d}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(puts(&gh).is_empty());
+}
+
+// ---- 0.3.0, #100: a pull request's own commits ----
+
+use common::commits::{commit_list_reads, commits, compare_path, listed, page};
+use factoryctl::events::Squashed;
+
+/// A commit of the pull request's that changes `CLAUDE.md`, which its head puts back.
+const C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+
+fn squashed(commit: &str, path: &str) -> Squashed {
+    Squashed {
+        commit: commit.to_string(),
+        path: path.to_string(),
+    }
+}
+
+/// The good script, whose commits are `C1`, which changes the owner's `CLAUDE.md`, and the head,
+/// which puts it back: the net change holds nothing protected.
+fn restored(cfg: &BuildConfig, merge: Vec<Answer>) -> FakeGh {
+    let mut script = Script::good(cfg);
+    script.merge = merge;
+    let mut gh = FakeGh::new();
+    let claude = file("CLAUDE.md", b"the owner's\n");
+    // The commits' answers first: FakeGh serves a path's answers in the order scripted.
+    common::pins::tree(&mut gh, cfg, C1, vec![file("CLAUDE.md", b"a session's\n")]);
+    commits(
+        &mut gh,
+        cfg,
+        HEAD,
+        vec![listed(C1, &[PIN_BASE]), listed(HEAD, &[C1])],
+    );
+    let rest = script.bare_after(cfg, gh);
+    let mut gh = rest;
+    trees(
+        &mut gh,
+        cfg,
+        HEAD,
+        vec![claude.clone()],
+        vec![claude, file("src/a.rs", b"a change\n")],
+        &[],
+    );
+    gh
+}
+
+fn merged_squashed(squashed: Vec<Squashed>) -> GateOutcome {
+    GateOutcome::Merged {
+        pr: 12,
+        merge_sha: "merge-commit".to_string(),
+        head_sha: HEAD.to_string(),
+        pins: vec![],
+        squashed,
+    }
+}
+
+/// A protected file changed in one commit and put back in a later one: merged with a squash at the
+/// approved head, whatever `merge_method` says, the commits and the path carried for the event.
+#[test]
+fn a_change_put_back_is_merged_with_a_squash() {
+    let (_t, mut cfg, protected) = m39();
+    for method in [MergeMethod::Merge, MergeMethod::Rebase] {
+        cfg.gate.merge_method = method;
+        let gh = restored(&cfg, vec![Ok(merged())]);
+        assert_eq!(
+            run(&gh, &FakeClock::new(), &cfg, &protected),
+            merged_squashed(vec![squashed(C1, "CLAUDE.md"), squashed(HEAD, "CLAUDE.md")])
+        );
+        assert_eq!(puts(&gh), [fields("squash", HEAD)]);
+    }
+}
+
+/// An ordinary pull request uses `merge_method`, and carries no squashed commit.
+#[test]
+fn an_ordinary_pull_request_uses_merge_method() {
+    let (_t, mut cfg, protected) = m39();
+    for (method, word) in [
+        (MergeMethod::Merge, "merge"),
+        (MergeMethod::Rebase, "rebase"),
+    ] {
+        cfg.gate.merge_method = method;
+        let gh = good(&cfg);
+        assert_eq!(
+            run(&gh, &FakeClock::new(), &cfg, &protected),
+            merged_squashed(vec![])
+        );
+        assert_eq!(puts(&gh), [fields(word, HEAD)]);
+        assert_eq!(commit_list_reads(&gh, &cfg), 1);
+    }
+}
+
+/// With `merge_method = "squash"` the check is not needed and not made.
+#[test]
+fn no_commit_is_read_with_squash() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.merge_method = MergeMethod::Squash;
+    let gh = restored(&cfg, vec![Ok(merged())]);
+    assert_eq!(
+        run(&gh, &FakeClock::new(), &cfg, &protected),
+        merged_squashed(vec![])
+    );
+    assert_eq!(puts(&gh), [fields("squash", HEAD)]);
+    assert_eq!(commit_list_reads(&gh, &cfg), 0);
+}
+
+/// GitHub refuses the squash the gate needs (squash merges not allowed on the repository, or by a
+/// ruleset): the run stops at once, naming the commits, and nothing is merged another way.
+#[test]
+fn a_refused_squash_stops_at_once() {
+    let (_t, cfg, protected) = m39();
+    for refusal in [
+        http(405, "Squash merges are not allowed on this repository."),
+        http(
+            405,
+            "Repository rule violations found\n\nThis branch must use an allowed merge method",
+        ),
+    ] {
+        let gh = restored(&cfg, vec![refusal]);
+        match run(&gh, &FakeClock::new(), &cfg, &protected) {
+            GateOutcome::NeedsOwner(OwnerReason::MergeRefused, d) => {
+                assert!(d.contains(&format!("CLAUDE.md in {C1}")), "{d}");
+                assert!(d.contains(&format!("CLAUDE.md in {HEAD}")), "{d}");
+                assert!(d.contains("squash"), "{d}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(puts(&gh), [fields("squash", HEAD)]);
+    }
+}
+
+/// A squash whose result is unknown keeps the commits, so the merge found afterwards still names them.
+#[test]
+fn a_squash_whose_result_is_unknown_keeps_the_commits() {
+    use factoryctl::github::GhErrorKind::Unreachable;
+    let (_t, cfg, protected) = m39();
+    let gh = restored(&cfg, vec![kinded(None, "connection reset", Unreachable)]);
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::MergeUnknown {
+            pr: 12,
+            head_sha,
+            squashed: s,
+            ..
+        } => {
+            assert_eq!(head_sha, HEAD);
+            assert_eq!(s, [squashed(C1, "CLAUDE.md"), squashed(HEAD, "CLAUDE.md")]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A list GitHub cuts short stops for the owner, and nothing is merged.
+#[test]
+fn a_commit_list_cut_short_stops() {
+    let (_t, cfg, protected) = m39();
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &compare_path(&cfg, HEAD, 1),
+        page(3, vec![listed(C1, &[PIN_BASE]), listed(HEAD, &[C1])]),
+    );
+    let mut gh = Script::good(&cfg).bare_after(&cfg, gh);
+    common::pins::no_pins(&mut gh, &cfg, HEAD);
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::CommitListShort, d) => {
+            assert!(d.starts_with("PR #12: "), "{d}");
+            assert!(d.contains("2 of its 3 commits"), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(puts(&gh).is_empty());
+}
+
+/// The commits are read only when everything else would merge, after the links and before the pins:
+/// a stop on them reads no pin.
+#[test]
+fn commits_come_after_the_links_and_before_the_pins() {
+    let (_t, mut cfg, protected) = m39();
+    // Checks still running: nothing of the commits is read.
+    cfg.gate.check_minutes = 2;
+    let mut script = Script::good(&cfg);
+    script.runs = vec![(runs_path(HEAD), Ok(pending()))];
+    let gh = script.fake(&cfg);
+    run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(commit_list_reads(&gh, &cfg), 0);
+    // A stop on the commits: no merge base of the pins is read.
+    let (_t, cfg, protected) = m39();
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &compare_path(&cfg, HEAD, 1),
+        page(MAX + 1, vec![]),
+    );
+    let mut gh = Script::good(&cfg).bare_after(&cfg, gh);
+    common::pins::no_pins(&mut gh, &cfg, HEAD);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(
+        matches!(
+            got,
+            GateOutcome::NeedsOwner(OwnerReason::CommitListShort, _)
+        ),
+        "{got:?}"
+    );
+    let pins_base = format!("{R}/compare/{}...{HEAD}?per_page=1", cfg.integration_branch);
+    assert_eq!(count(&gh, &pins_base), 0, "{:?}", gh.calls());
+}
+
+const MAX: u64 = factoryctl::gate::commits::MAX_COMMITS;
+
+/// The commits' read failing on an outage at the last poll is waited out by the driver; failing
+/// otherwise is the owner's, and nothing is merged either way.
+#[test]
+fn a_commit_read_that_fails_never_merges() {
+    use factoryctl::github::GhErrorKind::{Other, Unreachable};
+    for (kind, waits) in [(Unreachable, true), (Other, false)] {
+        let (_t, mut cfg, protected) = m39();
+        cfg.gate.check_minutes = 2;
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &compare_path(&cfg, HEAD, 1),
+            kinded(Some(502), "scripted", kind),
+        );
+        let mut gh = Script::good(&cfg).bare_after(&cfg, gh);
+        common::pins::no_pins(&mut gh, &cfg, HEAD);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        match (&got, waits) {
+            (GateOutcome::Unreachable(t), true)
+            | (GateOutcome::NeedsOwner(OwnerReason::GithubError, t), false) => {
+                assert!(t.contains("the commits of PR head"), "{t}")
+            }
+            _ => panic!("{got:?}"),
+        }
+        assert!(puts(&gh).is_empty());
     }
 }

@@ -329,6 +329,8 @@ struct World {
     gh_program: PathBuf,
     tool_root: PathBuf,
     users: common::FakeUsers,
+    /// The tool's own config (0.3.0, #94).
+    tool_config: PathBuf,
 }
 
 impl World {
@@ -361,6 +363,7 @@ impl World {
             gh_program: PathBuf::from("/usr/bin/gh"),
             tool_root,
             users: common::healthy_users(),
+            tool_config: common::tool_config_in(&tmp.path().join("tool")),
             _tmp: tmp,
         }
     }
@@ -397,6 +400,8 @@ impl World {
             tool_root: &self.tool_root,
             tool_owner: nix::unistd::getuid().as_raw(),
             users: &self.users,
+            tool_config: &self.tool_config,
+            tool_config_owner: nix::unistd::getuid().as_raw(),
         };
         preflight(&p, env, meta, unchanged)
     }
@@ -541,6 +546,96 @@ fn a_failed_user_lookup_is_not_a_missing_user() {
     );
 }
 
+/// Without a valid tool config (0.3.0, #94) `run` refuses to start, before the lock, naming
+/// `sudo factoryctl init tool`; GitHub is not read.
+#[test]
+fn tool_config_refused() {
+    type Spoil = fn(&std::path::Path);
+    let rows: Vec<(&str, Spoil, &str)> = vec![
+        (
+            "missing",
+            |f| std::fs::remove_file(f).unwrap(),
+            "No such file",
+        ),
+        (
+            "broken",
+            |f| std::fs::write(f, "format = 1\n").unwrap(),
+            "[logs] is missing",
+        ),
+        (
+            "writable by others",
+            |f| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o646)).unwrap()
+            },
+            "sudo chmod go-w",
+        ),
+        (
+            "a secret-looking value on a bad line (R21)",
+            |f| std::fs::write(f, common::tool_toml_with_secret()).unwrap(),
+            "line 4, column 13: a value of the wrong type",
+        ),
+    ];
+    for (row, spoil, says) in rows {
+        let w = World::new();
+        spoil(&w.tool_config);
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        let refusal = match w.run(&gh, &no_env, &FakeMeta::good()) {
+            Ok(_) => panic!("{row}: run started without a valid tool config"),
+            Err(r) => r,
+        };
+        assert!(refusal.lock.is_none(), "{row}: refused after the lock");
+        let errs = &refusal.problems;
+        assert!(
+            errs.iter().any(|e| e.contains("factoryctl.toml")
+                && e.contains(says)
+                && e.contains("sudo factoryctl init tool")),
+            "{row}: {errs:#?}"
+        );
+        assert!(gh.calls().is_empty(), "{row}: GitHub was read");
+        assert!(
+            !errs.iter().any(|e| e.contains(common::SECRET)),
+            "{row}: {errs:#?}"
+        );
+    }
+}
+
+/// The tool config must be root's: another owner is refused.
+#[test]
+fn tool_config_not_roots_refused() {
+    let w = World::new();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let p = Preflight {
+        gh: &gh,
+        starter: &w.starter,
+        probe: &w.probe,
+        tamper: &w.tamper,
+        cfg: &w.cfg,
+        paths: &w.paths,
+        config_path: &w.config_path,
+        lock_dir: &w.lock_dir,
+        files: &w.files,
+        settings_root: &w.settings_root,
+        gh_program: &w.gh_program,
+        tool_root: &w.tool_root,
+        tool_owner: nix::unistd::getuid().as_raw(),
+        users: &w.users,
+        tool_config: &w.tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw() + 1,
+    };
+    let refusal = preflight(&p, &no_env, &FakeMeta::good(), &|| Ok(()))
+        .err()
+        .unwrap();
+    assert!(
+        refusal
+            .problems
+            .iter()
+            .any(|e| e.contains("tool/etc/factoryctl") && e.contains("sudo chown root:root")),
+        "{:#?}",
+        refusal.problems
+    );
+}
+
 #[test]
 fn config_folders_refused() {
     let w = World::new();
@@ -619,7 +714,10 @@ fn account_with_another_home_refused() {
     let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &FakeMeta::good());
     named(
         &errs,
-        &["builder's home is /elsewhere/home/builder", "declares"],
+        &[
+            "accounts.build.home is not the home",
+            "which is /elsewhere/home/builder",
+        ],
     );
 }
 
@@ -849,6 +947,8 @@ fn gh_row() {
             tool_root: &other.tool_root,
             tool_owner: p_owner,
             users: &other.users,
+            tool_config: &other.tool_config,
+            tool_config_owner: nix::unistd::getuid().as_raw(),
         };
         preflight(&p, &no_env, &FakeMeta::good(), &|| Ok(()))
             .err()

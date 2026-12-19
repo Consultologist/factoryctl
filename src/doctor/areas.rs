@@ -31,10 +31,12 @@ const LINK: &str = "120000";
 const PLAIN: [&str; 2] = ["100644", "100755"];
 
 /// The rows, in order: `plans`, `area issues`, `base changes`. The first two share one read of the
-/// area issues.
-pub fn rows(gh: &dyn Gh, cfg: &BuildConfig, r: &mut Report) {
+/// area issues. Gives the areas still to build when it read them ([`still_to_build`]), so the
+/// `area branches` row need not read them again.
+pub fn rows(gh: &dyn Gh, cfg: &BuildConfig, r: &mut Report) -> Option<Result<Vec<String>, String>> {
     let plans = matches!(cfg.areas.plans, Plans::ByOwner { .. });
     let issues = cfg.areas.issues_by == Author::Owner;
+    let mut read = None;
     if plans || issues {
         let areas = areas(gh, cfg);
         if plans {
@@ -43,8 +45,28 @@ pub fn rows(gh: &dyn Gh, cfg: &BuildConfig, r: &mut Report) {
         if issues {
             issues_row(cfg, &areas, r);
         }
+        read = Some(unbuilt(&areas));
     }
     base_row(gh, cfg, r);
+    read
+}
+
+/// The areas still to build, in the config's order: every listed area but those the driver counts
+/// as built (an area whose state cannot be read, or that two issues match, is still to build).
+/// `Err` when the area issues cannot be read.
+pub fn still_to_build(gh: &dyn Gh, cfg: &BuildConfig) -> Result<Vec<String>, String> {
+    unbuilt(&areas(gh, cfg))
+}
+
+fn unbuilt(areas: &Result<Vec<(String, Area)>, String>) -> Result<Vec<String>, String> {
+    match areas {
+        Ok(a) => Ok(a
+            .iter()
+            .filter(|(_, state)| !matches!(state, Area::Built))
+            .map(|(id, _)| id.clone())
+            .collect()),
+        Err(why) => Err(why.clone()),
+    }
 }
 
 /// What a listed area's issues say, as the driver reads them before an area's session.

@@ -162,6 +162,11 @@ fn deb_metadata() {
             "usr/lib/tmpfiles.d/factoryctl.conf",
             "644",
         ),
+        (
+            "packaging/systemd/systemd-journald@factoryctl.socket.d/factoryctl.conf",
+            "usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf",
+            "644",
+        ),
         ("target/man/*.1", "usr/share/man/man1/", "644"),
         ("README.md", "usr/share/doc/factoryctl/", "644"),
         ("docs/*.md", "usr/share/doc/factoryctl/docs/", "644"),
@@ -207,9 +212,29 @@ fn deb_metadata() {
         "packaging/systemd/factoryctl-session@.socket.in",
         "packaging/systemd/factoryctl-session@.service.in",
         "packaging/examples/README",
+        "packaging/systemd/systemd-journald@factoryctl.socket.d/factoryctl.conf",
     ] {
         assert!(std::path::Path::new(&format!("{}/{f}", env!("CARGO_MANIFEST_DIR"))).exists());
     }
+}
+
+/// The journal namespace's socket drop-in (0.3.0, #94): root's alone, and kept open.
+#[test]
+fn journal_socket_drop_in() {
+    let s = read("packaging/systemd/systemd-journald@factoryctl.socket.d/factoryctl.conf");
+    let lines: Vec<&str> = s
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "[Unit]",
+            "StopWhenUnneeded=no",
+            "[Socket]",
+            "SocketMode=0600"
+        ]
+    );
 }
 
 #[test]
@@ -245,6 +270,33 @@ fn changelog_top_version_is_the_cargo_version() {
     assert!(
         top.starts_with(&format!("factoryctl ({version}-1) ")),
         "packaging/changelog's top entry must be {version}-1, found: {top}"
+    );
+}
+
+/// From 0.3.0 on, every setting of format 3 acts, so docs/05 has no section of settings that
+/// are read but "do nothing yet" (0.3.0 was built in four plans, and `main` read settings plans 2
+/// and 3 had not built yet; that section said so until the release). Ruling F23.
+#[test]
+fn no_do_nothing_yet_section_from_0_3_0() {
+    let version = env!("CARGO_PKG_VERSION");
+    let parts: Vec<u32> = version
+        .split('.')
+        .map(|p| p.parse().expect("a numeric version"))
+        .collect();
+    if (parts[0], parts[1]) < (0, 3) {
+        return;
+    }
+    let docs = read("docs/05-configuration.md");
+    for heading in docs.lines().filter(|l| l.starts_with('#')) {
+        let h = heading.to_lowercase();
+        assert!(
+            !(h.contains("do nothing yet") || h.contains("read but do nothing")),
+            "docs/05 still has the section {heading:?} at version {version}"
+        );
+    }
+    assert!(
+        !docs.contains("Does nothing until"),
+        "docs/05 still lists settings that do nothing until a later plan, at version {version}"
     );
 }
 

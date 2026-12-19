@@ -2,9 +2,9 @@
 //! `log`, `events`, `status` and adapters read this file, so the shape is a public interface
 //! (docs/04, "The events and their fields").
 
-use crate::service::escape_controls;
 use crate::service::root_step::named;
-use crate::state::StatePaths;
+use crate::service::shown;
+use crate::state::{StatePaths, Totals, Usage};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -110,6 +110,11 @@ reason_enum!(OwnerReason {
     SessionFailing => "session_failing",
     SessionLogin => "session_login",
     MergeRefused => "merge_refused",
+    SubmodulePin => "submodule_pin",
+    LinkOut => "link_out",
+    CommitListShort => "commit_list_short",
+    Journal => "journal",
+    MergedElsewhere => "merged_elsewhere",
 });
 
 impl OwnerReason {
@@ -249,6 +254,44 @@ impl OwnerReason {
                  GitHub's message): look at the pull request and the branch's rules, put it \
                  right, then run the build again."
             }
+            OwnerReason::SubmodulePin => {
+                "The pull request moves a submodule's pin to a commit the gate cannot accept (the \
+                 detail names the path, the content repository and both commits): push the commit \
+                 to the content repository's integration branch, or have the pull request pin one \
+                 that is there, then run the build again. If the move is meant, merge the pull \
+                 request yourself; the next run marks the area built."
+            }
+            OwnerReason::LinkOut => {
+                "The pull request adds a symbolic link that leads outside the project (the detail \
+                 names each path, its target and why): have a session remove it or point it \
+                 inside the project, then run the build again. If the link is meant, put the same \
+                 link on the base branch yourself; the gate and the tamper check take a link the \
+                 base branch holds, at the same path with the same target, as yours."
+            }
+            OwnerReason::CommitListShort => {
+                "GitHub did not list every commit of the pull request, it has more than the gate \
+                 reads one by one (250), or GitHub cut a commit's tree short, so the gate cannot \
+                 tell whether one of them changes a protected path, a submodule's pin or adds a \
+                 link that leads outside the project (the detail says which): look at its \
+                 commits, and if they are right merge the pull request yourself with a squash \
+                 (the next run marks the area built); or have the area's work split into smaller \
+                 pull requests."
+            }
+            OwnerReason::Journal => {
+                "The root step's decision could not be written to factoryctl's journal, and \
+                 `stop_on_write_failure = true` in /etc/factoryctl/factoryctl.toml stops the run \
+                 for it before the session (the detail says why): check `sudo factoryctl doctor \
+                 <build>`'s rows `journal socket` and `journal settings`, and `journalctl \
+                 --namespace=factoryctl`, put it right, then run the build again."
+            }
+            OwnerReason::MergedElsewhere => {
+                "The gate's merge went into another branch than the integration branch (the \
+                 detail names it and the merge commit): the pull request was retargeted between \
+                 the gate's last read and its merge call. Find who changed its base, revert the \
+                 merge on that branch if it is not wanted (the base branch's ruleset should have \
+                 required your review), and set the pull request's base back, or open a new one \
+                 into the integration branch. The area is not marked built; run the build again."
+            }
             OwnerReason::Unknown(_) => "",
         }
     }
@@ -301,7 +344,27 @@ pub struct BaseChange {
     pub both_sides: bool,
 }
 
+/// A submodule pin a merged pull request moved (0.3.0, #66): the submodule's path in the build's
+/// repository, its content repository (`owner/name`), the commit it was pinned to before (`None`
+/// for a new submodule) and the one it is pinned to now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    pub path: String,
+    pub repository: String,
+    pub from: Option<String>,
+    pub to: String,
+}
+
+/// A change a pull request's own commit made and a later one put back (0.3.0, #100), which the gate
+/// keeps out of the branch's history by merging the pull request with a squash: the commit's id and
+/// the path, protected or a symbolic link that leads outside the project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Squashed {
+    pub commit: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     RunStarted {
@@ -338,6 +401,10 @@ pub enum Event {
         /// omitted when empty.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
+        /// The session's tokens and cost, from the last `result` line of its log (0.3.0, #82);
+        /// omitted when unknown (no such line could be read), and in lines from before 0.3.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
     },
     GateWaiting {
         area: String,
@@ -352,6 +419,23 @@ pub enum Event {
         merge_sha: String,
         /// The head that was checked and merged.
         head_sha: String,
+        /// The submodule pins the merge moved (0.3.0, #66); empty when none moved, and in lines
+        /// from before 0.3.0.
+        #[serde(default)]
+        pins: Vec<Pin>,
+        /// A merge found afterwards whose pins could not be read: `pins` is then empty without
+        /// meaning that none moved. Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pins_unknown: bool,
+        /// A merge found afterwards whose pins were read and do not pass the gate's rules (a removed
+        /// submodule, an address of another form, a `.gitmodules` the gate does not read): `pins`
+        /// is then empty without meaning that none moved. Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pins_refused: bool,
+        /// The area's tokens and cost, across runs (0.3.0, #82); omitted when `usage.json` could not
+        /// be read, and in lines from before 0.3.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        totals: Option<Totals>,
     },
     StoppedForOwner {
         area: String,
@@ -359,12 +443,25 @@ pub enum Event {
         reason: OwnerReason,
         detail: String,
     },
+    /// The gate merged PR `pr` with a squash, whatever `merge_method` says, because its own
+    /// `commits` changed a protected path, or added a symbolic link that leads outside the project,
+    /// and a later one put it back (0.3.0, #100): those commits never reach the branch's history.
+    /// Written once the merge is known made, before `area_built`.
+    MergedSquashed {
+        area: String,
+        pr: u64,
+        commits: Vec<Squashed>,
+    },
     RunEnded {
         exit_code: i32,
         reason: RunEndReason,
         /// What went wrong, for `setup`: the problems the checks found; omitted when empty.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
+        /// The run's tokens and cost (0.3.0, #82); omitted when `usage.json` could not be read,
+        /// and in lines from before 0.3.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        totals: Option<Totals>,
     },
     /// `grant sessions` gave an area `count` more sessions.
     SessionsGranted { area: String, count: u32 },
@@ -408,6 +505,10 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         received: Option<String>,
     },
+    /// The root step used the accept request and recorded the new baseline, but its decision
+    /// could not be written to factoryctl's journal, and `stop_on_write_failure = true` made it
+    /// refuse (0.3.0, #94, ruling R28): the request is spent, not withdrawn.
+    ConfigAcceptedUnjournaled {},
     /// An accept request was there after a session call, but the root step did not use it:
     /// the driver removed it, and `accept config` must be given again.
     ConfigAcceptWithdrawn {},
@@ -439,6 +540,23 @@ pub enum Event {
         area: String,
         files: Vec<BaseChange>,
     },
+    /// Old session logs were deleted (0.3.0, #94), by the driver's clean-up or by `delete logs`:
+    /// how many files and their bytes. `detail` says what was not deleted and why (a file that
+    /// could not be, or factoryctl's own config that could not be read); omitted when empty.
+    LogsRemoved {
+        files: u64,
+        bytes: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+    /// The root step's decision on a request for `area` (`request`: `session`, `update` or
+    /// `doctor`) was not written to factoryctl's journal, and `stop_on_write_failure = false` let
+    /// it go on (0.3.0, #94): `detail` is the root step's why. Notified once per session.
+    JournalMissed {
+        area: String,
+        request: String,
+        detail: String,
+    },
     /// The owner edited these comments on the area's issue: each is now an unread ruling.
     CommentsUpdated { area: String, ids: Vec<u64> },
     /// `accept comments` accepted these changes (comment ids, deletion event ids, issue numbers
@@ -454,7 +572,7 @@ pub enum Event {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     pub format: u32,
     pub time: String,
@@ -596,7 +714,8 @@ fn id_list(ids: &[u64]) -> String {
 }
 
 /// The files as a stop, an event's text and `status` name them: at most 20, saying which changed on
-/// both sides, with no control character.
+/// both sides, each path raw text escaped as [`shown`] escapes it (a backslash too, at most 300
+/// bytes).
 pub(crate) fn base_change_names(files: &[BaseChange]) -> String {
     let names: Vec<String> = files
         .iter()
@@ -606,14 +725,69 @@ pub(crate) fn base_change_names(files: &[BaseChange]) -> String {
             } else {
                 ""
             };
-            format!("{}{both}", escape_controls(&f.path))
+            format!("{}{both}", shown(&f.path))
         })
         .collect();
     named(&names, ", ")
 }
 
+/// The most changes `merged_squashed`'s text names, one a line.
+const MAX_SQUASHED_LINES: usize = 20;
+
+/// One pin's line under `area_built`'s: its path escaped, its repository, both commits and GitHub's
+/// compare link (a new submodule's commit link).
+fn pin_line(p: &Pin) -> String {
+    let (path, repo, to) = (shown(&p.path), shown(&p.repository), shown(&p.to));
+    match &p.from {
+        Some(from) => {
+            let from = shown(from);
+            format!(
+                "  {path} ({repo}): {from} to {to}, https://github.com/{repo}/compare/{from}...{to}"
+            )
+        }
+        None => format!("  {path} ({repo}): new at {to}, https://github.com/{repo}/commit/{to}"),
+    }
+}
+
 fn pr_text(pr: Option<u64>) -> String {
     pr.map(|n| format!(" (PR #{n})")).unwrap_or_default()
+}
+
+/// A session's figures, or several sessions' sum, in words (0.3.0, #82): the tokens, the cost in US
+/// dollars to the cent, and the models.
+pub fn usage_text(u: &Usage) -> String {
+    let mut names: Vec<String> = u.models.iter().map(|m| shown(m)).collect();
+    if u.more_models > 0 {
+        names.push(format!("and {} more", u.more_models));
+    }
+    let models = if names.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", names.join(", "))
+    };
+    format!(
+        "{} input, {} output, {} cache read and {} cache written tokens, ${:.2}{models}",
+        u.input, u.output, u.cache_read, u.cache_written, u.cost_usd
+    )
+}
+
+/// Several sessions' figures in words: how many, how many of them unknown, and the sum of the
+/// others'.
+pub fn totals_text(t: &Totals) -> String {
+    let n = t.sessions;
+    let sessions = format!("{n} session{}", plural(n as usize));
+    if n == 0 {
+        return "no session".to_string();
+    }
+    if t.unknown >= n {
+        return format!("{sessions}, all unknown");
+    }
+    let unknown = if t.unknown == 0 {
+        String::new()
+    } else {
+        format!(", {} of them unknown", t.unknown)
+    };
+    format!("{sessions}{unknown}: {}", usage_text(&t.usage))
 }
 
 fn detail_text(detail: &str) -> String {
@@ -703,10 +877,14 @@ pub fn render_text(e: &Envelope) -> String {
             exit_code,
             reason,
             detail,
+            usage,
         } => format!(
-            "area {area}: session {session} ended, exit {exit_code}, {}{}",
+            "area {area}: session {session} ended, exit {exit_code}, {}{}; {}",
             reason.as_str(),
-            detail_text(detail)
+            detail_text(detail),
+            usage
+                .as_ref()
+                .map_or_else(|| "tokens and cost unknown".to_string(), usage_text)
         ),
         Event::GateWaiting {
             area,
@@ -724,7 +902,36 @@ pub fn render_text(e: &Envelope) -> String {
             pr,
             merge_sha,
             head_sha,
-        } => format!("area {area}: built, PR #{pr} merged as {merge_sha} (head {head_sha})"),
+            pins,
+            pins_unknown,
+            pins_refused,
+            totals,
+        } => {
+            let used = totals
+                .as_ref()
+                .map(|t| format!("; the area's {}", totals_text(t)))
+                .unwrap_or_default();
+            let built = format!(
+                "area {area}: built, PR #{pr} merged as {merge_sha} (head {head_sha}){used}"
+            );
+            if *pins_unknown {
+                format!("{built}; the submodule pins it moved could not be read")
+            } else if *pins_refused {
+                format!(
+                    "{built}; the submodule pins it moved were read and do not pass the gate's rules"
+                )
+            } else if pins.is_empty() {
+                built
+            } else {
+                let lines: Vec<String> = pins.iter().map(pin_line).collect();
+                format!(
+                    "{built}, {} submodule pin{} moved:\n{}",
+                    pins.len(),
+                    plural(pins.len()),
+                    lines.join("\n")
+                )
+            }
+        }
         Event::StoppedForOwner {
             area,
             pr,
@@ -737,13 +944,64 @@ pub fn render_text(e: &Envelope) -> String {
             detail_text(detail),
             advice_text(detail, reason.advice())
         ),
+        Event::MergedSquashed { area, pr, commits } => {
+            let lines: Vec<String> = commits
+                .iter()
+                .take(MAX_SQUASHED_LINES)
+                .map(|c| format!("  {} in {}", shown(&c.path), shown(&c.commit)))
+                .collect();
+            let more = commits.len().saturating_sub(MAX_SQUASHED_LINES);
+            let more = if more > 0 {
+                format!("\n  and {more} more")
+            } else {
+                String::new()
+            };
+            format!(
+                "area {area}: PR #{pr} merged with a squash, since its own commits changed and put \
+                 back what it may not change ({} change{}):\n{}{more}",
+                commits.len(),
+                plural(commits.len()),
+                lines.join("\n")
+            )
+        }
         Event::RunEnded {
             exit_code,
             reason,
             detail,
+            totals,
+        } => {
+            let used = match totals {
+                None => String::new(),
+                Some(t) if t.sessions == 0 => "; no session in the run".to_string(),
+                Some(t) => format!("; the run's {}", totals_text(t)),
+            };
+            format!(
+                "run ended, exit {exit_code}, {}{}{used}",
+                reason.as_str(),
+                detail_text(detail)
+            )
+        }
+        Event::LogsRemoved {
+            files,
+            bytes,
+            detail,
         } => format!(
-            "run ended, exit {exit_code}, {}{}",
-            reason.as_str(),
+            "old session logs deleted: {}, {}{}",
+            crate::state::prune::count_text(*files, "file"),
+            crate::state::prune::size_text(*bytes),
+            detail_text(detail)
+        ),
+        Event::ConfigAcceptedUnjournaled {} => "build user's configuration accepted as the new \
+            baseline (the accept request is used), but the root step's decision was not written to \
+            factoryctl's journal, so it refused"
+            .to_string(),
+        Event::JournalMissed {
+            area,
+            request,
+            detail,
+        } => format!(
+            "area {area}: the root step's decision on the {request} request was not written to \
+             factoryctl's journal{}",
             detail_text(detail)
         ),
         Event::SessionsGranted { area, count } => {
