@@ -195,7 +195,6 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
         "Wanted: {base}, a tag pattern with an active tag ruleset on all tags, or {integration} \
          with {owner} as the only required reviewer"
     );
-    let owner_id = OwnerId::new(gh, owner);
     let mut found = Found::default();
     for (name, repo) in repos {
         let path = format!("{repo}/environments");
@@ -283,9 +282,7 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
                         "branch {rname}, which is neither {base} nor {integration}"
                     ))),
                     Some("tag") => {
-                        let has = tags
-                            .get_or_insert_with(|| tag_ruleset_on(gh, repo, &owner_id))
-                            .clone();
+                        let has = tags.get_or_insert_with(|| tag_ruleset_on(gh, repo)).clone();
                         match has {
                             Ok(TagRuleset::Kept) => {}
                             Ok(TagRuleset::Missing) => found.fails.push(held(format!(
@@ -295,16 +292,15 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
                             ))),
                             Ok(TagRuleset::Bypassed(id, who)) => found.fails.push(held(format!(
                                 "tag {rname}, but {name}'s tag ruleset {id} may be bypassed by \
-                                 {}, so they could make a tag that deploys; only the repository \
-                                 admin role and {owner} may bypass it",
+                                 {}, so they could make a tag that deploys. {NO_BYPASS}",
                                 who.join(", ")
                             ))),
                             Ok(TagRuleset::Unseen(id)) => found.warns.push(format!(
                                 "environment {e} of {name} can be deployed from tag {rname}, kept \
                                  by tag ruleset {id}, but doctor cannot see who may bypass it: \
                                  this token's answer has no bypass_actors (only an admin sees \
-                                 them). As {owner}, check by hand that it names no one but the repository \
-                                 admin role and {owner} (Settings, Rules, Rulesets)."
+                                 them). As {owner}, check by hand that its bypass list is empty \
+                                 (Settings, Rules, Rulesets)."
                             )),
                             Err(err) => found.fails.push(err),
                         }
@@ -367,7 +363,7 @@ fn owner_alone(env: &Value, owner: &str) -> Result<(), String> {
 /// What keeps a session from making a tag in a repository (R30).
 #[derive(Clone)]
 enum TagRuleset {
-    /// An active tag ruleset on all tags that no one but the admin role or the owner may bypass.
+    /// An active tag ruleset on all tags that no one may bypass.
     Kept,
     /// Such a ruleset, whose bypasses this token cannot see, and none that someone else may bypass.
     Unseen(u64),
@@ -381,7 +377,7 @@ enum TagRuleset {
 /// Whether `repo` has an active tag ruleset on all tags with creation, update and deletion (as
 /// `run`'s `tag ruleset` check asks of the build's repository), and who may bypass it. A read that
 /// fails is an `Err`.
-fn tag_ruleset_on(gh: &dyn Gh, repo: &str, owner: &OwnerId) -> Result<TagRuleset, String> {
+fn tag_ruleset_on(gh: &dyn Gh, repo: &str) -> Result<TagRuleset, String> {
     let lpath = format!("{repo}/rulesets?includes_parents=true");
     let mut best = TagRuleset::Missing;
     for rs in list(gh, &lpath, None)? {
@@ -397,8 +393,8 @@ fn tag_ruleset_on(gh: &dyn Gh, repo: &str, owner: &OwnerId) -> Result<TagRuleset
         if !covers_all_tags(&detail) {
             continue;
         }
-        // Rulesets add up: one that no one else may bypass is enough.
-        match bypass_of(&detail, &dpath, owner)? {
+        // Rulesets add up: one that no one may bypass is enough.
+        match bypass_of(&detail, &dpath)? {
             Bypass::Nobody => return Ok(TagRuleset::Kept),
             // A fault seen wins over one not seen (R31); the first of each kind is kept.
             Bypass::Unseen => {
@@ -416,52 +412,26 @@ fn tag_ruleset_on(gh: &dyn Gh, repo: &str, owner: &OwnerId) -> Result<TagRuleset
     Ok(best)
 }
 
-/// GitHub's id of the repository admin role among a ruleset's bypass actors (`RepositoryRole`).
-/// *To verify* on GitHub (REST, "Rulesets", `bypass_actors`).
-const ADMIN_ROLE: u64 = 5;
+/// What a finding of anyone who may bypass a tag or area-branch ruleset tells the owner (#117).
+const NO_BYPASS: &str = "No one may bypass it, not the repository admin role or the owner \
+     either: a write deploy key counts as the admin role, so the sessions' keys could bypass it \
+     too. Empty its bypass list (Settings, Rules, Rulesets); as an admin you can still edit or \
+     disable the ruleset when you must";
 
-/// `[gate] owner`'s user id, read with `GET users/<owner>` once, when a bypass actor is a user.
-struct OwnerId<'a> {
-    gh: &'a dyn Gh,
-    login: &'a str,
-    id: std::cell::OnceCell<Result<u64, String>>,
-}
-
-impl<'a> OwnerId<'a> {
-    fn new(gh: &'a dyn Gh, login: &'a str) -> Self {
-        OwnerId {
-            gh,
-            login,
-            id: std::cell::OnceCell::new(),
-        }
-    }
-
-    fn get(&self) -> Result<u64, String> {
-        self.id
-            .get_or_init(|| {
-                let path = format!("users/{}", enc(self.login));
-                get(self.gh, &path)?
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| misread(&path, "id"))
-            })
-            .clone()
-    }
-}
-
-/// Who may bypass a ruleset, from its own answer (R30, amended).
+/// Who may bypass a ruleset, from its own answer (R30, amended by #117).
 enum Bypass {
-    /// No one, or only the repository admin role and the owner's own user.
+    /// No one.
     Nobody,
     /// The answer has no `bypass_actors`: GitHub shows them only to an admin.
     Unseen,
-    /// Anyone else, each as `<actor_type> <actor_id>`.
+    /// Someone, each as `<actor_type> <actor_id>`: any actor at all, since a write deploy key
+    /// bypasses a ruleset the repository admin role may bypass (#117, seen on GitHub 2026-12-21).
     Others(Vec<String>),
 }
 
 /// Reads `bypass_actors` of the ruleset `detail`, answered to `GET call`. A list that is not one,
 /// or an actor without a type or with an id that is not a number, is an `Err`, never a pass.
-fn bypass_of(detail: &Value, call: &str, owner: &OwnerId) -> Result<Bypass, String> {
+fn bypass_of(detail: &Value, call: &str) -> Result<Bypass, String> {
     let Some(actors) = detail.get("bypass_actors") else {
         return Ok(Bypass::Unseen);
     };
@@ -480,17 +450,10 @@ fn bypass_of(detail: &Value, call: &str, owner: &OwnerId) -> Result<Bypass, Stri
                     misread(call, "a number as actor_id for each of bypass_actors")
                 })?),
             };
-        let allowed = match (kind, id) {
-            ("RepositoryRole", Some(ADMIN_ROLE)) => true,
-            ("User", Some(id)) => id == owner.get()?,
-            _ => false,
-        };
-        if !allowed {
-            others.push(match id {
-                Some(id) => format!("{kind} {id}"),
-                None => kind.to_string(),
-            });
-        }
+        others.push(match id {
+            Some(id) => format!("{kind} {id}"),
+            None => kind.to_string(),
+        });
     }
     Ok(if others.is_empty() {
         Bypass::Nobody
@@ -829,8 +792,7 @@ const STOPS_PUSHES: [&str; 4] = [
 
 /// `area branches` (0.3.0, #96): for the branch of each area `still` to build, the rules GitHub
 /// applies to it (`rules/branches/<branch>`), each counted only when its ruleset, read on its own,
-/// is active. A `✗` without an active `non_fast_forward` that no one but the admin role or the owner
-/// may bypass, or with a rule that stops the sessions' own pushes; a `!` with `deletion` (GitHub
+/// is active. A `✗` without an active `non_fast_forward` that no one may bypass (#117), or with a rule that stops the sessions' own pushes; a `!` with `deletion` (GitHub
 /// then keeps each merged area's branch), or when this token cannot see who may bypass. The same
 /// finding on several branches is one line naming them all. `run` does not check it.
 pub fn area_branches(
@@ -851,12 +813,10 @@ pub fn area_branches(
     let owner = &cfg.gate.owner;
     let pattern = area_branches_pattern(&cfg.areas.branch);
     let add = format!(
-        "Add a branch ruleset on {} for {pattern}, enforcement active, which no one but the \
-         repository admin role or {owner} may bypass, that blocks force pushes and nothing else \
-         (Settings, Rules, Rulesets)",
+        "Add a branch ruleset on {} for {pattern}, enforcement active, with no one in its bypass \
+         list, that blocks force pushes and nothing else (Settings, Rules, Rulesets)",
         cfg.repository
     );
-    let owner_id = OwnerId::new(gh, owner);
     let mut rulesets: BTreeMap<u64, Result<Value, String>> = BTreeMap::new();
     let mut found = Found::default();
     // (a failure, the finding, the branches it was found on), in the order first found.
@@ -864,7 +824,7 @@ pub fn area_branches(
     for area in areas {
         let branch = area_branch(cfg, area);
         let path = format!("{repo}/rules/branches/{}", enc(&branch));
-        let findings = match branch_findings(gh, &repo, &path, &mut rulesets, &owner_id) {
+        let findings = match branch_findings(gh, &repo, &path, &mut rulesets) {
             Ok(f) => f,
             Err(e) => {
                 found.fails.push(e);
@@ -884,16 +844,15 @@ pub fn area_branches(
                      {id}'s enforcement to active."
                 ),
                 Finding::Bypassed(id, who) => format!(
-                    "ruleset {id}, which blocks force pushes there, may be bypassed by {}: only \
-                     the repository admin role and {owner} may bypass it. Remove the others from \
-                     its bypass list.",
+                    "ruleset {id}, which blocks force pushes there, may be bypassed by {}. \
+                     {NO_BYPASS}.",
                     who.join(", ")
                 ),
                 Finding::Unseen(id) => format!(
                     "ruleset {id} blocks force pushes there, but doctor cannot see who may bypass \
                      it: this token's answer has no bypass_actors (only an admin sees them). As \
-                     {owner}, check by hand that it names no one but the repository admin role \
-                     and {owner} (Settings, Rules, Rulesets)."
+                     {owner}, check by hand that its bypass list is empty (Settings, Rules, \
+                     Rulesets)."
                 ),
                 Finding::Stops(id, kind) => format!(
                     "ruleset {id}'s {kind} rule would stop the sessions' own pushes: the ruleset \
@@ -948,7 +907,6 @@ fn branch_findings(
     repo: &str,
     path: &str,
     rulesets: &mut BTreeMap<u64, Result<Value, String>>,
-    owner: &OwnerId,
 ) -> Result<Vec<(bool, Finding)>, String> {
     let rules = list(gh, path, None)?;
     // (the rule's type, its ruleset's id, that ruleset's enforcement)
@@ -984,12 +942,12 @@ fn branch_findings(
             None => findings.push((true, Finding::NoBlock)),
         }
     } else {
-        // Rulesets add up: one that no one else may bypass is enough.
+        // Rulesets add up: one that no one may bypass is enough.
         let mut best: Option<(bool, Finding)> = None;
         for id in blocking {
             let rpath = format!("{repo}/rulesets/{id}");
             let detail = rulesets.get(&id).cloned().unwrap_or(Ok(Value::Null))?;
-            match bypass_of(&detail, &rpath, owner)? {
+            match bypass_of(&detail, &rpath)? {
                 Bypass::Nobody => {
                     best = None;
                     break;

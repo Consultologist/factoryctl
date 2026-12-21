@@ -513,13 +513,13 @@ between areas if you can ([below](#a-build-under-way)). With **no build running*
    - **the area branches' ruleset** (#96): a branch ruleset on `refs/heads/<area-branch>`
      (`[areas] branch` with `{area}` as `*`), enforcement active, blocking force pushes and nothing
      else (no deletion rule, so GitHub can delete a merged area's branch; no required pull request
-     or checks, so sessions can push), which no one but the repository admin role or the owner may
-     bypass. `doctor`'s `area branches` row checks it for each area still to build; the driver's
+     or checks, so sessions can push), with **no one** in its bypass list, not the repository admin
+     role or the owner either (#117: a write deploy key counts as the admin role). `doctor`'s `area branches` row checks it for each area still to build; the driver's
      token sees a ruleset's bypass list only when it is an admin's, so where it cannot, the row warns
      (`!`) and the owner checks the list by hand in the repository's settings. `run` does not
-     refuse to start without it. The same bypass rule now applies to the tag ruleset: a bypass actor
-     other than the repository admin role or the owner fails `tag ruleset`, and a list the token
-     cannot see warns;
+     refuse to start without it. The same bypass rule now applies to the tag ruleset: any bypass actor
+     fails `tag ruleset`, and a list the token cannot see warns. **Empty the bypass list of an
+     existing tag ruleset** that names the admin role or the owner (#117);
    - **squash merging** (#100): `gh api -X PATCH repos/<owner>/<repo> -F allow_squash_merge=true`,
      and squash kept among the allowed merge methods of any ruleset on the integration branch
      (`doctor`'s `squash merges` row). The gate merges with a squash a pull request whose own

@@ -129,18 +129,23 @@ running the driver as root would make any bug in it a root bug
 
 `main` and the integration branch each need a ruleset requiring a pull request and the configured
 status checks, blocking force pushes and **blocking deletion**, with no bypass. A **tag ruleset**
-blocks creating, updating and deleting tags for everyone but the owner. Without them the build
+blocks creating, updating and deleting tags for everyone, with no bypass either (#117). Without them the build
 user's deploy key could push straight to the integration branch around the gate, delete it, or push a
 tag. **`run` refuses to start without them** (exit 5), and `doctor` checks them. A rule counts only
 when its ruleset's `enforcement` is `active` (an `evaluate` ruleset enforces nothing); each ruleset
 is read on its own to tell. **Accepted limit:** a ruleset's `bypass_actors` are visible only to an
-admin, so `run` cannot see a bypass; that the branch rulesets have none, and the tag
-ruleset only the owner, is a step `setup` prints. Since 0.3.0 (ruling R30), `doctor` reads
-`bypass_actors` where a ruleset's answer has them, for the tag ruleset an environment's tag rule
-relies on (#68) and for the area branches' ruleset (#96): empty, or only the repository admin role
-or `[gate] owner`'s own user, passes; anyone else is a `✗` naming the actor; a list it cannot read is
-a `✗`; and with no `bypass_actors` in the answer (a token that is not an admin's) a `!` says the owner
-checks them by hand. (**Decided (A6):** `deletion` and the tag ruleset
+admin, so `run` cannot see a bypass; that no ruleset here has one is a step `setup` prints. Since
+0.3.0 (ruling R30, amended by #117), `doctor` reads `bypass_actors` where a ruleset's answer has
+them, for the tag ruleset an environment's tag rule relies on (#68) and for the area branches'
+ruleset (#96): only an empty list passes; any actor is a `✗` naming it, the repository admin role
+and `[gate] owner`'s own user included; a list it cannot read is a `✗`; and with no `bypass_actors`
+in the answer (a token that is not an admin's) a `!` says the owner checks by hand that the list is
+empty. **Why no bypass at all (#117, seen on the server, 2026-12-21):** a write deploy key counts as
+the repository admin role. With the admin role as the area branches' ruleset's only bypass actor,
+the sessions' own deploy key force-pushed an area branch, and GitHub answered `Bypassed rule
+violations … Cannot force-push to this branch`; with the bypass list emptied, the same key's force
+push and tag push were each refused with `GH013`. A bypass for the owner's own user was not tried,
+so it is not allowed either; the owner, an admin, edits or disables a ruleset when they must. (**Decided (A6):** `deletion` and the tag ruleset
 are new; M39 required only `pull_request`, `required_status_checks` and `non_fast_forward`.)
 
 **Tested** on a throwaway public repository on the Free plan (2026-11-21): with a branch ruleset
@@ -149,8 +154,8 @@ all tags), a write deploy key was refused a tag, deleting the branch, a direct p
 push, each with `GH013: Repository rule violations`. Without a ruleset, the same key deleted a
 branch. **Area branches** have, since 0.3.0, **a ruleset that blocks force pushes and nothing else**
 (**Decided (the owner, 2026-12-17)**, #96): one ruleset on the build's own repository, for `[areas]
-branch` with `{area}` as `*` (for example `refs/heads/<build>-area-*`), enforcement active, which no
-one but the repository admin role or `[gate] owner` may bypass, with only `non_fast_forward`. So a
+branch` with `{area}` as `*` (for example `refs/heads/<build>-area-*`), enforcement active, with no
+one in its bypass list (#117), with only `non_fast_forward`. So a
 force push that got past the guard is refused by GitHub. **Deleting the branch and pushing it again
 is not:** the ruleset has no `deletion` rule, or GitHub could not delete a merged area's branch
 ("Automatically delete head branches", [07](07-build-server.md#github-access)), and no `creation`
