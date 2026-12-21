@@ -615,6 +615,7 @@ impl Journal for Forgetful {
     fn sync(&self, _: std::time::Instant) -> Result<(), String> {
         Ok(())
     }
+    fn pause(&self, _: std::time::Duration) {}
     fn find(&self, _: &str, _: std::time::Instant) -> Result<Vec<Found>, String> {
         Ok(vec![])
     }
