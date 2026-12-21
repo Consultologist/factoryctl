@@ -46,8 +46,9 @@ factoryctl (0.3.0-1) unstable; urgency=medium
     pushes (setup prints it, doctor's area branches row checks it); squash
     merging must be allowed (squash merges row); an environment may also
     deploy from a tag or, with the owner as its only reviewer, from the
-    integration branch; a tag or area branches ruleset that someone other
-    than the admin role or the owner may bypass fails. The helper's start and
+    integration branch; a tag or area branches ruleset that anyone may
+    bypass fails, the admin role and the owner included, since a write deploy
+    key counts as the admin role (#117). The helper's start and
     its gh are bounded (#89).
   * Upgrade, with no build running: apt install factoryctl (claude-code stays
     held at 2.1.330-1); convert the config, then sudo factoryctl init config
