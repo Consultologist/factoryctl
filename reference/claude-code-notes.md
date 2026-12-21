@@ -463,7 +463,8 @@ schemas into the session, so they can be called; it runs no tool itself. **On 2.
 server's tested version) `ToolSearch` is in the `tools` list of every recorded `init` line in
 `tests/claude-api/evidence/2.1.330/`, and the server test (fctest-sandbox area 13, 2026-12-21) found
 `LSP` deferred there: the session had to load it with `ToolSearch` first, and the guard refused that
-call. The input of a 2.1.330 `ToolSearch` call is **to verify** from that session's log.
+call. **Checked on 2.1.330** from that session's log: the call's input was `{"query":"select:LSP",
+"max_results":3}`, the two keys the guard allows.
 
 ## The `Skill` tool, 2026-12-18 (0.3.0 plan 3, Task 3, #77)
 
