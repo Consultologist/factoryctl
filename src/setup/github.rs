@@ -37,7 +37,7 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
             v.integration,
             v.required_checks.join(", ")
         )),
-        text("- a tag ruleset on all tags blocking creation, update and deletion, which no one but the repository admin role or the owner may bypass (doctor sees the bypass list only with an admin's token, so check it here);"),
+        text("- a tag ruleset on all tags blocking creation, update and deletion, with no one in its bypass list, not the repository admin role or the owner either, since a write deploy key counts as the admin role (doctor sees the bypass list only with an admin's token, so check it here);"),
         text(&format!(
             "- secrets only in environments whose deployment rules are each {}, a tag pattern (the tag ruleset above keeps sessions from making tags), or {} with {} as the environment's only required reviewer;",
             v.base, v.integration, v.owner
@@ -51,7 +51,7 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
         lines.insert(
             lines.len() - 2,
             text(&format!(
-                "- a branch ruleset on {} ([areas] branch with {{area}} as *), enforcement active, which no one but the repository admin role or the owner may bypass (doctor sees the bypass list only with an admin's token, so check it here), blocking force pushes and nothing else: no deletion rule, so GitHub can delete a merged area's branch, and no required pull request or checks, so sessions can push;",
+                "- a branch ruleset on {} ([areas] branch with {{area}} as *), enforcement active, with no one in its bypass list, not the repository admin role or the owner either, since a write deploy key counts as the admin role (doctor sees the bypass list only with an admin's token, so check it here), blocking force pushes and nothing else: no deletion rule, so GitHub can delete a merged area's branch, and no required pull request or checks, so sessions can push;",
                 area_branches_pattern(&v.area_branch)
             )),
         );
@@ -267,7 +267,7 @@ mod tests {
                 has(
                     &all[0],
                     &format!(
-                        "- a branch ruleset on {pattern} ([areas] branch with {{area}} as *), enforcement active, which no one but the repository admin role or the owner may bypass (doctor sees the bypass list only with an admin's token, so check it here), blocking force pushes and nothing else:"
+                        "- a branch ruleset on {pattern} ([areas] branch with {{area}} as *), enforcement active, with no one in its bypass list, not the repository admin role or the owner either, since a write deploy key counts as the admin role (doctor sees the bypass list only with an admin's token, so check it here), blocking force pushes and nothing else:"
                     )
                 ),
                 "{branch}"
@@ -283,14 +283,15 @@ mod tests {
         assert!(has(&p[0], "refs/heads/<area-branch>"), "{:?}", p[0].lines);
     }
 
-    /// R30: who may bypass the tag ruleset is the owner's to check, since doctor may not see it.
+    /// #117: no one may bypass the tag ruleset; the owner checks it, since doctor may not see it.
     #[test]
     fn github_step_says_who_may_bypass_the_tag_ruleset() {
         for s in steps(&fixture_values()).iter().take(4) {
             assert!(has(
                 s,
-                "which no one but the repository admin role or the owner may bypass (doctor sees \
-                 the bypass list only with an admin's token, so check it here)"
+                "with no one in its bypass list, not the repository admin role or the owner either, \
+                 since a write deploy key counts as the admin role (doctor sees the bypass list \
+                 only with an admin's token, so check it here)"
             ));
         }
     }
