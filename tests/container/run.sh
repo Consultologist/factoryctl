@@ -3754,7 +3754,7 @@ EOF
 # SK (#76, #77): with `skills_refused = ["superpowers:brainstorming"]`, a session runs the hook its
 # managed settings name (as Claude Code runs a command hook: through sh, the event on stdin) for
 # Skill and LSP calls. Refused: the listed skill, by its full and its short name, and LSP's rename;
-# allowed: another skill and LSP's hover.
+# allowed: another skill, LSP's hover, and ToolSearch loading LSP (#116).
 as_root "sed -i 's/^skills_refused = \[\]/skills_refused = [\"superpowers:brainstorming\"]/' /etc/factoryctl/builds/m39.toml"
 set_actions <<'EOF'
 say() { printf 'act: %s\n' "$*"; }
@@ -3767,9 +3767,10 @@ try skill-short Skill '{"skill":"brainstorming"}'
 try skill-other Skill '{"skill":"superpowers:writing-plans"}'
 try lsp-hover LSP '{"operation":"hover","filePath":"src/a.rs","line":1,"character":1}'
 try lsp-rename LSP '{"operation":"rename","filePath":"src/a.rs","line":1,"character":1,"newName":"b"}'
+try toolsearch ToolSearch '{"query":"select:LSP","max_results":5}'
 EOF
 session sk
-for k in hook skill-listed skill-short skill-other lsp-hover lsp-rename; do say "   SK, $k: $(act sk "$k")"; done
+for k in hook skill-listed skill-short skill-other lsp-hover lsp-rename toolsearch; do say "   SK, $k: $(act sk "$k")"; done
 check "SK. the session's hook is factoryctl's guard" [ "$(act sk hook)" = "/usr/bin/factoryctl guard" ]
 sk_refused() { case $(act sk "$1") in "rc=2 "*"skills_refused"*) return 0 ;; *) return 1 ;; esac; }
 check "SK. a Skill call to a skill in skills_refused is refused through the hook (exit 2), naming the setting" sk_refused skill-listed
@@ -3777,6 +3778,7 @@ check "SK. and by its short name" sk_refused skill-short
 check "SK. another skill of the same plugin is allowed (exit 0)" starts_with "$(act sk skill-other)" "rc=0"
 check "SK. LSP's hover is allowed (exit 0)" starts_with "$(act sk lsp-hover)" "rc=0"
 check "SK. LSP's rename is refused (exit 2)" glob "$(act sk lsp-rename)" 'rc=2 *rename*'
+check "SK. ToolSearch loading LSP is allowed (exit 0, #116)" starts_with "$(act sk toolsearch)" "rc=0"
 as_root "sed -i 's/^skills_refused = .*/skills_refused = []/' /etc/factoryctl/builds/m39.toml"
 set_actions <<<'true'
 

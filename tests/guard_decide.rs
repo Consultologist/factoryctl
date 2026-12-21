@@ -923,6 +923,74 @@ fn lsp_tool_allows_read_operations_by_name_only() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// #116: `ToolSearch` only loads deferred tools' schemas, so it is allowed with a plain `query`
+/// (and `max_results`); a tool it loads is still checked when it is called.
+#[test]
+fn tool_search_loads_schemas_and_the_tools_it_loads_are_still_checked() {
+    let t = Tree::new();
+    let wt = t.wt();
+    let mut rows: Vec<(String, Value, Expect)> = Vec::new();
+    for input in [
+        json!({"query": "select:LSP"}),
+        json!({"query": "select:LSP,WebSearch", "max_results": 2}),
+        json!({"query": "language server"}),
+        json!({"query": "select:Workflow"}),
+    ] {
+        rows.push((
+            format!("ToolSearch {input}"),
+            event("ToolSearch", input, &wt),
+            Expect::Allow,
+        ));
+    }
+    let refused: Vec<(&str, Value, &'static str)> = vec![
+        ("no query", json!({"max_results": 5}), "no query"),
+        ("empty", json!({}), "no query"),
+        ("empty query", json!({"query": ""}), "is empty"),
+        ("number", json!({"query": 3}), "not a string"),
+        (
+            "max_results not a number",
+            json!({"query": "select:LSP", "max_results": "5"}),
+            "max_results is not a number",
+        ),
+        (
+            "another key",
+            json!({"query": "select:LSP", "run": true}),
+            "unknown input run",
+        ),
+    ];
+    for (name, input, why) in refused {
+        rows.push((
+            format!("ToolSearch {name}"),
+            event("ToolSearch", input, &wt),
+            Expect::Refuse(why),
+        ));
+    }
+    // What it loads is judged when called: an LSP edit and an unknown tool stay refused.
+    rows.push((
+        "LSP rename after loading".to_string(),
+        event("LSP", json!({"operation": "rename"}), &wt),
+        Expect::Refuse("not a read operation"),
+    ));
+    rows.push((
+        "Workflow after loading".to_string(),
+        event("Workflow", json!({"script": "x"}), &wt),
+        Expect::Refuse("not a tool the guard knows"),
+    ));
+    for tool in ["toolsearch", "ToolSearch ", "mcp__x__ToolSearch"] {
+        rows.push((
+            format!("tool {tool:?}"),
+            event(tool, json!({"query": "select:LSP"}), &wt),
+            Expect::Refuse("not a tool the guard knows"),
+        ));
+    }
+    let builds = [t.build.clone()];
+    let failures: Vec<String> = rows
+        .iter()
+        .filter_map(|(n, ev, want)| run(n, ev, &builds, &t.homes, want))
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// `t`'s build, refusing these skills.
 fn refusing(t: &Tree, skills: &[&str]) -> BuildConfig {
     let mut b = t.build.clone();

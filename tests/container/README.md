@@ -562,7 +562,8 @@ greeting, the driver lingering, a pending accept request), everything put back a
   the hook command the session's own managed settings name (`/usr/bin/factoryctl guard`, through
   `sh -c`, the event on standard input, as Claude Code runs a command hook): `Skill` with the listed
   skill, by its full and its short name, is refused (exit 2) naming the setting; another skill of
-  the plugin and `LSP`'s `hover` are allowed; `LSP`'s `rename` is refused.
+  the plugin, `LSP`'s `hover` and `ToolSearch` loading `LSP` (#116) are allowed; `LSP`'s `rename`
+  is refused.
 - **US** (#82) a session whose stub prints a result line of Claude Code 2.1.330's form with
   figures (`/etc/stub-claude-ending`; the owner's unread ruling holds PR #12, so the session runs):
   `session_ended` carries them, and `status` (and `status --json`) show area 00's tokens and cost,

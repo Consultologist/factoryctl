@@ -453,6 +453,19 @@ downloaded), by reading strings in the installed binary: the tool is `LSP`; its 
 editing operation appears among them. The guard allows exactly these, by name. **On 2.1.330 (the
 server's tested version) to verify at the server test (#74).**
 
+## The `ToolSearch` tool, 2026-12-21 (0.3.0, #116)
+
+**Checked on Claude Code 2.1.354** (the laptop's install; no session was run, nothing was
+downloaded), by reading strings in the installed binary: `ToolSearch`'s input is a `query`, "Query
+to find deferred tools. Use "select:<tool_name>" for direct selection, or keywords to search.", and
+`max_results`, "Maximum number of results to return (default: 5)". It fetches deferred tools'
+schemas into the session, so they can be called; it runs no tool itself. **On 2.1.330** (the
+server's tested version) `ToolSearch` is in the `tools` list of every recorded `init` line in
+`tests/claude-api/evidence/2.1.330/`, and the server test (fctest-sandbox area 13, 2026-12-21) found
+`LSP` deferred there: the session had to load it with `ToolSearch` first, and the guard refused that
+call. **Checked on 2.1.330** from that session's log: the call's input was `{"query":"select:LSP",
+"max_results":3}`, the two keys the guard allows.
+
 ## The `Skill` tool, 2026-12-18 (0.3.0 plan 3, Task 3, #77)
 
 **Checked on Claude Code 2.1.352** (the laptop's install; no session was run, `claude` was not

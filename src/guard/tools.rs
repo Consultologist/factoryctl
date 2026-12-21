@@ -231,6 +231,26 @@ fn check_lsp(event: &HookEvent) -> Result<(), String> {
     }
 }
 
+/// A `ToolSearch` call (#116) only loads deferred tools' schemas into the session, so a tool it
+/// loads can be called, and is then judged as any other call; it runs nothing itself. Checked on
+/// Claude Code 2.1.354 (the strings of the laptop's install): its input is a `query` ("Query to find
+/// deferred tools. Use \"select:<tool_name>\" for direct selection, or keywords to search.") and
+/// `max_results` (default 5); 2.1.330, the server's version, lists `ToolSearch` among its tools.
+/// Allowed with a non-empty string `query` and, if given, a number `max_results`; any other key
+/// is refused, so an input the guard has not read never passes.
+fn check_tool_search(event: &HookEvent) -> Result<(), String> {
+    string_input(event, "query")?;
+    for (key, value) in &event.tool_input {
+        match key.as_str() {
+            "query" => {}
+            "max_results" if value.is_number() => {}
+            "max_results" => return Err("ToolSearch: its max_results is not a number".to_string()),
+            other => return Err(format!("ToolSearch: unknown input {other}")),
+        }
+    }
+    Ok(())
+}
+
 /// A skill's name the guard can compare (Ruling R13): `<skill>` or `<plugin>:<skill>`, each part
 /// ASCII letters, digits and `. _ -`, the part before the `:` possibly `<folder>/<folder>`, none
 /// of `.` or `..`. Anything else (spaces, a leading `/`, a second `:`, a control character,
@@ -297,6 +317,8 @@ pub fn decide(event: &HookEvent, builds: &[BuildConfig], homes: &dyn HomeLookup)
         check_edit(event, key, builds, homes)
     } else if tool == "LSP" {
         check_lsp(event)
+    } else if tool == "ToolSearch" {
+        check_tool_search(event)
     } else if tool == "Skill" {
         check_skill(event, builds)
     } else if tool == "Bash" {
