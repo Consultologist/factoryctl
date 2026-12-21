@@ -42,6 +42,8 @@ factoryctl (0.3.0-1) unstable; urgency=medium
     0.5 s more per session request; tokens and cost per session, area and run
     in status and the events; the accepted-baseline line names at most 20
     entries, a whole folder as one.
+  * The root step reads its journal entry again, every 100 ms within its
+    5 seconds, when a journald just started has not stored it yet (#115).
   * The guard allows ToolSearch with a plain query (#116): on Claude Code
     2.1.330 the LSP tool is deferred, and must be loaded with it first.
   * GitHub (#68, #73, #96): a ruleset on the area branches blocks force

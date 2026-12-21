@@ -33,6 +33,11 @@ pub const NAMESPACE: &str = "factoryctl";
 pub const IDENTIFIER: &str = "factoryctl-root";
 /// Sending, saving and reading back, in all.
 pub const LIMIT: Duration = Duration::from_secs(5);
+/// How long the read back waits before reading again when the entry is not there yet (#115).
+pub const READ_AGAIN: Duration = Duration::from_millis(100);
+/// The most reads of one entry: 40 reads with [`READ_AGAIN`] between them stay well inside
+/// [`LIMIT`], which still bounds them.
+pub const READS: usize = 40;
 /// The most bytes of one datagram. An entry is a few kilobytes at most (its message is held to
 /// [`MAX_MESSAGE`]); a larger one is refused, never sent through the native protocol's sealed
 /// memfd, which this client does not use.
@@ -108,6 +113,10 @@ pub trait Journal {
     fn sync(&self, until: Instant) -> Result<(), String>;
     /// The entries whose `FACTORYCTL_ENTRY` is `id`, by `until`.
     fn find(&self, id: &str, until: Instant) -> Result<Vec<Found>, String>;
+    /// Waits `d` before the next read.
+    fn pause(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
 }
 
 /// The system's journal namespace: its socket, and `journalctl` to save and read back.
@@ -359,6 +368,12 @@ pub fn record(journal: &dyn Journal, entry: &Entry) -> Result<(), String> {
 
 /// [`record`], by `until`: sent, saved, then found by its id with its message, factoryctl's
 /// identifier and journald's own `_UID=0`. Past `until` at any step, it is not written.
+///
+/// An entry not found yet is read again, [`READ_AGAIN`] apart, at most [`READS`] times and never
+/// past `until` (#115): the namespace's journald is socket-activated and stops when idle, and
+/// `journalctl --sync` can answer before a journald that our entry has just started has stored it
+/// (seen on the server, 2026-12-21). Only finding the entry, and checking it, counts as written; an
+/// entry found but not ours to count is refused at once.
 pub fn record_by(journal: &dyn Journal, entry: &Entry, until: Instant) -> Result<(), String> {
     let id = crate::state::random_hex()
         .map_err(|e| format!("cannot make the entry's id from /dev/urandom: {e}"))?;
@@ -377,22 +392,30 @@ pub fn record_by(journal: &dyn Journal, entry: &Entry, until: Instant) -> Result
     if Instant::now() >= until {
         return Err(late());
     }
-    // Only entries with our id: whatever else journalctl gave back is not ours.
-    let found: Vec<Found> = journal
-        .find(&id, until)?
-        .into_iter()
-        .filter(|f| f.entry.as_deref() == Some(id.as_bytes()))
-        .collect();
-    if Instant::now() > until {
-        return Err(late());
-    }
+    let mut reads = 0;
+    let found: Vec<Found> = loop {
+        // Only entries with our id: whatever else journalctl gave back is not ours.
+        let found: Vec<Found> = journal
+            .find(&id, until)?
+            .into_iter()
+            .filter(|f| f.entry.as_deref() == Some(id.as_bytes()))
+            .collect();
+        reads += 1;
+        if Instant::now() > until {
+            return Err(late());
+        }
+        if !found.is_empty() || reads >= READS || Instant::now() + READ_AGAIN >= until {
+            break found;
+        }
+        journal.pause(READ_AGAIN);
+    };
     let message = entry.message().into_bytes();
     let ours = found.iter().find(|f| f.message.as_ref() == Some(&message));
     let Some(f) = ours else {
         return Err(if found.is_empty() {
             format!(
                 "the entry was sent, but the journal holds no entry with its id \
-                 (FACTORYCTL_ENTRY={id})"
+                 (FACTORYCTL_ENTRY={id}), read {reads} times"
             )
         } else {
             format!(

@@ -325,15 +325,21 @@ quoted: [05](05-configuration.md#validation-proposed)).
 
 The entry is sent as one datagram of journald's native protocol to
 `/run/systemd/journal.factoryctl/socket`, never waiting; then `journalctl --namespace=factoryctl
---sync`, then a read of the entry by its id; 5 seconds in all. Only an entry found with the same
+--sync`, then a read of the entry by its id, read again every 100 ms while it is not there yet (at
+most 40 reads); 5 seconds in all. The reads again are needed (#115): the namespace's journald is
+socket-activated and stops about 30 seconds after going idle, so most entries start it again, and
+on the server (2026-12-21) `--sync` once answered before the journald the entry had just started had
+stored it; the entry was in the journal a moment later, but the single read had missed it and the
+run stopped. Only an entry found with the same
 message, under `factoryctl-root`, and with journald's own `_UID=0` counts as written. When it is
 not, the reply starts with `factoryctl: unjournaled <why>` ([04](04-commands.md#factoryctl-session)),
 and `stop_on_write_failure` in `/etc/factoryctl/factoryctl.toml` decides: `false`, the request goes
 on and the driver writes `journal_missed`, notified once per session; `true`, the root step refuses
 (`journal`), so the run stops before the session is counted. A refusal stays a refusal. A root step
 that does not run as root writes nothing. *To verify on the server* (systemd 259): that the root
-step reaches the namespace's socket and `journalctl --sync` under the session unit's mount view,
-and how long the write, the save and the read back take
+step reaches the namespace's socket and `journalctl --sync` under the session unit's mount view
+(**seen on the server**, 2026-12-21: an entry per request, written and read back in 53 to 86 ms,
+the whole root step about 1.1 s)
 ([`reference/systemd-notes.md`](../reference/systemd-notes.md#the-journal-namespace-factoryctl-facts-to-verify-on-the-server-030-94-ruling-r19)).
 
 **Where it lives, and its limits (0.3.0, #94).** The namespace is set up once per server: the

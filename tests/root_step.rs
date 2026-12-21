@@ -4191,6 +4191,11 @@ const FAULTS: [Fault; 7] = [
 struct FakeJournal {
     sent: std::cell::RefCell<Vec<Vec<u8>>>,
     fault: std::cell::Cell<Option<Fault>>,
+    /// How many reads find nothing before the entry is there (#115: journald just started).
+    late: std::cell::Cell<usize>,
+    /// The reads made, and the pauses between them.
+    reads: std::cell::Cell<usize>,
+    pauses: std::cell::Cell<usize>,
 }
 
 impl FakeJournal {
@@ -4217,7 +4222,14 @@ impl Journal for FakeJournal {
             _ => Ok(()),
         }
     }
+    fn pause(&self, _: std::time::Duration) {
+        self.pauses.set(self.pauses.get() + 1);
+    }
     fn find(&self, id: &str, _: std::time::Instant) -> Result<Vec<Found>, String> {
+        self.reads.set(self.reads.get() + 1);
+        if self.reads.get() <= self.late.get() {
+            return Ok(vec![]);
+        }
         let f = self.last();
         let get = |k: &str| {
             f.iter()
@@ -4507,6 +4519,23 @@ fn record_rows() {
         let got = record(&j, &e).unwrap_err();
         assert!(got.contains(why), "{fault:?}: {got}");
     }
+    // #115: an entry that turns up on the third read is written, after two pauses; one never
+    // found is read again until the reads run out, then not written; one found with another
+    // message is refused at once, not read again.
+    let j = FakeJournal::default();
+    j.late.set(2);
+    assert_eq!(record(&j, &e), Ok(()));
+    assert_eq!((j.reads.get(), j.pauses.get()), (3, 2));
+    let j = FakeJournal::default();
+    j.fault.set(Some(Fault::NeverFound));
+    let got = record(&j, &e).unwrap_err();
+    assert!(got.contains("no entry with its id"), "{got}");
+    assert!(got.contains("read 40 times"), "{got}");
+    assert_eq!((j.reads.get(), j.pauses.get()), (40, 39));
+    let j = FakeJournal::default();
+    j.fault.set(Some(Fault::OtherMessage));
+    assert!(record(&j, &e).is_err());
+    assert_eq!(j.reads.get(), 1);
     // Past the limit before the read back: not written, whatever is there.
     let j = FakeJournal::default();
     let got = record_by(&j, &e, std::time::Instant::now()).unwrap_err();
