@@ -499,21 +499,12 @@ fn tag_ruleset_with(
     gh.on(Method::Get, &format!("{repo}/rulesets/9"), Ok(detail));
 }
 
-/// `[gate] owner`'s user, as `users/owner` answers: id 42.
-fn owner_user(gh: &mut FakeGh) {
-    gh.on(
-        Method::Get,
-        "users/owner",
-        Ok(json!({"login": "owner", "id": 42, "type": "User"})),
-    );
-}
-
 fn actor(kind: &str, id: Value) -> Value {
     json!({"actor_id": id, "actor_type": kind, "bypass_mode": "always"})
 }
 
 /// An environment deployed from tag `v*` of the build's repository, its tag ruleset's
-/// `bypass_actors` as given; the owner's user readable.
+/// `bypass_actors` as given.
 fn tag_bypass_report(bypass: Option<Value>) -> (String, bool, FakeGh) {
     let mut gh = FakeGh::new();
     deploys(
@@ -524,32 +515,30 @@ fn tag_bypass_report(bypass: Option<Value>) -> (String, bool, FakeGh) {
         json!([]),
     );
     tag_ruleset_with(&mut gh, R, "active", "~ALL", bypass);
-    owner_user(&mut gh);
     defaults(&mut gh);
     let (out, failed) = report(&gh);
     (out, failed, gh)
 }
 
-/// R30: the tag ruleset counts when no one but the repository admin role or the owner's own user
-/// may bypass it.
+/// #117: the tag ruleset counts only when no one may bypass it.
 #[test]
-fn environment_tag_ruleset_bypassed_by_the_admin_role_or_the_owner_passes() {
-    for bypass in [
-        json!([]),
-        json!([actor("RepositoryRole", json!(5))]),
-        json!([actor("User", json!(42))]),
-        json!([actor("RepositoryRole", json!(5)), actor("User", json!(42))]),
-    ] {
-        let (out, failed, _) = tag_bypass_report(Some(bypass.clone()));
-        assert!(!failed, "{bypass}: {out}");
-        assert!(line(&out, "✓", "environments").is_some(), "{bypass}: {out}");
-    }
+fn environment_tag_ruleset_with_no_bypass_passes() {
+    let (out, failed, gh) = tag_bypass_report(Some(json!([])));
+    assert!(!failed, "{out}");
+    assert!(line(&out, "✓", "environments").is_some(), "{out}");
+    assert!(!gh.calls().iter().any(|(_, p, _)| p.starts_with("users/")));
 }
 
-/// R30: anyone else who may bypass the tag ruleset fails, naming the actor.
+/// #117: anyone who may bypass the tag ruleset fails, naming the actor: the repository admin role
+/// and the owner's own user too, since a write deploy key counts as the admin role.
 #[test]
-fn environment_tag_ruleset_bypassed_by_anyone_else_fails_naming_the_actor() {
+fn environment_tag_ruleset_bypassed_by_anyone_fails_naming_the_actor() {
     for (bypass, named) in [
+        (
+            json!([actor("RepositoryRole", json!(5))]),
+            "RepositoryRole 5",
+        ),
+        (json!([actor("User", json!(42))]), "User 42"),
         (json!([actor("Team", json!(12))]), "Team 12"),
         (json!([actor("Integration", json!(34))]), "Integration 34"),
         (json!([actor("User", json!(99))]), "User 99"),
@@ -564,7 +553,7 @@ fn environment_tag_ruleset_bypassed_by_anyone_else_fails_naming_the_actor() {
         (json!([actor("DeployKey", Value::Null)]), "DeployKey"),
         (
             json!([actor("User", json!(42)), actor("Team", json!(12))]),
-            "Team 12",
+            "User 42, Team 12",
         ),
     ] {
         let (out, failed, _) = tag_bypass_report(Some(bypass.clone()));
@@ -579,6 +568,8 @@ fn environment_tag_ruleset_bypassed_by_anyone_else_fails_naming_the_actor() {
                 "ruleset 9",
                 "may be bypassed by",
                 named,
+                "deploy key",
+                "Empty its bypass list",
                 WANTED,
             ],
         );
@@ -686,13 +677,14 @@ fn environment_tag_ruleset_bypass_unseen_warns() {
             "tag ruleset 9",
             "cannot see who may bypass",
             "check by hand",
+            "bypass list is empty",
             "owner",
         ],
     );
-    assert!(!gh.calls().iter().any(|(_, p, _)| p == "users/owner"));
+    assert!(!gh.calls().iter().any(|(_, p, _)| p.starts_with("users/")));
 }
 
-/// R30: a malformed `bypass_actors`, or an owner's user that cannot be read, fails and says so.
+/// R30: a malformed `bypass_actors` fails and says so.
 #[test]
 fn environment_tag_ruleset_bypass_unreadable_fails() {
     for bypass in [
@@ -704,26 +696,6 @@ fn environment_tag_ruleset_bypass_unreadable_fails() {
         assert!(failed, "{bypass}: {out}");
         assert_line(&out, "✗", "environments", &["rulesets/9", "bypass_actors"]);
     }
-    let mut gh = FakeGh::new();
-    deploys(
-        &mut gh,
-        R,
-        "production",
-        json!([{"name": "v*", "type": "tag"}]),
-        json!([]),
-    );
-    tag_ruleset_with(
-        &mut gh,
-        R,
-        "active",
-        "~ALL",
-        Some(json!([actor("User", json!(42))])),
-    );
-    gh.on(Method::Get, "users/owner", Err(status(502)));
-    defaults(&mut gh);
-    let (out, failed) = report(&gh);
-    assert!(failed, "{out}");
-    assert_line(&out, "✗", "environments", &["users/owner", "HTTP 502"]);
 }
 
 #[test]
@@ -1754,9 +1726,10 @@ fn area_branches_warn_with_deletion() {
     );
 }
 
-/// R30: the ruleset that blocks force pushes counts when no one but the repository admin role or
-/// the owner's own user may bypass it; anyone else fails naming the actor; a list not in the answer
-/// is a warning that the owner checks by hand; a malformed one fails.
+/// #117: the ruleset that blocks force pushes counts only when no one may bypass it; anyone who may
+/// fails naming the actor (the repository admin role and the owner's own user too: a write deploy
+/// key counts as the admin role); a list not in the answer is a warning that the owner checks by
+/// hand; a malformed one fails.
 #[test]
 fn area_branches_ruleset_bypass() {
     let run = |bypass: Option<Value>| {
@@ -1767,18 +1740,21 @@ fn area_branches_ruleset_bypass() {
             json!([{"type": "non_fast_forward", "ruleset_id": 21}]),
         );
         ruleset_with(&mut gh, 21, "active", bypass);
-        owner_user(&mut gh);
         area_report(&gh, Ok(vec!["03"]))
     };
-    for ok in [
-        json!([actor("RepositoryRole", json!(5))]),
-        json!([actor("User", json!(42))]),
-    ] {
-        let (out, failed) = run(Some(ok.clone()));
-        assert!(!failed, "{ok}: {out}");
-        assert!(line(&out, "✓", "area branches").is_some(), "{ok}: {out}");
-    }
+    let (out, failed) = run(Some(json!([])));
+    assert!(!failed, "{out}");
+    assert!(line(&out, "✓", "area branches").is_some(), "{out}");
     for (bypass, named) in [
+        (
+            json!([actor("RepositoryRole", json!(5))]),
+            "RepositoryRole 5",
+        ),
+        (json!([actor("User", json!(42))]), "User 42"),
+        (
+            json!([actor("OrganizationAdmin", Value::Null)]),
+            "OrganizationAdmin",
+        ),
         (json!([actor("Team", json!(12))]), "Team 12"),
         (json!([actor("DeployKey", Value::Null)]), "DeployKey"),
         (json!([actor("User", json!(99))]), "User 99"),
@@ -1789,7 +1765,14 @@ fn area_branches_ruleset_bypass() {
             &out,
             "✗",
             "area branches",
-            &["m39-area-03", "ruleset 21", "may be bypassed by", named],
+            &[
+                "m39-area-03",
+                "ruleset 21",
+                "may be bypassed by",
+                named,
+                "deploy key",
+                "Empty its bypass list",
+            ],
         );
     }
     let (out, failed) = run(None);
@@ -1798,7 +1781,12 @@ fn area_branches_ruleset_bypass() {
         &out,
         "!",
         "area branches",
-        &["ruleset 21", "cannot see who may bypass", "check by hand"],
+        &[
+            "ruleset 21",
+            "cannot see who may bypass",
+            "check by hand",
+            "bypass list is empty",
+        ],
     );
     let (out, failed) = run(Some(json!({"actor_type": "Team"})));
     assert!(failed, "{out}");
