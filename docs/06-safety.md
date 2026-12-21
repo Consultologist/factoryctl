@@ -561,7 +561,11 @@ allows a fixed list of tools known to change nothing (`Read`, `Grep`, `Glob`, `W
 reading operations only, matched by
 name (`goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`,
 `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`; a missing,
-empty, unknown or non-string `operation`, and `rename`, are refused), and an MCP server's read
+empty, unknown or non-string `operation`, and `rename`, are refused), `ToolSearch` with a
+non-empty `query` and, if given, a number `max_results`, and no other key (#116: on Claude Code
+2.1.330 `LSP` is a deferred tool, whose schema `ToolSearch` must load before it can be called; it
+runs nothing itself, and every tool it loads is judged when called; the server test of 2026-12-21
+found `LSP` unusable while it was refused), and an MCP server's read
 tools: names starting `get_`, `list_` or `search_`; the exact list is **Proposed**), checks the tools below, and **refuses every
 other tool**. The GitHub MCP server's write tools (`merge_pull_request`, `push_files`,
 `create_or_update_file`, `create_branch`, …) are refused that way. `PreToolUse` hooks also run for
