@@ -26,7 +26,10 @@ and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10, plan 2
 to PL4, IM and BC, and plan 3's, J1 to J6, PN1 to PN4, E11 to E13, SK, US, LG and TC), and every
 connection prints the raw lines it received (indented, after `|`).
 
-**Last run: 2026-12-18, with 0.3.0 plan 3's rows (J1 to J6, K3 after an update, PN1 to PN4, E11 to
+**Last run: 2026-12-22, on `main` at `2ad83d0` (0.3.0 released, with the fixes #115, #116 and #117:
+SK's row for the `ToolSearch` that loads `LSP` among them), 523 rows pass and 1 skipped (X5's Node;
+row 13 not run), in about 46 minutes, on Ubuntu 26.04.1 with systemd 259.9. Before it: 2026-12-18,
+with 0.3.0 plan 3's rows (J1 to J6, K3 after an update, PN1 to PN4, E11 to
 E13, SK, US, LG and TC) and GitHub's stand-in answering the gate's new reads, 522 rows pass and 1
 skipped (X5's Node; row 13 not run), in 47 minutes, on Ubuntu 26.04.1 with systemd 259.9. Before it:
 2026-12-17, with 0.3.0 plan 2's rows (the update, K1 to K5, U4, PL0 to PL4 with PL1b,
