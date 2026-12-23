@@ -290,7 +290,8 @@ and exits 1; apt leaves the installed version as it was, and nothing is changed.
 command line or from `systemctl` is printed, since anyone can put terminal escapes in a command line:
 a build name, user or unit made of other characters than a build name's (or too long) is shown as
 `?`. A first install is not checked. Before
-`apt upgrade`, stop every build, as its driver user:
+`apt upgrade`, stop every build whose driver is running, as its driver user (for a build with no
+driver running, `stop abort` asks first whether to set the stop: answer no):
 
 ```
 factoryctl stop abort <build>
