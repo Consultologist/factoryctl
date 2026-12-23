@@ -23,7 +23,8 @@ const TOKENS: [&str; 7] = [
 /// `text` for an event, a notice or a stop's detail: marked as unverified, on one line, without
 /// the logins and tokens in it, and cut to [`SHOWN`] characters.
 pub(super) fn said(text: &str) -> String {
-    let text = without_secrets(&one_line(text));
+    // Removed before the escaping, which would glue a line's first word to the one before it.
+    let text = one_line(&without_secrets(text));
     let shown = if text.chars().count() > SHOWN {
         let cut: String = text.chars().take(SHOWN - 1).collect();
         format!("{cut}…")
@@ -47,51 +48,118 @@ fn one_line(text: &str) -> String {
 }
 
 /// `text` with each word's login (`user:password@`, or anything before the `@` of an address with
-/// a scheme), an address's query and fragment, the value of a `NAME=value` whose name is a
-/// secret's, the credential after `Authorization:`, and any known token replaced.
+/// a scheme), an address's query and fragment, the value of every `NAME=value` whose name is a
+/// secret's, the credential after `Authorization:`, and any known token replaced. Whitespace,
+/// control characters, quotes and angle brackets end a word.
 fn without_secrets(text: &str) -> String {
-    let separates = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>');
+    let separates =
+        |c: char| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '<' | '>');
+    let mut out = String::new();
     let mut next = Next::Clean;
-    text.split_inclusive(separates)
-        .map(|piece| {
-            let word = piece.trim_end_matches(separates);
-            let end = piece.strip_prefix(word).unwrap_or_default();
-            // Separators side by side leave empty words: what is awaited is still to come.
-            if word.is_empty() {
-                return end.to_string();
+    for piece in text.split_inclusive(separates) {
+        let word = piece.trim_end_matches(separates);
+        let end = piece.strip_prefix(word).unwrap_or_default();
+        next = match next {
+            // Inside a secret's quotes nothing is shown until the quote that closes them.
+            Next::Quoted { closer, hidden } => {
+                if end.starts_with(closer) && !word.ends_with('\\') {
+                    if hidden || !word.is_empty() {
+                        out.push_str(REMOVED);
+                    }
+                    out.push_str(end);
+                    Next::Clean
+                } else {
+                    Next::Quoted {
+                        closer,
+                        hidden: true,
+                    }
+                }
             }
-            let (shown, after) = match next {
-                Next::Secret => (REMOVED.to_string(), Next::Clean),
-                Next::Credential if is_scheme(word) => (word.to_string(), Next::Secret),
-                Next::Credential => (REMOVED.to_string(), Next::Clean),
-                Next::Clean => (clean_word(word), after_clean(word, end)),
-            };
-            next = after;
-            format!("{shown}{end}")
-        })
-        .collect()
+            // Separators side by side leave empty words: what is awaited is still to come, or
+            // this is the quote that opens it.
+            awaited if word.is_empty() => {
+                out.push_str(end);
+                match (awaited, closer_of(end)) {
+                    (Next::Secret, Some(closer)) => Next::Quoted {
+                        closer,
+                        hidden: false,
+                    },
+                    _ => awaited,
+                }
+            }
+            awaited => {
+                let (cleaned, after) = clean(word, end);
+                let (shown, after) = match awaited {
+                    Next::Credential if is_scheme(word) => (word, Next::Secret),
+                    // Replaced, and still read for what it says about the next one.
+                    Next::Secret | Next::Credential => (REMOVED, after),
+                    _ => (cleaned.as_str(), after),
+                };
+                out.push_str(shown);
+                out.push_str(end);
+                after
+            }
+        };
+    }
+    // Quotes that are never closed.
+    if matches!(next, Next::Quoted { hidden: true, .. }) {
+        out.push_str(REMOVED);
+    }
+    out
 }
 
-/// What [`without_secrets`] does with the next word that is not empty.
+/// What [`without_secrets`] does with what comes next.
 #[derive(Clone, Copy)]
 enum Next {
-    /// Cleans it on its own.
+    /// Cleans the word on its own.
     Clean,
     /// Follows `Authorization:`: the scheme, which is kept, or else the credential.
     Credential,
-    /// Replaces it.
+    /// Replaces the word, or all that the quotes it opens with hold.
     Secret,
+    /// Inside a secret's quotes: `hidden` once something there is left out.
+    Quoted { closer: char, hidden: bool },
 }
 
-/// What `word`, ended by `end`, says about the word after it.
-fn after_clean(word: &str, end: &str) -> Next {
-    let quoted = end.starts_with(['\'', '"', '<']);
-    if word.eq_ignore_ascii_case("authorization:") {
-        Next::Credential
-    } else if quoted && word.strip_suffix('=').is_some_and(names_a_secret) {
-        Next::Secret
-    } else {
-        Next::Clean
+/// `word`, ended by `end`, cleaned, and what it says about what comes next.
+fn clean(word: &str, end: &str) -> (String, Next) {
+    let cleaned = clean_word(word);
+    let header = "authorization:";
+    // ASCII lowercase keeps every byte's place.
+    if let Some(at) = cleaned.to_ascii_lowercase().rfind(header) {
+        let (head, rest) = cleaned
+            .split_at_checked(at + header.len())
+            .unwrap_or_default();
+        if rest.is_empty() {
+            return (cleaned, Next::Credential);
+        }
+        if is_scheme(rest) {
+            return (cleaned, Next::Secret);
+        }
+        return (format!("{head}{REMOVED}"), Next::Clean);
+    }
+    let empty_secret = word
+        .strip_suffix('=')
+        .is_some_and(|before| names_a_secret(name_before(before)));
+    let next = match closer_of(end) {
+        _ if !empty_secret => Next::Clean,
+        Some(closer) => Next::Quoted {
+            closer,
+            hidden: false,
+        },
+        // A control character, as a colour code begins with, may stand before the value.
+        None if end.starts_with(char::is_control) => Next::Secret,
+        None => Next::Clean,
+    };
+    (cleaned, next)
+}
+
+/// The character that closes what `end` opens, if it opens anything.
+fn closer_of(end: &str) -> Option<char> {
+    match end.chars().next() {
+        Some(quote @ ('\'' | '"')) => Some(quote),
+        Some('<') => Some('>'),
+        _ => None,
     }
 }
 
@@ -101,10 +169,40 @@ fn is_scheme(word: &str) -> bool {
         .any(|scheme| word.eq_ignore_ascii_case(scheme))
 }
 
+/// The name at the end of `text`, which is what stands before a `=`.
+fn name_before(text: &str) -> &str {
+    text.rsplit(['=', '&', ',', ';', ':', '(', '{', '['])
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+}
+
+/// `word` with the value of every `NAME=value` in it whose name is a secret's replaced. A value
+/// ends at `&`, `,`, `;` or the end of the word.
+fn without_values(word: &str) -> String {
+    let mut out = String::new();
+    let mut done = 0;
+    for (at, _) in word.match_indices('=') {
+        let (before, value) = (word.get(..at), word.get(at + 1..));
+        let (Some(before), Some(value)) = (before, value) else {
+            continue;
+        };
+        let length = value.find(['&', ',', ';']).unwrap_or(value.len());
+        // A `=` inside a value already replaced names nothing.
+        if at < done || length == 0 || !names_a_secret(name_before(before)) {
+            continue;
+        }
+        out.push_str(word.get(done..=at).unwrap_or_default());
+        out.push_str(REMOVED);
+        done = at + 1 + length;
+    }
+    out.push_str(word.get(done..).unwrap_or_default());
+    out
+}
+
 /// Whether `name`, of a `NAME=value`, is a secret's: its last part (split on `_`, `-`, `.` and
 /// camel case) says so, or the whole of it is `auth`.
 fn names_a_secret(name: &str) -> bool {
-    let name = name.trim_start_matches('-');
     let part = name.rsplit(['_', '-', '.']).next().unwrap_or_default();
     name.eq_ignore_ascii_case("auth")
         || matches!(
@@ -155,12 +253,7 @@ fn clean_word(word: &str) -> String {
         },
         None => word,
     };
-    let word = match word.split_once('=') {
-        Some((name, value)) if !value.is_empty() && names_a_secret(name) => {
-            format!("{name}={REMOVED}")
-        }
-        _ => word,
-    };
+    let word = without_values(&word);
     TOKENS
         .iter()
         .fold(word, |w, start| without_token(&w, start))
@@ -261,6 +354,49 @@ mod tests {
                 "-H 'Authorization: token abc'",
                 "-H 'Authorization: token [removed]'",
             ),
+            ("password=\"a b\"", "password=\"[removed]\""),
+            ("password='a b' x", "password='[removed]' x"),
+            ("token=\"Bearer abc\"", "token=\"[removed]\""),
+            ("token=\"a \\\"b c\" d", "token=\"[removed]\" d"),
+            ("token=\"a b", "token=\"[removed]"),
+            ("A_TOKEN=\"\" x", "A_TOKEN=\"\" x"),
+            (
+                "A_TOKEN=\"\" PASSWORD=\"x\"",
+                "A_TOKEN=\"\" PASSWORD=\"[removed]\"",
+            ),
+            (
+                "Authorization: Bearer \"abc def\"",
+                "Authorization: Bearer \"[removed]\"",
+            ),
+            ("--env=GH_TOKEN=abc", "--env=GH_TOKEN=[removed]"),
+            ("a=b&token=abc", "a=b&token=[removed]"),
+            ("user=me,password=abc", "user=me,password=[removed]"),
+            ("token=abc;x=1", "token=[removed];x=1"),
+            ("token=a&password=b", "token=[removed]&password=[removed]"),
+            ("(token=abc", "(token=[removed]"),
+            (",password=p", ",password=[removed]"),
+            ("env:TOKEN=abc", "env:TOKEN=[removed]"),
+            (
+                "-H 'Authorization:Bearer abc'",
+                "-H 'Authorization:Bearer [removed]'",
+            ),
+            ("Authorization:abc", "Authorization:[removed]"),
+            (
+                "Proxy-Authorization: Basic abc",
+                "Proxy-Authorization: Basic [removed]",
+            ),
+            (
+                "http.extraheader=Authorization: basic abc",
+                "http.extraheader=Authorization: basic [removed]",
+            ),
+            (
+                "token='' Authorization: Bearer abc",
+                "token='' Authorization: Bearer [removed]",
+            ),
+            (
+                "Authorization: Authorization: Bearer abc",
+                "Authorization: [removed] Bearer [removed]",
+            ),
         ];
         let kept = [
             "Authorization:",
@@ -282,6 +418,32 @@ mod tests {
         for text in kept {
             assert_eq!(without_secrets(text), text, "{text}");
         }
+    }
+
+    /// Through `said`, which escapes control characters only after the removal.
+    #[test]
+    fn nothing_is_left_behind_a_control_character_or_a_quote() {
+        let texts = [
+            "fatal\nAuthorization: Bearer abc",
+            "a=1\nGH_TOKEN=abc",
+            "x\rtoken=abc",
+            "x\x1bAuthorization: Bearer abc",
+            "token=\x1b[31mabc",
+            "token=\n\"abc\"",
+            "token=\"x\nabc\"",
+            "token=\"Bearer abc\"",
+            "Authorization: \"Bearer abc\"",
+            "-H 'Authorization:Bearer abc'",
+            "Proxy-Authorization: Basic abc",
+            "http.extraheader=Authorization: basic abc",
+            "token='' Authorization: Bearer abc",
+        ];
+        for text in texts {
+            let got = said(text);
+            assert!(!got.contains("abc"), "{got}");
+            assert!(got.contains(REMOVED), "{got}");
+        }
+        assert_eq!(said("a\nb\tc"), "the service said: a\\x0ab c (unverified)");
     }
 
     /// Removed before the cut, so that no cut leaves half a login that is not seen as one.
