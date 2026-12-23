@@ -10733,6 +10733,14 @@ fn base_changes_by_tree() {
         ("changed on the base branch", old, new, old, &[(CI, false)]),
         ("added on the base branch", &[], new, &[], &[(CI, false)]),
         ("removed on the base branch", old, &[], old, &[(CI, false)]),
+        // A rename is its two paths: the new one added, the old one removed.
+        (
+            "renamed on the base branch",
+            old,
+            &[(".github/workflows/build.yml", FILE, "old")],
+            old,
+            &[(".github/workflows/build.yml", false), (CI, false)],
+        ),
         (
             "its mode alone",
             old,
@@ -10796,6 +10804,26 @@ fn base_changes_by_tree() {
             .collect();
         assert_eq!(base_changes(&gh, &w.cfg, &w.protected), Ok(want), "{name}");
     }
+}
+
+/// A merge base that is the base branch's commit means the base branch has not moved: no commit
+/// or tree is read.
+#[test]
+fn no_base_change_when_the_merge_base_is_the_base() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    let met_at_base = json!({"status": "ahead", "merge_base_commit": {"sha": BASE_AT}});
+    gh.on(Method::Get, &compare_read(), Ok(met_at_base));
+    ci_changed(&mut gh);
+    assert_eq!(base_changes(&gh, &w.cfg, &w.protected), Ok(vec![]));
+    let read: Vec<String> = gh.calls().into_iter().map(|(_, path, _)| path).collect();
+    assert!(read.contains(&compare_read()), "{read:?}");
+    assert!(
+        !read
+            .iter()
+            .any(|p| p.contains("/git/commits/") || p.contains("/git/trees/")),
+        "{read:?}"
+    );
 }
 
 /// A plan named in `[areas.plans]` is left out, of whatever area and whatever other pattern covers
