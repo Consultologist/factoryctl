@@ -405,7 +405,16 @@ fn address_spans(word: &str) -> Vec<Range<usize>> {
     if let Some(at) = word.rfind('@') {
         let login = word.get(..at).unwrap_or_default();
         match login.find("://") {
-            Some(scheme) => spans.push(scheme + 3..at),
+            Some(scheme) => {
+                spans.push(scheme + 3..at);
+                // `bot:pw@h,token=https://x@y`: a login before the scheme, of another address.
+                let before = login.get(..scheme).unwrap_or_default();
+                if let Some(other) = before.rfind('@')
+                    && before.get(..other).is_some_and(|login| login.contains(':'))
+                {
+                    spans.push(0..other);
+                }
+            }
             None if login.contains(':') => {
                 spans.push(0..at);
                 // `bot:pw@h,https://h/?q`: the address with a scheme follows the login.
@@ -811,6 +820,8 @@ mod tests {
             "https://h/key=a?x=1&sig=abc",
             // A header that awaits nothing leaves a `NAME=` at the word's end to be read.
             "https://h/p?h=Authorization:x&token=\"abc\"",
+            // Two addresses in one word: each login is hidden.
+            "bot:abc@h,token=https://x@y",
         ];
         for text in texts {
             let got = said(text);
@@ -848,6 +859,7 @@ mod tests {
             "https://abc:password=x@h",
             "https://h/key=a?x=1&sig=abc",
             "h=Authorization:x&token=\"abc\"",
+            "bot:abc@h,token=https://x@y",
         ];
         let prefixes = [
             "",
