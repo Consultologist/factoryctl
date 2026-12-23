@@ -986,4 +986,34 @@ fn an_area_the_driver_marks_built_needs_no_issue_of_the_owners() {
         "area issues",
         &["whether area 01 is built could not be read"],
     );
+    // The open PR is read first, as the driver reads it.
+    let calls: Vec<String> = gh.calls().into_iter().map(|c| c.1).collect();
+    let at = |path: String| calls.iter().position(|p| *p == path).unwrap();
+    assert!(at(prs("open", "01")) < at(prs("closed", "01")), "{calls:?}");
+}
+
+#[test]
+fn open_pr_and_merged_read_failing_is_not_a_failure() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &issues_path(),
+        Ok(json!([
+            issue("00", 5, &[], "owner"),
+            issue("01", 6, &[], "owner")
+        ])),
+    );
+    gh.on(Method::Get, &prs("open", "01"), Ok(json!([{"number": 14}])));
+    gh.on(
+        Method::Get,
+        &prs("closed", "01"),
+        Err(GhError {
+            status: Some(502),
+            message: "Bad Gateway".to_string(),
+            kind: GhErrorKind::Other,
+        }),
+    );
+    let (out, failed_) = report(&mut gh, &config("owner", None, false));
+    assert!(!failed_, "{out}");
+    assert!(!out.contains("area 01"), "{out}");
 }

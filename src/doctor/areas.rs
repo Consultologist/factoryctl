@@ -120,9 +120,11 @@ fn areas(gh: &dyn Gh, cfg: &BuildConfig) -> Result<Vec<(String, Area)>, String> 
         .collect())
 }
 
-/// Whether the driver marks `area` built on its next pass, though `issue` lacks the built label: a
-/// merged pull request from its branch, none open, and no needs-decision label, the evidence the
-/// driver repairs it on, whoever filed the issue (R27).
+/// Whether the driver marks `area` built on its next pass, though `issue` lacks the built label: no
+/// needs-decision label, no open pull request from its branch, and a merged one, the evidence the
+/// driver repairs it on, whoever filed the issue (R27). Read in the driver's order (`no_open_pr`
+/// and `someone_elses` in `src/driver/area.rs`): the open pull request first, so with one open the
+/// merged read is never made. [`still_to_build`], and so the `area branches` row, shares this.
 fn marked_by_the_driver(
     gh: &dyn Gh,
     cfg: &BuildConfig,
@@ -132,10 +134,10 @@ fn marked_by_the_driver(
     if issue.labels.contains(&cfg.labels.needs_decision) {
         return Ok(false);
     }
-    if merged_area_pr(gh, cfg, area)?.is_none() {
+    if area_pr(gh, cfg, area)?.is_some() {
         return Ok(false);
     }
-    Ok(area_pr(gh, cfg, area)?.is_none())
+    Ok(merged_area_pr(gh, cfg, area)?.is_some())
 }
 
 /// What a row found: failures (`✗`) and warnings (`!`); neither is a pass.
