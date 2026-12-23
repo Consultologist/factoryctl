@@ -85,14 +85,14 @@ Work through these steps in order. On a resumed session, start at the first step
 4. **Plan** the area, and save the plan in the area's worktree as the branch's first commit. Push.
 5. **Build** the plan. Push after each task, so a lost session loses at most one task.
 6. **Verify** with the project's own commands, from the worktree, and read their output.
-7. **Open the pull request** into `m39-build`, ready for review (not a draft), with the body below. Wait for its checks; when one goes red, fix it, push, and wait again. Then stop: the driver merges.
+7. **Open the pull request** into `m39-build`, ready for review (not a draft), with the body below. Write the body with the Write tool to a file outside the repository and pass it with `gh pr create --body-file <file>` (and `gh issue comment --body-file` for a long comment): the guard reads a command as text, so a body that names a protected path beside something that looks like a write is refused. Wait for its checks; when one goes red, fix it, push, and wait again. Then stop: the driver merges.
 
 ### The pull request body
 
 ```markdown
 ## What this builds
 ## Spec coverage
-<each section of the area's spec -> the task or commit that builds it>
+<each section of the area's spec: the task or commit that builds it>
 ## Decisions made during build
 <each choice the spec left open: the section, the choice, why; "None" if none>
 ## Verification

@@ -98,7 +98,7 @@ pub fn render(cfg: &BuildConfig) -> String {
             .to_string(),
     );
     steps.push(format!(
-        "**Open the pull request** into `{}`, ready for review (not a draft), with the body below. Wait for its checks; when one goes red, fix it, push, and wait again. Then stop: the driver merges.",
+        "**Open the pull request** into `{}`, ready for review (not a draft), with the body below. Write the body with the Write tool to a file outside the repository and pass it with `gh pr create --body-file <file>` (and `gh issue comment --body-file` for a long comment): the guard reads a command as text, so a body that names a protected path beside something that looks like a write is refused. Wait for its checks; when one goes red, fix it, push, and wait again. Then stop: the driver merges.",
         cfg.integration_branch
     ));
     for (n, step) in steps.iter().enumerate() {
@@ -110,7 +110,7 @@ pub fn render(cfg: &BuildConfig) -> String {
     p("```markdown");
     p("## What this builds");
     p("## Spec coverage");
-    p("<each section of the area's spec -> the task or commit that builds it>");
+    p("<each section of the area's spec: the task or commit that builds it>");
     p("## Decisions made during build");
     p("<each choice the spec left open: the section, the choice, why; \"None\" if none>");
     p("## Verification");
