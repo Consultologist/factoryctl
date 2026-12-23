@@ -47,16 +47,95 @@ fn one_line(text: &str) -> String {
 }
 
 /// `text` with each word's login (`user:password@`, or anything before the `@` of an address with
-/// a scheme), an address's query and fragment, and any known token replaced.
+/// a scheme), an address's query and fragment, the value of a `NAME=value` whose name is a
+/// secret's, the credential after `Authorization:`, and any known token replaced.
 fn without_secrets(text: &str) -> String {
     let separates = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>');
+    let mut next = Next::Clean;
     text.split_inclusive(separates)
         .map(|piece| {
             let word = piece.trim_end_matches(separates);
             let end = piece.strip_prefix(word).unwrap_or_default();
-            format!("{}{end}", clean_word(word))
+            // Separators side by side leave empty words: what is awaited is still to come.
+            if word.is_empty() {
+                return end.to_string();
+            }
+            let (shown, after) = match next {
+                Next::Secret => (REMOVED.to_string(), Next::Clean),
+                Next::Credential if is_scheme(word) => (word.to_string(), Next::Secret),
+                Next::Credential => (REMOVED.to_string(), Next::Clean),
+                Next::Clean => (clean_word(word), after_clean(word, end)),
+            };
+            next = after;
+            format!("{shown}{end}")
         })
         .collect()
+}
+
+/// What [`without_secrets`] does with the next word that is not empty.
+#[derive(Clone, Copy)]
+enum Next {
+    /// Cleans it on its own.
+    Clean,
+    /// Follows `Authorization:`: the scheme, which is kept, or else the credential.
+    Credential,
+    /// Replaces it.
+    Secret,
+}
+
+/// What `word`, ended by `end`, says about the word after it.
+fn after_clean(word: &str, end: &str) -> Next {
+    let quoted = end.starts_with(['\'', '"', '<']);
+    if word.eq_ignore_ascii_case("authorization:") {
+        Next::Credential
+    } else if quoted && word.strip_suffix('=').is_some_and(names_a_secret) {
+        Next::Secret
+    } else {
+        Next::Clean
+    }
+}
+
+fn is_scheme(word: &str) -> bool {
+    ["bearer", "token", "basic"]
+        .iter()
+        .any(|scheme| word.eq_ignore_ascii_case(scheme))
+}
+
+/// Whether `name`, of a `NAME=value`, is a secret's: its last part (split on `_`, `-`, `.` and
+/// camel case) says so, or the whole of it is `auth`.
+fn names_a_secret(name: &str) -> bool {
+    let name = name.trim_start_matches('-');
+    let part = name.rsplit(['_', '-', '.']).next().unwrap_or_default();
+    name.eq_ignore_ascii_case("auth")
+        || matches!(
+            last_camel_word(part).to_ascii_lowercase().as_str(),
+            "token"
+                | "secret"
+                | "password"
+                | "passwd"
+                | "pwd"
+                | "key"
+                | "apikey"
+                | "credential"
+                | "credentials"
+        )
+}
+
+/// The last word of a camel-case `part`: `Token` of `accessToken`, `Key` of `APIKey`.
+fn last_camel_word(part: &str) -> &str {
+    let mut start = 0;
+    let mut before: Option<char> = None;
+    let mut chars = part.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let after_lower = before.is_some_and(|b| b.is_lowercase() || b.is_ascii_digit());
+        let ends_capitals = before.is_some_and(char::is_uppercase)
+            && chars.peek().is_some_and(|(_, n)| n.is_lowercase());
+        if c.is_uppercase() && (after_lower || ends_capitals) {
+            start = at;
+        }
+        before = Some(c);
+    }
+    part.get(start..).unwrap_or_default()
 }
 
 fn clean_word(word: &str) -> String {
@@ -75,6 +154,12 @@ fn clean_word(word: &str) -> String {
             None => word,
         },
         None => word,
+    };
+    let word = match word.split_once('=') {
+        Some((name, value)) if !value.is_empty() && names_a_secret(name) => {
+            format!("{name}={REMOVED}")
+        }
+        _ => word,
     };
     TOKENS
         .iter()
@@ -136,6 +221,66 @@ mod tests {
         ];
         for (text, want) in rows {
             assert_eq!(without_secrets(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn keys_and_authorization_are_removed() {
+        let cleaned = [
+            ("GH_TOKEN=abc failed", "GH_TOKEN=[removed] failed"),
+            ("token=abc", "token=[removed]"),
+            ("api_key=abc", "api_key=[removed]"),
+            ("PASSWORD=p", "PASSWORD=[removed]"),
+            ("client_secret=s", "client_secret=[removed]"),
+            ("accessToken=abc", "accessToken=[removed]"),
+            ("APIKey=abc", "APIKey=[removed]"),
+            ("--password=p", "--password=[removed]"),
+            ("auth=abc", "auth=[removed]"),
+            ("GH_TOKEN=\"abc\"", "GH_TOKEN=\"[removed]\""),
+            ("token='abc'", "token='[removed]'"),
+            ("token=<abc>", "token=<[removed]>"),
+            ("token=abc@host", "token=[removed]"),
+            (
+                "Authorization: Bearer abc",
+                "Authorization: Bearer [removed]",
+            ),
+            (
+                "authorization: token abc x",
+                "authorization: token [removed] x",
+            ),
+            (
+                "Authorization:  Basic  abc",
+                "Authorization:  Basic  [removed]",
+            ),
+            ("AUTHORIZATION: abc", "AUTHORIZATION: [removed]"),
+            (
+                "Authorization: \"Bearer abc\"",
+                "Authorization: \"Bearer [removed]\"",
+            ),
+            (
+                "-H 'Authorization: token abc'",
+                "-H 'Authorization: token [removed]'",
+            ),
+        ];
+        let kept = [
+            "Authorization:",
+            "Authorization: Bearer",
+            "token=",
+            "token= unset",
+            "path=/a/b",
+            "x=1",
+            "a=b c=d",
+            "--depth=1",
+            "StrictHostKeyChecking=no",
+            "author=me",
+            "monkey=1",
+            "token_type=bearer",
+        ];
+        for (text, want) in cleaned {
+            assert_eq!(without_secrets(text), want, "{text}");
+        }
+        for text in kept {
+            assert_eq!(without_secrets(text), text, "{text}");
         }
     }
 
