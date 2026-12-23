@@ -9,6 +9,15 @@ const SHOWN: usize = 200;
 /// What stands where a login or a token was.
 const REMOVED: &str = "[removed]";
 
+/// What stands, while the words are read, where a terminal escape sequence was: a character no
+/// text should hold, read as part of a name and removed from everything else.
+const BREAK: char = '\u{FDD0}';
+
+/// `text` without the [`BREAK`]s in it.
+fn unmarked(text: &str) -> String {
+    text.replace(BREAK, "")
+}
+
 /// How a GitHub or Claude token begins.
 const TOKENS: [&str; 7] = [
     "ghp_",
@@ -58,8 +67,11 @@ fn without_secrets(text: &str) -> String {
     let mut next = Next::Clean;
     let text = without_escapes(text);
     for piece in text.split_inclusive(separates) {
-        let word = piece.trim_end_matches(separates);
-        let end = piece.strip_prefix(word).unwrap_or_default();
+        let marked = piece.trim_end_matches(separates);
+        let end = piece.strip_prefix(marked).unwrap_or_default();
+        // Only a name is read with the breaks in it.
+        let word = unmarked(marked);
+        let word = word.as_str();
         next = match next {
             Next::Quoted(quote) => inside_quotes(&mut out, quote, word, end),
             // Separators side by side leave empty words, and a `\` may escape a quote: what is
@@ -74,7 +86,7 @@ fn without_secrets(text: &str) -> String {
                 opened(awaited, end, true)
             }
             awaited => {
-                let (cleaned, after) = clean(word, end);
+                let (cleaned, after) = clean(marked, end);
                 let (shown, after) = match awaited {
                     Next::Credential if is_scheme(word) => (word, Next::Secret),
                     // Replaced, and still read for what it says about the next one.
@@ -94,7 +106,26 @@ fn without_secrets(text: &str) -> String {
     out
 }
 
-/// What [`without_secrets`] does with what comes next.
+/// What [`without_secrets`] does with what comes next: the state it is in between two words.
+///
+/// - [`Next::Clean`] is where it starts. Into it: a word that names no secret still to come; a
+///   secret's word replaced; the quotes of a secret closed. Out of it: [`clean`] reads a word
+///   that ends in `authorization:` (to [`Next::Credential`], or [`Next::Quoted`] when a quote
+///   follows at once), `authorization: <scheme>` (to [`Next::Secret`]), or a secret's `NAME=`
+///   with no value (to [`Next::Secret`] past a control character, or [`Next::Quoted`] when a
+///   quote or `<` follows).
+/// - [`Next::Credential`]: after `Authorization:`, awaiting its scheme or credential. Out of it:
+///   a scheme, kept (to [`Next::Secret`]); any other word, replaced (to what that word says, as
+///   from [`Next::Clean`]); a quote or `\` and a quote (to [`Next::Quoted`], with `scheme` set).
+///   Empty words keep it, and so do quotes closed on nothing.
+/// - [`Next::Secret`]: awaiting a secret's value. Out of it: the word, replaced (to what it says,
+///   as from [`Next::Clean`]); a quote or `\` and a quote (to [`Next::Quoted`]). Empty words
+///   keep it.
+/// - [`Next::Quoted`]: inside a secret's quotes; see [`Quote`]. Out of it, at the closing quote:
+///   a scheme alone inside (to [`Next::Secret`]); nothing at all inside while awaiting a
+///   credential (back to [`Next::Credential`]); else, with what was inside replaced, to
+///   [`Next::Clean`]. Text that ends with the quotes still open has [`REMOVED`] added if
+///   anything inside was left out.
 #[derive(Clone, Copy)]
 enum Next {
     /// Cleans the word on its own.
@@ -107,7 +138,13 @@ enum Next {
     Quoted(Quote),
 }
 
-/// The quotes around a secret, while they are open.
+/// The quotes around a secret, while they are open ([`Next::Quoted`]).
+///
+/// Opened by [`opened`] with `hidden` unset, and `scheme` set when a credential is awaited. In
+/// [`inside_quotes`], each word: closes them when it ends at `closer` (after a `\` exactly when
+/// `escaped`); if `scheme` is set and the word is a scheme, it is kept and `scheme` unset (still
+/// open, or [`Next::Secret`] if this closes them); an empty word while `scheme` is set keeps its
+/// space; any other word is left out, setting `hidden` and unsetting `scheme`.
 #[derive(Clone, Copy)]
 struct Quote {
     closer: char,
@@ -155,12 +192,19 @@ fn inside_quotes(out: &mut String, mut quote: Quote, word: &str, end: &str) -> N
         };
     }
     if closes {
-        if quote.hidden || !content.is_empty() {
+        let nothing = !quote.hidden && content.is_empty();
+        if !nothing {
             out.push_str(REMOVED);
         }
         out.push_str(backslash);
         out.push_str(end);
-        return Next::Clean;
+        // `'Authorization:' 'Bearer abc'`: quotes that held nothing, not even a scheme, leave the
+        // credential still to come.
+        return if nothing && quote.scheme {
+            Next::Credential
+        } else {
+            Next::Clean
+        };
     }
     // A space before the scheme is kept.
     if quote.scheme && word.is_empty() {
@@ -172,8 +216,9 @@ fn inside_quotes(out: &mut String, mut quote: Quote, word: &str, end: &str) -> N
     Next::Quoted(quote)
 }
 
-/// `text` without its whole terminal escape sequences (colours, titles, links), which would
-/// otherwise split a secret from its name. An unfinished one is left as it is.
+/// `text` with each of its whole terminal escape sequences (colours, titles, links), which would
+/// otherwise split a secret from its name, replaced by a [`BREAK`]. An unfinished one is left as
+/// it is.
 fn without_escapes(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
@@ -181,7 +226,10 @@ fn without_escapes(text: &str) -> String {
         let (before, from) = rest.split_at_checked(at).unwrap_or((rest, ""));
         out.push_str(before);
         rest = match escape_length(from).and_then(|length| from.get(length..)) {
-            Some(after) => after,
+            Some(after) => {
+                out.push(BREAK);
+                after
+            }
             None => {
                 out.push('\x1b');
                 from.get(1..).unwrap_or_default()
@@ -213,7 +261,8 @@ fn escape_length(text: &str) -> Option<usize> {
     }
 }
 
-/// `word`, ended by `end`, cleaned, and what it says about what comes next.
+/// `word`, ended by `end`, cleaned and without its [`BREAK`]s, and what it says about what comes
+/// next.
 fn clean(word: &str, end: &str) -> (String, Next) {
     let cleaned = clean_word(word);
     let header = "authorization:";
@@ -228,19 +277,23 @@ fn clean(word: &str, end: &str) -> (String, Next) {
         let tail = cleaned.get(last + header.len()..).unwrap_or_default();
         let next = if tail.is_empty() {
             opened(Next::Credential, end, false)
+        } else if tail == "\\" {
+            // `Authorization:\"Bearer abc\"`: the `\` escapes the quote that opens the credential.
+            opened(Next::Credential, end, true)
         } else if is_scheme(tail) {
             Next::Secret
         } else {
             Next::Clean
         };
-        if rest.is_empty() || is_scheme(rest) {
+        if matches!(rest, "" | "\\") || is_scheme(rest) {
             return (cleaned, next);
         }
         return (format!("{head}{REMOVED}"), next);
     }
     // `NAME=` or `NAME=\`, the value still to come.
-    let escaped = word.ends_with("=\\");
-    let empty_secret = word
+    let bare = word.trim_end_matches(BREAK);
+    let escaped = bare.ends_with("=\\");
+    let empty_secret = bare
         .strip_suffix(if escaped { "=\\" } else { "=" })
         .is_some_and(|before| names_a_secret(name_before(before)));
     let next = match closer_of(end) {
@@ -270,7 +323,7 @@ fn is_scheme(word: &str) -> bool {
 
 /// Whether `c` may be part of a name.
 fn in_name(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | BREAK)
 }
 
 /// The name at the end of `text`, which is what stands before a `=`, without a leading `-`.
@@ -306,7 +359,9 @@ fn without_values(word: &str) -> String {
         };
         let length = value_length(value);
         // A `=` inside a value already replaced names nothing, and a lone `\` is no value.
-        let empty = matches!(value.get(..length), Some("" | "\\"));
+        let empty = value
+            .get(..length)
+            .is_some_and(|value| matches!(unmarked(value).as_str(), "" | "\\"));
         if at < done || empty || !names_a_secret(name_before(before)) {
             continue;
         }
@@ -318,10 +373,22 @@ fn without_values(word: &str) -> String {
     out
 }
 
-/// Whether `name`, of a `NAME=value`, is a secret's: its last part (split on `_`, `-`, `.` and
-/// camel case) says so, or the whole of it is `auth`.
+/// Whether `name`, of a `NAME=value`, is a secret's: read with the terminal escape sequences that
+/// stood in it removed, and read from just after each of them, as if it began a word.
 fn names_a_secret(name: &str) -> bool {
+    std::iter::once(unmarked(name))
+        .chain(
+            name.match_indices(BREAK)
+                .map(|(at, _)| unmarked(name.get(at + BREAK.len_utf8()..).unwrap_or_default())),
+        )
+        .any(|name| is_secret_name(name.trim_start_matches('-')))
+}
+
+/// Whether `name` is a secret's: its last part (split on `_`, `-`, `.` and camel case, without the
+/// digits that end it) says so, or the whole of it is `auth`.
+fn is_secret_name(name: &str) -> bool {
     let part = name.rsplit(['_', '-', '.']).next().unwrap_or_default();
+    let part = part.trim_end_matches(|c: char| c.is_ascii_digit());
     name.eq_ignore_ascii_case("auth")
         || matches!(
             last_camel_word(part).to_ascii_lowercase().as_str(),
@@ -371,7 +438,7 @@ fn clean_word(word: &str) -> String {
         },
         None => word,
     };
-    let word = without_values(&word);
+    let word = unmarked(&without_values(&word));
     TOKENS
         .iter()
         .fold(word, |w, start| without_token(&w, start))
@@ -562,6 +629,26 @@ mod tests {
                 r#"Authorization: Bearer \"abc def\""#,
                 r#"Authorization: Bearer \"[removed]\""#,
             ),
+            // Quotes that close on nothing leave the credential still to come.
+            (
+                "'Authorization:' 'Bearer abc'",
+                "'Authorization:' 'Bearer [removed]'",
+            ),
+            (
+                "\"Authorization: \" \"abc\"",
+                "\"Authorization: \" \"[removed]\"",
+            ),
+            (
+                r#"Authorization:\"Bearer abc\""#,
+                r#"Authorization:\"Bearer [removed]\""#,
+            ),
+            (
+                r#"-H \"Authorization: Bearer abc\""#,
+                r#"-H \"Authorization: Bearer [removed]""#,
+            ),
+            ("GH_TOKEN2=abc", "GH_TOKEN2=[removed]"),
+            ("key1=x", "key1=[removed]"),
+            ("password01=p", "password01=[removed]"),
         ];
         let kept = [
             "Authorization:",
@@ -577,6 +664,7 @@ mod tests {
             "author=me",
             "monkey=1",
             "token_type=bearer",
+            "x2=1",
         ];
         for (text, want) in cleaned {
             assert_eq!(without_secrets(text), want, "{text}");
@@ -609,6 +697,12 @@ mod tests {
             "\x1b]0;title\x07token=abc",
             "tok\x1b]8;;x\x1b\\en=abc",
             "https://h/x?token=\"abc\"",
+            "x\x1b[0mtoken=abc",
+            "my\x1b[1mtoken=abc",
+            "'Authorization:' 'Bearer abc'",
+            "\"Authorization: \" \"abc\"",
+            r#"Authorization:\"Bearer abc\""#,
+            r#"-H \"Authorization: Bearer abc\""#,
         ];
         for text in texts {
             let got = said(text);
@@ -616,6 +710,31 @@ mod tests {
             assert!(got.contains(REMOVED), "{got}");
         }
         assert_eq!(said("a\nb\tc"), "the service said: a\\x0ab c (unverified)");
+    }
+
+    /// A colour code reads as nothing and as a word's start; neither is left in what is shown.
+    #[test]
+    fn escape_sequences_leave_no_mark() {
+        assert_eq!(without_secrets("x\x1b[0mpath=/a"), "xpath=/a");
+        assert_eq!(
+            without_secrets("a\x1b[0mtok\x1b[1men=abc"),
+            "atoken=[removed]"
+        );
+        assert_eq!(without_secrets("token=\x1b[0m x"), "token= x");
+        for text in [
+            "\x1b",
+            "\\",
+            "\x1b[",
+            "\x1b]0;",
+            "token=\"\\",
+            "Authorization:\\",
+            "é\x1b[0mé=é",
+            "\u{FDD0}=\u{FDD0}",
+            "'\"<\\'\\\"",
+        ] {
+            assert!(!without_secrets(text).contains(BREAK), "{text:?}");
+            said(text);
+        }
     }
 
     /// Removed before the cut, so that no cut leaves half a login that is not seen as one.
