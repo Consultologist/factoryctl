@@ -1660,7 +1660,9 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             // #94, ruling R29): the session never started, so it is given back, and no step after
             // it is owed. The run stops as before the session was counted.
             if reason == OwnerReason::Journal {
-                let given = Counts::update(d.paths, |c| failed::give_back(d, c, area));
+                let given = failed::update_giving_back(d, area, |c, was| {
+                    failed::give_back(d, c, area, was)
+                });
                 if let Err(e) = given {
                     return owner(
                         d,

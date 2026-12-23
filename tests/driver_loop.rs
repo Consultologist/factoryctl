@@ -2538,19 +2538,18 @@ fn stop_file_read_before_the_retry() {
     }
 }
 
-/// `driver.json` never shows an ended session: when the event log fails while the accept
-/// request is being spent (here `config_accepted` cannot be written: the log is a pipe whose
-/// reader goes away once the session has started), the run ends for the owner and
-/// `driver.json` shows no session.
-#[test]
-fn driver_json_cleared_when_the_log_fails_after_the_session() {
+/// Makes `driver.log` a pipe whose reader goes away once `session_started` is in it, so that the
+/// next event written fails. The reader returns the lines it read; the receiver is told once it
+/// has gone.
+fn log_gone_after_session_started(
+    w: &World,
+) -> (
+    std::thread::JoinHandle<Result<Vec<String>, String>>,
+    std::sync::mpsc::Receiver<()>,
+) {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     use std::time::Instant;
-    let mut w = world(&["07"]);
-    w.cfg.sessions.max_sessions = 1;
-    let mut gh = FakeGh::new();
-    issues(&mut gh, &w.cfg, vec![vec![]]);
     nix::unistd::mkfifo(
         &w.paths.driver_log(),
         nix::sys::stat::Mode::from_bits_truncate(0o600),
@@ -2597,50 +2596,65 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
             }
         }
     });
-    /// Waits, during the call, until the pipe's reader has gone.
-    struct AfterReaderGone<'a> {
-        inner: FakeStarter,
-        paths: &'a StatePaths,
-        gone: std::sync::mpsc::Receiver<()>,
-        status_during: RefCell<Option<Option<u32>>>,
+    (reader, rx)
+}
+
+/// Waits, during the call, until the pipe's reader has gone.
+struct AfterReaderGone<'a> {
+    inner: FakeStarter,
+    paths: &'a StatePaths,
+    gone: std::sync::mpsc::Receiver<()>,
+    status_during: RefCell<Option<Option<u32>>>,
+}
+impl SessionStarter for AfterReaderGone<'_> {
+    fn update(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<UpdateRun, StartError> {
+        self.inner.update(build, watch, now)
     }
-    impl SessionStarter for AfterReaderGone<'_> {
-        fn update(
-            &self,
-            build: &str,
-            watch: &dyn Fn() -> Option<Interrupt>,
-            now: &dyn Fn() -> String,
-        ) -> Result<UpdateRun, StartError> {
-            self.inner.update(build, watch, now)
-        }
-        fn session(
-            &self,
-            build: &str,
-            area: &str,
-            body: &Body,
-            log: &Path,
-            watch: &dyn Fn() -> Option<Interrupt>,
-            now: &dyn Fn() -> String,
-        ) -> Result<SessionRun, StartError> {
-            self.gone
-                .recv_timeout(WAIT_AT_MOST)
-                .expect("the pipe's reader did not go away in time");
-            *self.status_during.borrow_mut() =
-                Some(DriverStatus::read(self.paths).unwrap().unwrap().session);
-            self.inner.session(build, area, body, log, watch, now)
-        }
-        fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
-            self.inner.doctor(build)
-        }
-        fn doctor_watched(
-            &self,
-            build: &str,
-            watch: &dyn Fn() -> Option<Interrupt>,
-            now: &dyn Fn() -> String,
-        ) -> DoctorRun {
-            self.inner.doctor_watched(build, watch, now)
-        }
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        body: &Body,
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<SessionRun, StartError> {
+        self.gone
+            .recv_timeout(WAIT_AT_MOST)
+            .expect("the pipe's reader did not go away in time");
+        *self.status_during.borrow_mut() =
+            Some(DriverStatus::read(self.paths).unwrap().unwrap().session);
+        self.inner.session(build, area, body, log, watch, now)
     }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> DoctorRun {
+        self.inner.doctor_watched(build, watch, now)
+    }
+}
+
+/// `driver.json` never shows an ended session: when the event log fails while the accept
+/// request is being spent (here `config_accepted` cannot be written: the log is a pipe whose
+/// reader goes away once the session has started), the run ends for the owner and
+/// `driver.json` shows no session.
+#[test]
+fn driver_json_cleared_when_the_log_fails_after_the_session() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let (reader, rx) = log_gone_after_session_started(&w);
     let starter = AfterReaderGone {
         inner: FakeStarter::new(),
         paths: &w.paths,
@@ -2665,6 +2679,45 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
     let status = DriverStatus::read(&w.paths).unwrap().unwrap();
     assert_eq!((status.session, status.session_started), (None, None));
     assert_eq!(status.last_exit, Some(3));
+}
+
+/// The driver's log cannot be written once a session has ended (#105, its first case): the session
+/// was counted before it started, so the run stops (exit 3) with the step after it kept in
+/// `after-session.json`; the next run, with the log writable, makes that step once and counts
+/// nothing more.
+#[test]
+fn log_failing_after_a_session_keeps_the_step_for_the_next_run() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let (reader, rx) = log_gone_after_session_started(&w);
+    let starter = AfterReaderGone {
+        inner: FakeStarter::new(),
+        paths: &w.paths,
+        gone: rx,
+        status_during: RefCell::new(None),
+    };
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    // The reader ends by its deadline, so this join is bounded too.
+    reader.join().unwrap().unwrap();
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert!(w.paths.after_session().exists(), "the step is still owed");
+    assert_eq!(starter.inner.doctor_watched_count(), 0, "no step made");
+    let used_before = used(&w, "07");
+    assert_eq!(used_before, 1);
+
+    // Later, with the log a file again.
+    std::fs::remove_file(w.paths.driver_log()).unwrap();
+    w.clock.advance(HOUR);
+    let next = FakeStarter::new();
+    let got = run(&w, no_issue(&w), &next, &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(next.doctor_watched_count(), 1, "the step, once");
+    assert!(next.calls().is_empty(), "no session");
+    assert!(!w.paths.after_session().exists());
+    assert_eq!(used(&w, "07"), used_before);
 }
 
 /// Claude Code updated mid-build: the tested version for the first session, a newer one before
@@ -10450,6 +10503,37 @@ fn a_give_back_needs_the_plans_record() {
             assert_eq!(used(&w, "07"), 1);
         }
     }
+}
+
+/// A give-back whose count cannot be saved after `plans.json` was lowered (#105, decision 3): the
+/// plan's record is put back as it was before the session ended, so nothing was given back, and the
+/// run stops for the owner.
+#[test]
+fn give_back_count_unwritable_puts_the_plan_record_back() {
+    let (w, gh) = planned(false, 1);
+    let lines = limit(false, None);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut starter = Watching::new(&w.paths);
+    starter.inner.push_session(exited(1), &lines);
+    // During the session: the record as the session left it kept aside, and `sessions.toml`
+    // blocked.
+    starter.on_call = vec![(1, |p| {
+        std::fs::copy(p.plans(), p.dir.join("plans.json.before")).unwrap();
+        std::fs::create_dir(
+            p.dir
+                .join(format!("sessions.toml.tmp-{}", std::process::id())),
+        )
+        .unwrap();
+    })];
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("nothing was given back"), "{detail}");
+    assert_eq!(used(&w, "07"), 1);
+    let before = std::fs::read_to_string(w.paths.dir.join("plans.json.before")).unwrap();
+    assert_eq!(std::fs::read_to_string(w.paths.plans()).unwrap(), before);
+    assert_eq!(plans_of(&w).session, 1);
 }
 
 // ---- 0.3.0, plan 2, Task 9: the owner's issues ----
