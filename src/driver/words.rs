@@ -177,8 +177,22 @@ fn name_before(text: &str) -> &str {
         .trim_start_matches(|c: char| !c.is_alphanumeric())
 }
 
-/// `word` with the value of every `NAME=value` in it whose name is a secret's replaced. A value
-/// ends at `&`, `,`, `;` or the end of the word.
+/// How much of `value`, what follows a `NAME=`, belongs to it: all of it, or up to the `&`, `,`
+/// or `;` that another `NAME=` follows. A password may hold those characters itself.
+fn value_length(value: &str) -> usize {
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    value
+        .match_indices(['&', ',', ';'])
+        .find(|&(at, _)| {
+            let after = value.get(at + 1..).unwrap_or_default();
+            let rest = after.trim_start_matches(in_name);
+            rest.len() < after.len() && rest.starts_with('=')
+        })
+        .map_or(value.len(), |(at, _)| at)
+}
+
+/// `word` with the value of every `NAME=value` in it whose name is a secret's replaced (see
+/// [`value_length`] for where a value ends).
 fn without_values(word: &str) -> String {
     let mut out = String::new();
     let mut done = 0;
@@ -187,7 +201,7 @@ fn without_values(word: &str) -> String {
         let (Some(before), Some(value)) = (before, value) else {
             continue;
         };
-        let length = value.find(['&', ',', ';']).unwrap_or(value.len());
+        let length = value_length(value);
         // A `=` inside a value already replaced names nothing.
         if at < done || length == 0 || !names_a_secret(name_before(before)) {
             continue;
@@ -372,6 +386,12 @@ mod tests {
             ("a=b&token=abc", "a=b&token=[removed]"),
             ("user=me,password=abc", "user=me,password=[removed]"),
             ("token=abc;x=1", "token=[removed];x=1"),
+            ("token=abc&x=1", "token=[removed]&x=1"),
+            ("token=abc&key=def", "token=[removed]&key=[removed]"),
+            ("password=ab,cd", "password=[removed]"),
+            ("password=a;b", "password=[removed]"),
+            ("password=a&=b", "password=[removed]"),
+            ("token=a,b&x=1", "token=[removed]&x=1"),
             ("token=a&password=b", "token=[removed]&password=[removed]"),
             ("(token=abc", "(token=[removed]"),
             (",password=p", ",password=[removed]"),
