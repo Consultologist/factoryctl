@@ -111,7 +111,7 @@ fn without_secrets(text: &str) -> String {
 /// What [`without_secrets`] does with what comes next: the state it is in between two words.
 ///
 /// - [`Next::Clean`] is where it starts. Into it: a word that names no secret still to come; a
-///   secret's word replaced; the quotes of a secret closed. Out of it: [`clean`] reads a word
+///   secret's word replaced; the quotes of a secret closed with nothing awaited. Out of it: [`clean`] reads a word
 ///   that ends in `authorization:` (to [`Next::Credential`], or [`Next::Quoted`] when a quote
 ///   follows at once), `authorization: <scheme>` (to [`Next::Secret`]), or a secret's `NAME=`
 ///   with no value (to [`Next::Secret`] past a control character, or [`Next::Quoted`] when a
@@ -125,9 +125,11 @@ fn without_secrets(text: &str) -> String {
 ///   keep it.
 /// - [`Next::Quoted`]: inside a secret's quotes; see [`Quote`]. Out of it, at the closing quote:
 ///   a scheme alone inside (to [`Next::Secret`]); nothing at all inside while awaiting a
-///   credential (back to [`Next::Credential`]); else, with what was inside replaced, to
-///   [`Next::Clean`]. Text that ends with the quotes still open has [`REMOVED`] added if
-///   anything inside was left out.
+///   credential (back to [`Next::Credential`]); else, with what was inside replaced, to what
+///   the quotes' `wait` says follows them: [`Next::Clean`] when nothing is awaited, else
+///   [`Next::Credential`], [`Next::Secret`], or [`Next::Quoted`] opened at the closing quote.
+///   Text that ends with the quotes still open has [`REMOVED`] added if anything inside was
+///   left out.
 #[derive(Clone, Copy)]
 enum Next {
     /// Cleans the word on its own.
@@ -146,7 +148,13 @@ enum Next {
 /// [`inside_quotes`], each word: closes them when it ends at `closer` (after a `\` exactly when
 /// `escaped`); if `scheme` is set and the word is a scheme, it is kept and `scheme` unset (still
 /// open, or [`Next::Secret`] if this closes them); an empty word while `scheme` is set keeps its
-/// space; any other word is left out, setting `hidden` and unsetting `scheme`.
+/// space; any other empty word keeps its space while nothing is hidden; any other word is left
+/// out, setting `hidden` and unsetting `scheme`.
+///
+/// The quote that opened them may only have closed ordinary quotes (`"q=Authorization:"
+/// token="abc"`). `wait` follows that other reading, word by word as [`without_secrets`] would:
+/// it starts with what was awaited, and when the quotes close it says what follows them, its own
+/// quotes opening at the closing quote itself.
 #[derive(Clone, Copy)]
 struct Quote {
     closer: char,
@@ -156,6 +164,107 @@ struct Quote {
     hidden: bool,
     /// A credential's scheme may still come first, and is kept.
     scheme: bool,
+    /// What is awaited, were the quote that opened these one that closed ordinary quotes.
+    wait: Wait,
+}
+
+/// What is awaited in the other reading of a secret's quotes ([`Quote`]'s `wait`).
+#[derive(Clone, Copy)]
+enum Wait {
+    Nothing,
+    Credential,
+    Secret,
+    /// Inside the quotes of a secret's value, closed by `closer` (after a `\` when `escaped`);
+    /// `scheme` as in [`Quote`].
+    Quoted {
+        closer: char,
+        escaped: bool,
+        scheme: bool,
+    },
+}
+
+impl Wait {
+    /// The wait that `next`, read from a word, stands for.
+    fn of(next: Next) -> Wait {
+        match next {
+            Next::Clean => Wait::Nothing,
+            Next::Credential => Wait::Credential,
+            Next::Secret => Wait::Secret,
+            Next::Quoted(quote) => Wait::Quoted {
+                closer: quote.closer,
+                escaped: quote.escaped,
+                scheme: quote.scheme,
+            },
+        }
+    }
+
+    /// The wait after `word`, ended by `end`, read as [`without_secrets`] reads it outside a
+    /// secret's quotes.
+    fn after(self, word: &str, end: &str) -> Wait {
+        match self {
+            Wait::Quoted {
+                closer,
+                escaped,
+                scheme,
+            } => {
+                if !(end.starts_with(closer) && word.ends_with('\\') == escaped) {
+                    // A scheme, or any other word, ends the wait for a scheme.
+                    return Wait::Quoted {
+                        closer,
+                        escaped,
+                        scheme: scheme && word.is_empty(),
+                    };
+                }
+                let content = if escaped {
+                    word.strip_suffix('\\').unwrap_or(word)
+                } else {
+                    word
+                };
+                match content {
+                    // `"Bearer" abc` and `"" "Bearer abc"`, as in [`inside_quotes`].
+                    _ if scheme && is_scheme(content) => Wait::Secret,
+                    "" if scheme => Wait::Credential,
+                    _ => Wait::of(clean(word, end).1),
+                }
+            }
+            Wait::Credential | Wait::Secret if word.is_empty() || word == "\\" => {
+                match closer_of(end) {
+                    Some(closer) => Wait::Quoted {
+                        closer,
+                        escaped: word == "\\",
+                        scheme: matches!(self, Wait::Credential),
+                    },
+                    None => self,
+                }
+            }
+            Wait::Credential if is_scheme(word) => Wait::Secret,
+            _ => Wait::of(clean(word, end).1),
+        }
+    }
+
+    /// What follows quotes closed while this was awaited.
+    fn next(self) -> Next {
+        match self {
+            Wait::Nothing => Next::Clean,
+            Wait::Credential => Next::Credential,
+            Wait::Secret => Next::Secret,
+            Wait::Quoted {
+                closer,
+                escaped,
+                scheme,
+            } => Next::Quoted(Quote {
+                closer,
+                escaped,
+                hidden: false,
+                scheme,
+                wait: if scheme {
+                    Wait::Credential
+                } else {
+                    Wait::Secret
+                },
+            }),
+        }
+    }
 }
 
 /// What follows `awaited` when `end` is met before the awaited word: the inside of the quotes it
@@ -167,6 +276,8 @@ fn opened(awaited: Next, end: &str, escaped: bool) -> Next {
             escaped,
             hidden: false,
             scheme: matches!(awaited, Next::Credential),
+            // Were this quote a closing one, what was awaited is still to come.
+            wait: Wait::of(awaited),
         }),
         _ => awaited,
     }
@@ -186,6 +297,7 @@ fn inside_quotes(out: &mut String, mut quote: Quote, word: &str, end: &str) -> N
         out.push_str(backslash);
         out.push_str(end);
         quote.scheme = false;
+        quote.wait = quote.wait.after(word, end);
         // `"Bearer" abc`: the credential follows the quotes.
         return if closes {
             Next::Secret
@@ -202,15 +314,20 @@ fn inside_quotes(out: &mut String, mut quote: Quote, word: &str, end: &str) -> N
         out.push_str(end);
         // `'Authorization:' 'Bearer abc'`: quotes that held nothing, not even a scheme, leave the
         // credential still to come.
-        return if nothing && quote.scheme {
-            Next::Credential
-        } else {
-            Next::Clean
-        };
+        if nothing && quote.scheme {
+            return Next::Credential;
+        }
+        // `"q=Authorization:" token="abc"`, `"x&token=" "abc"`: were these quotes ordinary ones
+        // closed by the word that opened them, what that reading awaits is still to come, and
+        // the closing quote may open it.
+        return quote.wait.after(word, end).next();
     }
-    // A space before the scheme is kept.
-    if quote.scheme && word.is_empty() {
-        out.push_str(end);
+    quote.wait = quote.wait.after(word, end);
+    if word.is_empty() {
+        // A space before the scheme, or before anything is left out, is kept.
+        if !quote.hidden {
+            out.push_str(end);
+        }
     } else {
         quote.hidden = true;
         quote.scheme = false;
@@ -640,10 +757,11 @@ mod tests {
             ("token=\"Bearer abc\"", "token=\"[removed]\""),
             ("token=\"a \\\"b c\" d", "token=\"[removed]\" d"),
             ("token=\"a b", "token=\"[removed]"),
-            ("A_TOKEN=\"\" x", "A_TOKEN=\"\" x"),
+            // Empty quotes may close ordinary ones and open the value's own.
+            ("A_TOKEN=\"\" x", "A_TOKEN=\"\" [removed]"),
             (
                 "A_TOKEN=\"\" PASSWORD=\"x\"",
-                "A_TOKEN=\"\" PASSWORD=\"[removed]\"",
+                "A_TOKEN=\"\" [removed]\"[removed]\"",
             ),
             (
                 "Authorization: Bearer \"abc def\"",
@@ -676,10 +794,7 @@ mod tests {
                 "http.extraheader=Authorization: basic abc",
                 "http.extraheader=Authorization: basic [removed]",
             ),
-            (
-                "token='' Authorization: Bearer abc",
-                "token='' Authorization: Bearer [removed]",
-            ),
+            ("token='' Authorization: Bearer abc", "token='' [removed]"),
             (
                 "Authorization: Authorization: Bearer abc",
                 "Authorization: [removed] Bearer [removed]",
@@ -715,7 +830,7 @@ mod tests {
             (r#"token=\"abc\""#, r#"token=\"[removed]\""#),
             (r#"token=\'a b\' x"#, r#"token=\'[removed]\' x"#),
             (r#"token=\"a b\""#, r#"token=\"[removed]\""#),
-            (r#"token=\"\" x"#, r#"token=\"\" x"#),
+            (r#"token=\"\" x"#, r#"token=\"\" [removed]"#),
             (r#"token=\"a b"#, r#"token=\"[removed]"#),
             (
                 r#"Authorization: \"Bearer abc\""#,
@@ -886,6 +1001,68 @@ mod tests {
                     if got.contains("abc") {
                         leaks.push(format!("{text:?} -> {got:?}"));
                     }
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    /// A quoted word that ends in a secret's `NAME=` or `Authorization:` closes ordinary quotes,
+    /// which are read as opening the secret's: the value after them is hidden all the same.
+    #[test]
+    fn quotes_closed_on_a_name_or_a_header_leave_the_next_value_hidden() {
+        assert_eq!(
+            without_secrets(r#"git x "https://h/?q=Authorization:" token="abc""#),
+            r#"git x "https://h/?[removed]" [removed]"[removed]""#
+        );
+        assert_eq!(
+            without_secrets(r#"git x "Authorization:x&token=" password="abc""#),
+            r#"git x "Authorization:[removed]" [removed]"[removed]""#
+        );
+        assert_eq!(
+            without_secrets(r#""Authorization:" Bearer "abc""#),
+            r#""Authorization:" Bearer "[removed]""#
+        );
+        assert_eq!(
+            without_secrets(r#""https://h/?q=Authorization:" Bearer "abc""#),
+            r#""https://h/?[removed]" Bearer "[removed]""#
+        );
+        for text in [
+            r#"git x token="q=Authorization:" Bearer "abc""#,
+            r#"git x token="q=Authorization:" "Bearer" abc"#,
+            r#"x&token=Authorization:x&token=\'\'\"x&token='x\"abc"#,
+            r#"password=password=\'\'x&token=Authorization:""\'abc&&"#,
+        ] {
+            assert!(!without_secrets(text).contains("abc"), "{text}");
+        }
+        let firsts = [
+            r#""https://h/?q=Authorization:""#,
+            r#""Authorization:x&token=""#,
+            r#""x&token=""#,
+            r#""Authorization:""#,
+            "'a,password='",
+            r#"\"q=Authorization:\""#,
+        ];
+        let seconds = [
+            r#" token="abc""#,
+            " password='abc'",
+            r#" "abc""#,
+            r#" "Bearer abc""#,
+            r#""abc""#,
+            r#" Authorization: "abc""#,
+            r#" key=\"abc\""#,
+            r#" Authorization: Bearer "abc""#,
+            r#" Authorization: token "abc""#,
+            r#" password='x "abc y'"#,
+            r#" Authorization: "Bearer" abc"#,
+        ];
+        let mut leaks = Vec::new();
+        for first in firsts {
+            for second in seconds {
+                let text = format!("git x {first}{second} y");
+                let got = said(&text);
+                if got.contains("abc") {
+                    leaks.push(format!("{text:?} -> {got:?}"));
                 }
             }
         }
