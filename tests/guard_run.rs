@@ -6,6 +6,7 @@ use factoryctl::guard::{DEADLINE, evaluate};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -274,8 +275,9 @@ fn a_huge_command_is_decided_in_time() {
         let started = Instant::now();
         let got = t.eval(&t.etc(), &ev);
         let took = started.elapsed();
-        // Printed for CI's log, which then shows the margin.
-        eprintln!("{what}: took {took:?} of {limit:?}");
+        // Written straight to stderr, past the test harness's capture, so that CI's log shows
+        // the margin of a passing run.
+        let _ = writeln!(std::io::stderr(), "{what}: took {took:?} of {limit:?}");
         match want {
             None => assert_eq!(got, Decision::Allow, "{what}"),
             Some(reason) => assert_refused(&got, reason),
