@@ -268,22 +268,20 @@ fn a_huge_command_is_decided_in_time() {
             Some("force-pushing rewrites shared history"),
         ),
     ];
-    let (t, wt) = (&t, &wt);
-    std::thread::scope(|threads| {
-        for (what, command, want) in &cases {
-            threads.spawn(move || {
-                let ev = event("Bash", json!({"command": command}), wt);
-                let started = Instant::now();
-                let got = t.eval(&t.etc(), &ev);
-                let took = started.elapsed();
-                match want {
-                    None => assert_eq!(got, Decision::Allow, "{what}"),
-                    Some(reason) => assert_refused(&got, reason),
-                }
-                assert!(took < limit, "{what} took {took:?}");
-            });
+    // One after another, so that no case's time holds another's work (#126).
+    for (what, command, want) in &cases {
+        let ev = event("Bash", json!({"command": command}), &wt);
+        let started = Instant::now();
+        let got = t.eval(&t.etc(), &ev);
+        let took = started.elapsed();
+        // Printed for CI's log, which then shows the margin.
+        eprintln!("{what}: took {took:?} of {limit:?}");
+        match want {
+            None => assert_eq!(got, Decision::Allow, "{what}"),
+            Some(reason) => assert_refused(&got, reason),
         }
-    });
+        assert!(took < limit, "{what} took {took:?}");
+    }
 }
 
 #[test]
