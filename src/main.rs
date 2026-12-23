@@ -169,7 +169,14 @@ fn main() -> ExitCode {
                 StopMode::Status(b) => (StopCmd::Status, b.build),
             };
             with_env(&build, |env| {
-                stop::run(env, cmd, stdout, &mut std::io::stdout())
+                let stdin = std::io::stdin();
+                let mut input = stdin.lock();
+                let confirm = if stdin.is_terminal() {
+                    accept::Confirm::Ask(&mut input)
+                } else {
+                    accept::Confirm::NoTerminal
+                };
+                stop::run(env, cmd, confirm, stdout, &mut std::io::stdout())
             })
         }
         Some(Command::Grant {

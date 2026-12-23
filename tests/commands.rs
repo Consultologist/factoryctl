@@ -137,10 +137,123 @@ impl Fx {
 
 const PLAIN: Style = Style { color: false };
 
-fn stop_out(fx: &Fx, cmd: StopCmd) -> Result<String, String> {
+fn stop_out(fx: &Fx, cmd: StopCmd, confirm: accept::Confirm) -> Result<String, String> {
     let mut out = Vec::new();
-    stop::run(&fx.env(), cmd, PLAIN, &mut out)?;
+    stop::run(&fx.env(), cmd, confirm, PLAIN, &mut out)?;
     Ok(String::from_utf8(out).unwrap())
+}
+
+/// A "y" typed at the terminal.
+fn yes() -> accept::Confirm<'static> {
+    accept::Confirm::Ask(Box::leak(Box::new("y\n".as_bytes())))
+}
+
+const NO_DRIVER_ASKS: &str = "No driver of build m39 is running now: a stop set now ends your \
+                              next run before it starts. Set the stop anyway? [y/N] ";
+
+#[test]
+fn stop_with_no_driver_asks_and_y_sets_it() {
+    for (cmd, mode) in [
+        (StopCmd::Session, StopMode::Session),
+        (StopCmd::Area, StopMode::Area),
+        (StopCmd::Abort, StopMode::Abort),
+    ] {
+        for answer in ["y\n", "Y\n", " yes \n", "YES"] {
+            let fx = Fx::new();
+            let mut input = answer.as_bytes();
+            let text = stop_out(&fx, cmd, accept::Confirm::Ask(&mut input)).unwrap();
+            assert!(
+                text.starts_with(NO_DRIVER_ASKS),
+                "{cmd:?} {answer:?}: {text}"
+            );
+            assert!(
+                text.contains(
+                    "`run` refuses to start while a stop file exists; withdraw it with \
+                     `factoryctl stop clear m39`."
+                ),
+                "{cmd:?} {answer:?}: {text}"
+            );
+            assert_eq!(
+                read_stop(&fx.paths).unwrap(),
+                Some(mode),
+                "{cmd:?} {answer:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stop_with_no_driver_no_sets_nothing() {
+    for cmd in [StopCmd::Session, StopCmd::Area, StopCmd::Abort] {
+        for answer in ["n\n", "\n", "", "no\n", "yy\n"] {
+            let fx = Fx::new();
+            let mut input = answer.as_bytes();
+            let mut out = Vec::new();
+            let err = stop::run(
+                &fx.env(),
+                cmd,
+                accept::Confirm::Ask(&mut input),
+                PLAIN,
+                &mut out,
+            )
+            .unwrap_err();
+            assert_eq!(err, "not set: no stop was written", "{cmd:?} {answer:?}");
+            assert_eq!(String::from_utf8(out).unwrap(), NO_DRIVER_ASKS);
+            assert!(
+                !fx.paths.dir.exists(),
+                "{cmd:?} {answer:?}: nothing was created"
+            );
+            assert_eq!(read_stop(&fx.paths).unwrap(), None);
+        }
+    }
+}
+
+#[test]
+fn stop_with_no_driver_no_terminal_sets_nothing() {
+    for cmd in [StopCmd::Session, StopCmd::Area, StopCmd::Abort] {
+        let fx = Fx::new();
+        let mut out = Vec::new();
+        let err =
+            stop::run(&fx.env(), cmd, accept::Confirm::NoTerminal, PLAIN, &mut out).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "a stop with no driver running is set only on confirmation at a terminal: run \
+                 `factoryctl stop {} m39` on a terminal; no stop was written",
+                cmd.word()
+            )
+        );
+        assert!(out.is_empty(), "{cmd:?}");
+        assert!(!fx.paths.stop().exists(), "{cmd:?}");
+    }
+}
+
+#[test]
+fn stop_with_a_driver_running_asks_nothing() {
+    for (cmd, mode) in [
+        (StopCmd::Session, StopMode::Session),
+        (StopCmd::Area, StopMode::Area),
+        (StopCmd::Abort, StopMode::Abort),
+    ] {
+        let fx = Fx::new();
+        let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
+        // No terminal and no answer: a running driver needs neither.
+        let text = stop_out(&fx, cmd, accept::Confirm::NoTerminal).unwrap();
+        assert!(!text.contains("[y/N]"), "{cmd:?}: {text}");
+        assert!(
+            text.starts_with(&format!("Stop {} set for build m39", mode.as_str())),
+            "{text}"
+        );
+        assert!(
+            text.contains("Withdraw it with `factoryctl stop clear m39`."),
+            "{cmd:?}: {text}"
+        );
+        assert_eq!(read_stop(&fx.paths).unwrap(), Some(mode), "{cmd:?}");
+        // And an answer given is never read.
+        let mut input: &[u8] = b"n\n";
+        stop_out(&fx, cmd, accept::Confirm::Ask(&mut input)).unwrap();
+        assert_eq!(input, b"n\n", "{cmd:?}: the answer was read");
+    }
 }
 
 fn grant_out(fx: &Fx, area: &str, n: u32) -> (Result<(), String>, String, String) {
@@ -169,7 +282,7 @@ fn stop_modes_print_when() {
     ];
     for (cmd, mode, words) in rows {
         let fx = Fx::new();
-        let text = stop_out(&fx, cmd).unwrap();
+        let text = stop_out(&fx, cmd, yes()).unwrap();
         assert!(text.contains(words), "row {cmd:?}: {text}");
         assert_eq!(read_stop(&fx.paths).unwrap(), Some(mode), "row {cmd:?}");
     }
@@ -178,7 +291,7 @@ fn stop_modes_print_when() {
 #[test]
 fn stop_abort_prints_what_it_does() {
     let fx = Fx::new();
-    let text = stop_out(&fx, StopCmd::Abort).unwrap();
+    let text = stop_out(&fx, StopCmd::Abort, yes()).unwrap();
     assert!(
         text.contains(
             "The running session is ended now, then the driver stops. Only the task in progress \
@@ -187,9 +300,9 @@ fn stop_abort_prints_what_it_does() {
         "{text}"
     );
     assert_eq!(read_stop(&fx.paths).unwrap(), Some(StopMode::Abort));
-    let status = stop_out(&fx, StopCmd::Status).unwrap();
+    let status = stop_out(&fx, StopCmd::Status, accept::Confirm::NoTerminal).unwrap();
     assert!(status.contains("Stop: abort pending"), "{status}");
-    let text = stop_out(&fx, StopCmd::Clear).unwrap();
+    let text = stop_out(&fx, StopCmd::Clear, accept::Confirm::NoTerminal).unwrap();
     assert!(
         text.contains("The abort stop of build m39 is withdrawn"),
         "{text}"
@@ -199,10 +312,10 @@ fn stop_abort_prints_what_it_does() {
 #[test]
 fn stop_replaces_mode_and_clear_withdraws() {
     let fx = Fx::new();
-    stop_out(&fx, StopCmd::Session).unwrap();
-    stop_out(&fx, StopCmd::Area).unwrap();
+    stop_out(&fx, StopCmd::Session, yes()).unwrap();
+    stop_out(&fx, StopCmd::Area, yes()).unwrap();
     assert_eq!(read_stop(&fx.paths).unwrap(), Some(StopMode::Area));
-    let text = stop_out(&fx, StopCmd::Clear).unwrap();
+    let text = stop_out(&fx, StopCmd::Clear, accept::Confirm::NoTerminal).unwrap();
     assert!(text.contains("withdrawn"), "{text}");
     assert_eq!(read_stop(&fx.paths).unwrap(), None);
 }
@@ -210,21 +323,21 @@ fn stop_replaces_mode_and_clear_withdraws() {
 #[test]
 fn stop_clear_with_nothing_pending_says_so() {
     let fx = Fx::new();
-    let text = stop_out(&fx, StopCmd::Clear).unwrap();
+    let text = stop_out(&fx, StopCmd::Clear, accept::Confirm::NoTerminal).unwrap();
     assert!(text.contains("No stop is pending"), "{text}");
 }
 
 #[test]
 fn stop_status_shows_stop_and_lock() {
     let fx = Fx::new();
-    let text = stop_out(&fx, StopCmd::Status).unwrap();
+    let text = stop_out(&fx, StopCmd::Status, accept::Confirm::NoTerminal).unwrap();
     assert!(
         text.contains("Stop: none") && text.contains("Driver: not running"),
         "{text}"
     );
     assert!(!fx.paths.stop().exists(), "status changes nothing");
 
-    stop_out(&fx, StopCmd::Area).unwrap();
+    stop_out(&fx, StopCmd::Area, yes()).unwrap();
     let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     fx.paths.ensure().unwrap();
     DriverStatus {
@@ -239,7 +352,7 @@ fn stop_status_shows_stop_and_lock() {
     }
     .write(&fx.paths)
     .unwrap();
-    let text = stop_out(&fx, StopCmd::Status).unwrap();
+    let text = stop_out(&fx, StopCmd::Status, accept::Confirm::NoTerminal).unwrap();
     assert!(text.contains("Stop: area pending"), "{text}");
     assert!(text.contains("Driver: running"), "{text}");
     assert!(text.contains("area 03, session 2"), "{text}");
@@ -248,10 +361,17 @@ fn stop_status_shows_stop_and_lock() {
 #[test]
 fn no_color_respected() {
     let fx = Fx::new();
-    stop_out(&fx, StopCmd::Area).unwrap();
+    stop_out(&fx, StopCmd::Area, yes()).unwrap();
     let run = |style: Style| {
         let mut out = Vec::new();
-        stop::run(&fx.env(), StopCmd::Status, style, &mut out).unwrap();
+        stop::run(
+            &fx.env(),
+            StopCmd::Status,
+            accept::Confirm::NoTerminal,
+            style,
+            &mut out,
+        )
+        .unwrap();
         String::from_utf8(out).unwrap()
     };
     let no = run(Style::resolve(ColorChoice::Auto, true, Some("1")));
@@ -264,7 +384,7 @@ fn no_color_respected() {
 fn state_commands_need_the_driver_user() {
     let mut fx = Fx::new();
     fx.meta.current = 0;
-    let err = stop_out(&fx, StopCmd::Session).unwrap_err();
+    let err = stop_out(&fx, StopCmd::Session, accept::Confirm::NoTerminal).unwrap_err();
     assert!(
         err.contains("sudo -u driver factoryctl stop session m39"),
         "{err}"

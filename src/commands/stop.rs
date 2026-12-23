@@ -1,5 +1,6 @@
 //! `factoryctl stop session|area|abort|clear|status <build>`.
 
+use super::accept::Confirm;
 use super::{Env, Style};
 use crate::state::{DriverStatus, StopMode, clear_stop, read_stop, write_stop};
 use std::io::Write;
@@ -41,7 +42,47 @@ fn when(mode: StopMode) -> &'static str {
 const ABORT_SAYS: &str = "The running session is ended now, then the driver stops. Only the task \
                           in progress is lost; the next run resumes from what was pushed.";
 
-pub fn run(env: &Env, cmd: StopCmd, style: Style, out: &mut dyn Write) -> Result<(), String> {
+/// With no driver of `build` running, asks at the terminal whether to set the stop anyway: `y`
+/// or `yes` (trimmed, any case) goes on; any other answer, end of input or no terminal sets
+/// nothing and is an error.
+fn confirm_no_driver(
+    build: &str,
+    cmd: StopCmd,
+    confirm: Confirm,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let Confirm::Ask(input) = confirm else {
+        return Err(format!(
+            "a stop with no driver running is set only on confirmation at a terminal: run \
+             `factoryctl stop {} {build}` on a terminal; no stop was written",
+            cmd.word()
+        ));
+    };
+    write!(
+        out,
+        "No driver of build {build} is running now: a stop set now ends your next run before it \
+         starts. Set the stop anyway? [y/N] "
+    )
+    .map_err(io)?;
+    out.flush().map_err(io)?;
+    let mut answer = String::new();
+    input.read_line(&mut answer).map_err(io)?;
+    let answer = answer.trim();
+    if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+        Ok(())
+    } else {
+        Err("not set: no stop was written".into())
+    }
+}
+
+pub fn run(
+    env: &Env,
+    cmd: StopCmd,
+    confirm: Confirm,
+    style: Style,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     let build = &env.cfg.name;
     env.require_driver_user(&format!("stop {} {build}", cmd.word()))?;
     let io = |e: std::io::Error| e.to_string();
@@ -52,6 +93,12 @@ pub fn run(env: &Env, cmd: StopCmd, style: Style, out: &mut dyn Write) -> Result
                 StopCmd::Area => StopMode::Area,
                 _ => StopMode::Abort,
             };
+            // Asked before anything is written: with no driver running, a stop ends the next
+            // run before it starts (#129).
+            let running = env.driver_running()?;
+            if !running {
+                confirm_no_driver(build, cmd, confirm, out)?;
+            }
             env.paths
                 .ensure()
                 .map_err(|e| format!("{}: {e}", env.paths.dir.display()))?;
@@ -66,11 +113,11 @@ pub fn run(env: &Env, cmd: StopCmd, style: Style, out: &mut dyn Write) -> Result
             if mode == StopMode::Abort {
                 writeln!(out, "{ABORT_SAYS}").map_err(io)?;
             }
-            if !env.driver_running()? {
+            if !running {
                 writeln!(
                     out,
-                    "No driver of build {build} is running now. `run` refuses to start while a \
-                     stop file exists; withdraw it with `factoryctl stop clear {build}`."
+                    "`run` refuses to start while a stop file exists; withdraw it with \
+                     `factoryctl stop clear {build}`."
                 )
                 .map_err(io)?;
             } else {
