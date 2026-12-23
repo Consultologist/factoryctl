@@ -75,7 +75,7 @@ fn without_secrets(text: &str) -> String {
         let word = unmarked(marked);
         let word = word.as_str();
         next = match next {
-            Next::Quoted(quote) => inside_quotes(&mut out, quote, word, end),
+            Next::Quoted(quote) => inside_quotes(&mut out, quote, word, marked, end),
             // Separators side by side leave empty words, and a `\` may escape a quote: what is
             // awaited is still to come, or this is the quote that opens it.
             awaited if word.is_empty() => {
@@ -119,14 +119,14 @@ fn without_secrets(text: &str) -> String {
 /// - [`Next::Credential`]: after `Authorization:`, awaiting its scheme or credential. Out of it:
 ///   a scheme, kept (to [`Next::Secret`]); any other word, replaced (to what that word says, as
 ///   from [`Next::Clean`]); a quote or `\` and a quote (to [`Next::Quoted`], with `scheme` set).
-///   Empty words keep it, and so do quotes closed on nothing.
+///   Empty words keep it.
 /// - [`Next::Secret`]: awaiting a secret's value. Out of it: the word, replaced (to what it says,
 ///   as from [`Next::Clean`]); a quote or `\` and a quote (to [`Next::Quoted`]). Empty words
 ///   keep it.
 /// - [`Next::Quoted`]: inside a secret's quotes; see [`Quote`]. Out of it, at the closing quote:
-///   a scheme alone inside (to [`Next::Secret`]); nothing at all inside while awaiting a
-///   credential (back to [`Next::Credential`]); else, with what was inside replaced, to what
-///   the quotes' `wait` says follows them: [`Next::Clean`] when nothing is awaited, else
+///   a scheme alone inside (to [`Next::Secret`]); else, with what was inside replaced, to what
+///   the quotes' `wait` says follows them (quotes that held nothing while awaiting a credential
+///   reopen at the closing quote, still awaiting it): [`Next::Clean`] when nothing is awaited, else
 ///   [`Next::Credential`], [`Next::Secret`], or [`Next::Quoted`] opened at the closing quote.
 ///   Text that ends with the quotes still open has [`REMOVED`] added if anything inside was
 ///   left out.
@@ -199,8 +199,8 @@ impl Wait {
     }
 
     /// The wait after `word`, ended by `end`, read as [`without_secrets`] reads it outside a
-    /// secret's quotes.
-    fn after(self, word: &str, end: &str) -> Wait {
+    /// secret's quotes: `marked` is the word with its [`BREAK`]s, as [`clean`] reads it.
+    fn after(self, word: &str, marked: &str, end: &str) -> Wait {
         match self {
             Wait::Quoted {
                 closer,
@@ -224,7 +224,7 @@ impl Wait {
                     // `"Bearer" abc` and `"" "Bearer abc"`, as in [`inside_quotes`].
                     _ if scheme && is_scheme(content) => Wait::Secret,
                     "" if scheme => Wait::Credential,
-                    _ => Wait::of(clean(word, end).1),
+                    _ => Wait::of(clean(marked, end).1),
                 }
             }
             Wait::Credential | Wait::Secret if word.is_empty() || word == "\\" => {
@@ -238,7 +238,7 @@ impl Wait {
                 }
             }
             Wait::Credential if is_scheme(word) => Wait::Secret,
-            _ => Wait::of(clean(word, end).1),
+            _ => Wait::of(clean(marked, end).1),
         }
     }
 
@@ -284,8 +284,9 @@ fn opened(awaited: Next, end: &str, escaped: bool) -> Next {
 }
 
 /// Takes one word, ended by `end`, inside a secret's quotes: nothing of it is shown but a
-/// scheme that comes first and the quote that closes them.
-fn inside_quotes(out: &mut String, mut quote: Quote, word: &str, end: &str) -> Next {
+/// scheme that comes first and the quote that closes them. `marked` is the word with its
+/// [`BREAK`]s.
+fn inside_quotes(out: &mut String, mut quote: Quote, word: &str, marked: &str, end: &str) -> Next {
     let closes = end.starts_with(quote.closer) && word.ends_with('\\') == quote.escaped;
     let content = match word.strip_suffix('\\') {
         Some(content) if closes => content,
@@ -297,7 +298,7 @@ fn inside_quotes(out: &mut String, mut quote: Quote, word: &str, end: &str) -> N
         out.push_str(backslash);
         out.push_str(end);
         quote.scheme = false;
-        quote.wait = quote.wait.after(word, end);
+        quote.wait = quote.wait.after(word, marked, end);
         // `"Bearer" abc`: the credential follows the quotes.
         return if closes {
             Next::Secret
@@ -312,17 +313,13 @@ fn inside_quotes(out: &mut String, mut quote: Quote, word: &str, end: &str) -> N
         }
         out.push_str(backslash);
         out.push_str(end);
-        // `'Authorization:' 'Bearer abc'`: quotes that held nothing, not even a scheme, leave the
-        // credential still to come.
-        if nothing && quote.scheme {
-            return Next::Credential;
-        }
         // `"q=Authorization:" token="abc"`, `"x&token=" "abc"`: were these quotes ordinary ones
         // closed by the word that opened them, what that reading awaits is still to come, and
-        // the closing quote may open it.
-        return quote.wait.after(word, end).next();
+        // the closing quote may open it. So do quotes that held nothing, not even a scheme
+        // (`'Authorization:' 'Bearer abc'`, `"Authorization:" "Digest abc"`).
+        return quote.wait.after(word, marked, end).next();
     }
-    quote.wait = quote.wait.after(word, end);
+    quote.wait = quote.wait.after(word, marked, end);
     if word.is_empty() {
         // A space before the scheme, or before anything is left out, is kept.
         if !quote.hidden {
@@ -1032,6 +1029,9 @@ mod tests {
             r#"git x token="q=Authorization:" "Bearer" abc"#,
             r#"x&token=Authorization:x&token=\'\'\"x&token='x\"abc"#,
             r#"password=password=\'\'x&token=Authorization:""\'abc&&"#,
+            r#""Authorization:" "Digest abc""#,
+            r#""Authorization:""Digest abc""#,
+            "\"x&token=\" a\x1b[0mtoken=\"abc\"",
         ] {
             assert!(!without_secrets(text).contains("abc"), "{text}");
         }
