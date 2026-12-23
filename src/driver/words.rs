@@ -274,21 +274,18 @@ fn clean(word: &str, end: &str) -> (String, Next) {
             .unwrap_or_default();
         // The next word follows the last header; all after the first is one secret, unless it is
         // nothing but a scheme.
-        let tail = cleaned.get(last + header.len()..).unwrap_or_default();
-        let next = if tail.is_empty() {
-            opened(Next::Credential, end, false)
-        } else if tail == "\\" {
-            // `Authorization:\"Bearer abc\"`: the `\` escapes the quote that opens the credential.
-            opened(Next::Credential, end, true)
-        } else if is_scheme(tail) {
-            Next::Secret
-        } else {
-            Next::Clean
-        };
+        let next = after_header(cleaned.get(last + header.len()..).unwrap_or_default(), end);
         if matches!(rest, "" | "\\") || is_scheme(rest) {
             return (cleaned, next);
         }
         return (format!("{head}{REMOVED}"), next);
+    }
+    // `https://h/p?q=1,Authorization:`: the header was inside what was replaced, and the
+    // credential still follows it.
+    let plain = unmarked(word);
+    if let Some(last) = plain.to_ascii_lowercase().rfind(header) {
+        let next = after_header(plain.get(last + header.len()..).unwrap_or_default(), end);
+        return (cleaned, next);
     }
     // `NAME=` or `NAME=\`, the value still to come.
     // Breaks after the last `=` are no part of a value.
@@ -308,6 +305,21 @@ fn clean(word: &str, end: &str) -> (String, Next) {
         None => Next::Clean,
     };
     (cleaned, next)
+}
+
+/// What follows a word whose last `Authorization:` header is followed by `tail`, the word ended
+/// by `end`.
+fn after_header(tail: &str, end: &str) -> Next {
+    if tail.is_empty() {
+        opened(Next::Credential, end, false)
+    } else if tail == "\\" {
+        // `Authorization:\"Bearer abc\"`: the `\` escapes the quote that opens the credential.
+        opened(Next::Credential, end, true)
+    } else if is_scheme(tail) {
+        Next::Secret
+    } else {
+        Next::Clean
+    }
 }
 
 /// The character that closes what `end` opens, if it opens anything.
@@ -430,7 +442,10 @@ fn last_camel_word(part: &str) -> &str {
 }
 
 fn clean_word(marked: &str) -> String {
-    // An address is read without its breaks; its names, if it is not one, with them.
+    // A name's value is taken first, with the breaks the name may stand behind; then an address
+    // is read without its breaks, and the values again, as an address's rules may join a name.
+    let first = without_values(marked);
+    let marked = first.as_str();
     let plain = unmarked(marked);
     let word = plain.as_str();
     // The last `@`: a password may hold one itself.
@@ -725,6 +740,13 @@ mod tests {
             "\"Authorization: \" \"abc\"",
             r#"Authorization:\"Bearer abc\""#,
             r#"-H \"Authorization: Bearer abc\""#,
+            // A name glued to an address across an escape sequence.
+            "bot:pw@h,x\x1b[0mtoken=abc",
+            "my\x1b[0mtoken=abc,https://u:p@h",
+            "a\x1b[0mpassword=abc,https://h/?q",
+            "my\x1b[0mtoken=abc,url=https://h/p?q=1",
+            // A header inside an address's query: its credential is still the next word.
+            "https://h/p?q=1,Authorization: Bearer abc",
         ];
         for text in texts {
             let got = said(text);
@@ -732,6 +754,61 @@ mod tests {
             assert!(got.contains(REMOVED), "{got}");
         }
         assert_eq!(said("a\nb\tc"), "the service said: a\\x0ab c (unverified)");
+        for (text, want) in [
+            ("bot:pw@h,x\x1b[0mtoken=abc", "[removed]@h,xtoken=[removed]"),
+            ("my\x1b[0mtoken=abc,https://u:p@h", "mytoken=[removed]"),
+            ("a\x1b[0mpassword=abc,https://h/?q", "apassword=[removed]"),
+            (
+                "my\x1b[0mtoken=abc,url=https://h/p?q=1",
+                "mytoken=[removed],url=https://h/p?[removed]",
+            ),
+            // The values are taken before the address is read: a password that reads as a
+            // `NAME=value` takes the host with it, which hides more, never less.
+            ("https://u:password=abc@h", "https://u:password=[removed]"),
+        ] {
+            assert_eq!(said(text), marked(want), "{text:?}");
+        }
+    }
+
+    /// Every secret, behind every prefix and before every suffix: none is shown, and none panics.
+    #[test]
+    fn no_combination_shows_the_secret() {
+        let secrets = [
+            "token=abc",
+            "GH_TOKEN=\"abc\"",
+            "Authorization: Bearer abc",
+            "bot:abc@h",
+            "https://bot:abc@h",
+        ];
+        let prefixes = [
+            "",
+            "x ",
+            "x\n",
+            "x\r",
+            "\x1b[0m",
+            "\x1b]0;t\x07",
+            "\"",
+            "'",
+            "\\\"",
+            ",",
+            "&",
+            "(",
+            "https://h/p?q=1,",
+        ];
+        let suffixes = ["", " y", "\n", "\x1b[0m", "\"", "'", "\\\"", ",x=1", "&x=1"];
+        let mut leaks = Vec::new();
+        for secret in secrets {
+            for prefix in prefixes {
+                for suffix in suffixes {
+                    let text = format!("{prefix}{secret}{suffix}");
+                    let got = said(&text);
+                    if got.contains("abc") {
+                        leaks.push(format!("{text:?} -> {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n"));
     }
 
     /// A colour code reads as nothing and as a word's start; neither is left in what is shown.
