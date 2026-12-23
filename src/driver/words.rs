@@ -1,6 +1,8 @@
 //! What the session service's side said, as the owner is shown it (0.3.0, #72): the build user's
 //! side wrote it, and something a session left behind could have, so it is only ever quoted.
 
+use std::ops::Range;
+
 use crate::service::escape_controls;
 
 /// How many characters of the service's words an event, a notice or a stop's detail holds.
@@ -264,7 +266,7 @@ fn escape_length(text: &str) -> Option<usize> {
 /// `word`, ended by `end`, cleaned and without its [`BREAK`]s, and what it says about what comes
 /// next.
 fn clean(word: &str, end: &str) -> (String, Next) {
-    let cleaned = clean_word(word);
+    let mut cleaned = clean_word(word);
     let header = "authorization:";
     // ASCII lowercase keeps every byte's place.
     let lower = cleaned.to_ascii_lowercase();
@@ -275,17 +277,23 @@ fn clean(word: &str, end: &str) -> (String, Next) {
         // The next word follows the last header; all after the first is one secret, unless it is
         // nothing but a scheme.
         let next = after_header(cleaned.get(last + header.len()..).unwrap_or_default(), end);
-        if matches!(rest, "" | "\\") || is_scheme(rest) {
+        if !(matches!(rest, "" | "\\") || is_scheme(rest)) {
+            cleaned = format!("{head}{REMOVED}");
+        }
+        // A header that awaits nothing leaves a secret's `NAME=` at the word's end still to read.
+        if !matches!(next, Next::Clean) {
             return (cleaned, next);
         }
-        return (format!("{head}{REMOVED}"), next);
-    }
-    // `https://h/p?q=1,Authorization:`: the header was inside what was replaced, and the
-    // credential still follows it.
-    let plain = unmarked(word);
-    if let Some(last) = plain.to_ascii_lowercase().rfind(header) {
-        let next = after_header(plain.get(last + header.len()..).unwrap_or_default(), end);
-        return (cleaned, next);
+    } else {
+        // `https://h/p?q=1,Authorization:`: the header was inside what was replaced, and the
+        // credential still follows it.
+        let plain = unmarked(word);
+        if let Some(last) = plain.to_ascii_lowercase().rfind(header) {
+            let next = after_header(plain.get(last + header.len()..).unwrap_or_default(), end);
+            if !matches!(next, Next::Clean) {
+                return (cleaned, next);
+            }
+        }
     }
     // `NAME=` or `NAME=\`, the value still to come.
     // Breaks after the last `=` are no part of a value.
@@ -363,10 +371,10 @@ fn value_length(value: &str) -> usize {
         .map_or(value.len(), |(at, _)| at)
 }
 
-/// `word` with the value of every `NAME=value` in it whose name is a secret's replaced (see
+/// Where in `word` the value of each `NAME=value` whose name is a secret's stands (see
 /// [`value_length`] for where a value ends).
-fn without_values(word: &str) -> String {
-    let mut out = String::new();
+fn value_spans(word: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
     let mut done = 0;
     for (at, _) in word.match_indices('=') {
         let (before, value) = (word.get(..at), word.get(at + 1..));
@@ -381,11 +389,74 @@ fn without_values(word: &str) -> String {
         if at < done || empty || !names_a_secret(name_before(before)) {
             continue;
         }
-        out.push_str(word.get(done..=at).unwrap_or_default());
-        out.push_str(REMOVED);
         done = at + 1 + length;
+        spans.push(at + 1..done);
     }
-    out.push_str(word.get(done..).unwrap_or_default());
+    spans
+}
+
+/// Where in `word`, read without its breaks, an address's login (`user:password@`, or anything
+/// before the `@` of an address with a scheme; the last `@`, as a password may hold one itself)
+/// and its query and fragment stand.
+fn address_spans(word: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut scheme_end = word.find("://").map(|at| at + 3);
+    let mut from = 0;
+    if let Some(at) = word.rfind('@') {
+        let login = word.get(..at).unwrap_or_default();
+        match login.find("://") {
+            Some(scheme) => spans.push(scheme + 3..at),
+            None if login.contains(':') => {
+                spans.push(0..at);
+                // `bot:pw@h,https://h/?q`: the address with a scheme follows the login.
+                scheme_end = word
+                    .get(at..)
+                    .and_then(|rest| rest.find("://"))
+                    .map(|found| at + found + 3);
+            }
+            None => {}
+        }
+        if !spans.is_empty() {
+            from = at;
+        }
+    }
+    if let Some(start) = scheme_end.map(|end| end.max(from))
+        && let Some(mark) = word.get(start..).and_then(|rest| rest.find(['?', '#']))
+    {
+        spans.push(start + mark + 1..word.len());
+    }
+    spans
+}
+
+/// For each byte of `marked` and for its end, where it falls in `marked` without its [`BREAK`]s.
+fn plain_offsets(marked: &str) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(marked.len() + 1);
+    let mut plain = 0;
+    for c in marked.chars() {
+        offsets.extend(std::iter::repeat_n(plain, c.len_utf8()));
+        if c != BREAK {
+            plain += c.len_utf8();
+        }
+    }
+    offsets.push(plain);
+    offsets
+}
+
+/// `text` with each of `spans`, joined where they meet or overlap, replaced by [`REMOVED`].
+fn replaced(text: &str, mut spans: Vec<Range<usize>>) -> String {
+    spans.sort_by_key(|span| (span.start, span.end));
+    let mut out = String::new();
+    let mut done = 0;
+    let mut spans = spans.into_iter().peekable();
+    while let Some(mut span) = spans.next() {
+        while let Some(next) = spans.next_if(|next| next.start <= span.end) {
+            span.end = span.end.max(next.end);
+        }
+        out.push_str(text.get(done..span.start).unwrap_or_default());
+        out.push_str(REMOVED);
+        done = span.end;
+    }
+    out.push_str(text.get(done..).unwrap_or_default());
     out
 }
 
@@ -441,34 +512,20 @@ fn last_camel_word(part: &str) -> &str {
     part.get(start..).unwrap_or_default()
 }
 
+/// `marked` without its [`BREAK`]s, and with all that either reading removes replaced: an
+/// address's login, query and fragment, read without the breaks, and each secret's value, read
+/// with them (a name may stand behind one). Neither reading hides what the other needs.
 fn clean_word(marked: &str) -> String {
-    // A name's value is taken first, with the breaks the name may stand behind; then an address
-    // is read without its breaks, and the values again, as an address's rules may join a name.
-    let first = without_values(marked);
-    let marked = first.as_str();
     let plain = unmarked(marked);
-    let word = plain.as_str();
-    // The last `@`: a password may hold one itself.
-    let word = match word.rsplit_once('@') {
-        Some((login, host)) => match login.split_once("://") {
-            Some((scheme, _)) => format!("{scheme}://{REMOVED}@{host}"),
-            None if login.contains(':') => format!("{REMOVED}@{host}"),
-            None => word.to_string(),
-        },
-        None => word.to_string(),
-    };
-    let word = match word.split_once("://") {
-        Some((scheme, rest)) => match rest.find(['?', '#']).and_then(|at| rest.get(..=at)) {
-            Some(kept) => format!("{scheme}://{kept}{REMOVED}"),
-            None => word,
-        },
-        None => word,
-    };
-    let word = if word == plain {
-        unmarked(&without_values(marked))
-    } else {
-        without_values(&word)
-    };
+    let offsets = plain_offsets(marked);
+    let at = |i: usize| offsets.get(i).copied().unwrap_or(plain.len());
+    let mut spans = address_spans(&plain);
+    spans.extend(
+        value_spans(marked)
+            .into_iter()
+            .map(|span| at(span.start)..at(span.end)),
+    );
+    let word = replaced(&plain, spans);
     TOKENS
         .iter()
         .fold(word, |w, start| without_token(&w, start))
@@ -747,6 +804,13 @@ mod tests {
             "my\x1b[0mtoken=abc,url=https://h/p?q=1",
             // A header inside an address's query: its credential is still the next word.
             "https://h/p?q=1,Authorization: Bearer abc",
+            // A value's rule must not hide the `@` or `?` an address's rule needs.
+            "https://bot:abc&token=x@h",
+            "bot:abc,key=x@h",
+            "https://abc:password=x@h",
+            "https://h/key=a?x=1&sig=abc",
+            // A header that awaits nothing leaves a `NAME=` at the word's end to be read.
+            "https://h/p?h=Authorization:x&token=\"abc\"",
         ];
         for text in texts {
             let got = said(text);
@@ -762,9 +826,9 @@ mod tests {
                 "my\x1b[0mtoken=abc,url=https://h/p?q=1",
                 "mytoken=[removed],url=https://h/p?[removed]",
             ),
-            // The values are taken before the address is read: a password that reads as a
-            // `NAME=value` takes the host with it, which hides more, never less.
-            ("https://u:password=abc@h", "https://u:password=[removed]"),
+            // A login and a value that overlap are hidden as one: here the host goes with them,
+            // which hides more, never less.
+            ("https://u:password=abc@h", "https://[removed]"),
         ] {
             assert_eq!(said(text), marked(want), "{text:?}");
         }
@@ -779,6 +843,11 @@ mod tests {
             "Authorization: Bearer abc",
             "bot:abc@h",
             "https://bot:abc@h",
+            "https://bot:abc&token=x@h",
+            "bot:abc,key=x@h",
+            "https://abc:password=x@h",
+            "https://h/key=a?x=1&sig=abc",
+            "h=Authorization:x&token=\"abc\"",
         ];
         let prefixes = [
             "",
