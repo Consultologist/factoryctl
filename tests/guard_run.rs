@@ -6,6 +6,7 @@ use factoryctl::guard::{DEADLINE, evaluate};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -268,22 +269,21 @@ fn a_huge_command_is_decided_in_time() {
             Some("force-pushing rewrites shared history"),
         ),
     ];
-    let (t, wt) = (&t, &wt);
-    std::thread::scope(|threads| {
-        for (what, command, want) in &cases {
-            threads.spawn(move || {
-                let ev = event("Bash", json!({"command": command}), wt);
-                let started = Instant::now();
-                let got = t.eval(&t.etc(), &ev);
-                let took = started.elapsed();
-                match want {
-                    None => assert_eq!(got, Decision::Allow, "{what}"),
-                    Some(reason) => assert_refused(&got, reason),
-                }
-                assert!(took < limit, "{what} took {took:?}");
-            });
+    // One after another, so that no case's time holds another's work (#126).
+    for (what, command, want) in &cases {
+        let ev = event("Bash", json!({"command": command}), &wt);
+        let started = Instant::now();
+        let got = t.eval(&t.etc(), &ev);
+        let took = started.elapsed();
+        // Written straight to stderr, past the test harness's capture, so that CI's log shows
+        // the margin of a passing run.
+        let _ = writeln!(std::io::stderr(), "{what}: took {took:?} of {limit:?}");
+        match want {
+            None => assert_eq!(got, Decision::Allow, "{what}"),
+            Some(reason) => assert_refused(&got, reason),
         }
-    });
+        assert!(took < limit, "{what} took {took:?}");
+    }
 }
 
 #[test]

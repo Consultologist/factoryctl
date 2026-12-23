@@ -509,8 +509,11 @@ fn who_may_run(name: &str) -> Option<&'static str> {
     const DRIVER: &str = "(run as the driver user)";
     Some(match name {
         "run background" | "run foreground" | "log show" | "log follow" | "watch text"
-        | "watch raw" | "stop session" | "stop area" | "stop clear" | "stop status"
-        | "stop abort" | "stage config" | "grant sessions" | "grant wait" => DRIVER,
+        | "watch raw" | "stop clear" | "stop status" | "stage config" | "grant sessions"
+        | "grant wait" => DRIVER,
+        "stop session" | "stop area" | "stop abort" => {
+            "(run as the driver user; asks first when no driver is running)"
+        }
         "accept config" => "(run as the driver user, at a terminal when a staged copy exists)",
         "accept comments" | "accept plan" | "delete logs unlisted" | "delete logs unneeded" => {
             "(run as the driver user, at a terminal, with no driver running)"

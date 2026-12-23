@@ -302,22 +302,32 @@ pub(super) fn mark_read(paths: &StatePaths, area: &str, sha256: &str) -> Result<
 /// `area` has `sessions` sessions counted once its last one is given back: the plan given to that one
 /// counts as given to the session before it, so a later session that takes its number without an
 /// approved plan is still seen. Called before the lower count is saved: after a crash in between, the
-/// plan looks replaced, never read. Nothing with `plans_by = "session"`.
-pub(super) fn give_back(d: &Driver, area: &str, sessions: u32) -> Result<(), StateError> {
+/// plan looks replaced, never read. Nothing with `plans_by = "session"`. The area's record as it was
+/// when it was lowered and saved, for [`put_back`] if the lower count cannot be saved (#105).
+pub(super) fn give_back(
+    d: &Driver,
+    area: &str,
+    sessions: u32,
+) -> Result<Option<AreaPlans>, StateError> {
     if d.cfg.areas.plans == Plans::BySession {
-        return Ok(());
+        return Ok(None);
     }
     let mut record = PlansRecord::load(d.paths)?;
-    match record.areas.get_mut(area) {
-        Some(plans) if plans.session > sessions => plans.session = sessions,
-        _ => return Ok(()),
-    }
-    record.save(d.paths)
+    let was = match record.areas.get_mut(area) {
+        Some(plans) if plans.session > sessions => {
+            let was = plans.clone();
+            plans.session = sessions;
+            was
+        }
+        _ => return Ok(None),
+    };
+    record.save(d.paths)?;
+    Ok(Some(was))
 }
 
 /// Puts back `area`'s record as [`give`] found it, for a session that is not counted after all: the
-/// next one is then still told that the plan was replaced. A failure is only printed, since the run
-/// stops already.
+/// next one is then still told that the plan was replaced. Also as [`give_back`] found it, when the
+/// count given back cannot be saved. A failure is only printed, since the run stops already.
 pub(super) fn put_back(paths: &StatePaths, area: &str, was: AreaPlans) {
     let put = || -> Result<(), StateError> {
         let mut record = PlansRecord::load(paths)?;

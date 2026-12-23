@@ -57,7 +57,7 @@ not weaken the design.
 |---|---|
 | `--config <path>`, or an environment variable naming another config | the config's place is fixed and root-owned on purpose: a flag would let whoever starts factoryctl point it at a weaker config. No path comes from the environment ([05](05-configuration.md#which-convention-each-file-follows)) |
 | `-v`/`--verbose`, `-q`/`--quiet` | one level of output: the log and the event stream carry everything, and `log`, `watch` and `events` choose the view. Levels would make some events appear only sometimes |
-| `-y`/`--yes` | the commands that change something (`accept config`, `grant sessions`, `stop`) are already explicit sentences; `init config file` is `init config ask` without questions; `init` never replaces a file without asking, and without a terminal refuses a change. `accept config` of a staged copy asks `[y/N]` at a terminal and refuses without one, so a change to the template is never accepted unattended (**Decided**, plan 3c build, 2026-11-24) |
+| `-y`/`--yes` | the commands that change something (`accept config`, `grant sessions`, `stop`) are already explicit sentences, except that `stop session`, `area` and `abort` with no driver of the build running ask `[y/N]` at a terminal and refuse without one (0.4.0, #129); `init config file` is `init config ask` without questions; `init` never replaces a file without asking, and without a terminal refuses a change. `accept config` of a staged copy asks `[y/N]` at a terminal and refuses without one, so a change to the template is never accepted unattended (**Decided**, plan 3c build, 2026-11-24) |
 | `--dry-run` | the commands that would need it already print instead of acting (`setup`) or check without acting (`doctor`) |
 | other one-letter options | long flags only; `-h` and `-V` are the exceptions |
 
@@ -77,9 +77,9 @@ subcommand has no page. The `.deb` installs them ([08](08-distribution.md)).
 | `factoryctl status <build> [--json]` | driver user; the GitHub part needs only `gh` | no |
 | `factoryctl events <build>` | driver user | no |
 | `factoryctl rulings <build> [<area>]` | driver user; needs only `gh` | no |
-| `factoryctl stop session <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
-| `factoryctl stop area <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
-| `factoryctl stop abort <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file; the running driver then ends the running session now and stops |
+| `factoryctl stop session <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only; with no driver running, only after `y` at a terminal |
+| `factoryctl stop area <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only; with no driver running, only after `y` at a terminal |
+| `factoryctl stop abort <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file; the running driver then ends the running session now and stops. With no driver running, written only after `y` at a terminal |
 | `factoryctl stop clear <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
 | `factoryctl stop status <build>` | driver user | no |
 | `factoryctl stage config <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the staged copy of the template, in the driver's state |
@@ -387,6 +387,16 @@ always.
 so nobody stops a build at a point they did not mean. Each mode prints exactly when it will take
 effect.
 
+**With no driver running, `session`, `area` and `abort` ask first (0.4.0, #129).** A stop set then
+ends the next run before it starts, so, before anything is written, the command asks `No driver of
+build <build> is running now: a stop set now ends your next run before it starts. Set the stop
+anyway? [y/N] `. `y` or `yes` (any case) writes the stop; the command then says what was set, and
+that `run` refuses to start while a stop file exists and `factoryctl stop clear <build>` withdraws
+it. Any other answer, an empty line or end of input writes nothing and exits 1 (`not set: no stop
+was written`). Without a terminal nothing is asked or written, exit 1 (`a stop with no driver
+running is set only on confirmation at a terminal: …`). With a driver running nothing is asked, and
+`clear` and `status` never ask.
+
 **Why sub-subcommands, not flags:** they read as a sentence ("stop at the end of the session",
 "stop at the end of the area"); `clear` and `status` fit the same shape; completion lists the
 modes. Rust's `clap` supports nested subcommands directly. For these nested commands the build name
@@ -406,7 +416,7 @@ An `area` stop takes effect only before a new area starts, so the current area k
 sessions until its gate merges it. A block, the session limit or a refused PR still stop the driver
 whatever the mode. **The driver removes the stop file when it stops on it**, and logs which stop it
 obeyed, so the next `run` starts cleanly; a stop file found when `run` starts was therefore written
-while no driver ran, and `run` refuses it (check 6 above). `run` exits 0 on either stop. The area
+while no driver ran (confirmed at a terminal, above) or was left pending, and `run` refuses it (check 6 above). `run` exits 0 on either stop. The area
 may be left unfinished after a `session` stop; `run` resumes it from what was pushed. An `area` stop
 still pending when a block ends the run stays; the next `run` refuses it until `stop clear`.
 
@@ -431,8 +441,8 @@ session's work**, so nothing it left is merged on the way out; the next `run` ga
 usual. A merge already made when the abort comes is never hidden: if marking its issue built then
 fails, the run stops for the owner (`github_error`, naming the merge), not on the abort. The aborted session counts against the area's limit (it used one). The driver removes the
 stop file, writes `run_ended` with `stop_abort`, and exits 0. In a wait or between sessions there
-is nothing to end: it stops at once. With no driver running, `abort` stays pending and the next
-`run` refuses it until `stop clear`, as `area` does.
+is nothing to end: it stops at once. With no driver running, an `abort` confirmed at the terminal (above)
+stays pending and the next `run` refuses it until `stop clear`, as `area` does.
 
 **SIGTERM and SIGINT (Decided, plan 4d).** Ctrl-C in a `foreground` run's terminal, or `systemctl
 stop` of a background run, is caught (the handler only sets a flag): the driver ends the running
@@ -1842,9 +1852,17 @@ plan was replaced, compare the branch's work with it and correct it); a rule say
 owner's that differs from the plan is followed and named in the pull request, and one that conflicts
 with the standing rules, the guard or another ruling is a block; and the standing rule on receipts
 says to post the receipt line the prompt gives at the end of every session, whether or not the owner
-has commented, so that obedient sessions do not end each run as `no_receipt`. With `"session"` for both, the skeleton is 0.2.2's. A runbook written
+has commented, so that obedient sessions do not end each run as `no_receipt`. With `"session"` for both, the skeleton is 0.2.2's but for the two changes below. A runbook written
 from an older skeleton is not changed by this: in a build with approved plans, its rule "never post
 one otherwise" must be changed by hand ([03](03-build-model.md#after-a-session)).
+
+**Bodies passed from a file (0.4.0, #127).** The step "Open the pull request" tells the session to
+write the body with the Write tool to a file outside the repository and pass it with `gh pr create
+--body-file <file>` (and `gh issue comment --body-file` for a long comment): the guard reads a
+command as text, so a body that names a protected path beside something that looks like a write is
+refused ([06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)). The pull request body's
+template now reads `<each section of the area's spec: the task or commit that builds it>`, without
+the `->` it had. An existing runbook is not rewritten: add the line to it by hand.
 
 **Worktrees with no upstream** (**Decided** (owner, 2026-12-15, 0.2.1), #48). The session's step 3
 makes the area's worktree with `git worktree add --no-track -b <area branch> <worktrees>/<area

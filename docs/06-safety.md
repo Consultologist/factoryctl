@@ -545,9 +545,10 @@ session is #69. **What is left, accepted:**
 - An older session's receipt can count when GitHub lists the area's first issue late: same head,
   same hash, and the older session had read that very plan (decided with the owner). Telling them apart needs
   times, which the design avoids.
-- A session given back whose lowered count cannot be saved after `plans.json` was saved leaves the
-  lowered session number: with `stop_on_plan_change = true` the next run then asks for one `accept
-  plan` too many.
+- A session given back whose lowered count cannot be saved after `plans.json` was saved has the
+  plan's record put back as it was (0.4.0, #105), so nothing is given back. Only when that write
+  fails too (said on the driver's stderr) does the lowered session number stay: with
+  `stop_on_plan_change = true` the next run then asks for one `accept plan` too many.
 - A driver that crashes between saving the plan given and counting the session, together with two
   config changes before the next session, can leave a session's "may have changed" unsaid.
 
@@ -963,7 +964,10 @@ cannot tell them apart:
 - a command that names `GH_TOKEN` or `GITHUB_TOKEN` in text (`grep -r GH_TOKEN src/`) is refused
   by rule 13;
 - a protected file named inside the expansion of another target
-  (`> /tmp/$(basename CLAUDE.md).out`).
+  (`> /tmp/$(basename CLAUDE.md).out`);
+- a pull request's body or a comment, passed in the command itself, that names a protected path
+  beside something that looks like a write. Write it with the Write tool and pass it with
+  `--body-file`; the runbook skeleton says so (0.4.0, #127).
 
 The repository's protected paths, the template of the session's home and the `.git` of every
 repository in the persistent folders (`.git/config` and `.git/hooks/` included) are checked again

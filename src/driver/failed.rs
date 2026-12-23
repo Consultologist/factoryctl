@@ -17,6 +17,7 @@ use super::{
 };
 use crate::events::{BaseChange, Event, OwnerReason, RunEndReason, WaitWhy, minutes_text, rfc3339};
 use crate::session::{AccountError, DoctorFailure, Interrupt, SessionEnd, SessionStop};
+use crate::state::plans::AreaPlans;
 use crate::state::{Counts, DriverStatus, StateError, StopMode, read_stop};
 use crate::tamper::Worktree;
 
@@ -204,20 +205,44 @@ pub(super) fn after_failure(
 }
 
 /// Gives `area`'s last session back in `c`, and in the record of the plan it was given, which is saved
-/// here, before `c` is.
-pub(super) fn give_back(d: &Driver, c: &mut Counts, area: &str) -> Result<(), StateError> {
+/// here, before `c` is. `was` gets the plan's record as it was when it was lowered.
+pub(super) fn give_back(
+    d: &Driver,
+    c: &mut Counts,
+    area: &str,
+    was: &mut Option<AreaPlans>,
+) -> Result<(), StateError> {
     c.refund_session(area);
-    super::plan::give_back(d, area, c.used(area))
+    *was = super::plan::give_back(d, area, c.used(area))?;
+    Ok(())
+}
+
+/// One update of `sessions.toml` by `f`, which may give `area`'s last session back with
+/// [`give_back`]: when the update fails once the plan's record was lowered, the record is put back
+/// as it was, so that nothing was given back (#105).
+pub(super) fn update_giving_back<T>(
+    d: &Driver,
+    area: &str,
+    f: impl FnOnce(&mut Counts, &mut Option<AreaPlans>) -> Result<T, StateError>,
+) -> Result<T, StateError> {
+    let mut was = None;
+    let updated = Counts::update(d.paths, |c| f(c, &mut was));
+    if updated.is_err()
+        && let Some(was) = was
+    {
+        super::plan::put_back(d.paths, area, was);
+    }
+    updated
 }
 
 /// One update of `sessions.toml`: the session given back when `uncounted`, and `charge`
 /// minutes charged to the area's waits (at most what is left). What was left before, and after.
 fn settle(d: &Driver, area: &str, uncounted: bool, charge: u64) -> Result<(u64, u64), StateError> {
     let cap = d.cfg.sessions.limit_wait_hours;
-    Counts::update(d.paths, |c| {
+    update_giving_back(d, area, |c, was| {
         let before = c.wait_left(area, cap);
         if uncounted {
-            give_back(d, c, area)?;
+            give_back(d, c, area, was)?;
         }
         let charge = charge.min(before);
         c.charge_wait(area, u32::try_from(charge).unwrap_or(u32::MAX));
@@ -293,10 +318,10 @@ fn wait_out(
     let slice = fallback_minutes(d.cfg.sessions.wait_minutes);
     let first = slice.min(w.minutes);
     let cap = d.cfg.sessions.limit_wait_hours;
-    let settled = Counts::update(d.paths, |c| {
+    let settled = update_giving_back(d, area, |c, was| {
         let before = c.wait_left(area, cap);
         if w.uncounted {
-            give_back(d, c, area)?;
+            give_back(d, c, area, was)?;
         }
         let fits = w.minutes <= before;
         // Every session given back is charged a slice, even when the run then stops.

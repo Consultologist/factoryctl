@@ -255,11 +255,11 @@ pub struct BuildArg {
 
 #[derive(Subcommand)]
 pub enum StopMode {
-    /// Stop when the running session ends, before the next session or gate pass; takes effect at the session's end (run as the driver user)
+    /// Stop when the running session ends, before the next session or gate pass; takes effect at the session's end (run as the driver user; asks first when no driver is running)
     Session(BuildArg),
-    /// Stop once the current area is merged or blocks, before the next area starts; takes effect at the area's end (run as the driver user)
+    /// Stop once the current area is merged or blocks, before the next area starts; takes effect at the area's end (run as the driver user; asks first when no driver is running)
     Area(BuildArg),
-    /// End the running session now, then stop, losing only the task in progress; takes effect at once (run as the driver user)
+    /// End the running session now, then stop, losing only the task in progress; takes effect at once (run as the driver user; asks first when no driver is running)
     Abort(BuildArg),
     /// Withdraw a pending stop; takes effect at once (run as the driver user)
     Clear(BuildArg),

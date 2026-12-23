@@ -229,3 +229,24 @@ fn issues_filed_by_the_owner_are_not_filed_again() {
     // Without approved plans there is nothing to differ from.
     assert!(!with("owner", "session").contains("differs from the approved plan"));
 }
+
+/// Both refusals on the server test (#127): the guard reads a command as text, so a body goes in a
+/// file, and the template holds no `->` (its `>` reads as a redirect).
+#[test]
+fn pr_body_is_passed_from_a_file() {
+    let t = text();
+    let step = t
+        .lines()
+        .find(|l| l.contains("**Open the pull request**"))
+        .unwrap();
+    for want in [
+        "Write tool",
+        "gh pr create --body-file <file>",
+        "gh issue comment --body-file",
+    ] {
+        assert!(step.contains(want), "{want}\n{step}");
+    }
+    let body = t.split("```markdown\n").nth(1).unwrap();
+    let body = body.split("```").next().unwrap();
+    assert!(!body.contains("->"), "{body}");
+}
