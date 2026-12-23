@@ -291,11 +291,15 @@ fn clean(word: &str, end: &str) -> (String, Next) {
         return (format!("{head}{REMOVED}"), next);
     }
     // `NAME=` or `NAME=\`, the value still to come.
-    let bare = word.trim_end_matches(BREAK);
-    let escaped = bare.ends_with("=\\");
-    let empty_secret = bare
-        .strip_suffix(if escaped { "=\\" } else { "=" })
-        .is_some_and(|before| names_a_secret(name_before(before)));
+    // Breaks after the last `=` are no part of a value.
+    let (escaped, empty_secret) = match word.rsplit_once('=') {
+        Some((before, value)) => {
+            let value = unmarked(value);
+            let empty = matches!(value.as_str(), "" | "\\");
+            (value == "\\", empty && names_a_secret(name_before(before)))
+        }
+        None => (false, false),
+    };
     let next = match closer_of(end) {
         _ if !empty_secret => Next::Clean,
         Some(_) => opened(Next::Secret, end, escaped),
@@ -385,9 +389,13 @@ fn names_a_secret(name: &str) -> bool {
 }
 
 /// Whether `name` is a secret's: its last part (split on `_`, `-`, `.` and camel case, without the
-/// digits that end it) says so, or the whole of it is `auth`.
+/// digits that end it, and past any parts of digits alone) says so, or the whole of it is `auth`.
 fn is_secret_name(name: &str) -> bool {
-    let part = name.rsplit(['_', '-', '.']).next().unwrap_or_default();
+    // `GH_TOKEN_2`: a part of digits alone says nothing, and the one before it is read.
+    let part = name
+        .rsplit(['_', '-', '.'])
+        .find(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or_default();
     let part = part.trim_end_matches(|c: char| c.is_ascii_digit());
     name.eq_ignore_ascii_case("auth")
         || matches!(
@@ -421,7 +429,10 @@ fn last_camel_word(part: &str) -> &str {
     part.get(start..).unwrap_or_default()
 }
 
-fn clean_word(word: &str) -> String {
+fn clean_word(marked: &str) -> String {
+    // An address is read without its breaks; its names, if it is not one, with them.
+    let plain = unmarked(marked);
+    let word = plain.as_str();
     // The last `@`: a password may hold one itself.
     let word = match word.rsplit_once('@') {
         Some((login, host)) => match login.split_once("://") {
@@ -438,7 +449,11 @@ fn clean_word(word: &str) -> String {
         },
         None => word,
     };
-    let word = unmarked(&without_values(&word));
+    let word = if word == plain {
+        unmarked(&without_values(marked))
+    } else {
+        without_values(&word)
+    };
     TOKENS
         .iter()
         .fold(word, |w, start| without_token(&w, start))
@@ -649,6 +664,8 @@ mod tests {
             ("GH_TOKEN2=abc", "GH_TOKEN2=[removed]"),
             ("key1=x", "key1=[removed]"),
             ("password01=p", "password01=[removed]"),
+            ("GH_TOKEN_2=abc", "GH_TOKEN_2=[removed]"),
+            ("token-2=abc", "token-2=[removed]"),
         ];
         let kept = [
             "Authorization:",
@@ -665,6 +682,8 @@ mod tests {
             "monkey=1",
             "token_type=bearer",
             "x2=1",
+            "x_2=1",
+            "v-2=1",
         ];
         for (text, want) in cleaned {
             assert_eq!(without_secrets(text), want, "{text}");
@@ -699,6 +718,9 @@ mod tests {
             "https://h/x?token=\"abc\"",
             "x\x1b[0mtoken=abc",
             "my\x1b[1mtoken=abc",
+            "token=\x1b[0m\\\"abc\\\"",
+            "token=\x1b[0m\\'abc\\'",
+            "token=\x1b[32m\\\"abc def\\\"",
             "'Authorization:' 'Bearer abc'",
             "\"Authorization: \" \"abc\"",
             r#"Authorization:\"Bearer abc\""#,
@@ -706,7 +728,7 @@ mod tests {
         ];
         for text in texts {
             let got = said(text);
-            assert!(!got.contains("abc"), "{got}");
+            assert!(!got.contains("abc") && !got.contains("def"), "{got}");
             assert!(got.contains(REMOVED), "{got}");
         }
         assert_eq!(said("a\nb\tc"), "the service said: a\\x0ab c (unverified)");
@@ -721,6 +743,14 @@ mod tests {
             "atoken=[removed]"
         );
         assert_eq!(without_secrets("token=\x1b[0m x"), "token= x");
+        assert_eq!(
+            without_secrets("https:\x1b[0m//h/p?q=abc"),
+            "https://h/p?[removed]"
+        );
+        assert_eq!(
+            without_secrets("https:\x1b[0m//bot:abc@h"),
+            "https://[removed]@h"
+        );
         for text in [
             "\x1b",
             "\\",
