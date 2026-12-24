@@ -1922,3 +1922,24 @@ fn approved_plan_not_read_refused() {
         assert_eq!(refusal.transient, transient, "{name}");
     }
 }
+
+/// #123: with no effort level in the build's config or the server's, `run` refuses before the
+/// lock, naming both keys.
+#[test]
+fn no_effort_level_refused() {
+    let w = World::new();
+    let tool = common::TOOL_TOML.split("\n[sessions]").next().unwrap();
+    std::fs::write(&w.tool_config, tool).unwrap();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let Err(refusal) = w.run(&gh, &no_env, &FakeMeta::good()) else {
+        panic!("run started with no effort level");
+    };
+    assert!(refusal.lock.is_none(), "refused after the lock");
+    let errs = &refusal.problems;
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("[sessions] effort in the build's config")
+                && e.contains("[sessions] effort in /etc/factoryctl/factoryctl.toml")),
+        "{errs:#?}"
+    );
+}

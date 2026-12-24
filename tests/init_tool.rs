@@ -414,7 +414,7 @@ fn mode_and_owner(p: &Path) -> (u32, u32) {
 }
 
 /// The design's example values, then yes to both files.
-const EXAMPLE: &str = "90\n1024\n365\n64\nno\ny\ny\n";
+const EXAMPLE: &str = "90\n1024\n365\n64\nno\nhigh\ny\ny\n";
 
 #[test]
 fn both_files_written_on_yes_root_0644() {
@@ -454,7 +454,7 @@ fn both_files_written_on_yes_root_0644() {
 #[test]
 fn each_answer_is_checked_and_asked_again() {
     let w = World::new();
-    let answers = "-1\nabc\n1.5\n90\n1024\n0\n365\n0\n3\n64\nmaybe\nyes\ny\ny\n";
+    let answers = "-1\nabc\n1.5\n90\n1024\n0\n365\n0\n3\n64\nmaybe\nyes\n\ny\ny\n";
     let (r, out) = w.run(answers);
     r.unwrap();
     let cfg = load_tool_owned(&w.tool_file(), uid()).unwrap();
@@ -475,7 +475,7 @@ fn an_empty_answer_leaves_a_limit_out_but_not_both_logs_limits() {
     let w = World::new();
     // Both log limits empty: asked again; then the age only. The journal's both empty: the
     // server's limits alone.
-    let (r, out) = w.run("\n\n30\n\n\n\nno\ny\ny\n");
+    let (r, out) = w.run("\n\n30\n\n\n\nno\n\ny\ny\n");
     r.unwrap();
     assert!(out.contains("At least one"), "{out}");
     let cfg = load_tool_owned(&w.tool_file(), uid()).unwrap();
@@ -501,13 +501,13 @@ fn an_empty_answer_leaves_a_limit_out_but_not_both_logs_limits() {
 #[test]
 fn a_no_writes_nothing() {
     let w = World::new();
-    let (r, out) = w.run("90\n1024\n365\n64\nno\nn\n");
+    let (r, out) = w.run("90\n1024\n365\n64\nno\n\nn\n");
     let e = r.unwrap_err();
     assert!(e.contains("not written"), "{e}");
     assert!(out.contains("format = 1"), "{out}");
     w.nothing_written();
     // Yes to the tool's file, no to the journal's: only the first is written.
-    let (r, _) = w.run("90\n1024\n365\n64\nno\ny\nn\n");
+    let (r, _) = w.run("90\n1024\n365\n64\nno\n\ny\nn\n");
     let e = r.unwrap_err();
     assert!(e.contains("journald@factoryctl.conf"), "{e}");
     assert!(w.tool_file().exists());
@@ -518,7 +518,7 @@ fn a_no_writes_nothing() {
 fn an_existing_file_is_shown_with_its_change() {
     let w = World::new();
     w.run(EXAMPLE).0.unwrap();
-    let (r, out) = w.run("90\n2048\n365\n32\nno\ny\ny\n");
+    let (r, out) = w.run("90\n2048\n365\n32\nno\nhigh\ny\ny\n");
     r.unwrap();
     assert!(out.contains("Changes to"), "{out}");
     assert!(out.contains("-max_megabytes = 1024"), "{out}");
@@ -646,4 +646,22 @@ fn the_command_is_systemd_analyze_cat_config() {
             "systemd/journald.conf"
         ]
     );
+}
+
+/// #123: the server's effort level is asked for, checked and written; an empty answer leaves
+/// `[sessions]` out.
+#[test]
+fn the_effort_level_is_asked_and_may_be_left_out() {
+    let w = World::new();
+    let (r, out) = w.run("90\n1024\n365\n64\nno\nhigher\nxhigh\ny\ny\n");
+    r.unwrap();
+    assert!(out.contains("low, medium, high, xhigh or max"), "{out}");
+    let text = fs::read_to_string(w.tool_file()).unwrap();
+    assert!(text.contains("[sessions]\neffort = \"xhigh\"\n"), "{text}");
+
+    let w = World::new();
+    let (r, _) = w.run("90\n1024\n365\n64\nno\n\ny\ny\n");
+    r.unwrap();
+    let text = fs::read_to_string(w.tool_file()).unwrap();
+    assert!(!text.contains("[sessions]"), "{text}");
 }

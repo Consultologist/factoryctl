@@ -49,6 +49,8 @@ pub enum Kind {
     Range(u32, u32),
     /// One of these words.
     Choice(&'static [&'static str]),
+    /// One of these words, or an empty answer, which leaves the key out.
+    OptionalChoice(&'static [&'static str]),
     /// `yes` or `no`, written as a TOML boolean.
     YesNo,
     /// `key = value` lines, an empty line ending them; each pair checked.
@@ -691,6 +693,12 @@ pub fn questions(build: &str) -> Vec<Question> {
             Kind::YesNo,
         ),
         q(
+            "sessions.effort",
+            "The sessions' effort level (empty: the server's, from factoryctl's own settings)",
+            Default::None,
+            Kind::OptionalChoice(&config::Effort::WORDS),
+        ),
+        q(
             "notify.method",
             "Notifications",
             Default::None,
@@ -813,7 +821,7 @@ fn ask_one(
         Default::Derived(d) | Default::Suggested(d) => format!(" [{d}]"),
     };
     let options = match question.kind {
-        Kind::Choice(c) => format!(" ({})", c.join(" or ")),
+        Kind::Choice(c) | Kind::OptionalChoice(c) => format!(" ({})", c.join(" or ")),
         Kind::YesNo => " (yes or no)".to_string(),
         _ => String::new(),
     };
@@ -885,6 +893,15 @@ fn ask_one(
             }
         },
         Kind::Fixed(v) => Ok(toml::Value::String((*v).to_string())),
+        // Asked by `ask`, which may leave it out.
+        Kind::OptionalChoice(c) => loop {
+            say(out, &prompt)?;
+            let line = read_line(input, out)?;
+            if line.is_empty() || c.contains(&line.as_str()) {
+                return Ok(toml::Value::String(line));
+            }
+            say(out, &format!("Answer {}, or nothing.\n", c.join(" or ")))?;
+        },
         Kind::Text(check) => ask_scalar(&prompt, &default, input, out, &|line| {
             check(line, &ctx).map(|()| toml::Value::String(line.to_string()))
         }),
@@ -1029,6 +1046,9 @@ pub fn ask(build: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<
             continue;
         }
         let v = ask_one(&question, &answers, input, out)?;
+        if matches!(question.kind, Kind::OptionalChoice(_)) && v.as_str() == Some("") {
+            continue;
+        }
         answers.values.insert(question.key, v);
     }
     Ok(answers)
@@ -1085,6 +1105,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "limit_wait_hours",
             "claude_args",
             "stop_on_skill_choice",
+            "effort",
         ],
     ),
     (

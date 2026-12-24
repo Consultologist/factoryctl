@@ -126,8 +126,8 @@ whole). Then `doctor`'s `claude login` and `organisation policy` must pass with 
   by `run.sh` (placeholders only, `notify.method = "none"`, `binds = ["~/Projects"]`, one
   `read_only_binds`: `~/ms-playwright` from `/opt/ms-playwright`, root's);
   `/etc/factoryctl/factoryctl.toml`, the tool's own config (0.3.0, #94), root-owned, written by
-  the `Dockerfile` with the design's example values (without it the root step refuses every
-  session);
+  the `Dockerfile` with the design's example values and `[sessions] effort = "high"` (0.4.0, #123;
+  without the file the root step refuses every session);
 - the journal namespace `factoryctl` (0.3.0, #94), set up by `run.sh` as on a server: the
   package's drop-in for its socket (`packaging/systemd/`, under `/usr/lib/systemd/system/`), the
   server's own journald limits in `/etc/systemd/journald.conf.d/50-server.conf` (`SystemMaxUse=32M`,

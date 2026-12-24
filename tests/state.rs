@@ -886,6 +886,7 @@ mod prune_logs {
                 max_megabytes: None,
             },
             stop_on_write_failure: false,
+            sessions_effort: None,
         }
     }
 

@@ -340,6 +340,72 @@ pub struct Sessions {
     /// Whether a session records a block when a skill asks for a choice that nothing answers,
     /// rather than take the skill's recommended one.
     pub stop_on_skill_choice: bool,
+    /// The sessions' effort level (#123); `None`: the server's, [`effort_in_force`].
+    pub effort: Option<Effort>,
+}
+
+/// A session's effort level, as `claude --effort` takes it (2.1.330's `--help`,
+/// reference/claude-code-notes.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    /// The levels' words, lowest first.
+    pub const WORDS: [&'static str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+}
+
+/// Which file the level in force came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EffortFrom {
+    /// The build's config.
+    Build,
+    /// factoryctl's own settings, the same for every build.
+    Server,
+}
+
+/// The level and where it came from, as the session's log, `session started` and `doctor` say it.
+pub fn effort_text(level: Effort, from: EffortFrom) -> String {
+    let from = match from {
+        EffortFrom::Build => "the build's config",
+        EffortFrom::Server => "the server's settings",
+    };
+    format!("effort {} ({from})", level.as_str())
+}
+
+/// The effort level of `build`'s sessions: the build's own, else the server's. With neither set
+/// there is none (no value is filled in): the problem, naming both keys.
+pub fn effort_in_force(
+    build: &BuildConfig,
+    tool: &tool::ToolConfig,
+) -> Result<(Effort, EffortFrom), String> {
+    match (build.sessions.effort, tool.sessions_effort) {
+        (Some(level), _) => Ok((level, EffortFrom::Build)),
+        (None, Some(level)) => Ok((level, EffortFrom::Server)),
+        (None, None) => Err(format!(
+            "No effort level is set: set [sessions] effort in the build's config, or [sessions] \
+             effort in {} ({}).",
+            tool::TOOL_CONFIG,
+            tool::INIT_TOOL
+        )),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -518,6 +584,7 @@ const BUILD_KEYS: &[&str] = &[
     "wait_minutes",
     "limit_wait_hours",
     "claude_args",
+    "effort",
     "stop_on_skill_choice",
     "method",
     "ntfy_topic",
@@ -937,6 +1004,7 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
             limit_wait_hours: raw.sessions.limit_wait_hours,
             claude_args: raw.sessions.claude_args.clone(),
             stop_on_skill_choice: raw.sessions.stop_on_skill_choice,
+            effort: raw.sessions.effort,
         },
         content_repositories,
         notify,

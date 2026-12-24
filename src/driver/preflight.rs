@@ -16,6 +16,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::config::{BuildConfig, DRIVERS_GROUP, HomeLookup, check_accounts};
+use crate::config::{effort_in_force, effort_text};
 use crate::github::writes::{ensure_integration_branch, ensure_labels, token_login};
 use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
@@ -211,6 +212,8 @@ pub struct Named {
     pub transient: bool,
     /// Not a problem: `run` starts all the same, and `doctor` shows it as `!`.
     pub warning: bool,
+    /// Not a problem either: `problem` is the detail `doctor` shows after the check's `✓`.
+    pub pass: bool,
 }
 
 /// The problems found after the lock, each named by the check that found it.
@@ -231,6 +234,7 @@ impl Found {
             problem,
             transient: false,
             warning: false,
+            pass: false,
         });
     }
     /// Something `doctor` shows as `!`, and that does not keep `run` from starting.
@@ -240,6 +244,7 @@ impl Found {
             problem: warning,
             transient: false,
             warning: true,
+            pass: false,
         });
     }
     /// A problem that may clear by itself (a GitHub read error, the socket not answering).
@@ -249,6 +254,7 @@ impl Found {
             problem,
             transient: true,
             warning: false,
+            pass: false,
         });
     }
     fn extend(&mut self, problems: Vec<String>, transient: bool) {
@@ -441,6 +447,7 @@ pub fn read_only_checks(
             problem,
             transient: false,
             warning: false,
+            pass: false,
         })
         .collect();
     named.extend(tool_config(p).into_iter().map(|problem| Named {
@@ -448,10 +455,23 @@ pub fn read_only_checks(
         problem,
         transient: false,
         warning: false,
+        pass: false,
     }));
     let found = make(CHECKS.iter().filter(|c| c.read_only), p, env);
     named.extend(found.problems);
     named.extend(found.warnings);
+    // The effort level in force, shown on the `config` row when it passes.
+    if let Ok(tool) = crate::config::tool::load_tool_owned(p.tool_config, p.tool_config_owner)
+        && let Ok((level, from)) = effort_in_force(p.cfg, &tool)
+    {
+        named.push(Named {
+            check: CONFIG,
+            problem: effort_text(level, from),
+            transient: false,
+            warning: false,
+            pass: true,
+        });
+    }
     named
 }
 
@@ -652,6 +672,14 @@ fn config_and_user(p: &Preflight, meta: &dyn ConfigMeta) -> Vec<String> {
     }
     if matches!(found, Ok(Some(_)))
         && let Err(e) = check_accounts(p.cfg, &MetaHomes(meta))
+    {
+        problems.push(e);
+    }
+    // #123: the sessions need an effort level. A tool config that cannot be used is the
+    // `tool config` check's to report.
+    if p.cfg.sessions.effort.is_none()
+        && let Ok(tool) = crate::config::tool::load_tool_owned(p.tool_config, p.tool_config_owner)
+        && let Err(e) = effort_in_force(p.cfg, &tool)
     {
         problems.push(e);
     }

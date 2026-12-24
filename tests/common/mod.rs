@@ -89,7 +89,7 @@ pub fn tool_toml_with_secret() -> String {
     )
 }
 
-pub const TOOL_TOML: &str = "format = 1\n\n[logs]\nkeep_days = 90\nmax_megabytes = 1024\n\n[journal]\nkeep_days = 365\nmax_megabytes = 64\nstop_on_write_failure = false\n";
+pub const TOOL_TOML: &str = "format = 1\n\n[logs]\nkeep_days = 90\nmax_megabytes = 1024\n\n[journal]\nkeep_days = 365\nmax_megabytes = 64\nstop_on_write_failure = false\n\n[sessions]\neffort = \"high\"\n";
 
 /// [`TOOL_TOML`] at `<dir>/etc/factoryctl/factoryctl.toml`, as `init tool` writes it: the
 /// folders 0755 and the file 0644, the test's own.

@@ -34,9 +34,12 @@ pub fn run_rows(
 ) {
     let found = read_only_checks(p, env, meta);
     for name in READ_ONLY_CHECKS {
-        let mine: Vec<_> = found.iter().filter(|n| n.check == *name).collect();
+        let (detail, mine): (Vec<_>, Vec<_>) = found
+            .iter()
+            .filter(|n| n.check == *name)
+            .partition(|n| n.pass);
         if mine.is_empty() {
-            r.pass(name, "");
+            r.pass(name, detail.first().map_or("", |n| n.problem.as_str()));
         }
         for n in mine {
             if n.warning {

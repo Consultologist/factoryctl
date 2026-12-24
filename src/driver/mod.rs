@@ -34,7 +34,9 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
+use crate::config::effort_in_force;
 use crate::config::{BuildConfig, Plans};
+use crate::events::SessionEffort;
 use crate::events::{
     Envelope, Event, EventLog, FORMAT, OwnerReason, RunEndReason, SessionEndReason, WaitReason,
     WaitWhy, render_text, rfc3339,
@@ -1326,6 +1328,12 @@ fn announced(
             .ok();
         (size, d.starter.send_buffer().map(|b| b as u64))
     };
+    // The level the wrapper will work out from the same two files (#123). A tool config that
+    // cannot be read here is refused by the root step, which says why.
+    let effort = crate::config::tool::load_tool_owned(d.tool_config, d.tool_config_owner)
+        .ok()
+        .and_then(|tool| effort_in_force(d.cfg, &tool).ok())
+        .map(|(level, from)| SessionEffort { level, from });
     emit(
         d,
         Event::SessionStarted {
@@ -1336,6 +1344,7 @@ fn announced(
             handed: body.handed(),
             request_bytes,
             send_buffer,
+            effort,
         },
     )?;
     // 7. the session.

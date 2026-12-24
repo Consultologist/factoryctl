@@ -1,6 +1,7 @@
 mod common;
 
 use common::{TestHomes, fixture_build};
+use factoryctl::config::Effort;
 use factoryctl::service::MAX_CONTROL_LINE;
 #[path = "common/runner.rs"]
 mod runner;
@@ -276,7 +277,7 @@ fn prompt_skill_choice_sentence() {
         assert!(!rest.contains("When a skill asks"), "{off}");
         assert_eq!(on, format!("{rest}{SKILL_CHOICE_TRUE}"));
         assert_eq!(off.matches("When a skill asks").count(), 1);
-        let (_, argv) = claude_command(&cfg, "03", "claude", body);
+        let (_, argv) = claude_command(&cfg, "03", "claude", body, Effort::High);
         assert_eq!(argv[2], on);
     }
 }
@@ -285,7 +286,7 @@ fn prompt_skill_choice_sentence() {
 fn claude_argv_exact() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = fixture_build(tmp.path());
-    let (cwd, argv) = claude_command(&cfg, "03", "claude", &Body::default());
+    let (cwd, argv) = claude_command(&cfg, "03", "claude", &Body::default(), Effort::High);
     assert_eq!(cwd, cfg.checkout);
     let mut want = s(&[
         "claude",
@@ -297,11 +298,13 @@ fn claude_argv_exact() {
         "--output-format",
         "stream-json",
         "--verbose",
+        "--effort",
+        "high",
     ]);
     assert_eq!(argv, want);
     cfg.sessions.claude_args = s(&["--model", "opus"]);
-    let (_, argv) = claude_command(&cfg, "03", "claude", &Body::default());
-    want.extend(s(&["--model", "opus"]));
+    let (_, argv) = claude_command(&cfg, "03", "claude", &Body::default(), Effort::High);
+    want.splice(9.., s(&["--model", "opus", "--effort", "high"]));
     assert_eq!(argv, want);
 }
 
@@ -2158,6 +2161,11 @@ fn wrap_full(
     // The unit's private /tmp, where the rulings' file is written.
     let rulings_tmp = tmp.join("unit-tmp");
     fs::create_dir_all(&rulings_tmp).unwrap();
+    // The tool's own config, unless a test left its own text in `tool-override`.
+    let tool_config = common::tool_config_in(&tmp.join("tool"));
+    if let Ok(text) = fs::read_to_string(tmp.join("tool-override")) {
+        fs::write(&tool_config, text).unwrap();
+    }
     let env = WrapperEnv {
         peer_uid,
         build: build.map(OsStr::new),
@@ -2171,6 +2179,8 @@ fn wrap_full(
         private_home,
         settings_root: &settings_root,
         session_settings: &session_settings,
+        tool_config: &tool_config,
+        tool_config_owner: nix::unistd::getuid().as_raw(),
         tmp: &rulings_tmp,
     };
     // The input is written from a thread (a request with rulings is larger than a pipe holds),
@@ -2851,13 +2861,20 @@ fn session_runs_no_git() {
     });
     let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
     assert_eq!(w.code, 7, "{:?}", w.out);
-    let (_, claude) = claude_command(&cfg, "03", &format!("{prefix}claude"), &Body::default());
+    let (_, claude) = claude_command(
+        &cfg,
+        "03",
+        &format!("{prefix}claude"),
+        &Body::default(),
+        Effort::High,
+    );
     assert_eq!(w.argvs, [claude.join(" ")]);
     let calls = fake.calls.borrow();
     let last = calls.last().unwrap();
     assert_eq!(last.cwd, cfg.checkout);
     assert_eq!(last.timeout, None, "a session has no timeout");
-    assert_eq!(w.out, "");
+    // factoryctl's one line of its own (#123): the effort level.
+    assert_eq!(w.out, "effort high (the server's settings)\n");
 }
 
 /// An update request (0.3.0, #72), whole: the home filled and the credentials placed as for a
@@ -3585,7 +3602,13 @@ fn claude_run_by_absolute_path() {
     assert_eq!(SYSTEM_TOOLS.gpg, "/usr/bin/gpg");
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
-    let (_, argv) = claude_command(&cfg, "03", SYSTEM_TOOLS.claude, &Body::default());
+    let (_, argv) = claude_command(
+        &cfg,
+        "03",
+        SYSTEM_TOOLS.claude,
+        &Body::default(),
+        Effort::High,
+    );
     assert_eq!(argv[0], "/usr/bin/claude");
     assert_eq!(argv[1], "-p");
 
@@ -4480,7 +4503,7 @@ fn no_rulings_is_as_before() {
     assert_eq!(w.code, 0, "{}", w.out);
     let call = claude_call(&fake).unwrap();
     assert_eq!(call.stdin, None);
-    let (_, argv) = claude_command(&cfg, "03", "x", &Body::default());
+    let (_, argv) = claude_command(&cfg, "03", "x", &Body::default(), Effort::High);
     assert!(call.argv.ends_with(&argv[1..].join(" ")), "{}", call.argv);
     assert_eq!(
         fs::read_dir(tmp.path().join("unit-tmp")).unwrap().count(),
@@ -4613,7 +4636,7 @@ fn prompt_with_a_plan() {
         ]
         .concat();
         assert_eq!(prompt(&cfg, "03", &body), want);
-        let (_, argv) = claude_command(&cfg, "03", "claude", &body);
+        let (_, argv) = claude_command(&cfg, "03", "claude", &body, Effort::High);
         assert_eq!(argv[2], want);
     }
 }
@@ -4952,4 +4975,82 @@ fn doctor_runs_claude_doctor_before_auth_status() {
     assert_eq!(lines[0], "✓ claude login", "{out}");
     assert_eq!(lines[1], "✓ organisation policy", "{out}");
     assert_eq!(got, 0, "{out}");
+}
+
+// ---- the effort level (#123) ----
+
+/// The wrapper works the level out from the two root-owned files, hands it to `claude` and
+/// writes it into the session's log with where it came from; with neither set it runs nothing.
+#[test]
+fn session_effort_from_the_two_files() {
+    let no_server = common::TOOL_TOML
+        .split("\n[sessions]")
+        .next()
+        .unwrap()
+        .to_string();
+    let rows: [(&str, Option<&str>, Option<&str>, &str); 3] = [
+        (
+            "the build's",
+            Some("low"),
+            None,
+            "effort low (the build's config)",
+        ),
+        (
+            "both",
+            Some("low"),
+            Some("high"),
+            "effort low (the build's config)",
+        ),
+        (
+            "the server's",
+            None,
+            Some("high"),
+            "effort high (the server's settings)",
+        ),
+    ];
+    for (row, build, server, line) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        if let Some(level) = build {
+            fs::write(
+                tmp.path().join("config-override"),
+                common::fixture_text(tmp.path()).replace(
+                    "claude_args = []",
+                    &format!("claude_args = []\neffort = \"{level}\""),
+                ),
+            )
+            .unwrap();
+        }
+        if server.is_none() {
+            fs::write(tmp.path().join("tool-override"), &no_server).unwrap();
+        }
+        let fake = Fake::new(|_| Ans::Code(0, ""));
+        let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+        assert_eq!(w.code, 0, "{row}: {}", w.out);
+        assert!(w.out.lines().any(|l| l == line), "{row}: {:?}", w.out);
+        let level = line.split(' ').nth(1).unwrap();
+        assert!(
+            w.argvs
+                .iter()
+                .any(|a| a.ends_with(&format!(" --effort {level}"))),
+            "{row}: {:?}",
+            w.argvs
+        );
+    }
+
+    for (row, tool) in [
+        ("neither", no_server.as_str()),
+        ("a bad tool config", "x = 1\n"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("tool-override"), tool).unwrap();
+        let fake = Fake::new(|_| Ans::Code(0, ""));
+        let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+        assert_eq!(w.code, 1, "{row}: {}", w.out);
+        assert!(
+            w.out.starts_with("factoryctl: refused "),
+            "{row}: {}",
+            w.out
+        );
+        assert!(!w.argvs.iter().any(|a| a.contains("claude")), "{row}");
+    }
 }

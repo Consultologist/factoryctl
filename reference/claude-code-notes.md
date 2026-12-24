@@ -492,3 +492,12 @@ run, and nothing was downloaded).
 - **To verify, not built on:** 2.1.352's text holds a per-skill switch ("is switched off for this
   session", `skill_invoke_override_disabled`). What turns it on, and whether 2.1.330 has it, is not
   known; factoryctl does not use it.
+
+## The `--effort` flag, 2026-12-24 (0.4.0 plan 2, Task 4, #123)
+
+- **Checked on 2.1.330** (the owner, on the server, as the build user): `claude --help` shows
+  `--effort <level>   Effort level for the current session (low, medium, high, xhigh, max)`.
+  factoryctl passes one of those five as `--effort <level>` to every session.
+- **In a session the flag is the only source of the level:** a build's managed settings are
+  factoryctl's own and never hold `effortLevel`, and the settings template may hold only `model`.
+  Whether a user or managed `effortLevel` would outrank the flag is **to verify**.

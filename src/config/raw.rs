@@ -159,6 +159,9 @@ pub struct RawSessions {
     pub limit_wait_hours: u32,
     pub claude_args: Vec<String>,
     pub stop_on_skill_choice: bool,
+    /// Absent: the server's, from factoryctl's own settings.
+    #[serde(default)]
+    pub effort: Option<super::Effort>,
 }
 
 #[derive(Debug, Deserialize)]

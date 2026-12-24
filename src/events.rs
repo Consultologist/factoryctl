@@ -2,6 +2,7 @@
 //! `log`, `events`, `status` and adapters read this file, so the shape is a public interface
 //! (docs/04, "The events and their fields").
 
+use crate::config::{Effort, EffortFrom, effort_text};
 use crate::service::root_step::named;
 use crate::service::shown;
 use crate::state::{StatePaths, Totals, Usage};
@@ -364,6 +365,13 @@ pub struct Squashed {
     pub path: String,
 }
 
+/// A session's effort level, in `session_started`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEffort {
+    pub level: Effort,
+    pub from: EffortFrom,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -391,6 +399,10 @@ pub enum Event {
         /// (R3-10); omitted when none was sent, or it cannot be told.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         send_buffer: Option<u64>,
+        /// The session's effort level and where it came from (#123), worked out by the driver as
+        /// the wrapper works it out; omitted on a line from before it, or when it cannot be told.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<SessionEffort>,
     },
     SessionEnded {
         area: String,
@@ -853,7 +865,11 @@ pub fn render_text(e: &Envelope) -> String {
             handed,
             request_bytes,
             send_buffer,
+            effort,
         } => {
+            let effort = effort
+                .map(|e| format!(", {}", effort_text(e.level, e.from)))
+                .unwrap_or_default();
             let links = if folder_links.is_empty() {
                 String::new()
             } else {
@@ -869,7 +885,7 @@ pub fn render_text(e: &Envelope) -> String {
                 }
                 _ => String::new(),
             };
-            format!("area {area}: session {session} started ({log}){links}{sent}")
+            format!("area {area}: session {session} started ({log}){links}{sent}{effort}")
         }
         Event::SessionEnded {
             area,

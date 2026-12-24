@@ -29,6 +29,7 @@ fn notifies_table() {
                 handed: Default::default(),
                 request_bytes: None,
                 send_buffer: None,
+                effort: None,
             },
             false,
         ),

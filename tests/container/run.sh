@@ -422,7 +422,7 @@ docker exec -i "$NAME" sh -c "install -d -m 0755 $JVD && cat > $JVD/factoryctl.c
     <"$REPO/packaging/systemd/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf"
 as_root 'install -d -m 0755 /etc/systemd/journald.conf.d && printf "[Journal]\nSystemMaxUse=32M\nMaxRetentionSec=30day\n" > /etc/systemd/journald.conf.d/50-server.conf'
 INIT_TOOL_RC=0
-docker exec -i -w / "$NAME" script -qec 'factoryctl init tool' /dev/null <<<$'90\n1024\n365\n64\nno\ny\ny' >"$WORK/init-tool.out" 2>&1 || INIT_TOOL_RC=$?
+docker exec -i -w / "$NAME" script -qec 'factoryctl init tool' /dev/null <<<$'90\n1024\n365\n64\nno\nhigh\ny\ny' >"$WORK/init-tool.out" 2>&1 || INIT_TOOL_RC=$?
 say "   init tool (exit $INIT_TOOL_RC):"
 tr -d '\r' <"$WORK/init-tool.out" | sed 's/^/   | /'
 J_ENABLE_RC=0

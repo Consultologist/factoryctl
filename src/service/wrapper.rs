@@ -14,9 +14,10 @@
 //! No credential is ever printed: errors name the credential's id, never its content, and what
 //! holds a token prints only its name when debugged.
 
+use crate::config::tool::{TOOL_CONFIG, load_tool_owned, refusal as tool_refusal};
 use crate::config::{
-    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_only,
-    template_dir_in, validate::is_plan_path,
+    BuildConfig, Effort, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, effort_in_force,
+    effort_text, load_only, template_dir_in, validate::is_plan_path,
 };
 use crate::driver::ORGANISATION_POLICY;
 use crate::fingerprint::sha256_hex;
@@ -565,6 +566,7 @@ pub fn claude_command(
     area: &str,
     claude: &str,
     body: &Body,
+    effort: Effort,
 ) -> (PathBuf, Vec<String>) {
     let mut argv: Vec<String> = [
         claude,
@@ -581,6 +583,8 @@ pub fn claude_command(
     .map(|s| s.to_string())
     .collect();
     argv.extend(cfg.sessions.claude_args.iter().cloned());
+    // `[sessions] effort` is the one source of the level: `claude_args` may not name it (#123).
+    argv.extend(["--effort".to_string(), effort.as_str().to_string()]);
     (cfg.checkout.clone(), argv)
 }
 
@@ -1904,6 +1908,10 @@ pub struct WrapperEnv<'a> {
     pub session_settings: &'a Path,
     /// Where the body's file is written ([`write_body_file`]): the unit's private `/tmp`.
     pub tmp: &'a Path,
+    /// The tool's own config ([`TOOL_CONFIG`]), read for a session's effort level (#123).
+    pub tool_config: &'a Path,
+    /// Who it and its folders must belong to: 0 in production.
+    pub tool_config_owner: u32,
 }
 
 /// Writes the checked body again (serialised anew, never the bytes received) to a new file in
@@ -2002,6 +2010,16 @@ pub fn wrapper(
         // Before any tool runs, the home is filled or a credential placed: no session, update or
         // doctor request without the build's own managed settings, the guard's hook among them.
         check_session_settings(env, &cfg, &build)?;
+        // A session's effort level (#123), worked out here from the two root-owned files: the
+        // request does not carry it. `run` refuses without one; refused here all the same.
+        let effort = match req {
+            Request::Session { .. } => {
+                let tool = load_tool_owned(env.tool_config, env.tool_config_owner)
+                    .map_err(|e| tool_refusal(&e))?;
+                Some(effort_in_force(&cfg, &tool)?)
+            }
+            _ => None,
+        };
         let t = env.tools;
         for tool in t.all() {
             check_tool_owned_by(Path::new(tool), t.owner, Path::new(t.stop))?;
@@ -2026,9 +2044,9 @@ pub fn wrapper(
             &mount_points,
         )?;
         let session = place_credentials(credentials, &home, r, env.tools)?;
-        Ok::<_, String>((req, cfg, session))
+        Ok::<_, String>((req, cfg, session, effort))
     })();
-    let (req, cfg, session) = match checked {
+    let (req, cfg, session, effort) = match checked {
         Ok(v) => v,
         Err(reason) => {
             let line = control_line("refused ", reason.as_bytes());
@@ -2067,7 +2085,13 @@ pub fn wrapper(
                     }
                 }
             };
-            let (cwd, argv) = claude_command(&cfg, &area, env.tools.claude, &body);
+            // Always `Some` for a session: worked out with the checks above.
+            let Some((level, from)) = effort else {
+                say(out, "session: no effort level was worked out");
+                return 1;
+            };
+            say(out, &effort_text(level, from));
+            let (cwd, argv) = claude_command(&cfg, &area, env.tools.claude, &body, level);
             // Never printed: the environment holds the tokens.
             let mut child = ChildEnv::system()
                 .with(CLAUDE_TOKEN_VAR, session.claude_token)
@@ -2123,6 +2147,8 @@ pub fn wrapper_main() -> ExitCode {
         session_settings: Path::new(SESSION_DIR),
         // The unit's own (`PrivateTmp=yes`).
         tmp: Path::new("/tmp"),
+        tool_config: Path::new(TOOL_CONFIG),
+        tool_config_owner: 0,
     };
     // The socket itself, not `io::stdin()`: its buffer would hold bytes that a poll on the
     // descriptor cannot see.

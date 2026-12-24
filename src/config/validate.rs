@@ -743,6 +743,13 @@ fn claude_args(raw: &Raw) -> Result<(), String> {
 /// asks this as the list is answered).
 pub fn check_claude_arg(arg: &str) -> Result<(), String> {
     let name = arg.split_once('=').map_or(arg, |(n, _)| n);
+    if name == "--effort" {
+        return Err(
+            "sessions.claude_args must not contain --effort: set [sessions] effort instead, in \
+             the build's config or in factoryctl's own settings"
+                .to_string(),
+        );
+    }
     // The flag's name is factoryctl's own word; a value after its = is not repeated (final
     // review I1).
     if let Some(flag) = FORBIDDEN_ARGS.iter().find(|f| **f == name) {

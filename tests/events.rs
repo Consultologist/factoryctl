@@ -1,3 +1,4 @@
+use factoryctl::config::{Effort, EffortFrom};
 use factoryctl::events::*;
 use factoryctl::state::{StatePaths, Totals, Usage};
 use std::os::unix::fs::PermissionsExt;
@@ -54,9 +55,28 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 handed: Handed::Rulings,
                 request_bytes: None,
                 send_buffer: None,
+                effort: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl"}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl)",
+        ),
+        (
+            "session_started_effort",
+            Event::SessionStarted {
+                area: "07".into(),
+                session: 3,
+                log: "logs/area-07-x.jsonl".into(),
+                folder_links: vec![],
+                handed: Handed::Rulings,
+                request_bytes: None,
+                send_buffer: None,
+                effort: Some(SessionEffort {
+                    level: Effort::High,
+                    from: EffortFrom::Build,
+                }),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","effort":{"level":"high","from":"build"}}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), effort high (the build's config)",
         ),
         (
             "session_started_rulings",
@@ -68,6 +88,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 handed: Handed::Rulings,
                 request_bytes: Some(4210),
                 send_buffer: Some(393216),
+                effort: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","request_bytes":4210,"send_buffer":393216}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the owner's unread rulings (a 4210-byte request, send buffer 393216)",
@@ -82,6 +103,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 handed: Handed::Plan,
                 request_bytes: Some(4210),
                 send_buffer: Some(393216),
+                effort: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","handed":"plan","request_bytes":4210,"send_buffer":393216}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the approved plan (a 4210-byte request, send buffer 393216)",
@@ -96,6 +118,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 handed: Handed::PlanAndRulings,
                 request_bytes: Some(4210),
                 send_buffer: None,
+                effort: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","handed":"plan_and_rulings","request_bytes":4210}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the approved plan and the owner's unread rulings (a 4210-byte request, send buffer unknown)",
@@ -110,6 +133,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 handed: Handed::Rulings,
                 request_bytes: None,
                 send_buffer: None,
+                effort: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","folder_links":[".venv/lib64","web/dist"]}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), folder links accepted: .venv/lib64, web/dist",
