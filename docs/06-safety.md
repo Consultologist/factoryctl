@@ -331,15 +331,20 @@ factoryctl merges an area's pull request only when **all** of these hold:
 - **Workflows that could retarget or merge (0.4.0, #131; **Decided**, the owner, 2026-12-22):**
   keep the `merged_elsewhere` stop (detection), and have `doctor` look for the one unattended way
   to retarget an area's pull request. Its `workflow writes` row is advisory: `doctor` only, not
-  `run`. It reads the workflows of the build's repository on the base branch and, when it exists,
-  the integration branch. It is a `✗` when a pull request, a push, a comment or a check can run a
-  workflow (`pull_request`, `pull_request_target`, `pull_request_review`,
-  `pull_request_review_comment`, `push`, `workflow_run`, `check_run`, `check_suite`,
-  `issue_comment`) that grants `pull-requests: write`, `contents: write` or `write-all`, and for
-  any `pull_request_target`. A release or `workflow_dispatch` workflow passes. It reads the files
-  as text, not as YAML, and a form of `on:` or `permissions:` it does not read is a `✗`. A job with
-  no `permissions:` key, under none at the top, gets the repository's default: a `✗` when that is
-  write, a `!` when the driver token may not read it.
+  `run`. It reads the workflows of the build's repository on the base branch, the integration
+  branch when it exists, and the repository's default branch, since GitHub runs events such as
+  `issue_comment`, `workflow_run`, `issues` and `create` from that branch's files. A default branch
+  that cannot be read is a `✗`.
+
+  The triggers are an **allow list** (**Decided**, the owner, 2026-12-24, tightening the trigger
+  list of 2026-12-22): a workflow passes only when every event it runs on is `release`,
+  `workflow_dispatch`, `schedule` or `workflow_call`. With any other event, known today or not, it
+  is a `✗` when it grants `pull-requests: write`, `contents: write`, `actions: write` (it can then
+  start a `workflow_dispatch` workflow that has `contents: write`) or `write-all`, and any
+  `pull_request_target` is a `✗`. A job with no `permissions:` key, under none at the top, gets the
+  repository's default: a `✗` when that is write, a `!` when the driver token may not read it. The
+  row reads the files as text, not as YAML. A form of `on:` or `permissions:` it does not read is a
+  `✗`, and so is an entry named `.yml` or `.yaml` that is not a plain file.
 
   **Rejected:** a ruleset on the base branch restricting updates, with an owner bypass (it reopens
   #117's no-bypass rule, and whether a user's bypass lets a write deploy key through is untested);

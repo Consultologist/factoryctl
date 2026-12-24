@@ -56,10 +56,17 @@ pub fn driver_rows(gh: &dyn Gh, cfg: &BuildConfig, now: OffsetDateTime, r: &mut 
     let path = format!("{main}/branches/{}", enc(&cfg.integration_branch));
     let integration = gh.call(Method::Get, &path, &[]);
     let default = (permissions.as_str(), &default);
-    workflow_writes(gh, cfg, &main, &base, &integration, default, r);
+    let repository = get(gh, &main);
+    let read = Read {
+        base: &base,
+        integration: &integration,
+        repository: &repository,
+        default,
+    };
+    workflow_writes(gh, cfg, &main, &read, r);
     integration_branch(cfg, &path, integration, r);
     labels(gh, cfg, &main, r);
-    squash_merges(gh, cfg, &main, r);
+    squash_merges(gh, cfg, &main, &repository, r);
 }
 
 /// What a row found: failures (`✗`) and warnings (`!`); neither is a pass.
@@ -628,6 +635,8 @@ enum Unread {
     Failed(String),
     /// The call, named here, gave no readable base64 content.
     NoContent(String),
+    /// Not a plain file but this: a symbolic link, say.
+    NotAFile(String),
 }
 
 /// The workflows of `git_ref`, for both rows that read them; `None` when the branch has no
@@ -669,9 +678,15 @@ fn workflow_files(gh: &dyn Gh, repo: &str, git_ref: &str, which: &str) -> Listed
             });
             continue;
         };
-        if entry.get("type").and_then(Value::as_str) != Some("file")
-            || !(file.ends_with(".yml") || file.ends_with(".yaml"))
-        {
+        if !(file.ends_with(".yml") || file.ends_with(".yaml")) {
+            continue;
+        }
+        let kind = entry.get("type").and_then(Value::as_str);
+        if kind != Some("file") {
+            files.push(WorkflowFile {
+                name: file.to_string(),
+                text: Err(Unread::NotAFile(kind.unwrap_or("untyped").to_string())),
+            });
             continue;
         }
         let encoded: Vec<String> = fpath.split('/').map(enc).collect();
@@ -717,6 +732,8 @@ fn checks_write(cfg: &BuildConfig, base: &Listed, r: &mut Report) {
                  grants checks: write. Check the file by hand.",
                 file.name
             )),
+            // Only `workflow writes` fails on these.
+            Err(Unread::NotAFile(_)) => {}
         }
     }
     if !granting.is_empty() {
@@ -740,21 +757,24 @@ fn grants_checks_write(text: &str) -> bool {
     compact.contains("checks:write") || compact.contains("write-all")
 }
 
-/// Whether a workflow on the base or the integration branch could retarget or merge an area's
-/// pull request behind the gate (0.4.0, #131). Advisory: `run` does not check it.
-fn workflow_writes(
-    gh: &dyn Gh,
-    cfg: &BuildConfig,
-    repo: &str,
-    base: &Listed,
-    integration: &Result<Value, GhError>,
-    default: (&str, &Result<Value, GhError>),
-    r: &mut Report,
-) {
+/// What `driver_rows` has read for [`workflow_writes`].
+struct Read<'a> {
+    base: &'a Listed,
+    /// The integration branch's own read.
+    integration: &'a Result<Value, GhError>,
+    /// The repository's own answer.
+    repository: &'a Result<Value, String>,
+    /// The call for its default workflow permissions, and the answer.
+    default: (&'a str, &'a Result<Value, GhError>),
+}
+
+/// Whether a workflow on the base, the integration or the default branch could retarget or merge
+/// an area's pull request behind the gate (0.4.0, #131). Advisory: `run` does not check it.
+fn workflow_writes(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, read: &Read<'_>, r: &mut Report) {
     let name = "workflow writes";
     let mut found = Found::default();
     // The integration branch may not be there yet: run creates it from the base.
-    let integration = match integration {
+    let integration = match read.integration {
         Ok(_) => Some(workflow_files(
             gh,
             repo,
@@ -767,9 +787,34 @@ fn workflow_writes(
             cfg.integration_branch
         ))),
     };
-    let mut branches = vec![(&cfg.base_branch, base)];
+    let mut branches = vec![(cfg.base_branch.as_str(), read.base)];
     if let Some(listed) = &integration {
         branches.push((&cfg.integration_branch, listed));
+    }
+    // GitHub runs some events (issue_comment, workflow_run, issues, create) from the default
+    // branch's files.
+    let default_branch = match read.repository {
+        Ok(v) => v
+            .get("default_branch")
+            .and_then(Value::as_str)
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| misread(repo, "default_branch")),
+        Err(e) => Err(format!(
+            "{e} So its default_branch is not known, and that branch's workflows were not checked."
+        )),
+    };
+    let elsewhere = match default_branch {
+        Ok(b) if b != cfg.base_branch && b != cfg.integration_branch => {
+            Some((b, workflow_files(gh, repo, b, "default")))
+        }
+        Ok(_) => None,
+        Err(e) => {
+            found.fails.push(e);
+            None
+        }
+    };
+    if let Some((branch, listed)) = &elsewhere {
+        branches.push((branch, listed));
     }
     // The files with a job that runs with the repository's default permissions.
     let mut defaulted = Vec::new();
@@ -796,10 +841,18 @@ fn workflow_writes(
                     ));
                     continue;
                 }
+                Err(Unread::NotAFile(kind)) => {
+                    found.fails.push(format!(
+                        "{} on {branch} is a {kind}, not a plain file, so doctor cannot tell \
+                         whether it could retarget or merge. Make it a plain file or remove it.",
+                        file.name
+                    ));
+                    continue;
+                }
             };
             let file = format!("{} on {branch}", file.name);
-            let mut grants = match merge_grants(text) {
-                Ok(grants) => grants,
+            let reading = match merge_grants(text) {
+                Ok(reading) => reading,
                 Err(why) => {
                     found.fails.push(format!(
                         "{file}: {why}, so doctor cannot tell whether it could retarget or merge \
@@ -808,22 +861,23 @@ fn workflow_writes(
                     continue;
                 }
             };
-            if grants.contains(&NO_PERMISSIONS) {
-                grants.retain(|g| *g != NO_PERMISSIONS);
+            if reading.default_token {
                 defaulted.push(file.clone());
             }
-            if !grants.is_empty() {
+            if !reading.grants.is_empty() {
                 found.fails.push(format!(
-                    "{file} has {}, and a pull request or a push can run it, so it could \
-                     retarget or merge an area's pull request behind the gate. Remove it, or \
-                     move it to a workflow no pull request or push runs.",
-                    grants.join(", ")
+                    "{file} has {}, and it runs on {}, so it could retarget or merge an area's \
+                     pull request behind the gate. Remove it, or move it to a workflow that runs \
+                     only on {}.",
+                    reading.grants.join(", "),
+                    reading.events.join(" and "),
+                    PASSING.join(", ")
                 ));
             }
         }
     }
     if !defaulted.is_empty() {
-        default_token(cfg, default, &defaulted.join(", "), &mut found);
+        default_token(cfg, read.default, &defaulted.join(", "), &mut found);
     }
     found.write(name, "", r);
 }
@@ -867,27 +921,25 @@ fn default_token(
     }
 }
 
-/// The events a session's push or pull request, or a comment or check on one, can set off.
-const RUNS_ON: [&str; 9] = [
-    "pull_request",
-    "pull_request_target",
-    "pull_request_review",
-    "pull_request_review_comment",
-    "push",
-    "workflow_run",
-    "check_run",
-    "check_suite",
-    "issue_comment",
-];
+/// The only events a workflow may run on and hold a grant: those the owner or the clock starts.
+/// Every other one, those GitHub adds later included, a session may be able to set off.
+const PASSING: [&str; 4] = ["release", "workflow_dispatch", "schedule", "workflow_call"];
 
-/// Among [`merge_grants`]'s answers: a job runs with the repository's default permissions.
-const NO_PERMISSIONS: &str = "no permissions key";
+/// What [`merge_grants`] found in a workflow that runs on an event not in [`PASSING`]; else empty.
+#[derive(Default)]
+struct Reading {
+    /// Those events.
+    events: Vec<String>,
+    /// What lets it retarget or merge: its grants, and `pull_request_target` whatever it grants.
+    grants: Vec<&'static str>,
+    /// A job runs with the repository's default permissions.
+    default_token: bool,
+}
 
-/// What lets a workflow retarget or merge, when an event of [`RUNS_ON`] runs it: its grants,
-/// `pull_request_target` (whatever it grants), and [`NO_PERMISSIONS`]. Not a YAML parse: the
+/// What lets a workflow retarget or merge. Not a YAML parse: the
 /// plain forms of `on:` and `permissions:` are read as text, and any other form is an `Err`
 /// saying what cannot be read, never an empty answer.
-fn merge_grants(text: &str) -> Result<Vec<&'static str>, String> {
+fn merge_grants(text: &str) -> Result<Reading, String> {
     let lines = yaml_lines(text).ok_or("its lines cannot be read")?;
     let start = usize::from(
         lines
@@ -902,11 +954,12 @@ fn merge_grants(text: &str) -> Result<Vec<&'static str>, String> {
         Some(on) => Some(events(on).ok_or("its triggers (on:) cannot be read")?),
         None => None,
     };
-    if events
-        .as_ref()
-        .is_some_and(|e| !e.iter().any(|e| RUNS_ON.contains(&e.as_str())))
-    {
-        return Ok(Vec::new());
+    let events = events.map(|mut all| {
+        all.retain(|e| !PASSING.contains(&e.as_str()));
+        all
+    });
+    if events.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(Reading::default());
     }
     let unread = "its permissions: cannot be read";
     let mut blocks = Vec::new();
@@ -939,19 +992,20 @@ fn merge_grants(text: &str) -> Result<Vec<&'static str>, String> {
     }
     let Some(events) = events else {
         return match found.is_empty() {
-            true => Ok(found),
+            true => Ok(Reading::default()),
             false => Err("it has no on: key".to_string()),
         };
     };
     if events.iter().any(|e| e == "pull_request_target") {
         found.push("the trigger pull_request_target");
     }
-    if permissions.is_none() && unset {
-        found.push(NO_PERMISSIONS);
-    }
     found.sort_unstable();
     found.dedup();
-    Ok(found)
+    Ok(Reading {
+        events,
+        grants: found,
+        default_token: permissions.is_none() && unset,
+    })
 }
 
 /// A line of YAML that is not blank, without its indent and comment.
@@ -962,6 +1016,10 @@ struct Line<'a> {
 
 fn yaml_lines(text: &str) -> Option<Vec<Line<'_>>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // A parser may read these as line breaks, and `lines` does not split there.
+    if text.contains(['\u{85}', '\u{2028}', '\u{2029}']) {
+        return None;
+    }
     let mut lines = Vec::new();
     for line in text.lines() {
         // A carriage return alone ends a line in YAML, and `lines` does not split there.
@@ -1166,6 +1224,8 @@ fn grants_of(permissions: &Entry<'_>) -> Option<Vec<&'static str>> {
         match (key.as_str(), unquoted(&value)) {
             ("pull-requests", "write") => grants.push("pull-requests: write"),
             ("contents", "write") => grants.push("contents: write"),
+            // With it a workflow can start a `workflow_dispatch` one that writes contents.
+            ("actions", "write") => grants.push("actions: write"),
             (_, "read" | "write" | "none") => {}
             _ => return None,
         }
@@ -1230,13 +1290,19 @@ fn labels(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
 /// project, whatever `merge_method` says, and stops the run when GitHub refuses. A warning when the
 /// repository does not allow it, does not say, or a ruleset on the integration branch leaves it out
 /// of its allowed merge methods.
-fn squash_merges(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
+fn squash_merges(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    repo: &str,
+    repository: &Result<Value, String>,
+    r: &mut Report,
+) {
     let name = "squash merges";
     let why = "the gate merges with a squash a pull request whose own commits change and put back a \
                protected path or a link that leads outside the project, and stops the run when \
                GitHub refuses";
     let mut found = Found::default();
-    match get(gh, repo) {
+    match repository {
         Ok(v) => match v.get("allow_squash_merge").and_then(Value::as_bool) {
             Some(true) => {}
             Some(false) => found.warns.push(format!(
@@ -1250,7 +1316,7 @@ fn squash_merges(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
                  settings."
             )),
         },
-        Err(e) => found.fails.push(e),
+        Err(e) => found.fails.push(e.clone()),
     }
     let branch = &cfg.integration_branch;
     let path = format!("{repo}/rules/branches/{}", enc(branch));
