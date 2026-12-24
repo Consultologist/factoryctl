@@ -328,6 +328,26 @@ factoryctl merges an area's pull request only when **all** of these hold:
   retargeted to `main` in that window; what does is that nothing but a person or such a workflow
   can retarget it, and the stop above tells the owner at once. Undoing such a merge is the
   owner's.
+- **Workflows that could retarget or merge (0.4.0, #131; **Decided**, the owner, 2026-12-22):**
+  keep the `merged_elsewhere` stop (detection), and have `doctor` look for the one unattended way
+  to retarget an area's pull request. Its `workflow writes` row is advisory: `doctor` only, not
+  `run`. It reads the workflows of the build's repository on the base branch and, when it exists,
+  the integration branch. It is a `✗` when a pull request, a push, a comment or a check can run a
+  workflow (`pull_request`, `pull_request_target`, `pull_request_review`,
+  `pull_request_review_comment`, `push`, `workflow_run`, `check_run`, `check_suite`,
+  `issue_comment`) that grants `pull-requests: write`, `contents: write` or `write-all`, and for
+  any `pull_request_target`. A release or `workflow_dispatch` workflow passes. It reads the files
+  as text, not as YAML, and a form of `on:` or `permissions:` it does not read is a `✗`. A job with
+  no `permissions:` key, under none at the top, gets the repository's default: a `✗` when that is
+  write, a `!` when the driver token may not read it.
+
+  **Rejected:** a ruleset on the base branch restricting updates, with an owner bypass (it reopens
+  #117's no-bypass rule, and whether a user's bypass lets a write deploy key through is untested);
+  a required approving review on the base branch (GitHub refuses an author's own approval, so the
+  owner's own pull requests would need a second account); a required check that the owner wrote the
+  pull request (checks belong to commits, not to base branches); the driver pushing the merge itself
+  (it needs a bypass of the integration branch's pull request rule). If GitHub's merge call ever
+  takes the base, the gate uses it.
 - **Rulings:** the owner posts rulings as comments on the area issue; a session reads them only when
   it starts ([m39-run-lessons](../reference/m39-run-lessons.md#rulings-and-timing)). The gate holds the
   merge until every owner comment is the same as one a finished session read, so the next session
