@@ -466,9 +466,12 @@ fn environment_secrets_token_403_warns() {
         "!",
         "environments",
         &[
-            "environment production's secrets",
+            "environment production of Consultologist/Consultologist-Blazor's secrets",
             "Environments: read-only (/usr/share/doc/factoryctl/docs/07-build-server.md)",
-            &format!("check production by hand as {owner} (Settings, Environments)"),
+            &format!(
+                "check production of Consultologist/Consultologist-Blazor by hand as {owner} \
+                 (Settings, Environments)"
+            ),
         ],
     );
     assert!(line(&out, "✓", "environments").is_none(), "{out}");

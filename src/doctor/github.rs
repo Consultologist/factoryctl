@@ -220,11 +220,11 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
                 // it gets this 403 (#124). Any other 403 is a failed read.
                 Err(err) if err.status == Some(403) && is_token_refusal(&err.message) => {
                     found.warns.push(format!(
-                        "GitHub does not let the driver token read environment {e}'s secrets, \
-                         so doctor cannot judge its deployment rules. Give the driver token \
-                         Environments: read-only \
-                         (/usr/share/doc/factoryctl/docs/07-build-server.md), or check {e} by \
-                         hand as {owner} (Settings, Environments)."
+                        "GitHub does not let the driver token read environment {e} of {name}'s \
+                         secrets, so doctor cannot judge its deployment rules. Give the driver \
+                         token Environments: read-only \
+                         (/usr/share/doc/factoryctl/docs/07-build-server.md), or check {e} of \
+                         {name} by hand as {owner} (Settings, Environments)."
                     ));
                     continue;
                 }
