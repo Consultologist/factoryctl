@@ -2087,8 +2087,9 @@ starts. A comment is a way in for prompt injection. So:
   repository, and only as far as the rulesets allow.
 - **Two GitHub tokens,** both fine-grained, limited to the build's repositories: the driver's can
   merge; the sessions' cannot. **Decided (question 21):** neither has **write** on Administration,
-  Workflows, Secrets or Actions; the driver's has **read** on Administration, Secrets and Actions,
-  for `doctor`'s checks of interaction limits, secrets and environments. GitHub offers no way for a
+  Workflows, Secrets, Actions or Environments; the driver's has **read** on Administration, Secrets,
+  Actions and Environments (0.4.0, #124), for `doctor`'s checks of interaction limits, secrets and
+  environments. GitHub offers no way for a
   token to report its own permissions (*confirmed*), so `doctor` checks what it can by what a token
   can and cannot read; that neither token can write these is a setup step `setup` prints, not
   something `doctor` can prove.

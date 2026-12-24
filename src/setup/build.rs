@@ -161,10 +161,10 @@ fn credentials_step(v: &Values) -> Step {
         v.session_account
     )));
     lines.push(text(
-        "Driver token: Contents, Issues and Pull requests read and write; Metadata read; Administration, Secrets and Actions read only.",
+        "Driver token: Contents, Issues and Pull requests read and write; Metadata read; Administration, Secrets, Actions and Environments read only.",
     ));
     lines.push(text(
-        "Neither token may write Administration, Workflows, Secrets or Actions, or hold an organisation permission. The session token cannot merge. An organisation owner approves both.",
+        "Neither token may write Administration, Workflows, Secrets, Actions or Environments, or hold an organisation permission. The session token cannot merge. An organisation owner approves both.",
     ));
     lines.push(text(&format!(
         "As {d} (machinectl shell {d}@):",
@@ -510,7 +510,7 @@ mod tests {
             &"Session token: Issues and Pull requests read and write; Contents and Metadata read."
         ));
         assert!(lines.contains(
-            &"Driver token: Contents, Issues and Pull requests read and write; Metadata read; Administration, Secrets and Actions read only."
+            &"Driver token: Contents, Issues and Pull requests read and write; Metadata read; Administration, Secrets, Actions and Environments read only."
         ));
     }
 
@@ -549,7 +549,7 @@ mod tests {
         let s = step8(&fixture_values());
         assert!(has(
             &s,
-            "Neither token may write Administration, Workflows, Secrets or Actions"
+            "Neither token may write Administration, Workflows, Secrets, Actions or Environments"
         ));
         assert!(has(&s, "The session token cannot merge"));
     }

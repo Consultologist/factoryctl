@@ -424,6 +424,90 @@ fn environment_policy_naming_another_branch_fails() {
     );
 }
 
+// ---- environments: secrets the driver token may not read (0.4.0, #124) ----
+
+/// Environments `names` of the build's repository, each with selected deployment rules.
+fn listed(gh: &mut FakeGh, names: &[&str]) {
+    let envs: Vec<Value> = names
+        .iter()
+        .map(|n| json!({"name": n, "deployment_branch_policy": null}))
+        .collect();
+    gh.on(
+        Method::Get,
+        &format!("{R}/environments?{PAGE}"),
+        Ok(json!({"total_count": envs.len(), "environments": envs})),
+    );
+}
+
+fn secrets_refused(gh: &mut FakeGh, env: &str, message: &str) {
+    gh.on(
+        Method::Get,
+        &format!("{R}/environments/{env}/secrets"),
+        Err(GhError {
+            message: message.to_string(),
+            ..status(403)
+        }),
+    );
+}
+
+const TOKEN_REFUSAL: &str = "Resource not accessible by personal access token";
+
+#[test]
+fn environment_secrets_token_403_warns() {
+    let mut gh = FakeGh::new();
+    listed(&mut gh, &["production"]);
+    secrets_refused(&mut gh, "production", TOKEN_REFUSAL);
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    let owner = cfg().gate.owner;
+    assert_line(
+        &out,
+        "!",
+        "environments",
+        &[
+            "environment production's secrets",
+            "Environments: read-only (/usr/share/doc/factoryctl/docs/07-build-server.md)",
+            &format!("check production by hand as {owner} (Settings, Environments)"),
+        ],
+    );
+    assert!(line(&out, "✓", "environments").is_none(), "{out}");
+}
+
+#[test]
+fn environment_secrets_other_403_fails() {
+    let mut gh = FakeGh::new();
+    listed(&mut gh, &["production"]);
+    secrets_refused(&mut gh, "production", "API rate limit exceeded for user");
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(
+        &out,
+        "✗",
+        "environments",
+        &["environments/production/secrets", "HTTP 403"],
+    );
+    assert!(line(&out, "!", "environments").is_none(), "{out}");
+}
+
+#[test]
+fn environment_403_does_not_hide_the_next() {
+    let mut gh = FakeGh::new();
+    listed(&mut gh, &["production", "staging"]);
+    secrets_refused(&mut gh, "production", TOKEN_REFUSAL);
+    gh.on(
+        Method::Get,
+        &format!("{R}/environments/staging/secrets"),
+        Ok(json!({"total_count": 1, "secrets": []})),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "!", "environments", &["production"]);
+    assert_line(&out, "✗", "environments", &["staging", "any branch"]);
+}
+
 // ---- environments: deployments from a tag or the integration branch (0.3.0, #68) ----
 
 /// What every failing deployment rule's line says is wanted.

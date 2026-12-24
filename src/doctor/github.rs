@@ -213,7 +213,27 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
                 continue;
             };
             let spath = format!("{repo}/environments/{}/secrets", enc(e));
-            let n = match get(gh, &spath).and_then(|v| total(&v, &spath)) {
+            // Not `get`: it drops the status.
+            let answer = match gh.call(Method::Get, &spath, &[]) {
+                Ok(v) => v,
+                // Listing an environment's secrets needs Environments: read; a token without
+                // it gets this 403 (#124). Any other 403 is a failed read.
+                Err(err) if err.status == Some(403) && is_token_refusal(&err.message) => {
+                    found.warns.push(format!(
+                        "GitHub does not let the driver token read environment {e}'s secrets, \
+                         so doctor cannot judge its deployment rules. Give the driver token \
+                         Environments: read-only \
+                         (/usr/share/doc/factoryctl/docs/07-build-server.md), or check {e} by \
+                         hand as {owner} (Settings, Environments)."
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    found.fails.push(read_failed(&spath, &err));
+                    continue;
+                }
+            };
+            let n = match total(&answer, &spath) {
                 Ok(n) => n,
                 Err(err) => {
                     found.fails.push(err);
