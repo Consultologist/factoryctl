@@ -1941,17 +1941,13 @@ home, shares no group with the driver user, and neither lingers nor has a user m
   file content. Each entry is read back before it counts as written, and `stop_on_write_failure`
   decides what a missing one does. It is read with `sudo journalctl --namespace=factoryctl`; a
   plain `journalctl` does not show it. How it is sent, read back and limited is in
-  [07](07-build-server.md#the-root-steps-record). *To verify on the server:* what the build user
-  and the driver user can do through the namespace's varlink socket `io.systemd.journal`, which
-  the drop-in does not cover (root `0666` in the container on systemd 259.9; journald answers their
-  `Rotate` with `PermissionDenied`; its other methods were not tried; ruling R33). Judged from
-  systemd's design (final review M1, ruling R37; each point *to verify* on 259): journald's varlink
-  methods (`Synchronize`, `Rotate`, `FlushToVar`, `RelinquishVar`) neither write nor read an entry
-  nor change a limit, and entries go only through the three sockets above; so the worst a session
-  can do there is make journald sync again and again, slowing the root step's 5-second read-back,
-  which with `stop_on_write_failure = true` ends as a refusal (failing closed), and with `false` as
-  an entry not found and the run going on. No drop-in for the varlink socket ships until its unit's
-  name on 259 is checked on the server.
+  [07](07-build-server.md#the-root-steps-record). The namespace's varlink socket
+  `io.systemd.journal` is a unit of its own (`systemd-journald-varlink@.socket`, `0666` there), so
+  the package has a second drop-in that makes it `0600` too (0.4.0, #130; seen in the container on
+  systemd 259.9, also after a restart and `daemon-reload`; *to verify on the server*). The build
+  user and the driver user cannot connect to it, so they cannot ask journald to sync or rotate.
+  `doctor`'s `journal socket` row fails when others have any permission on it. The socket is made
+  when the namespace's journald first starts, so the row passes while it is not there.
 - **The baseline's folder and file.** `/var/lib/factoryctl/` must be a root-owned folder, not a
   link, mode `0700` (created so if missing, as the `.deb` creates it, [08](08-distribution.md));
   `/var/lib/factoryctl/<build>/` a root-owned folder, not a link, mode

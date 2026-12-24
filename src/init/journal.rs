@@ -31,6 +31,13 @@ pub const SOCKET_DIR: &str = "/run/systemd/journal.factoryctl";
 /// The namespace's sockets in [`SOCKET_DIR`] (`systemd-journald@.socket`, systemd 257): the
 /// package's drop-in makes them `0600`, root's alone.
 pub const SOCKETS: [&str; 3] = ["socket", "stdout", "dev-log"];
+/// The namespace's varlink socket in [`SOCKET_DIR`], a unit of its own
+/// (`systemd-journald-varlink@.socket`, `0666` there; #130): the package's drop-in for it makes
+/// it `0600` too. It is made when the namespace's journald first starts.
+pub const VARLINK_SOCKET: &str = "io.systemd.journal";
+/// The varlink socket's unit. Restarting it restarts the namespace's journald too, which
+/// requires it; restarting journald alone leaves the socket as it was made (seen on 259.9).
+pub const VARLINK_UNIT: &str = "systemd-journald-varlink@factoryctl.socket";
 /// The namespace's socket unit and service.
 pub const SOCKET_UNIT: &str = "systemd-journald@factoryctl.socket";
 pub const SERVICE_UNIT: &str = "systemd-journald@factoryctl.service";

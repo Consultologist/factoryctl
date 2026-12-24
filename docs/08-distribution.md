@@ -595,3 +595,15 @@ Then start the build.
   decision to the journal, has it saved and reads it back (517 to 537 ms in the container test,
   systemd 259.9; ruling R34; to measure on the server), against the 5 seconds it allows. A
   connection that sends no request line now also waits up to 1 second for it.
+
+### Upgrading from 0.3.0 to 0.4.0
+
+**Not released yet:** this section grows as 0.4.0 is built. With **no build running**
+([stop every build](#upgrading-stop-every-build-first)), after `sudo apt update && sudo apt install
+factoryctl`:
+
+- **The journal namespace's varlink socket** (#130): run `sudo systemctl daemon-reload`, then `sudo
+  systemctl restart systemd-journald-varlink@factoryctl.socket`. The package's `postinst` runs
+  neither. The restart also restarts the namespace's journald. Restarting only
+  `systemd-journald@factoryctl.service` is not enough: the socket stays `0666` (seen in a container
+  on systemd 259.9). Until then `doctor`'s `journal socket` row fails.

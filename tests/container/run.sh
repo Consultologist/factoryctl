@@ -409,14 +409,17 @@ systemctl daemon-reload
 factoryctl init settings m39 </dev/null
 SETUP
 
-# The journal namespace factoryctl (0.3.0, #94), as on a server: the package's drop-in for its
-# socket (only root may write, the sockets kept open), the server's own journald limits (here
+# The journal namespace factoryctl (0.3.0, #94), as on a server: the package's drop-ins for its
+# sockets (only root may write, the sockets kept open; #130: the varlink socket too), the server's own journald limits (here
 # tighter than the tool's, so that the stricter of each pair shows), `init tool` at a terminal
 # answered with the Dockerfile's values, and the commands it prints. Without it the root step's
 # reply starts with an `unjournaled` line. The J rows check it.
 JD=/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d
 docker exec -i "$NAME" sh -c "install -d -m 0755 $JD && cat > $JD/factoryctl.conf && chmod 0644 $JD/factoryctl.conf" \
     <"$REPO/packaging/systemd/systemd-journald@factoryctl.socket.d/factoryctl.conf"
+JVD=/usr/lib/systemd/system/systemd-journald-varlink@factoryctl.socket.d
+docker exec -i "$NAME" sh -c "install -d -m 0755 $JVD && cat > $JVD/factoryctl.conf && chmod 0644 $JVD/factoryctl.conf" \
+    <"$REPO/packaging/systemd/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf"
 as_root 'install -d -m 0755 /etc/systemd/journald.conf.d && printf "[Journal]\nSystemMaxUse=32M\nMaxRetentionSec=30day\n" > /etc/systemd/journald.conf.d/50-server.conf'
 INIT_TOOL_RC=0
 docker exec -i -w / "$NAME" script -qec 'factoryctl init tool' /dev/null <<<$'90\n1024\n365\n64\nno\ny\ny' >"$WORK/init-tool.out" 2>&1 || INIT_TOOL_RC=$?
@@ -3905,10 +3908,9 @@ check "J3. the build user's writes to the namespace's three sockets are refused 
 check "J3. and the driver user's" j3_refused "$j3_driver"
 check "J3. and a session's (the build user under the unit)" \
     sh -c 'grep -E "^act: (socket|dev-log) rc=[1-9]" "$1" | grep -c "Permission denied" | grep -qx 2' _ "$WORK/j3.out"
-# The namespace's varlink socket, io.systemd.journal, is 0666 (its own unit's, not the package's
-# drop-in): a Rotate call there from the build user or the driver user is refused with
-# org.varlink.service.PermissionDenied (an empty reply does not pass: final review M-42), and
-# root's Synchronize is answered.
+# The namespace's varlink socket, io.systemd.journal, is its own unit's, made 0600 by its own
+# drop-in (#130): the build user and the driver user cannot connect to it (an empty reply does not
+# pass: final review M-42), and root's Synchronize is answered.
 j_varlink() { # j_varlink <user> <method>: the reply to a call on the namespace's varlink socket
     docker exec -u "$1" "$NAME" sh -c "printf '{\"method\":\"io.systemd.Journal.$2\",\"parameters\":{}}\\000' |
         timeout 5 socat -t 2 - UNIX-CONNECT:$J_DIR/io.systemd.journal 2>&1 | tr '\\000' ' '; echo \" rc=\$?\"" 2>&1 || true
@@ -3917,8 +3919,8 @@ j3_vl_builder=$(j_varlink builder Rotate)
 j3_vl_driver=$(j_varlink driver Rotate)
 j3_vl_root=$(j_varlink root Synchronize)
 say "   J3, varlink: builder's Rotate: $j3_vl_builder; driver's Rotate: $j3_vl_driver; root's Synchronize: $j3_vl_root"
-j3_vl_refused() { grep -qE '"error" *: *"org\.varlink\.service\.PermissionDenied"' <<<"$1"; }
-check "J3. the namespace's varlink socket (0666) answers root, and refuses a Rotate from the build user and from the driver user" \
+j3_vl_refused() { grep -qF "Permission denied" <<<"$1"; }
+check "J3. the namespace's varlink socket answers root, and the build user and the driver user cannot connect to it" \
     sh -c 'printf "%s" "$1" | grep -qF "{" && ! printf "%s" "$1" | grep -qF "\"error\"" && exit "$2"' _ "$j3_vl_root" \
     "$(if j3_vl_refused "$j3_vl_builder" && j3_vl_refused "$j3_vl_driver"; then echo 0; else echo 1; fi)"
 check "J3. none of them is in the journal" \
@@ -3989,6 +3991,17 @@ J6_CAT=$(as_root 'mv /etc/systemd/journald.conf /root/journald.conf.before-j6
     systemd-analyze --no-pager cat-config systemd/journald.conf; echo "exit $?"
     mv /root/journald.conf.before-j6 /etc/systemd/journald.conf' 2>&1 || true)
 say "   J6: cat-config with no /etc/systemd/journald.conf: $(grep -E '^# /|^exit ' <<<"$J6_CAT" | tr '\n' '|')"
+# J7 (#130): the varlink socket's mode as the rows left it, and after journald of the namespace is
+# restarted and reloaded. reset-failed: the J rows' restarts count towards systemd's start limit.
+j_vl_mode() { in_c stat -c '%F %a' "$J_DIR/io.systemd.journal" 2>&1 || true; }
+J7_BEFORE=$(j_vl_mode)
+as_root 'systemctl reset-failed systemd-journald@factoryctl.service 2>/dev/null; systemctl restart systemd-journald@factoryctl.service; sleep 1'
+J7_AFTER=$(j_vl_mode)
+as_root 'systemctl daemon-reload; systemctl reset-failed systemd-journald@factoryctl.service 2>/dev/null; systemctl restart systemd-journald@factoryctl.service; sleep 1'
+J7_RELOADED=$(j_vl_mode)
+say "   J7: io.systemd.journal before: $J7_BEFORE; after a restart: $J7_AFTER; after daemon-reload and a restart: $J7_RELOADED"
+j7() { [ "$J7_BEFORE" = "socket 600" ] && [ "$J7_AFTER" = "socket 600" ] && [ "$J7_RELOADED" = "socket 600" ]; }
+check "J7. the varlink socket is 0600, also after a restart of the namespace's journald" j7
 in_c factoryctl doctor m39 >"$WORK/j6-doctor.out" 2>&1 || true
 check "J6. after the J rows, doctor m39 as root: ✓ journal socket and ✓ journal settings again" \
     sh -c 'grep -q "^✓ journal socket" "$1" && grep -q "^✓ journal settings" "$1"' _ "$WORK/j6-doctor.out"

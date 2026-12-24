@@ -167,6 +167,11 @@ fn deb_metadata() {
             "usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf",
             "644",
         ),
+        (
+            "packaging/systemd/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf",
+            "usr/lib/systemd/system/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf",
+            "644",
+        ),
         ("target/man/*.1", "usr/share/man/man1/", "644"),
         ("README.md", "usr/share/doc/factoryctl/", "644"),
         ("docs/*.md", "usr/share/doc/factoryctl/docs/", "644"),
@@ -213,6 +218,7 @@ fn deb_metadata() {
         "packaging/systemd/factoryctl-session@.service.in",
         "packaging/examples/README",
         "packaging/systemd/systemd-journald@factoryctl.socket.d/factoryctl.conf",
+        "packaging/systemd/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf",
     ] {
         assert!(std::path::Path::new(&format!("{}/{f}", env!("CARGO_MANIFEST_DIR"))).exists());
     }
@@ -235,6 +241,18 @@ fn journal_socket_drop_in() {
             "SocketMode=0600"
         ]
     );
+}
+
+/// The namespace's varlink socket is another unit's (#130): a drop-in of its own makes it root's
+/// alone.
+#[test]
+fn journal_varlink_socket_drop_in() {
+    let s = read("packaging/systemd/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf");
+    let lines: Vec<&str> = s
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .collect();
+    assert_eq!(lines, ["[Socket]", "SocketMode=0600"]);
 }
 
 #[test]

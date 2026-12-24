@@ -8,7 +8,8 @@ use super::sys::Sys;
 use crate::config::tool::{INIT_TOOL, TOOL_CONFIG, load_tool_owned, refusal};
 use crate::init::journal::{
     DROP_IN_DIRS, JournalLimits, MAX_FILE_SEC, NAMESPACE_CONF, SERVICE_UNIT, SOCKET_DIR,
-    SOCKET_UNIT, SOCKETS, namespace_settings, read_server_limits, size_value, stricter, time_value,
+    SOCKET_UNIT, SOCKETS, VARLINK_SOCKET, VARLINK_UNIT, namespace_settings, read_server_limits,
+    size_value, stricter, time_value,
 };
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
@@ -16,8 +17,9 @@ pub const SOCKET_ROW: &str = "journal socket";
 pub const SETTINGS_ROW: &str = "journal settings";
 
 /// The namespace's sockets: each there, a socket, `sys.owner`'s, and no one else's to write to
-/// (the package's drop-in sets `SocketMode=0600`); their folder root's and writable by no one
-/// else.
+/// (the package's drop-ins set `SocketMode=0600`); their folder root's and writable by no one
+/// else. The varlink socket may be absent: it is made when the namespace's journald first starts
+/// (#130).
 pub fn socket_row(sys: &Sys, r: &mut Report) {
     let start = format!(
         "Run: sudo systemctl daemon-reload, then sudo systemctl enable --now {SOCKET_UNIT}"
@@ -50,11 +52,13 @@ pub fn socket_row(sys: &Sys, r: &mut Report) {
         Ok(_) => {}
     }
     if problems.is_empty() {
-        for name in SOCKETS {
+        for name in SOCKETS.into_iter().chain([VARLINK_SOCKET]) {
             let p = format!("{SOCKET_DIR}/{name}");
             match std::fs::symlink_metadata(sys.at(&p)) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    problems.push(format!("{p} is not there. {start}"));
+                    if name != VARLINK_SOCKET {
+                        problems.push(format!("{p} is not there. {start}"));
+                    }
                 }
                 Err(e) => problems.push(format!("{p} cannot be read ({e}).")),
                 Ok(m) if !m.file_type().is_socket() => {
@@ -65,12 +69,19 @@ pub fn socket_row(sys: &Sys, r: &mut Report) {
                      {start}",
                     m.uid()
                 )),
-                Ok(m) if m.mode() & 0o077 != 0 => problems.push(format!(
-                    "{p} is mode {:04o}: others than root can write to factoryctl's journal. \
-                     The package's drop-in sets SocketMode=0600: reinstall factoryctl, then sudo \
-                     systemctl daemon-reload and sudo systemctl restart {SOCKET_UNIT}",
-                    m.mode() & 0o7777
-                )),
+                Ok(m) if m.mode() & 0o077 != 0 => {
+                    let (who, unit) = if name == VARLINK_SOCKET {
+                        ("use factoryctl's journal's control socket", VARLINK_UNIT)
+                    } else {
+                        ("write to factoryctl's journal", SOCKET_UNIT)
+                    };
+                    problems.push(format!(
+                        "{p} is mode {:04o}: others than root can {who}. The package's drop-in \
+                         sets SocketMode=0600: reinstall factoryctl, then sudo systemctl \
+                         daemon-reload and sudo systemctl restart {unit}",
+                        m.mode() & 0o7777
+                    ));
+                }
                 Ok(_) => {}
             }
         }

@@ -53,6 +53,7 @@ assets = [
     ["packaging/sysusers.d/factoryctl.conf", "usr/lib/sysusers.d/factoryctl.conf", "644"],
     ["packaging/tmpfiles.d/factoryctl.conf", "usr/lib/tmpfiles.d/factoryctl.conf", "644"],
     ["packaging/systemd/systemd-journald@factoryctl.socket.d/factoryctl.conf", "usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf", "644"],
+    ["packaging/systemd/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf", "usr/lib/systemd/system/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf", "644"],
     ["target/man/*.1", "usr/share/man/man1/", "644"],
     ["README.md", "usr/share/doc/factoryctl/", "644"],
     ["docs/*.md", "usr/share/doc/factoryctl/docs/", "644"],

@@ -345,7 +345,9 @@ the whole root step about 1.1 s)
 **Where it lives, and its limits (0.3.0, #94).** The namespace is set up once per server: the
 package installs the socket's drop-in
 (`/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf`: `SocketMode=0600`,
-so only root writes to it, and `StopWhenUnneeded=no`, so it stays open), and `sudo factoryctl init
+so only root writes to it, and `StopWhenUnneeded=no`, so it stays open) and one for the varlink
+socket (`systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf`: `SocketMode=0600`, 0.4.0,
+#130), and `sudo factoryctl init
 tool` ([04](04-commands.md#factoryctl-init-tool)) writes `/etc/systemd/journald@factoryctl.conf`,
 then prints `sudo systemctl daemon-reload` and `sudo systemctl enable --now
 systemd-journald@factoryctl.socket` (and `sudo systemctl restart systemd-journald@factoryctl.service`

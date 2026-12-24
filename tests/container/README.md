@@ -548,8 +548,8 @@ is the config byte for byte, `root:root` `0644`, alone in its folder.
   container (printed; each found).
 - **J3** the build user's and the driver user's writes to each of the three sockets are refused
   (permission denied), and a session's too; none is in the journal. The namespace's varlink socket
-  `io.systemd.journal` is `0666` (its own unit's; the package's drop-in does not cover it): it answers
-  root's `Synchronize`, and refuses a `Rotate` from the build user and from the driver user.
+  `io.systemd.journal` (its own unit's, with its own drop-in, #130) answers root's `Synchronize`,
+  and the build user and the driver user cannot connect to it.
 - **J4** the namespace's units stopped and its socket file removed; **J5** journald keeping only
   emergencies (`MaxLevelStore=emerg`, a test drop-in), so the entry is never found. In each, with
   `stop_on_write_failure = false` the reply starts with `factoryctl: unjournaled <why>`, then
@@ -558,6 +558,8 @@ is the config byte for byte, `root:root` `0644`, alone in its folder.
 - **J6** printed for `reference/systemd-notes.md`: what journald of the namespace says with
   `SystemMaxUse=0`, and its files and their header; then `doctor m39` shows both journal rows `✓`
   again.
+- **J7** (#130) the varlink socket is `0600`: as the rows left it, after a restart of the namespace's
+  journald, and after `daemon-reload` and another restart.
 
 ## 0.3.0 plan 3's other rows (SK, US, LG, TC)
 
