@@ -253,12 +253,22 @@ pub struct BuildArg {
     pub build: String,
 }
 
+/// `stop session` and `stop area`: the build, and the area to wait for (0.4.0, #114).
+#[derive(clap::Args)]
+pub struct StopAfterArgs {
+    /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+    pub build: String,
+    /// Wait for this area instead of the running one: `area` stops once it is built, before the next area starts; `session` stops after its next session ends (or a wait in it). Refused for an area not in `ids`, one already built, or one before the area running now
+    #[arg(long, value_name = "AREA")]
+    pub after: Option<String>,
+}
+
 #[derive(Subcommand)]
 pub enum StopMode {
     /// Stop when the running session ends, before the next session or gate pass; takes effect at the session's end (run as the driver user; asks first when no driver is running)
-    Session(BuildArg),
+    Session(StopAfterArgs),
     /// Stop once the current area is merged or blocks, before the next area starts; takes effect at the area's end (run as the driver user; asks first when no driver is running)
-    Area(BuildArg),
+    Area(StopAfterArgs),
     /// End the running session now, then stop, losing only the task in progress; takes effect at once (run as the driver user; asks first when no driver is running)
     Abort(BuildArg),
     /// Withdraw a pending stop; takes effect at once (run as the driver user)

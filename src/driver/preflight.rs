@@ -21,7 +21,9 @@ use crate::github::writes::{ensure_integration_branch, ensure_labels, token_logi
 use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
 use crate::session::{DOCTOR_ACCEPTED, SessionStarter, socket_path};
-use crate::state::{Counts, RunLock, StateError, StatePaths, lock, read_accept_request, read_stop};
+use crate::state::{
+    Counts, RunLock, StateError, StatePaths, Stop, StopMode, lock, read_accept_request, read_stop,
+};
 use crate::tamper::{Checked, TamperFailure};
 
 use super::plan::check_plan_commits;
@@ -972,15 +974,29 @@ fn repo_read(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mu
     }
 }
 
-/// Check 6: no pending stop, and the stop file, if any, reads.
+/// Check 6: no pending stop, and the stop file, if any, reads. A stop naming an area (0.4.0,
+/// #114) is meant for a later point of the run: the run starts, and `doctor` warns of it.
 fn stop_file(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let b = &p.cfg.name;
     match read_stop(p.paths) {
         Ok(None) => {}
-        Ok(Some(mode)) => problems.push(format!(
+        Ok(Some(Stop {
+            mode,
+            after: Some(area),
+        })) => problems.warn(format!(
+            "A stop naming area {area} is pending ({} after {area}, in {}): the run stops {}. \
+             Withdraw it with `factoryctl stop clear {b}`.",
+            mode.as_str(),
+            p.paths.stop().display(),
+            match mode {
+                StopMode::Area => format!("once area {area} is built"),
+                _ => format!("after the next session of area {area}"),
+            }
+        )),
+        Ok(Some(stop)) => problems.push(format!(
             "A stop is pending ({}, in {}): it was meant for an earlier run. Clear it with \
              `factoryctl stop clear {b}`, then run again.",
-            mode.as_str(),
+            stop.text(),
             p.paths.stop().display()
         )),
         Err(e) => problems.push(format!(

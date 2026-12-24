@@ -161,12 +161,12 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
         Some(Command::Stop { mode }) => {
-            let (cmd, build) = match mode {
-                StopMode::Session(b) => (StopCmd::Session, b.build),
-                StopMode::Area(b) => (StopCmd::Area, b.build),
-                StopMode::Abort(b) => (StopCmd::Abort, b.build),
-                StopMode::Clear(b) => (StopCmd::Clear, b.build),
-                StopMode::Status(b) => (StopCmd::Status, b.build),
+            let (cmd, build, after) = match mode {
+                StopMode::Session(b) => (StopCmd::Session, b.build, b.after),
+                StopMode::Area(b) => (StopCmd::Area, b.build, b.after),
+                StopMode::Abort(b) => (StopCmd::Abort, b.build, None),
+                StopMode::Clear(b) => (StopCmd::Clear, b.build, None),
+                StopMode::Status(b) => (StopCmd::Status, b.build, None),
             };
             with_env(&build, |env| {
                 let stdin = std::io::stdin();
@@ -176,7 +176,15 @@ fn main() -> ExitCode {
                 } else {
                     accept::Confirm::NoTerminal
                 };
-                stop::run(env, cmd, confirm, stdout, &mut std::io::stdout())
+                stop::run(
+                    env,
+                    &BoundedGh::new(),
+                    cmd,
+                    after.as_deref(),
+                    confirm,
+                    stdout,
+                    &mut std::io::stdout(),
+                )
             })
         }
         Some(Command::Grant {

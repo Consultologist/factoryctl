@@ -165,6 +165,32 @@ fn stop_without_mode_exits_2() {
     }
 }
 
+/// 0.4.0, #114: `--after <area>` is an option of `stop session` and `stop area` only; `abort`,
+/// `clear` and `status` refuse it, and it needs its area.
+#[test]
+fn stop_after_only_on_session_and_area() {
+    for args in [
+        &["stop", "abort", "m39", "--after", "14"][..],
+        &["stop", "clear", "m39", "--after", "14"],
+        &["stop", "status", "m39", "--after", "14"],
+        &["stop", "area", "m39", "--after"],
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+    for mode in ["session", "area"] {
+        let (ok, help) = help_of(&["stop".to_string(), mode.to_string()]);
+        assert!(ok, "{mode}");
+        assert!(help.contains("--after <AREA>"), "{mode}: {help}");
+        // Parsed: the build is then looked for, and is not there (1, not 2).
+        let out = bin()
+            .args(["stop", mode, "no-such-build", "--after", "14"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{mode}");
+    }
+}
+
 /// There is no `--yes`: every acceptance of a staged copy is confirmed at a terminal.
 #[test]
 fn accept_config_yes_is_a_usage_error() {

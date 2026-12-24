@@ -37,7 +37,9 @@ use factoryctl::config::BuildConfig;
 use factoryctl::driver::ConfigMeta;
 use factoryctl::events::{Event, read_events};
 use factoryctl::notify::Notifier;
-use factoryctl::state::{Counts, DriverStatus, Mode, RunLock, StatePaths, StopMode, read_stop};
+use factoryctl::state::{
+    Counts, DriverStatus, Mode, RunLock, StatePaths, Stop, StopMode, read_stop, write_stop,
+};
 use std::io;
 use std::path::Path;
 use std::sync::Mutex;
@@ -139,7 +141,15 @@ const PLAIN: Style = Style { color: false };
 
 fn stop_out(fx: &Fx, cmd: StopCmd, confirm: accept::Confirm) -> Result<String, String> {
     let mut out = Vec::new();
-    stop::run(&fx.env(), cmd, confirm, PLAIN, &mut out)?;
+    stop::run(
+        &fx.env(),
+        &FakeGh::new(),
+        cmd,
+        None,
+        confirm,
+        PLAIN,
+        &mut out,
+    )?;
     Ok(String::from_utf8(out).unwrap())
 }
 
@@ -175,7 +185,7 @@ fn stop_with_no_driver_asks_and_y_sets_it() {
             );
             assert_eq!(
                 read_stop(&fx.paths).unwrap(),
-                Some(mode),
+                Some(Stop::from(mode)),
                 "{cmd:?} {answer:?}"
             );
         }
@@ -191,7 +201,9 @@ fn stop_with_no_driver_no_sets_nothing() {
             let mut out = Vec::new();
             let err = stop::run(
                 &fx.env(),
+                &FakeGh::new(),
                 cmd,
+                None,
                 accept::Confirm::Ask(&mut input),
                 PLAIN,
                 &mut out,
@@ -213,8 +225,16 @@ fn stop_with_no_driver_no_terminal_sets_nothing() {
     for cmd in [StopCmd::Session, StopCmd::Area, StopCmd::Abort] {
         let fx = Fx::new();
         let mut out = Vec::new();
-        let err =
-            stop::run(&fx.env(), cmd, accept::Confirm::NoTerminal, PLAIN, &mut out).unwrap_err();
+        let err = stop::run(
+            &fx.env(),
+            &FakeGh::new(),
+            cmd,
+            None,
+            accept::Confirm::NoTerminal,
+            PLAIN,
+            &mut out,
+        )
+        .unwrap_err();
         assert_eq!(
             err,
             format!(
@@ -248,7 +268,11 @@ fn stop_with_a_driver_running_asks_nothing() {
             text.contains("Withdraw it with `factoryctl stop clear m39`."),
             "{cmd:?}: {text}"
         );
-        assert_eq!(read_stop(&fx.paths).unwrap(), Some(mode), "{cmd:?}");
+        assert_eq!(
+            read_stop(&fx.paths).unwrap(),
+            Some(Stop::from(mode)),
+            "{cmd:?}"
+        );
         // And an answer given is never read.
         let mut input: &[u8] = b"n\n";
         stop_out(&fx, cmd, accept::Confirm::Ask(&mut input)).unwrap();
@@ -284,7 +308,11 @@ fn stop_modes_print_when() {
         let fx = Fx::new();
         let text = stop_out(&fx, cmd, yes()).unwrap();
         assert!(text.contains(words), "row {cmd:?}: {text}");
-        assert_eq!(read_stop(&fx.paths).unwrap(), Some(mode), "row {cmd:?}");
+        assert_eq!(
+            read_stop(&fx.paths).unwrap(),
+            Some(Stop::from(mode)),
+            "row {cmd:?}"
+        );
     }
 }
 
@@ -299,7 +327,10 @@ fn stop_abort_prints_what_it_does() {
         ),
         "{text}"
     );
-    assert_eq!(read_stop(&fx.paths).unwrap(), Some(StopMode::Abort));
+    assert_eq!(
+        read_stop(&fx.paths).unwrap(),
+        Some(Stop::from(StopMode::Abort))
+    );
     let status = stop_out(&fx, StopCmd::Status, accept::Confirm::NoTerminal).unwrap();
     assert!(status.contains("Stop: abort pending"), "{status}");
     let text = stop_out(&fx, StopCmd::Clear, accept::Confirm::NoTerminal).unwrap();
@@ -314,7 +345,10 @@ fn stop_replaces_mode_and_clear_withdraws() {
     let fx = Fx::new();
     stop_out(&fx, StopCmd::Session, yes()).unwrap();
     stop_out(&fx, StopCmd::Area, yes()).unwrap();
-    assert_eq!(read_stop(&fx.paths).unwrap(), Some(StopMode::Area));
+    assert_eq!(
+        read_stop(&fx.paths).unwrap(),
+        Some(Stop::from(StopMode::Area))
+    );
     let text = stop_out(&fx, StopCmd::Clear, accept::Confirm::NoTerminal).unwrap();
     assert!(text.contains("withdrawn"), "{text}");
     assert_eq!(read_stop(&fx.paths).unwrap(), None);
@@ -366,7 +400,9 @@ fn no_color_respected() {
         let mut out = Vec::new();
         stop::run(
             &fx.env(),
+            &FakeGh::new(),
             StopCmd::Status,
+            None,
             accept::Confirm::NoTerminal,
             style,
             &mut out,
@@ -1029,6 +1065,7 @@ fn events_passes_json_through() {
                     reason: RunEndReason::Built,
                     detail: String::new(),
                     totals: None,
+                    after: None,
                 },
             ),
         ],
@@ -1070,6 +1107,7 @@ fn events_current_run_may_be_an_ended_only_run() {
                 reason: RunEndReason::Setup,
                 detail: String::new(),
                 totals: None,
+                after: None,
             },
         )],
     );
@@ -1088,6 +1126,7 @@ fn events_current_run_may_be_an_ended_only_run() {
                 reason: RunEndReason::Setup,
                 detail: String::new(),
                 totals: None,
+                after: None,
             },
         )],
     );
@@ -2673,6 +2712,7 @@ fn foreground_wiring() {
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let disabled = Mutex::new(0);
@@ -3385,6 +3425,7 @@ fn setup_failure_after_the_lock_is_recorded() {
                          branch main"
                     .to_string(),
                 totals: Some(factoryctl::state::Totals::default()),
+                after: None,
             },
             "row {row}"
         );
@@ -3995,4 +4036,304 @@ fn rulings_escape_hidden_characters() {
     let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
     assert!(out.contains("Use \\u{202E}this\\u{202C}"), "{out}");
     assert!(!out.contains('\u{202E}'), "{out:?}");
+}
+
+// ---- 0.4.0, #114: a stop naming an area ----
+
+/// `stop <cmd> m39 --after <area>`, with `gh` for the read of whether the area is built.
+fn stop_after_out(
+    fx: &Fx,
+    gh: &FakeGh,
+    cmd: StopCmd,
+    area: &str,
+    confirm: accept::Confirm,
+) -> (Result<(), String>, String) {
+    let mut out = Vec::new();
+    let r = stop::run(&fx.env(), gh, cmd, Some(area), confirm, PLAIN, &mut out);
+    (r, String::from_utf8(out).unwrap())
+}
+
+fn named(mode: StopMode, area: &str) -> Option<Stop> {
+    Some(Stop {
+        mode,
+        after: Some(area.into()),
+    })
+}
+
+#[test]
+fn stop_after_refuses_an_area_not_in_ids() {
+    for running in [false, true] {
+        let fx = status_fx();
+        let _lock = running.then(|| RunLock::acquire_in(&fx.lock_dir, "m39").unwrap());
+        for cmd in [StopCmd::Session, StopCmd::Area] {
+            let (r, text) = stop_after_out(&fx, &FakeGh::new(), cmd, "99", yes());
+            assert_eq!(
+                r.unwrap_err(),
+                "area 99 is not an area of build m39 (its areas: 00, 01, 02, 03); no stop was \
+                 written",
+                "{cmd:?} {running}"
+            );
+            assert!(text.is_empty(), "{cmd:?} {running}: nothing asked: {text}");
+            assert!(!fx.paths.stop().exists(), "{cmd:?} {running}");
+        }
+    }
+}
+
+/// With a driver running, the running area and the order of `ids` tell what the run has passed:
+/// GitHub is not read (the fake has no answer scripted, so a read would warn).
+#[test]
+fn stop_after_with_a_driver_refuses_an_area_before_the_running_one() {
+    let fx = status_fx();
+    fx.paths.ensure().unwrap();
+    driver_status(None).write(&fx.paths).unwrap();
+    let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
+    let (r, _) = stop_after_out(
+        &fx,
+        &FakeGh::new(),
+        StopCmd::Area,
+        "02",
+        accept::Confirm::NoTerminal,
+    );
+    assert_eq!(
+        r.unwrap_err(),
+        "area 02 comes before area 03, the one running now, so the run has passed it; no stop \
+         was written"
+    );
+    assert!(!fx.paths.stop().exists());
+    for (cmd, mode) in [
+        (StopCmd::Area, StopMode::Area),
+        (StopCmd::Session, StopMode::Session),
+    ] {
+        // The running area itself may be named.
+        {
+            let area = "03";
+            let (r, text) =
+                stop_after_out(&fx, &FakeGh::new(), cmd, area, accept::Confirm::NoTerminal);
+            r.unwrap();
+            assert!(!text.contains("Warning"), "{text}");
+            assert!(!text.contains("[y/N]"), "{text}");
+            assert!(
+                text.starts_with(&format!(
+                    "Stop {} after {area} set for build m39",
+                    mode.as_str()
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains("Withdraw it with `factoryctl stop clear m39`."),
+                "{text}"
+            );
+            assert_eq!(read_stop(&fx.paths).unwrap(), named(mode, area));
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(fx.paths.stop()).unwrap(),
+        "session after 03\n"
+    );
+}
+
+/// With no driver running, GitHub says whether the area is built: a built one is refused before
+/// anything is asked.
+#[test]
+fn stop_after_with_no_driver_refuses_a_built_area() {
+    let fx = status_fx();
+    let gh = status_gh_areas(&fx);
+    for cmd in [StopCmd::Session, StopCmd::Area] {
+        let (r, text) = stop_after_out(&fx, &gh, cmd, "00", yes());
+        assert_eq!(
+            r.unwrap_err(),
+            "area 00 is already built; no stop was written",
+            "{cmd:?}"
+        );
+        assert!(text.is_empty(), "{cmd:?}: {text}");
+        assert!(!fx.paths.stop().exists(), "{cmd:?}");
+    }
+}
+
+/// An unbuilt area with no driver running: plan 1's question, in words that fit a stop kept for
+/// the next run, and `run` goes on with it.
+#[test]
+fn stop_after_with_no_driver_asks_then_sets() {
+    let fx = status_fx();
+    let gh = status_gh_areas(&fx);
+    let (r, text) = stop_after_out(&fx, &gh, StopCmd::Area, "01", yes());
+    r.unwrap();
+    assert!(
+        text.starts_with(
+            "No driver of build m39 is running now: a stop set now is kept for your next run, \
+             which stops at area 01. Set the stop anyway? [y/N] "
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Stop area after 01 set for build m39: the driver stops once area 01 is built, \
+             before the next area's first session."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "A run started now goes on, and obeys it; withdraw it with `factoryctl stop clear \
+             m39`."
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("refuses to start"), "{text}");
+    assert_eq!(read_stop(&fx.paths).unwrap(), named(StopMode::Area, "01"));
+
+    // No terminal: nothing set, and the command to run names the area.
+    let fx = status_fx();
+    let (r, _) = stop_after_out(
+        &fx,
+        &gh,
+        StopCmd::Session,
+        "02",
+        accept::Confirm::NoTerminal,
+    );
+    assert_eq!(
+        r.unwrap_err(),
+        "a stop with no driver running is set only on confirmation at a terminal: run \
+         `factoryctl stop session m39 --after 02` on a terminal; no stop was written"
+    );
+    assert!(!fx.paths.stop().exists());
+}
+
+/// Choice 7: with no driver running, a read of GitHub that fails sets the stop with a warning.
+#[test]
+fn stop_after_with_no_driver_and_github_unreadable_warns_and_sets() {
+    let fx = status_fx();
+    let (r, text) = stop_after_out(&fx, &FakeGh::new(), StopCmd::Session, "02", yes());
+    r.unwrap();
+    assert!(
+        text.starts_with("Warning: whether area 02 is built could not be read from GitHub ("),
+        "{text}"
+    );
+    assert!(text.contains("the stop is set all the same."), "{text}");
+    assert!(
+        text.contains(
+            "Stop session after 02 set for build m39: the driver stops when the next session of \
+             area 02 ends (or a wait in it), before the next session or gate pass."
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        read_stop(&fx.paths).unwrap(),
+        named(StopMode::Session, "02")
+    );
+}
+
+/// A new stop replaces the one pending, and says what it replaced.
+#[test]
+fn stop_after_replaces_the_pending_stop_and_says_so() {
+    let fx = status_fx();
+    let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
+    let gh = FakeGh::new();
+    let none = accept::Confirm::NoTerminal;
+    let (r, text) = stop_after_out(&fx, &gh, StopCmd::Area, "02", none);
+    r.unwrap();
+    assert!(!text.contains("replaces"), "{text}");
+    let (r, text) = stop_after_out(
+        &fx,
+        &gh,
+        StopCmd::Session,
+        "03",
+        accept::Confirm::NoTerminal,
+    );
+    r.unwrap();
+    assert!(
+        text.contains("It replaces the pending area after 02 stop."),
+        "{text}"
+    );
+    let text = stop_out(&fx, StopCmd::Area, accept::Confirm::NoTerminal).unwrap();
+    assert!(
+        text.contains("It replaces the pending session after 03 stop."),
+        "{text}"
+    );
+    assert_eq!(
+        read_stop(&fx.paths).unwrap(),
+        Some(Stop::from(StopMode::Area))
+    );
+    // The same stop again replaces nothing.
+    let text = stop_out(&fx, StopCmd::Area, accept::Confirm::NoTerminal).unwrap();
+    assert!(!text.contains("replaces"), "{text}");
+    // A stop file that cannot be read is replaced, and named.
+    std::fs::write(fx.paths.stop(), "later\n").unwrap();
+    let (r, text) = stop_after_out(&fx, &gh, StopCmd::Area, "03", accept::Confirm::NoTerminal);
+    r.unwrap();
+    assert!(
+        text.contains("It replaces the stop file, which could not be read ("),
+        "{text}"
+    );
+    assert_eq!(read_stop(&fx.paths).unwrap(), named(StopMode::Area, "03"));
+}
+
+#[test]
+fn stop_abort_names_no_area() {
+    let fx = status_fx();
+    let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
+    let (r, _) = stop_after_out(
+        &fx,
+        &FakeGh::new(),
+        StopCmd::Abort,
+        "02",
+        accept::Confirm::NoTerminal,
+    );
+    assert_eq!(
+        r.unwrap_err(),
+        "`stop abort` names no area; no stop was written"
+    );
+    assert!(!fx.paths.stop().exists());
+}
+
+#[test]
+fn stop_status_and_clear_name_the_area() {
+    let fx = status_fx();
+    fx.paths.ensure().unwrap();
+    write_stop(&fx.paths, named(StopMode::Area, "02").unwrap()).unwrap();
+    let text = stop_out(&fx, StopCmd::Status, accept::Confirm::NoTerminal).unwrap();
+    assert!(
+        text.contains(
+            "Stop: area after 02 pending: the driver stops once area 02 is built, before the \
+             next area's first session"
+        ),
+        "{text}"
+    );
+    write_stop(&fx.paths, named(StopMode::Session, "03").unwrap()).unwrap();
+    let text = stop_out(&fx, StopCmd::Status, accept::Confirm::NoTerminal).unwrap();
+    assert!(
+        text.contains("Stop: session after 03 pending: the driver stops when the next session"),
+        "{text}"
+    );
+    let text = stop_out(&fx, StopCmd::Clear, accept::Confirm::NoTerminal).unwrap();
+    assert!(
+        text.contains("The session after 03 stop of build m39 is withdrawn."),
+        "{text}"
+    );
+    assert!(!fx.paths.stop().exists());
+}
+
+/// `status` and `list` show the area a pending stop names: `stop` keeps the mode, and
+/// `stop_after` is added (omitted when none, as `status_json_shape` and `list_json_shape` show).
+#[test]
+fn status_and_list_show_the_area_a_stop_names() {
+    let fx = status_fx();
+    fx.paths.ensure().unwrap();
+    write_stop(&fx.paths, named(StopMode::Area, "02").unwrap()).unwrap();
+    let got = status_json(&fx, status_gh(&fx));
+    assert_eq!(got["driver"]["stop"], json!("area"), "{got}");
+    assert_eq!(got["driver"]["stop_after"], json!("02"), "{got}");
+    let mut out = Vec::new();
+    status::run(&fx.env(), &status_gh(&fx), "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    assert!(text.contains("  stop: area after 02 pending"), "{text}");
+
+    let fx = list_fx();
+    fx.paths.ensure().unwrap();
+    write_stop(&fx.paths, named(StopMode::Session, "05").unwrap()).unwrap();
+    let text = list_out(&fx, false);
+    assert!(text.contains("stop: session after 05 pending"), "{text}");
+    let got: Value = serde_json::from_str(&list_out(&fx, true)).unwrap();
+    assert_eq!(got[0]["stop"], json!("session"), "{got}");
+    assert_eq!(got[0]["stop_after"], json!("05"), "{got}");
 }

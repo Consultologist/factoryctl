@@ -238,9 +238,31 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 reason: RunEndReason::SessionsUsedUp,
                 detail: String::new(),
                 totals: None,
+                after: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":3,"reason":"sessions_used_up"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 3, sessions_used_up",
+        ),
+        (
+            "run_ended_after",
+            Event::RunEnded {
+                exit_code: 0,
+                reason: RunEndReason::StopArea,
+                detail: String::new(),
+                totals: None,
+                after: Some("14".into()),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"stop_area","after":"14"}"#,
+            "2026-11-23 10:15:00Z  run ended, exit 0, stop_area (after area 14)",
+        ),
+        (
+            "stop_cleared",
+            Event::StopCleared {
+                stop: "area after 14".into(),
+                detail: "the run built its last area without the stop acting".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"stop_cleared","stop":"area after 14","detail":"the run built its last area without the stop acting"}"#,
+            "2026-11-23 10:15:00Z  stop `area after 14` cleared: it cannot act: the run built its last area without the stop acting",
         ),
         (
             "run_ended_totals",
@@ -256,6 +278,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                         ..used(0, 0.0)
                     },
                 }),
+                after: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":1,"unknown":0,"usage":{"input":0,"output":0,"cache_read":0,"cache_written":0,"cost_usd":0.0,"models":[]}}}"#,
             "2026-11-23 10:15:00Z  run ended, exit 0, built; the run's 1 session: 0 input, 0 output, 0 cache read and 0 cache written tokens, $0.00",
@@ -271,6 +294,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                     unknown: 2,
                     usage: Usage::default(),
                 }),
+                after: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":2,"unknown":2,"usage":null}}"#,
             "2026-11-23 10:15:00Z  run ended, exit 0, built; the run's 2 sessions, all unknown",
@@ -282,6 +306,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 reason: RunEndReason::Built,
                 detail: String::new(),
                 totals: Some(Totals::default()),
+                after: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":0,"unknown":0,"usage":{"input":0,"output":0,"cache_read":0,"cache_written":0,"cost_usd":0.0,"models":[]}}}"#,
             "2026-11-23 10:15:00Z  run ended, exit 0, built; no session in the run",
@@ -293,6 +318,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 reason: RunEndReason::Setup,
                 detail: "the session socket did not answer; a stop is pending".into(),
                 totals: None,
+                after: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":5,"reason":"setup","detail":"the session socket did not answer; a stop is pending"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 5, setup: the session socket did not answer; a stop is pending",
@@ -388,6 +414,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 reason: RunEndReason::WaitUsedUp,
                 detail: "area 07: used up".into(),
                 totals: None,
+                after: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":4,"reason":"wait_used_up","detail":"area 07: used up"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 4, wait_used_up: area 07: used up",
@@ -730,6 +757,7 @@ fn log_appends_lines_mode_0600_and_tracks_last_time() {
         reason: RunEndReason::Built,
         detail: String::new(),
         totals: None,
+        after: None,
     };
     log.write_at(t("2026-11-23T10:15:00Z"), run_end.clone())
         .unwrap();
@@ -750,6 +778,7 @@ fn log_appends_lines_mode_0600_and_tracks_last_time() {
         reason: RunEndReason::Built,
         detail: String::new(),
         totals: None,
+        after: None,
     })
     .unwrap();
     let (events, skipped) = read_events(&p.driver_log()).unwrap();

@@ -30,7 +30,9 @@ use factoryctl::session::{
     Accepted, Body, DoctorRun, Interrupt, MAX_BODY, Ruling, SessionReply, SessionRun,
     SessionStarter, StartError, UpdateRun, Updated,
 };
-use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
+use factoryctl::state::{
+    Counts, DriverStatus, Mode, StatePaths, Stop, StopMode, read_stop, write_stop,
+};
 use factoryctl::tamper::{Checked, TamperFailure, Worktree};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -226,6 +228,9 @@ struct Watching<'a> {
     stop_at: Option<(usize, StopMode)>,
     /// Done to the state folder during the given call (from 1), before it returns.
     on_call: Vec<(usize, StateAction)>,
+    /// Done to the state folder at the first login check (`doctor_watched`), in the step after
+    /// a session: once the session has ended.
+    on_doctor: Cell<Option<StateAction>>,
     calls: Cell<usize>,
     used_during: RefCell<Vec<u32>>,
     /// `driver.json`'s session number and start during each call.
@@ -239,6 +244,7 @@ impl<'a> Watching<'a> {
             paths,
             stop_at: None,
             on_call: Vec::new(),
+            on_doctor: Cell::new(None),
             calls: Cell::new(0),
             used_during: RefCell::new(Vec::new()),
             status_during: RefCell::new(Vec::new()),
@@ -293,6 +299,9 @@ impl SessionStarter for Watching<'_> {
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> factoryctl::session::DoctorRun {
+        if let Some(f) = self.on_doctor.take() {
+            f(self.paths);
+        }
         self.inner.doctor_watched(build, watch, now)
     }
 }
@@ -673,6 +682,7 @@ fn run_with_tamper(
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     run_driver(&d, from)
 }
@@ -957,6 +967,7 @@ fn session_stop_removes_file() {
             reason: RunEndReason::StopSession,
             detail: String::new(),
             totals: unknown(1),
+            after: None,
         }
     );
 }
@@ -1006,6 +1017,7 @@ fn area_stop_waits_for_merge() {
             reason: RunEndReason::StopArea,
             detail: String::new(),
             totals: unknown(2),
+            after: None,
         }
     );
 }
@@ -1025,7 +1037,10 @@ fn area_stop_does_not_hide_a_block() {
     starter.inner.push_session(exited(0), &[]);
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(3, RunEndReason::Owner));
-    assert_eq!(read_stop(&w.paths).unwrap(), Some(StopMode::Area));
+    assert_eq!(
+        read_stop(&w.paths).unwrap(),
+        Some(Stop::from(StopMode::Area))
+    );
 }
 
 #[test]
@@ -1484,6 +1499,7 @@ fn from_unknown_area_exits_5() {
             reason: RunEndReason::Setup,
             detail: "--from 99: not an area of build m39 (its areas: 07, 08)".into(),
             totals: none_used(),
+            after: None,
         }
     );
 }
@@ -2913,6 +2929,7 @@ fn abort_during_session_skips_the_gate() {
             reason: RunEndReason::StopAbort,
             detail: String::new(),
             totals: unknown(1),
+            after: None,
         }
     );
     assert!(!names(&w).contains(&"area_built".to_string()));
@@ -2932,7 +2949,10 @@ fn signal_during_session() {
         .push_session(interrupted_run(Interrupt::Signal), &[]);
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(1, RunEndReason::Interrupted));
-    assert_eq!(read_stop(&w.paths).unwrap(), Some(StopMode::Area));
+    assert_eq!(
+        read_stop(&w.paths).unwrap(),
+        Some(Stop::from(StopMode::Area))
+    );
     let evs = events(&w);
     let n = evs.len();
     assert!(matches!(
@@ -2950,6 +2970,7 @@ fn signal_during_session() {
             reason: RunEndReason::Interrupted,
             detail: String::new(),
             totals: unknown(1),
+            after: None,
         }
     );
     assert_eq!(
@@ -3209,6 +3230,7 @@ fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts:
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -3420,6 +3442,7 @@ fn run_keep(w: &World, gh: &FakeGh, starter: &dyn SessionStarter, parts: &Parts)
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -5927,6 +5950,7 @@ fn run_notified(
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -6262,6 +6286,7 @@ fn run_down_at(
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     let end = run_driver(&d, None);
     (end, down.seen.into_inner())
@@ -6540,6 +6565,7 @@ fn outage_waits_share_the_cap() {
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     let got = run_driver(&d, None);
     assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
@@ -6670,6 +6696,7 @@ fn claude_and_github_both_down() {
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     let got = run_driver(&d, None);
     let seen = down.seen.into_inner();
@@ -9262,6 +9289,7 @@ fn run_moving(
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -12449,4 +12477,363 @@ fn the_looks_issue_list_is_tried_three_times() {
             );
         }
     }
+}
+
+// ---- 0.4.0, #114: a stop naming an area ----
+
+fn stop_cleared(w: &World) -> Vec<(String, String)> {
+    events(w)
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::StopCleared { stop, detail } => Some((stop.clone(), detail.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `stop area --after 08` given while 07 runs: 07 is merged, 08 runs and is merged, and the
+/// driver stops before 09, exit 0, `run_ended` naming 08, the file gone.
+#[test]
+fn area_stop_after_a_named_area() {
+    let w = world(&["07", "08", "09"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![
+            vec![],
+            vec![issue(&w.cfg, "07", &[])],
+            vec![
+                issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+                issue(&w.cfg, "08", &[]),
+                issue(&w.cfg, "09", &[]),
+            ],
+        ],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    gate_passes(&mut gh, &w.cfg, "08", vec![merged_ok()]);
+    built_on_github(&mut gh, &w.cfg, "07");
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| std::fs::write(p.stop(), "area after 08\n").unwrap())];
+    starter.inner.push_session(exited(0), &[]);
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopArea));
+    assert_eq!(
+        starter.inner.calls(),
+        [
+            ("m39".to_string(), "07".to_string()),
+            ("m39".to_string(), "08".to_string())
+        ]
+    );
+    assert!(!w.paths.stop().exists());
+    assert_eq!(
+        names(&w),
+        [
+            "run_started",
+            "session_started",
+            "session_ended",
+            "area_built",
+            "session_started",
+            "session_ended",
+            "area_built",
+            "run_ended"
+        ]
+    );
+    assert_eq!(
+        last_event(&w),
+        Event::RunEnded {
+            exit_code: 0,
+            reason: RunEndReason::StopArea,
+            detail: String::new(),
+            totals: unknown(2),
+            after: Some("08".into()),
+        }
+    );
+}
+
+/// Choice 9: `stop session --after 08` given while 07 runs lets 07's session end and 07 be
+/// merged, then stops when 08's first session ends, before its gate pass.
+#[test]
+fn session_stop_after_a_named_area() {
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![
+            vec![],
+            vec![issue(&w.cfg, "07", &[])],
+            vec![
+                issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+                issue(&w.cfg, "08", &[]),
+            ],
+        ],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    built_on_github(&mut gh, &w.cfg, "07");
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| {
+        std::fs::write(p.stop(), "session after 08\n").unwrap()
+    })];
+    starter.inner.push_session(exited(0), &[]);
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert_eq!(starter.calls.get(), 2);
+    assert!(!w.paths.stop().exists());
+    assert_eq!(
+        names(&w),
+        [
+            "run_started",
+            "session_started",
+            "session_ended",
+            "area_built",
+            "session_started",
+            "session_ended",
+            "run_ended"
+        ]
+    );
+    assert_eq!(
+        last_event(&w),
+        Event::RunEnded {
+            exit_code: 0,
+            reason: RunEndReason::StopSession,
+            detail: String::new(),
+            totals: unknown(2),
+            after: Some("08".into()),
+        }
+    );
+}
+
+/// Choice 9: a session already running when the stop naming its area is given counts: the run
+/// stops when it ends.
+#[test]
+fn session_stop_after_the_running_area() {
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| {
+        std::fs::write(p.stop(), "session after 07\n").unwrap()
+    })];
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert_eq!(starter.calls.get(), 1);
+    assert!(!w.paths.stop().exists());
+    match last_event(&w) {
+        Event::RunEnded { after, .. } => assert_eq!(after.as_deref(), Some("07")),
+        e => panic!("{e:?}"),
+    }
+}
+
+/// A `session` stop naming an area that is pending before any of its sessions does not stop
+/// the run before one: the session runs, then the run stops.
+#[test]
+fn session_stop_named_before_the_run_waits_for_a_session() {
+    let w = world(&["07"]);
+    std::fs::write(w.paths.stop(), "session after 07\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert_eq!(starter.calls().len(), 1);
+}
+
+/// Choice 9: a wait in the named area ends the run too (a GitHub outage at the start, here).
+#[test]
+fn session_stop_after_the_area_ends_its_wait() {
+    let w = world(&["07"]);
+    std::fs::write(w.paths.stop(), "session after 07\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    let starter = FakeStarter::new();
+    let parts = Parts::good();
+    let hit: Hit = |w| w.starts_with(&format!("GET {R}/issues?labels="));
+    let (got, _) = run_down(
+        &w,
+        &gh,
+        GhErrorKind::Unreachable,
+        hit,
+        6,
+        vec![],
+        &starter,
+        &parts,
+    );
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert!(starter.calls().is_empty());
+    assert!(!w.paths.stop().exists());
+    assert!(
+        slept(&w) < Duration::from_secs(3600),
+        "the wait went on: {:?}",
+        slept(&w)
+    );
+    match last_event(&w) {
+        Event::RunEnded { after, .. } => assert_eq!(after.as_deref(), Some("07")),
+        e => panic!("{e:?}"),
+    }
+}
+
+/// Choice 8: a run started past the named area (`--from`) clears the stop, says so, and goes on.
+#[test]
+fn named_stop_started_past_is_cleared() {
+    for stop in ["area after 07", "session after 07"] {
+        let w = world(&["07", "08"]);
+        std::fs::write(w.paths.stop(), format!("{stop}\n")).unwrap();
+        let mut gh = FakeGh::new();
+        issues(
+            &mut gh,
+            &w.cfg,
+            vec![vec![issue(&w.cfg, "08", &[&w.cfg.labels.built])]],
+        );
+        built_on_github(&mut gh, &w.cfg, "08");
+        let starter = FakeStarter::new();
+        let parts = Parts::good();
+        let got = run(&w, gh, &starter, &parts, Some("08"));
+        assert_eq!(got, end(0, RunEndReason::Built), "{stop}");
+        assert!(!w.paths.stop().exists(), "{stop}");
+        assert_eq!(
+            stop_cleared(&w),
+            [(
+                stop.to_string(),
+                "the run started after area 07, so it never goes through it".to_string()
+            )],
+            "{stop}"
+        );
+        let sent = parts.notifier.sent.lock().unwrap().clone();
+        assert!(
+            sent.iter().any(|(_, m)| m.contains(&format!(
+                "stop `{stop}` cleared: it cannot act: the run started after area 07"
+            ))),
+            "{stop}: {sent:?}"
+        );
+        match last_event(&w) {
+            Event::RunEnded { after, .. } => assert_eq!(after, None, "{stop}"),
+            e => panic!("{e:?}"),
+        }
+    }
+}
+
+/// Choice 8: a stop naming the last area never acts: the run that builds it clears it.
+#[test]
+fn named_stop_on_the_last_area_is_cleared() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| std::fs::write(p.stop(), "area after 07\n").unwrap())];
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(!w.paths.stop().exists());
+    assert_eq!(
+        stop_cleared(&w),
+        [(
+            "area after 07".to_string(),
+            "the run built its last area without the stop acting".to_string()
+        )]
+    );
+    assert_eq!(
+        names(&w),
+        [
+            "run_started",
+            "session_started",
+            "session_ended",
+            "area_built",
+            "stop_cleared",
+            "run_ended"
+        ]
+    );
+}
+
+/// Choice 8: a `session` stop whose area the run goes past with no session of it ending (built
+/// already) is cleared when the next area starts; a stop naming no area of the build is cleared
+/// at once.
+#[test]
+fn named_stop_passed_or_unknown_is_cleared() {
+    for (stop, detail) in [
+        (
+            "session after 07",
+            "the run went past area 07 with no session of it ending after the stop was given",
+        ),
+        ("area after 99", "area 99 is not one of the build's areas"),
+    ] {
+        let w = world(&["07", "08"]);
+        std::fs::write(w.paths.stop(), format!("{stop}\n")).unwrap();
+        let mut gh = FakeGh::new();
+        issues(
+            &mut gh,
+            &w.cfg,
+            vec![vec![
+                issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+                issue(&w.cfg, "08", &[&w.cfg.labels.built]),
+            ]],
+        );
+        built_on_github(&mut gh, &w.cfg, "07");
+        built_on_github(&mut gh, &w.cfg, "08");
+        let starter = FakeStarter::new();
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(0, RunEndReason::Built), "{stop}");
+        assert!(!w.paths.stop().exists(), "{stop}");
+        assert_eq!(
+            stop_cleared(&w),
+            [(stop.to_string(), detail.to_string())],
+            "{stop}"
+        );
+    }
+}
+
+/// An `area` stop naming an area still to come is kept while earlier areas run.
+#[test]
+fn area_stop_after_a_later_area_is_kept() {
+    let w = world(&["07", "08", "09"]);
+    std::fs::write(w.paths.stop(), "area after 09\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    // 08's look finds no issue for it after the merge: the session count runs out there.
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_ne!(got.reason, RunEndReason::StopArea);
+    assert!(stop_cleared(&w).is_empty());
+    assert_eq!(
+        read_stop(&w.paths).unwrap(),
+        Some(Stop {
+            mode: StopMode::Area,
+            after: Some("09".into())
+        })
+    );
+}
+
+/// Choice 9: a `session` stop given after the area's session ended (here during the step after
+/// it) waits for the next session of the area to end.
+#[test]
+fn session_stop_given_after_a_session_waits_for_the_next() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = Watching::new(&w.paths);
+    starter.on_doctor.set(Some(|p| {
+        std::fs::write(p.stop(), "session after 07\n").unwrap()
+    }));
+    starter.inner.push_session(exited(0), &[]);
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert!(starter.on_doctor.take().is_none(), "the login check ran");
+    assert_eq!(starter.calls.get(), 2);
+    assert!(!w.paths.stop().exists());
 }

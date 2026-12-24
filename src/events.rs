@@ -474,6 +474,10 @@ pub enum Event {
         /// and in lines from before 0.3.0.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         totals: Option<Totals>,
+        /// The area the stop obeyed named (`stop_area`, `stop_session`; 0.4.0, #114); omitted
+        /// when it named none, and in lines from before 0.4.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     /// `grant sessions` gave an area `count` more sessions.
     SessionsGranted { area: String, count: u32 },
@@ -582,6 +586,9 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
     },
+    /// A stop naming an area that the run will not obey was cleared (0.4.0, #114): `stop` as the
+    /// stop file held it (`area after 14`), `detail` why it cannot act.
+    StopCleared { stop: String, detail: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -985,15 +992,26 @@ pub fn render_text(e: &Envelope) -> String {
             reason,
             detail,
             totals,
+            after,
         } => {
             let used = match totals {
                 None => String::new(),
                 Some(t) if t.sessions == 0 => "; no session in the run".to_string(),
                 Some(t) => format!("; the run's {}", totals_text(t)),
             };
+            let after = match after {
+                Some(a) => format!(" (after area {a})"),
+                None => String::new(),
+            };
             format!(
-                "run ended, exit {exit_code}, {}{}{used}",
+                "run ended, exit {exit_code}, {}{after}{}{used}",
                 reason.as_str(),
+                detail_text(detail)
+            )
+        }
+        Event::StopCleared { stop, detail } => {
+            format!(
+                "stop `{stop}` cleared: it cannot act{}",
                 detail_text(detail)
             )
         }

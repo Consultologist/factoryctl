@@ -471,6 +471,33 @@ fn stop_file_named() {
     );
 }
 
+/// 0.4.0, #114: a pending stop naming an area is `!` naming the area and the mode, and doctor
+/// passes (`run` would start).
+#[test]
+fn stop_file_named_area_is_a_warning() {
+    for (text, words) in [
+        ("area after 07\n", "once area 07 is built"),
+        ("session after 07\n", "after the next session of area 07"),
+    ] {
+        let w = World::new();
+        w.paths.ensure().unwrap();
+        std::fs::write(w.paths.stop(), text).unwrap();
+        let gh = good_gh(&w.cfg);
+        let p = w.preflight(&gh);
+        let mut buf = Vec::new();
+        let mut r = Report::new(&mut buf, plain());
+        run_rows(&p, &no_env, &GOOD_META, &mut r);
+        assert!(!r.failed(), "{text}");
+        let out = String::from_utf8(buf).unwrap();
+        let row: Vec<&str> = out.lines().filter(|l| l.contains("stop file")).collect();
+        assert_eq!(row.len(), 1, "{out}");
+        assert!(row[0].starts_with("! stop file: "), "{out}");
+        assert!(row[0].contains(&format!("({}, in ", text.trim())), "{out}");
+        assert!(row[0].contains(words), "{out}");
+        assert!(row[0].contains("factoryctl stop clear m39"), "{out}");
+    }
+}
+
 #[test]
 fn wrong_user_named() {
     let w = World::new();

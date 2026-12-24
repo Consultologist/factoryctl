@@ -1042,6 +1042,20 @@ fn pending_stop_refused() {
     named(&errs, &["stop", "factoryctl stop clear m39"]);
 }
 
+/// 0.4.0, #114: a stop naming an area is meant for later in the run: `run` starts with it
+/// pending, and the file stays for the driver.
+#[test]
+fn pending_named_stop_runs() {
+    for text in ["area after 07\n", "session after 07\n"] {
+        let w = World::new();
+        w.paths.ensure().unwrap();
+        std::fs::write(w.paths.stop(), text).unwrap();
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        w.run(&gh, &no_env, &FakeMeta::good()).unwrap();
+        assert_eq!(std::fs::read_to_string(w.paths.stop()).unwrap(), text);
+    }
+}
+
 #[test]
 fn corrupt_stop_refused() {
     let w = World::new();

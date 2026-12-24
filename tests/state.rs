@@ -17,17 +17,51 @@ fn stop_round_trip() {
     let p = paths(t.path());
     assert_eq!(read_stop(&p).unwrap(), None);
     write_stop(&p, StopMode::Area).unwrap();
-    assert_eq!(read_stop(&p).unwrap(), Some(StopMode::Area));
+    assert_eq!(read_stop(&p).unwrap(), Some(Stop::from(StopMode::Area)));
     write_stop(&p, StopMode::Session).unwrap();
-    assert_eq!(read_stop(&p).unwrap(), Some(StopMode::Session));
+    assert_eq!(read_stop(&p).unwrap(), Some(Stop::from(StopMode::Session)));
     write_stop(&p, StopMode::Abort).unwrap();
     assert_eq!(fs::read_to_string(p.stop()).unwrap(), "abort\n");
-    assert_eq!(read_stop(&p).unwrap(), Some(StopMode::Abort));
+    assert_eq!(read_stop(&p).unwrap(), Some(Stop::from(StopMode::Abort)));
     fs::write(p.stop(), "  area \n").unwrap();
-    assert_eq!(read_stop(&p).unwrap(), Some(StopMode::Area));
+    assert_eq!(read_stop(&p).unwrap(), Some(Stop::from(StopMode::Area)));
     clear_stop(&p).unwrap();
     assert_eq!(read_stop(&p).unwrap(), None);
     clear_stop(&p).unwrap();
+}
+
+/// 0.4.0, #114: a stop naming an area is written `<mode> after <area>` and read back; the old
+/// one-word file is still read, as naming none.
+#[test]
+fn stop_after_round_trip() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    for mode in [StopMode::Area, StopMode::Session] {
+        let stop = Stop {
+            mode,
+            after: Some("14".into()),
+        };
+        write_stop(&p, stop.clone()).unwrap();
+        assert_eq!(
+            fs::read_to_string(p.stop()).unwrap(),
+            format!("{} after 14\n", mode.as_str())
+        );
+        assert_eq!(stop.text(), format!("{} after 14", mode.as_str()));
+        assert_eq!(read_stop(&p).unwrap(), Some(stop));
+    }
+    fs::write(p.stop(), " area   after  07 \n").unwrap();
+    assert_eq!(
+        read_stop(&p).unwrap(),
+        Some(Stop {
+            mode: StopMode::Area,
+            after: Some("07".into())
+        })
+    );
+    for old in ["area", "session", "abort"] {
+        fs::write(p.stop(), format!("{old}\n")).unwrap();
+        let got = read_stop(&p).unwrap().unwrap();
+        assert_eq!((got.mode.as_str(), got.after), (old, None));
+    }
 }
 
 #[test]
@@ -39,6 +73,11 @@ fn stop_garbage_is_error() {
         ("word", "now"),
         ("both", "session area"),
         ("case", "Area"),
+        ("abort after", "abort after 14"),
+        ("no area", "area after"),
+        ("not after", "area before 14"),
+        ("two areas", "area after 14 15"),
+        ("after alone", "after 14"),
     ] {
         fs::write(p.stop(), content).unwrap();
         let e = read_stop(&p).expect_err(row);

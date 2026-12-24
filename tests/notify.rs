@@ -86,6 +86,7 @@ fn notifies_table() {
                 reason: RunEndReason::Built,
                 detail: String::new(),
                 totals: None,
+                after: None,
             },
             true,
         ),

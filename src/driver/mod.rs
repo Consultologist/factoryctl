@@ -56,7 +56,7 @@ use crate::session::{
 };
 use crate::state::after::{self, AfterSession, Snapshot};
 use crate::state::{
-    AcceptRequest, Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop,
+    AcceptRequest, Counts, DriverStatus, Mode, StateError, StatePaths, Stop, StopMode, clear_stop,
     read_accept_request, read_stop,
 };
 use crate::tamper::{Checked, TamperFailure, Worktree};
@@ -108,6 +108,30 @@ pub struct Driver<'a> {
     /// Whether a `journal_missed` was notified for the session under way, or the one about to
     /// start (0.3.0, #94): once per session. Start it empty.
     pub journal_told: JournalTold,
+    /// What the run keeps for a stop naming an area (0.4.0, #114). Start it empty.
+    pub named_stop: NamedStop,
+}
+
+/// What the run keeps for a stop naming an area (0.4.0, #114): `area after <a>` is obeyed when
+/// the run starts an area after `a`, having gone through `a`; `session after <a>` at the end of
+/// the next session of `a` that ends after it was given, or of a wait in `a`. One the run passes
+/// without obeying is cleared, with `stop_cleared`.
+#[derive(Debug, Default)]
+pub struct NamedStop {
+    /// The run's areas, from `--from` on.
+    todo: std::cell::RefCell<Vec<String>>,
+    /// A `session after <the running area>` stop was pending when the area's last session ended:
+    /// the top of the next step obeys it.
+    due: std::cell::Cell<bool>,
+    /// The area the stop the run obeyed named, for `run_ended`.
+    obeyed: std::cell::RefCell<Option<String>>,
+}
+
+impl NamedStop {
+    /// The run ends on a stop naming `area`.
+    pub(super) fn obeyed(&self, area: &str) {
+        *self.obeyed.borrow_mut() = Some(area.to_string());
+    }
 }
 
 /// The area whose next session, or the session under way, has notified a `journal_missed` (0.3.0,
@@ -225,6 +249,10 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
         Err(Halt::LogFailed) => (RunEndReason::Owner, String::new()),
     };
     let end = RunEnd::of(reason);
+    let after = match end.reason {
+        RunEndReason::StopArea | RunEndReason::StopSession => d.named_stop.obeyed.take(),
+        _ => None,
+    };
     // Tried even after a failed write: the log then names the exit if it can.
     let _ = emit(
         d,
@@ -233,6 +261,7 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
             reason: end.reason.clone(),
             detail,
             totals: run_totals(d),
+            after,
         },
     );
     status.last_exit = Some(i32::from(end.code));
@@ -279,6 +308,7 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
         return Err(Halt::Setup(why));
     };
     let todo = ids.get(start..).unwrap_or_default();
+    *d.named_stop.todo.borrow_mut() = todo.to_vec();
     emit(
         d,
         Event::RunStarted {
@@ -320,6 +350,17 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
     }
     for area in todo {
         run_area(d, area, status)?;
+    }
+    // A stop naming an area that is still there was never obeyed: the run built its last area.
+    if let (Some(last), Ok(Some(stop @ Stop { after: Some(_), .. }))) =
+        (todo.last(), read_stop(d.paths))
+    {
+        stop_cleared(
+            d,
+            last,
+            &stop,
+            "the run built its last area without the stop acting".to_string(),
+        )?;
     }
     // The end of the run that built every area from `from` on: each of them is built.
     clean_logs(d, todo)?;
@@ -926,19 +967,93 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
 
 /// The top of every step: a signal, or an abort the watch saw (in a wait it cut short), then
 /// the stop file, after a session and after every wait. An `area` stop waits for the area to be
-/// merged (or to block), so it is obeyed only when `starting` an area.
+/// merged (or to block), so it is obeyed only when `starting` an area. A stop naming an area
+/// (0.4.0, #114): [`named_stop`].
 fn top_of_step(d: &Driver, area: &str, starting: bool) -> Step {
     if let Some(i) = d.clock.interrupted() {
         return interrupt(d, i);
     }
+    // Only the top right after the session that set it may use it.
+    let due = d.named_stop.due.replace(false);
     match read_stop(d.paths) {
         Ok(None) => Ok(()),
-        Ok(Some(StopMode::Session)) => obey(d, RunEndReason::StopSession),
-        Ok(Some(StopMode::Abort)) => obey(d, RunEndReason::StopAbort),
-        Ok(Some(StopMode::Area)) if starting => obey(d, RunEndReason::StopArea),
-        Ok(Some(StopMode::Area)) => Ok(()),
+        Ok(Some(Stop {
+            mode: StopMode::Abort,
+            ..
+        })) => obey(d, RunEndReason::StopAbort),
+        Ok(Some(Stop { mode, after: None })) => match mode {
+            StopMode::Area if !starting => Ok(()),
+            StopMode::Area => obey(d, RunEndReason::StopArea),
+            _ => obey(d, RunEndReason::StopSession),
+        },
+        Ok(Some(stop)) => named_stop(d, area, starting, due, stop),
         Err(e) => owner(d, area, OwnerReason::Config, e.to_string()),
     }
+}
+
+/// A stop naming an area at the top of a step in `area` (0.4.0, #114). When `starting` an area:
+/// `area after <a>` is obeyed once the run has gone through `a`; a stop naming an area the run
+/// has passed (a `session` stop whose area had no session end after it), started past, or that
+/// is not one of the build's, is cleared ([`stop_cleared`]). Otherwise `session after <area>` is
+/// obeyed when `due`: it was pending when the area's last session ended.
+fn named_stop(d: &Driver, area: &str, starting: bool, due: bool, stop: Stop) -> Step {
+    let Some(named) = stop.after.clone() else {
+        return Ok(());
+    };
+    if !starting {
+        if stop.mode == StopMode::Session && named == area && due {
+            d.named_stop.obeyed(&named);
+            return obey(d, RunEndReason::StopSession);
+        }
+        return Ok(());
+    }
+    let (at_named, at_area) = {
+        let todo = d.named_stop.todo.borrow();
+        let at = |a: &str| todo.iter().position(|id| id == a);
+        (at(&named), at(area))
+    };
+    let Some(at_area) = at_area else {
+        return Ok(());
+    };
+    let detail = match at_named {
+        Some(n) if n >= at_area => return Ok(()),
+        Some(_) if stop.mode == StopMode::Area => {
+            d.named_stop.obeyed(&named);
+            return obey(d, RunEndReason::StopArea);
+        }
+        Some(_) => format!(
+            "the run went past area {named} with no session of it ending after the stop was given"
+        ),
+        None if d.cfg.areas.ids.contains(&named) => {
+            format!("the run started after area {named}, so it never goes through it")
+        }
+        None => format!("area {named} is not one of the build's areas"),
+    };
+    stop_cleared(d, area, &stop, detail)
+}
+
+/// Clears a stop naming an area that the run will not obey (0.4.0, #114, choice 8), and says so
+/// with `stop_cleared`. One that cannot be removed stops the run for the owner, since every step
+/// would meet it again.
+fn stop_cleared(d: &Driver, area: &str, stop: &Stop, detail: String) -> Step {
+    if let Err(e) = clear_stop(d.paths) {
+        return owner(
+            d,
+            area,
+            OwnerReason::Config,
+            format!(
+                "the stop `{}` cannot act ({detail}), and removing it failed: {e}",
+                stop.text()
+            ),
+        );
+    }
+    emit(
+        d,
+        Event::StopCleared {
+            stop: stop.text(),
+            detail,
+        },
+    )
 }
 
 /// Stops on the stop file: removes it, so the next `run` starts cleanly. A signal is not the
@@ -1384,6 +1499,16 @@ fn after_session(
     exit: Option<i32>,
     login: Login,
 ) -> Step {
+    // A `session after <this area>` stop given before the session ended is obeyed at the top
+    // of the next step (0.4.0, #114, choice 9); one given later waits for the next session.
+    if let Ok(Some(Stop {
+        mode: StopMode::Session,
+        after: Some(a),
+    })) = read_stop(d.paths)
+        && a == run.area
+    {
+        d.named_stop.due.set(true);
+    }
     if exit.is_some() && run.after.exit != exit {
         save_exit(d, run, exit)?;
     }
@@ -1423,16 +1548,23 @@ enum Retry {
 }
 
 /// What asks the run to stop now, away from the top of the loop: an interrupt, then the stop
-/// file (an `area` stop is not obeyed mid-area; `abort` is as `session`). `Err`: the stop file
-/// cannot be read.
+/// file (an `area` stop is not obeyed mid-area, nor one naming an area; `abort` is as
+/// `session`). `Err`: the stop file cannot be read.
 fn stop_asked(d: &Driver) -> Result<Option<RunEndReason>, String> {
     if let Some(i) = d.clock.interrupted() {
         return Ok(Some(interrupt_reason(i)));
     }
+    // A stop naming an area acts only at the top of a step, or in a wait ([`named_stop`]).
     match read_stop(d.paths) {
-        Ok(None) | Ok(Some(StopMode::Area)) => Ok(None),
-        Ok(Some(StopMode::Session)) => Ok(Some(RunEndReason::StopSession)),
-        Ok(Some(StopMode::Abort)) => Ok(Some(RunEndReason::StopAbort)),
+        Ok(Some(Stop {
+            mode: StopMode::Abort,
+            ..
+        })) => Ok(Some(RunEndReason::StopAbort)),
+        Ok(Some(Stop {
+            mode: StopMode::Session,
+            after: None,
+        })) => Ok(Some(RunEndReason::StopSession)),
+        Ok(_) => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -2092,6 +2224,7 @@ pub fn record_setup_failure(
         detail: problems.join("; "),
         // The checks failed before any session.
         totals: Some(crate::state::Totals::default()),
+        after: None,
     };
     let written = paths
         .ensure()

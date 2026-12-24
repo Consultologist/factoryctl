@@ -200,6 +200,7 @@ fn run(w: &World, gh: &FakeGh, starter: &FakeStarter) -> RunEnd {
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     run_driver(&d, None)
 }
