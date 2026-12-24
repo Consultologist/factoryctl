@@ -17,7 +17,7 @@ use super::{Driver, RETRY, Step, emit, interrupt, owner, owner_or_interrupt};
 use crate::events::{Event, OwnerReason, WaitWhy};
 use crate::gate::receipt_ok;
 use crate::github::area::{
-    area_head, area_issues, issues_by_area, merged_area_pr, numbers_and_creators,
+    AreaIssue, area_head, area_issues, issues_by_area, merged_area_pr, numbers_and_creators,
 };
 use crate::github::comments::{IssueLook, is_owner, look};
 use crate::session::Interrupt;
@@ -32,6 +32,9 @@ pub(super) enum Looked {
     Clean {
         record: Record,
         looks: BTreeMap<String, (u64, IssueLook)>,
+        /// The areas' issues as this look read them: the pass that follows reads them here,
+        /// not again (0.4.0, #128).
+        issues: BTreeMap<String, Vec<AreaIssue>>,
     },
     /// Stop for the owner, naming the area where it was found.
     Stop(String, OwnerReason, String),
@@ -84,7 +87,18 @@ pub(super) fn look_all(d: &Driver, area: &str) -> Step<Looked> {
     };
     let mut rereads = 0;
     loop {
-        match look_once(d, &record) {
+        // Read again with every try: a second look may be for a late answer about an issue.
+        let issues = match tried(d.clock, || issues_by_area(d.gh, d.cfg)) {
+            Ok(i) => i,
+            Err(e) => {
+                let (e, outage) = failed_read("finding the areas' issues".to_string(), &e);
+                if outage {
+                    return Ok(Looked::Outage(e));
+                }
+                return Ok(Looked::Stop(area.to_string(), OwnerReason::GithubError, e));
+            }
+        };
+        match look_once(d, &record, &issues) {
             Err((e, true)) => return Ok(Looked::Outage(e)),
             Err((e, false)) => {
                 return Ok(Looked::Stop(area.to_string(), OwnerReason::GithubError, e));
@@ -127,6 +141,7 @@ pub(super) fn look_all(d: &Driver, area: &str) -> Step<Looked> {
                 return Ok(Looked::Clean {
                     record: next,
                     looks,
+                    issues,
                 });
             }
         }
@@ -138,13 +153,16 @@ fn failed_read(what: String, e: &crate::github::GhError) -> (String, bool) {
     (format!("{what}: {e}"), e.kind.waits())
 }
 
-/// One read of every area against `record`. A GitHub read that fails three times, a minute
-/// apart, is the `Err`, with whether it is an outage to wait out.
-fn look_once(d: &Driver, record: &Record) -> Result<Once, (String, bool)> {
+/// One read of every area against `record`, its issues as `by_area` lists them. A GitHub read
+/// that fails three times, a minute apart, is the `Err`, with whether it is an outage to wait
+/// out.
+fn look_once(
+    d: &Driver,
+    record: &Record,
+    by_area: &BTreeMap<String, Vec<AreaIssue>>,
+) -> Result<Once, (String, bool)> {
     let (gh, cfg, clock) = (d.gh, d.cfg, d.clock);
     let owner = &cfg.gate.owner;
-    let by_area = tried(clock, || issues_by_area(gh, cfg))
-        .map_err(|e| failed_read("finding the areas' issues".to_string(), &e))?;
     let mut next = Record::default();
     let mut looks = BTreeMap::new();
     let mut edited = Vec::new();
@@ -301,7 +319,7 @@ pub(super) fn after_step(
         // session may have broken one, even when the driver died after it.
         super::login::login_check(d, area, after.session, status, last_why, login)?;
         let record = match look_all(d, area)? {
-            Looked::Clean { record, looks } => {
+            Looked::Clean { record, looks, .. } => {
                 if after.exit == Some(0) {
                     Some((record, looks))
                 } else {

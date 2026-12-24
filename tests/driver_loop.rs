@@ -6,6 +6,7 @@ mod common;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -12327,4 +12328,125 @@ fn journal_missed_once_across_retries() {
     assert_eq!(starter.calls().len(), 1);
     assert_eq!(count_of(&w, "journal_missed"), 5);
     assert_eq!(journal_notices(&parts), 1);
+}
+
+// ---- the issue list, once per pass (0.4.0, #128) ----
+
+/// How many times the area issues' list was read.
+fn issue_list_reads(gh: &FakeGh) -> usize {
+    let list = format!("{R}/issues?labels=");
+    let calls = gh.calls();
+    calls
+        .iter()
+        .filter(|(_, p, _)| p.starts_with(&list))
+        .count()
+}
+
+/// The measurement of #128: the walk over twenty built areas to the first unbuilt one, its GitHub
+/// reads counted by kind and printed for CI's log. The walk is the look at the run's start and one
+/// pass (a look and an area pass) per area; no session is left, so it ends at area 21.
+#[test]
+fn a_run_over_twenty_built_areas_counts_its_reads() {
+    let ids: Vec<String> = (1..=21).map(|n| format!("{n:02}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut w = owner_issues(&ids);
+    w.cfg.sessions.max_sessions = 0;
+    let mut gh = FakeGh::new();
+    let built = [w.cfg.labels.built.as_str()];
+    let list = ids.iter().map(|&a| {
+        let labels: &[&str] = if a == "21" { &[] } else { &built };
+        by(issue(&w.cfg, a, labels), "owner")
+    });
+    let list: Vec<Value> = list.collect();
+    issues(&mut gh, &w.cfg, vec![list]);
+    for a in ids.iter().filter(|a| **a != "21") {
+        built_on_github(&mut gh, &w.cfg, a);
+    }
+    no_pr(&mut gh, &w.cfg, "21");
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+
+    let calls = gh.calls();
+    let pulls = |state: &str| {
+        let want = format!("{R}/pulls?state={state}&");
+        calls
+            .iter()
+            .filter(|(_, p, _)| p.starts_with(&want))
+            .count()
+    };
+    let (lists, merged, open) = (issue_list_reads(&gh), pulls("closed"), pulls("open"));
+    let comments = gh.comment_reads().len();
+    let all = calls.len() + comments;
+    // Straight to stderr, past the test harness's capture, so that CI's log shows the counts.
+    let _ = writeln!(
+        std::io::stderr(),
+        "20 built areas and 1 unbuilt, GitHub reads: issue list {lists}, merged PRs {merged}, \
+         comments {comments}, open PRs {open}, all {all}"
+    );
+    // The start's look and 21 passes. Each look reads the merged PR of all 20 built areas, and
+    // each pass one more for its own area; the comments are the unbuilt area's, once per look.
+    assert_eq!(lists, 22);
+    assert_eq!(merged, 22 * 20 + 21);
+    assert_eq!(comments, 22);
+}
+
+/// The look's list serves its pass: one read for each look (at the start, in each pass, just
+/// before a session and after it), whatever the number of areas, and none more.
+#[test]
+fn the_issue_list_is_read_once_per_pass() {
+    let mut w = world(&["07", "08"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    let list = vec![
+        issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+        issue(&w.cfg, "08", &[]),
+    ];
+    issues(&mut gh, &w.cfg, vec![list]);
+    built_on_github(&mut gh, &w.cfg, "07");
+    no_pr(&mut gh, &w.cfg, "08");
+    let starter = finishing(1);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 1);
+    // The start; area 07's pass; area 08's two passes; the looks just before and just after its
+    // session.
+    assert_eq!(issue_list_reads(&gh), 6);
+}
+
+/// The issue list is the look's read (0.4.0, #128): tried three times, a minute apart, before the
+/// owner is needed; one failure is read again and the run goes on.
+#[test]
+fn the_looks_issue_list_is_tried_three_times() {
+    let bad = || GhError {
+        status: Some(502),
+        message: "Bad Gateway".into(),
+        kind: factoryctl::github::GhErrorKind::Other,
+    };
+    for failures in [1, 3] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        // Scripted before the list itself, so answered first.
+        for _ in 0..failures {
+            let first = format!("{}#0", issues_path(&w.cfg));
+            gh.on(Method::Get, &first, Err(bad()));
+        }
+        let built = issue(&w.cfg, "07", &[&w.cfg.labels.built]);
+        issues(&mut gh, &w.cfg, vec![vec![built]]);
+        built_on_github(&mut gh, &w.cfg, "07");
+        let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+        if failures == 1 {
+            assert_eq!(got, end(0, RunEndReason::Built));
+            assert_eq!(w.clock.sleeps(), [MINUTE]);
+        } else {
+            assert_eq!(got, end(3, RunEndReason::Owner));
+            assert_eq!(w.clock.sleeps(), [MINUTE; 2]);
+            assert_eq!(issue_list_reads(&gh), 3);
+            let (reason, detail) = owner_event(&w);
+            assert_eq!(reason, OwnerReason::GithubError);
+            assert_eq!(
+                detail,
+                "finding the areas' issues: GitHub: Bad Gateway (HTTP 502)"
+            );
+        }
+    }
 }

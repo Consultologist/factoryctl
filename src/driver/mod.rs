@@ -45,6 +45,7 @@ use crate::fingerprint::{collect_tree, content_hash, normalised};
 use crate::gate::commits::Squashed;
 use crate::gate::run::Clock;
 use crate::github::Gh;
+use crate::github::area::AreaIssue;
 use crate::github::area::area_branch;
 use crate::notify::{Notifier, notifies};
 use crate::protected::Protected;
@@ -439,11 +440,23 @@ fn looked(
     }
 }
 
-/// A look at every unbuilt area: what is recorded of `area`, an outage (`Err`, what failed: the
+/// What a pass takes from its look, for its area.
+struct PassLook {
+    record: crate::state::comments::AreaRecord,
+    /// The area's issues (0.4.0, #128: read once per pass).
+    issues: Vec<AreaIssue>,
+}
+
+/// A look at every unbuilt area: what it gives of `area`, an outage (`Err`, what failed: the
 /// caller waits it out), or the run ends.
-fn look_record(d: &Driver, area: &str) -> Step<Result<crate::state::comments::AreaRecord, String>> {
+fn look_record(d: &Driver, area: &str) -> Step<Result<PassLook, String>> {
     match look_all(d, area)? {
-        Looked::Clean { record, .. } => Ok(Ok(record.area(area))),
+        Looked::Clean {
+            record, mut issues, ..
+        } => Ok(Ok(PassLook {
+            record: record.area(area),
+            issues: issues.remove(area).unwrap_or_default(),
+        })),
         Looked::Outage(detail) => Ok(Err(detail)),
         Looked::Stop(a, reason, detail) => owner_or_interrupt(d, &a, reason, detail),
         Looked::Interrupted(i) => interrupt(d, i),
@@ -694,8 +707,8 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         top_of_step(d, area, starting)?;
         starting = false;
         // The look of each pass, every unbuilt area, before anything else.
-        let record = match look_record(d, area)? {
-            Ok(r) => r,
+        let PassLook { record, issues } = match look_record(d, area)? {
+            Ok(l) => l,
             Err(detail) => {
                 github_wait(d, area, &mut rows.last_why, status, detail)?;
                 continue;
@@ -717,7 +730,16 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 }
             }
         }
-        let next = area_pass(d.gh, d.clock, d.cfg, d.protected, area, &record, d.paths);
+        let next = area_pass(
+            d.gh,
+            d.clock,
+            d.cfg,
+            d.protected,
+            area,
+            &issues,
+            &record,
+            d.paths,
+        );
         // A wait cut short by an interrupt ends with what it had ("not yet", or a GitHub error
         // that might have cleared): the run ends on the interrupt instead. A merge whose marking
         // failed (`MergedNotMarked`) is never hidden so: it stays the owner's.
@@ -1103,7 +1125,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // The look just before the session is counted: every unbuilt area, and the snapshot the step
     // after the session marks from.
     let snapshot = match look_all(d, area)? {
-        Looked::Clean { record, looks } => snapshot_of(&record, &looks, area),
+        Looked::Clean { record, looks, .. } => snapshot_of(&record, &looks, area),
         Looked::Outage(detail) => return github_wait(d, area, &mut rows.last_why, status, detail),
         Looked::Stop(a, reason, detail) => return owner_or_interrupt(d, &a, reason, detail),
         Looked::Interrupted(i) => return interrupt(d, i),
@@ -1448,7 +1470,7 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
         return Ok(Retry::Owner((area, reason, why)));
     }
     match look_all(d, &area)? {
-        Looked::Clean { record, looks } => {
+        Looked::Clean { record, looks, .. } => {
             // The new snapshot replaces the old, and so do the rulings sent (B7): never an old
             // snapshot resent.
             run.after.snapshot = snapshot_of(&record, &looks, &area);
