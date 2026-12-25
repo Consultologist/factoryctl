@@ -458,6 +458,13 @@ if [ "$(mode_of "$j")" = "644 root:root" ] && cmp -s "$j" "$src/packaging/system
     pass journal_socket_drop_in
 else fail journal_socket_drop_in "$(mode_of "$j")"; fi
 
+# journal_varlink_drop_in: the namespace's varlink socket, a unit of its own, root's alone too (0.4.0, #130)
+j="/usr/lib/systemd/system/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf"
+if [ "$(mode_of "$j")" = "644 root:root" ] && cmp -s "$j" "$src/packaging/systemd/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf" \
+    && grep -qx 'SocketMode=0600' "$j"; then
+    pass journal_varlink_drop_in
+else fail journal_varlink_drop_in "$(mode_of "$j")"; fi
+
 # man
 if man -w factoryctl 2>/dev/null | grep -q '\.gz$' \
     && man -w factoryctl-stop-abort 2>/dev/null | grep -q '\.gz$' && MANWIDTH=200 man factoryctl 2>/dev/null | col -b | grep -q 'EXIT STATUS'; then

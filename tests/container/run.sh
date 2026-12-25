@@ -720,6 +720,8 @@ sh /usr/local/libexec/view.sh "$H" > "$H/Projects/.session-view" 2>&1
 say "known-hosts-first-line $(head -n1 "$H/.ssh/known_hosts" | sha256sum | cut -c1-64)"
 say "id uid=$(id -u) user=$(id -un) HOME=$HOME PATH=$PATH"
 say "home $(stat -f -c %T "$H") $(stat -c '%U:%G %a' "$H")"
+# #123: the last two words of claude's own argv (this script's parent is the stub claude).
+say "argv-tail $(tr '\0' '\n' < /proc/$PPID/cmdline | tail -n 2 | tr '\n' ' ')"
 say "home-entries $(ls -A "$H" | tr '\n' ' ')"
 for t in Projects ms-playwright; do
     say "mount-$t $(awk -v m="$H/$t" '$5 == m { print $6 }' /proc/self/mountinfo)"
@@ -787,6 +789,8 @@ check "12. nothing changed: the stub's two lines, as builder in the area's workt
 check "12. a session runs no git of its own before claude (0.3.0: the update is a request of its own): the checkout's FETCH_HEAD and HEAD's reflog unchanged, no housekeeping or update line" \
     sh -c '[ -n "$1" ] && [ "$1" = "$2" ] && ! grep -q -e "^housekeeping" -e "^update" -e "^factoryctl: update" "$3"' _ "$marks0" "$(git_marks)" "$WORK/a.out"
 check "12. nothing changed: the session ran once" [ "$(runs)" = "$((r0 + 1))" ]
+check "12. (0.4.0, #123) claude's argv ends with --effort high, the tool's level, and the reply names it and where it came from" \
+    sh -c '[ "$1" = "--effort high " ] && grep -qxF "effort high (the server'"'"'s settings)" "$2"' _ "$(act a argv-tail)" "$WORK/a.out"
 check "12. nothing changed: last line factoryctl: exit 0, the only exit line" \
     sh -c "[ \"\$(tail -n1 '$WORK/a.out')\" = 'factoryctl: exit 0' ] && [ \"\$(grep -c '^factoryctl: exit' '$WORK/a.out')\" = 1 ]"
 env_ready=$(stoppost_env)
@@ -932,6 +936,23 @@ check "K1. the checkout is at the server's new commit" \
     [ "$(as_builder 'git -C ~/Projects/m39 log -1 --format="%H %s"')" = "$k_main Second commit" ]
 connect driver 'update m39 00' k1-again
 check "K1. the next update: update current" [ "$(sed -n 2p "$WORK/k1-again.out")" = "factoryctl: update current" ]
+# WT (0.4.0, #121): the update makes the area's worktree. The setup's, made by git as the update
+# makes it, passed the update's shape check above (update current, not worktree-failed): git writes
+# the worktree's .git as one absolute gitdir line. With the worktree and its branch removed, the
+# update makes them again, from the integration branch on the server, of the same shape.
+WT_GIT=/home/builder/Projects/worktrees/m39-area-00/.git
+check "WT. the setup's worktree of area 00: its .git is the one line gitdir: <checkout>/.git/worktrees/m39-area-00" \
+    [ "$(as_builder "cat $WT_GIT")" = "gitdir: /home/builder/Projects/m39/.git/worktrees/m39-area-00" ]
+as_builder 'cd ~/Projects/m39 && git worktree remove --force ../worktrees/m39-area-00 && git branch -q -D m39-area-00'
+connect driver 'update m39 00' wt-made
+wt_made() {
+    [ "$(sed -n 2p "$WORK/wt-made.out")" = "factoryctl: update current" ] && [ "$(tail -n1 "$WORK/wt-made.out")" = "factoryctl: exit 0" ] &&
+        [ "$(as_builder "cat $WT_GIT")" = "gitdir: /home/builder/Projects/m39/.git/worktrees/m39-area-00" ] &&
+        [ "$(as_builder 'git -C ~/Projects/worktrees/m39-area-00 branch --show-current')" = m39-area-00 ] &&
+        [ "$(as_builder 'git -C ~/Projects/worktrees/m39-area-00 rev-parse HEAD')" = "$(as_builder 'git -C ~/Projects/m39 rev-parse refs/remotes/origin/m39-build')" ] &&
+        [ -z "$(as_builder 'git -C ~/Projects/m39 config --get branch.m39-area-00.remote || true')" ]
+}
+check "WT. with no worktree and no branch, the update makes both: update current, exit 0, the .git line absolute, on m39-area-00 at the server's m39-build, with no upstream" wt_made
 planted=$(as_builder 'ls -A ~/Projects | grep "^planted-ran" || true')
 check "8. no planted git, claude, ssh, gh, ssh config or hook ever ran (no mark in ~/Projects)" [ -z "$planted" ]
 
@@ -2690,8 +2711,9 @@ r_reset() {
 r_record() {
     as_driver "printf '{\"format\":1,\"areas\":{\"00\":{\"issue\":50,\"comments\":[{\"id\":101,\"body\":\"Use the second design.\",\"last_edited_at\":null,\"edits\":[],\"read\":$1}],\"accepted_deletions\":[]}}}\n' > $STATE/comments.json && chmod 0600 $STATE/comments.json"
 }
-# r_run <name> [stop-area|stop-abort]: run foreground (the stop written once a session starts,
-# when asked: `stop area`, or `stop abort` once the session's actions have begun); its output in
+# r_run <name> [stop-area|stop-area-after|stop-abort]: run foreground (the stop written once a
+# session starts, when asked: `stop area`, `stop area --after 00` (0.4.0, #114), or `stop abort`
+# once the session's actions have begun); its output in
 # $WORK/<name>-run.out, its events in $WORK/<name>-log.out, exit R_RC
 r_run() {
     local name=$1 stop=${2:-} lines
@@ -2708,6 +2730,8 @@ r_run() {
             if [ '$stop' = stop-abort ]; then
                 for _ in \$(seq 1 300); do [ -e /home/builder/Projects/.r-long ] && break; sleep 0.1; done
                 factoryctl stop abort m39 > /dev/null
+            elif [ '$stop' = stop-area-after ]; then
+                factoryctl stop area m39 --after 00 > /tmp/r-stop.out 2>&1
             else
                 factoryctl stop area m39 > /dev/null
             fi
@@ -2753,6 +2777,22 @@ r_run r2 stop-area
 check "R2. a session with a valid receipt: the ruling read, PR #12 merged, area_built, exit 0" \
     sh -c '[ "$1" = 0 ] && grep -q "\"event\":\"area_built\"" "$2"' _ "$R_RC" "$WORK/r2-log.out"
 check "R2. exactly the merge call was made" r_merged
+
+# NS (0.4.0, #114): the same, with `stop area --after 00` given while area 00's session runs: the
+# stop names the running area, the area merges, and the run stops before area 01 starts, saying
+# which area the stop named.
+r_reset 7
+r_comments 0 "[$RULING]" '[]'
+r_comments 1 "[$RULING,$RECEIPT]" '[]'
+r_run ns stop-area-after
+in_c cat /tmp/r-stop.out >"$WORK/ns-stop.out" 2>&1 || true
+say "   ns: stop area m39 --after 00: $(tr '\n' ' ' <"$WORK/ns-stop.out")"
+check "NS. stop area --after 00, given during area 00's session, is set: \"Stop area after 00 set\"" \
+    grep -qF "Stop area after 00 set for build m39" "$WORK/ns-stop.out"
+check "NS. the named stop acts: area 00 merged (area_built), then run_ended stop_area naming area 00, exit 0, and no session of area 01" \
+    sh -c '[ "$1" = 0 ] && grep -q "\"event\":\"area_built\"" "$2" && grep "\"event\":\"run_ended\"" "$2" | grep "\"reason\":\"stop_area\"" | grep -q "\"after\":\"00\"" && ! grep "\"event\":\"session_started\"" "$2" | grep -q "\"area\":\"01\""' \
+    _ "$R_RC" "$WORK/ns-log.out"
+check "NS. the stop file was removed" as_driver "! test -e $STATE/stop"
 
 # R3: the owner's own edit of a read ruling does not stop the run: comments_updated, then the
 # gate holds it (no session left: exit 4).
@@ -4003,16 +4043,31 @@ J6_CAT=$(as_root 'mv /etc/systemd/journald.conf /root/journald.conf.before-j6
     mv /root/journald.conf.before-j6 /etc/systemd/journald.conf' 2>&1 || true)
 say "   J6: cat-config with no /etc/systemd/journald.conf: $(grep -E '^# /|^exit ' <<<"$J6_CAT" | tr '\n' '|')"
 # J7 (#130): the varlink socket's mode as the rows left it, and after journald of the namespace is
-# restarted and reloaded. reset-failed: the J rows' restarts count towards systemd's start limit.
+# restarted and reloaded; then the upgrade from 0.3.0 (docs/08): the socket made 0666 as 0.3.0
+# left it, then daemon-reload and a restart of the varlink socket's own unit, as the upgrade says.
+# Every step's exit status is kept, so a step that did not act fails the row. reset-failed: the J
+# rows' restarts count towards systemd's start limit.
 j_vl_mode() { in_c stat -c '%F %a' "$J_DIR/io.systemd.journal" 2>&1 || true; }
+j7_reset() { as_root 'systemctl reset-failed systemd-journald@factoryctl.service systemd-journald-varlink@factoryctl.socket 2>/dev/null || true'; }
 J7_BEFORE=$(j_vl_mode)
-as_root 'systemctl reset-failed systemd-journald@factoryctl.service 2>/dev/null; systemctl restart systemd-journald@factoryctl.service; sleep 1'
+j7_reset
+J7_RC1=0; as_root 'systemctl restart systemd-journald@factoryctl.service && sleep 1' || J7_RC1=$?
 J7_AFTER=$(j_vl_mode)
-as_root 'systemctl daemon-reload; systemctl reset-failed systemd-journald@factoryctl.service 2>/dev/null; systemctl restart systemd-journald@factoryctl.service; sleep 1'
+j7_reset
+J7_RC2=0; as_root 'systemctl daemon-reload && systemctl restart systemd-journald@factoryctl.service && sleep 1' || J7_RC2=$?
 J7_RELOADED=$(j_vl_mode)
-say "   J7: io.systemd.journal before: $J7_BEFORE; after a restart: $J7_AFTER; after daemon-reload and a restart: $J7_RELOADED"
-j7() { [ "$J7_BEFORE" = "socket 600" ] && [ "$J7_AFTER" = "socket 600" ] && [ "$J7_RELOADED" = "socket 600" ]; }
-check "J7. the varlink socket is 0600, also after a restart of the namespace's journald" j7
+J7_RC3=0; in_c chmod 0666 "$J_DIR/io.systemd.journal" || J7_RC3=$?
+J7_OPENED=$(j_vl_mode)
+j7_reset
+J7_RC4=0; as_root 'systemctl daemon-reload' || J7_RC4=$?
+J7_RC5=0; as_root 'systemctl restart systemd-journald-varlink@factoryctl.socket && sleep 1' || J7_RC5=$?
+J7_UPGRADED=$(j_vl_mode)
+say "   J7: io.systemd.journal before: $J7_BEFORE; after a restart (exit $J7_RC1): $J7_AFTER; after daemon-reload and a restart (exit $J7_RC2): $J7_RELOADED"
+say "   J7: made 0666 (exit $J7_RC3): $J7_OPENED; after daemon-reload (exit $J7_RC4) and a restart of systemd-journald-varlink@factoryctl.socket (exit $J7_RC5): $J7_UPGRADED"
+j7() { [ "$J7_BEFORE" = "socket 600" ] && [ "$J7_RC1" = 0 ] && [ "$J7_AFTER" = "socket 600" ] && [ "$J7_RC2" = 0 ] && [ "$J7_RELOADED" = "socket 600" ]; }
+check "J7. the varlink socket is 0600, also after a restart of the namespace's journald, and after daemon-reload and another (each exit 0)" j7
+j7_upgrade() { [ "$J7_RC3" = 0 ] && [ "$J7_OPENED" = "socket 666" ] && [ "$J7_RC4" = 0 ] && [ "$J7_RC5" = 0 ] && [ "$J7_UPGRADED" = "socket 600" ]; }
+check "J7. the upgrade from 0.3.0: a varlink socket at 0666, then daemon-reload and a restart of systemd-journald-varlink@factoryctl.socket (each exit 0): 0600" j7_upgrade
 in_c factoryctl doctor m39 >"$WORK/j6-doctor.out" 2>&1 || true
 check "J6. after the J rows, doctor m39 as root: ✓ journal socket and ✓ journal settings again" \
     sh -c 'grep -q "^✓ journal socket" "$1" && grep -q "^✓ journal settings" "$1"' _ "$WORK/j6-doctor.out"
