@@ -694,6 +694,10 @@ struct World {
     seen: std::cell::RefCell<Seen>,
     /// How many times the root step looked at the request.
     peeks: std::cell::Cell<u32>,
+    /// Who holds the server lock, as the root step reads it from the kernel (`/proc/locks`):
+    /// `None` for no holder; and the device and inode it was asked about.
+    holder: std::cell::RefCell<Result<Option<u32>, String>>,
+    holder_asked: std::cell::RefCell<Vec<(u64, u64)>>,
 }
 
 impl World {
@@ -716,6 +720,8 @@ impl World {
                 area: "07".to_string(),
             }),
             peeks: std::cell::Cell::new(0),
+            holder: std::cell::RefCell::new(Ok(None)),
+            holder_asked: std::cell::RefCell::new(Vec::new()),
         };
         // The server lock, as the package makes it (choice 3, #80), free.
         common::server_lock_in(&w.tmp.path().join("run"));
@@ -860,6 +866,10 @@ impl World {
                 self.seen.borrow().clone()
             },
             server_lock: common::server_lock_at(&self.server_lock()),
+            lock_holder: &|dev, ino| {
+                self.holder_asked.borrow_mut().push((dev, ino));
+                self.holder.borrow().clone()
+            },
         })
     }
     fn run(&self) -> (String, ExitCode) {
@@ -2730,7 +2740,7 @@ fn accept_config_hash_matches_the_root_step() {
         lock_dir: &lock_dir,
         notifier: &factoryctl::notify::NoNotify,
         now: time::OffsetDateTime::UNIX_EPOCH,
-        server_lock: factoryctl::state::lock::ServerLockAt::installed(),
+        server_lock: common::unused_server_lock(),
     };
     let template = w.template();
     stage::config(&env, &template, &mut Vec::new()).unwrap();
@@ -5104,32 +5114,40 @@ fn builds_apart_refuses_each_clash() {
     }
 }
 
-/// Choice 3 (#80): while another build holds the server lock, the root step refuses a `session`
-/// request (and a request it cannot see), naming the holder, with the driver's word for an
-/// owner's stop, journaled; an `update` or `doctor` request is not refused for it, and neither
-/// is a session while the lock is free or this build holds it. The request is looked at once.
+/// Choice 3 (#80): the root step tells who holds the server lock by the holder's user id, as the
+/// kernel reports it (`/proc/locks`, then the process's status), never by the name written in the
+/// file, which any driver user can rewrite. Another user holding it (or one that cannot be told)
+/// refuses a `session` request (and one it cannot see), naming the file's holder only for
+/// display, with the driver's word for an owner's stop, journaled; an `update` or `doctor` request
+/// is not refused for it; nobody holding it, or the build's own driver user, lets the session
+/// start. The request is looked at once.
 #[test]
 fn session_refused_while_another_build_holds_the_server_lock() {
+    use std::os::unix::fs::MetadataExt;
     let w = World::new().accepted();
-    let at_path = w.server_lock();
-    let at = common::server_lock_at(&at_path);
-    let par = at.acquire("par").unwrap();
+    let driver = nix::unistd::geteuid().as_raw();
+    let meta = fs::metadata(w.server_lock()).unwrap();
+    // Another process holds it, the file saying `m39` (forged): refused.
+    fs::write(w.server_lock(), "m39").unwrap();
+    *w.holder.borrow_mut() = Ok(Some(driver + 1));
     w.peeks.set(0);
     let got = w.run();
-    assert_refused(&got, "build par is running");
+    assert_refused(&got, "holds the server lock");
     assert!(
-        got.0.starts_with("factoryctl: refused several_builds: ")
-            && got.0.contains("build par is running")
-            && got.0.contains("m39"),
+        got.0.starts_with("factoryctl: refused several_builds: ") && got.0.contains("m39"),
         "{got:?}"
     );
     assert_eq!(w.peeks.get(), 1, "the request was not looked at once");
+    assert_eq!(
+        w.holder_asked.borrow().last(),
+        Some(&(meta.dev(), meta.ino())),
+        "asked about another file"
+    );
     let f = w.journal.last();
     assert_eq!(field(&f, "FACTORYCTL_DECISION"), Some("refused"));
     assert_eq!(field(&f, "FACTORYCTL_REQUEST"), Some("session"));
     *w.seen.borrow_mut() = Seen::Unknown("no request line".into());
-    let got = w.run();
-    assert!(got.0.contains("build par is running"), "{got:?}");
+    assert_refused(&w.run(), "holds the server lock");
     for seen in [Seen::Update, Seen::Doctor] {
         *w.seen.borrow_mut() = seen.clone();
         assert_eq!(
@@ -5138,7 +5156,82 @@ fn session_refused_while_another_build_holds_the_server_lock() {
             "{seen:?}"
         );
     }
-    drop(par);
+    *w.seen.borrow_mut() = Seen::Session {
+        area: "07".to_string(),
+    };
+    // The holder cannot be told: refused (never let through).
+    *w.holder.borrow_mut() = Err("/proc/locks: cannot be read".into());
+    assert_refused(&w.run(), "/proc/locks");
+    // m39's own driver user holds it, the file saying `par` (rewritten by another): ready.
+    fs::write(w.server_lock(), "par").unwrap();
+    *w.holder.borrow_mut() = Ok(Some(driver));
+    assert_eq!(
+        w.run(),
+        ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
+    );
+    // Nobody holds it: ready.
+    *w.holder.borrow_mut() = Ok(None);
+    assert_eq!(
+        w.run(),
+        ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
+    );
+}
+
+/// The server lock not as the package makes it (missing, a link, the folder without its sticky
+/// bit; another owner is `tests/state.rs`'s): a `session` request is refused with how to make it again, as `run` refuses;
+/// an `update` or `doctor` request is not refused for it.
+#[test]
+fn session_refused_while_the_server_lock_is_unusable() {
+    use std::os::unix::fs::PermissionsExt;
+    let hint = "systemd-tmpfiles --create factoryctl.conf";
+    let w = World::new().accepted();
+    let lock = w.server_lock();
+    let dir = lock.parent().unwrap().to_path_buf();
+    type Case<'a> = (&'a str, Box<dyn Fn() + 'a>, Box<dyn Fn() + 'a>);
+    let cases: Vec<Case> = vec![
+        (
+            "does not exist",
+            Box::new(|| fs::remove_file(&lock).unwrap()),
+            Box::new(|| {
+                common::server_lock_in(dir.parent().unwrap());
+            }),
+        ),
+        (
+            "sticky",
+            Box::new(|| fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap()),
+            Box::new(|| fs::set_permissions(&dir, fs::Permissions::from_mode(0o1770)).unwrap()),
+        ),
+        (
+            "link",
+            Box::new(|| {
+                fs::rename(&lock, dir.join("real")).unwrap();
+                std::os::unix::fs::symlink(dir.join("real"), &lock).unwrap();
+            }),
+            Box::new(|| {
+                fs::remove_file(&lock).unwrap();
+                fs::rename(dir.join("real"), &lock).unwrap();
+            }),
+        ),
+    ];
+    for (why, spoil, mend) in cases {
+        spoil();
+        *w.seen.borrow_mut() = Seen::Session {
+            area: "07".to_string(),
+        };
+        let got = w.run();
+        assert_refused(&got, why);
+        assert!(got.0.contains(hint), "{why}: {got:?}");
+        for seen in [Seen::Update, Seen::Doctor] {
+            *w.seen.borrow_mut() = seen.clone();
+            assert_eq!(
+                w.run(),
+                ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS),
+                "{why}: {seen:?}"
+            );
+        }
+        mend();
+    }
+    // Mended: ready again.
     *w.seen.borrow_mut() = Seen::Session {
         area: "07".to_string(),
     };
@@ -5146,10 +5239,4 @@ fn session_refused_while_another_build_holds_the_server_lock() {
         w.run(),
         ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
     );
-    let own = at.acquire("m39").unwrap();
-    assert_eq!(
-        w.run(),
-        ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
-    );
-    drop(own);
 }

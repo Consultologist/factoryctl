@@ -1000,6 +1000,9 @@ pub struct RootEnv<'a> {
     /// ([`ServerLockAt::installed`](crate::state::lock::ServerLockAt::installed)) in production:
     /// a `session` request is refused while another build holds it.
     pub server_lock: crate::state::lock::ServerLockAt<'a>,
+    /// Who holds the server lock, by the kernel's word: its user id
+    /// ([`holder_uid`](crate::state::lock::holder_uid) in production).
+    pub lock_holder: LockHolder<'a>,
 }
 
 /// The build's own managed settings: [`check_settings`] from `stop` with `owner`, then
@@ -1111,31 +1114,52 @@ pub fn builds_apart(
         .map_err(|e| worded_refusal("several_builds", &e))
 }
 
-/// The root step's check of the server lock (choice 3, #80): `Err` is the refusal when another
-/// build holds it and the request is a `session` (or one that cannot be seen, so never let through
-/// unseen), worded for the driver (`several_builds`, an owner's stop). An `update` or `doctor`
-/// request, and a lock that is free, this build's, or not as the package makes it (`run` refuses
-/// that itself), pass. `seen` is asked only when another build holds it.
+/// Who holds the lock on a file, by its device and inode: the holder's user id, `None` while
+/// nobody holds it ([`holder_uid`](crate::state::lock::holder_uid) in production).
+pub type LockHolder<'a> = &'a dyn Fn(u64, u64) -> Result<Option<u32>, String>;
+
+/// The root step's check of the server lock (choice 3, #80). The holder is told by its user id,
+/// as the kernel reports it (`holder`), never by the name in the file, which every driver user
+/// can rewrite: the name is for display only. `Err` is the refusal, worded for the driver
+/// (`several_builds`, an owner's stop), of a `session` request (or one that cannot be seen, so
+/// never let through unseen) when the lock is held by another user than the build's driver user
+/// (`driver_uid`), when its holder cannot be told, or when the lock is not as the package makes
+/// it. An `update` or `doctor` request passes; `seen` is asked only when the session would be
+/// refused.
 pub fn server_lock_free(
     at: crate::state::lock::ServerLockAt,
     build: &str,
+    driver_uid: u32,
     seen: &dyn Fn() -> crate::service::journal::Seen,
+    holder: LockHolder,
 ) -> Result<(), String> {
     use crate::service::journal::Seen;
-    let Ok(Some(holder)) = at.probe() else {
-        return Ok(());
+    let why = match at.identity() {
+        Err(e) => e,
+        Ok((dev, ino)) => match holder(dev, ino) {
+            Ok(None) => return Ok(()),
+            Ok(Some(uid)) if uid == driver_uid => return Ok(()),
+            Ok(Some(uid)) => {
+                let named = at.probe().ok().flatten().unwrap_or_else(|| "?".to_string());
+                format!(
+                    "another build is running on this server: user id {uid}, not build \
+                     {build}'s driver user, holds the server lock {} (its file names build \
+                     {named}), and one build runs at a time: no session of build {build} starts \
+                     until it ends",
+                    at.path.display()
+                )
+            }
+            Err(e) => format!(
+                "who holds the server lock {} cannot be told ({e}), so no session of build \
+                 {build} starts: one build runs at a time",
+                at.path.display()
+            ),
+        },
     };
-    if holder == build || matches!(seen(), Seen::Update | Seen::Doctor) {
+    if matches!(seen(), Seen::Update | Seen::Doctor) {
         return Ok(());
     }
-    Err(worded_refusal(
-        "several_builds",
-        &format!(
-            "build {holder} is running on this server (it holds {}), and one build runs at a \
-             time: no session of build {build} starts until it ends",
-            crate::state::lock::SERVER_LOCK
-        ),
-    ))
+    Err(worded_refusal("several_builds", &why))
 }
 
 fn gather_and_decide(
@@ -1217,7 +1241,13 @@ fn gather_and_decide(
     }
     // One build running at a time (choice 3, #80): no session while another build holds the
     // server lock, before anything is acted on, a pending accept request included.
-    if let Err(e) = server_lock_free(env.server_lock, &cfg.name, seen) {
+    if let Err(e) = server_lock_free(
+        env.server_lock,
+        &cfg.name,
+        driver_uid,
+        seen,
+        env.lock_holder,
+    ) {
         return Refuse(e);
     }
     // No user manager of the build user (0.2.0, Task 17), before anything is acted on.
@@ -2136,6 +2166,7 @@ pub fn root_main() -> ExitCode {
             crate::service::journal::seen_on(io::stdin().as_fd(), PEEK_WAIT)
         },
         server_lock: crate::state::lock::ServerLockAt::installed(),
+        lock_holder: &crate::state::lock::holder_uid,
     });
     let mut out = io::stdout().lock();
     if out

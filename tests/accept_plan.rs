@@ -130,7 +130,7 @@ impl Fx {
             lock_dir: &self.lock_dir,
             notifier: &NoNotify,
             now: OffsetDateTime::from_unix_timestamp(1_797_500_000).unwrap(),
-            server_lock: factoryctl::state::lock::ServerLockAt::installed(),
+            server_lock: common::unused_server_lock(),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut input = answer.unwrap_or("").as_bytes();

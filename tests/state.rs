@@ -1575,3 +1575,126 @@ fn run_lock_carries_the_server_lock() {
     assert_eq!(at.probe(), Ok(None));
     assert!(!RunLock::is_held_in(&dir, "a").unwrap());
 }
+
+// Who holds the server lock, by the kernel's word (`/proc/locks`, then the holder's status): the
+// root step's identification, never the name written in the file.
+
+use factoryctl::state::lock::{holder_uid, lock_holder_pid, uid_of_status};
+
+/// `/proc/locks` read strictly: the one entry on the file's device (major and minor in hex) and
+/// inode gives its pid; none, not held; several, or any line that cannot be read, refused.
+#[test]
+fn lock_holder_pid_table() {
+    // The file: major 0x103 (259), minor 3, inode 14201909.
+    let (maj, min, ino) = (0x103, 3, 14201909);
+    let other = "1: POSIX  ADVISORY  WRITE 742626 103:03:14291023 0 EOF\n";
+    let ours = "2: FLOCK  ADVISORY  WRITE 4242 103:03:14201909 0 EOF\n";
+    type Row<'a> = (&'a str, String, Result<Option<u32>, ()>);
+    let rows: Vec<Row> = vec![
+        ("empty", String::new(), Ok(None)),
+        ("another file only", other.to_string(), Ok(None)),
+        ("ours", format!("{other}{ours}"), Ok(Some(4242))),
+        (
+            "another device, same inode",
+            "3: FLOCK  ADVISORY  WRITE 9 103:04:14201909 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
+            "decimal minor read as hex",
+            "3: FLOCK  ADVISORY  WRITE 9 259:03:14201909 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
+            "a waiter too",
+            format!("{ours}2: -> FLOCK  ADVISORY  WRITE 77 103:03:14201909 0 EOF\n"),
+            Err(()),
+        ),
+        (
+            "two holders",
+            format!("{ours}5: FLOCK  ADVISORY  READ 78 103:03:14201909 0 EOF\n"),
+            Err(()),
+        ),
+        ("a line unread", format!("{other}garbage\n"), Err(())),
+        (
+            "pid not a number",
+            "2: FLOCK  ADVISORY  WRITE x 103:03:14201909 0 EOF\n".into(),
+            Err(()),
+        ),
+        (
+            "device not hex",
+            "2: FLOCK  ADVISORY  WRITE 1 1g3:03:14201909 0 EOF\n".into(),
+            Err(()),
+        ),
+        (
+            "too few fields",
+            "2: FLOCK  ADVISORY  WRITE 4242 103:03:14201909\n".into(),
+            Err(()),
+        ),
+        (
+            "pid 0 (not visible here)",
+            "2: FLOCK  ADVISORY  WRITE 0 103:03:14201909 0 EOF\n".into(),
+            Err(()),
+        ),
+    ];
+    for (row, text, want) in rows {
+        let got = lock_holder_pid(&text, maj, min, ino).map_err(|_| ());
+        assert_eq!(got, want, "{row}");
+    }
+}
+
+/// A process's status gives its user id only when its real, effective, saved and file-system ids
+/// agree.
+#[test]
+fn uid_of_status_table() {
+    let s = |uid: &str| format!("Name:\tfactoryctl\nPid:\t1\n{uid}Gid:\t5\t5\t5\t5\n");
+    assert_eq!(
+        uid_of_status(&s("Uid:\t1001\t1001\t1001\t1001\n")),
+        Ok(1001)
+    );
+    for bad in [
+        "Uid:\t1001\t0\t1001\t1001\n",
+        "Uid:\t1001\t1001\t1001\n",
+        "Uid:\tx\tx\tx\tx\n",
+        "",
+    ] {
+        assert!(uid_of_status(&s(bad)).is_err(), "{bad:?}");
+    }
+    assert!(
+        uid_of_status("Uid:\t1\t1\t1\t1\nUid:\t2\t2\t2\t2\n").is_err(),
+        "two Uid lines"
+    );
+}
+
+/// The real reader on this machine's `/proc`: a lock this process holds is its own user's; free,
+/// nobody's.
+#[test]
+fn holder_uid_reads_the_kernel() {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::os::unix::fs::MetadataExt;
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let m = fs::metadata(&f).unwrap();
+    assert_eq!(holder_uid(m.dev(), m.ino()), Ok(None));
+    let held = Flock::lock(fs::File::open(&f).unwrap(), FlockArg::LockExclusive).unwrap();
+    assert_eq!(
+        holder_uid(m.dev(), m.ino()),
+        Ok(Some(nix::unistd::getuid().as_raw()))
+    );
+    drop(held);
+    assert_eq!(holder_uid(m.dev(), m.ino()), Ok(None));
+}
+
+/// The file's device and inode, through the same checks as a take.
+#[test]
+fn server_lock_identity() {
+    use std::os::unix::fs::MetadataExt;
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let m = fs::metadata(&f).unwrap();
+    assert_eq!(
+        common::server_lock_at(&f).identity(),
+        Ok((m.dev(), m.ino()))
+    );
+    fs::remove_file(&f).unwrap();
+    assert!(common::server_lock_at(&f).identity().is_err());
+}

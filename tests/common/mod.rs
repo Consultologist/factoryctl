@@ -820,3 +820,16 @@ pub fn server_lock_at(path: &Path) -> factoryctl::state::lock::ServerLockAt<'_> 
         group: None,
     }
 }
+
+/// A server lock for tests whose command never reads it: under cargo's temporary folder for
+/// tests (never this machine's `/run/factoryctl-drivers`), and never made.
+pub fn unused_server_lock() -> factoryctl::state::lock::ServerLockAt<'static> {
+    factoryctl::state::lock::ServerLockAt {
+        path: Path::new(concat!(
+            env!("CARGO_TARGET_TMPDIR"),
+            "/unused-server-lock/server.lock"
+        )),
+        owner: nix::unistd::getuid().as_raw(),
+        group: None,
+    }
+}

@@ -673,6 +673,8 @@ fn root_step_with(stop: bool) -> (String, ExitCode, usize) {
     let journal = Forgetful(RefCell::new(0));
     let users = common::healthy_users();
     let homes = TestHomes(t.to_path_buf());
+    // The server lock, as the package makes it (choice 3, #80), free.
+    common::server_lock_in(&t.join("run"));
     let (line, code) = root_step(&RootEnv {
         euid: 0,
         peer_uid: Ok(me),
@@ -699,6 +701,7 @@ fn root_step_with(stop: bool) -> (String, ExitCode, usize) {
             owner: me,
             group: None,
         },
+        lock_holder: &|_, _| Ok(None),
     });
     let sent = *journal.0.borrow();
     (line, code, sent)

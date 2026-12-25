@@ -313,6 +313,17 @@ impl ServerLockAt<'_> {
         Ok(f)
     }
 
+    /// The file's device and inode, through the same checks as a take: how the kernel names it
+    /// in `/proc/locks` (the root step's [`holder_uid`]). Takes no lock.
+    pub fn identity(&self) -> Result<(u64, u64), String> {
+        use std::os::unix::fs::MetadataExt;
+        let f = self.open(false)?;
+        let m = f
+            .metadata()
+            .map_err(|e| self.unusable(&format!("cannot be read: {e}")))?;
+        Ok((m.dev(), m.ino()))
+    }
+
     /// Whether the folder and the file are as the package makes them (`doctor`): what is wrong,
     /// otherwise. Takes no lock.
     pub fn check(&self) -> Result<(), String> {
@@ -367,4 +378,108 @@ impl ServerLockAt<'_> {
             Err((_, e)) => Err(self.unusable(&format!("cannot be locked: {e}"))),
         }
     }
+}
+
+/// The pid holding a lock on the file with device `major`:`minor` and inode `ino`, read from the
+/// text of `/proc/locks` (proc(5): `<n>: [-> ]<kind> <mode> <READ|WRITE> <pid> <major>:<minor>:<inode>
+/// <start> <end>`, major and minor in hex, the inode in decimal). `Ok(None)` when no entry names
+/// the file. Refused (`Err`), so that the caller refuses too: any line that cannot be read (it
+/// could be the file's), more than one entry for the file (a waiter, a second holder), or a pid
+/// of 0 (a holder not visible from here).
+pub fn lock_holder_pid(
+    locks: &str,
+    major: u64,
+    minor: u64,
+    ino: u64,
+) -> Result<Option<u32>, String> {
+    let mut found: Option<u32> = None;
+    for line in locks.lines() {
+        let bad = || format!("/proc/locks has a line that cannot be read: {line:?}");
+        let mut words = line.split_whitespace();
+        let index = words.next().ok_or_else(bad)?;
+        let digits = index.strip_suffix(':').ok_or_else(bad)?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let rest: Vec<&str> = words.collect();
+        let rest = match rest.first() {
+            Some(&"->") => rest.get(1..).unwrap_or_default(),
+            _ => &rest[..],
+        };
+        // kind, mode, access, pid, device and inode, start, end
+        let [_kind, _mode, _access, pid, file, _start, _end] = rest else {
+            return Err(bad());
+        };
+        let pid: u32 = pid.parse().map_err(|_| bad())?;
+        let mut parts = file.split(':');
+        let (Some(maj), Some(min), Some(inode), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(bad());
+        };
+        let hex = |t: &str| {
+            (!t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u64::from_str_radix(t, 16).ok())
+                .flatten()
+        };
+        let (Some(maj), Some(min)) = (hex(maj), hex(min)) else {
+            return Err(bad());
+        };
+        if inode.is_empty() || !inode.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let inode: u64 = inode.parse().map_err(|_| bad())?;
+        if (maj, min, inode) != (major, minor, ino) {
+            continue;
+        }
+        if pid == 0 {
+            return Err(
+                "/proc/locks names the server lock's holder as pid 0: not visible here".into(),
+            );
+        }
+        if found.is_some() {
+            return Err("/proc/locks has more than one entry for the server lock".into());
+        }
+        found = Some(pid);
+    }
+    Ok(found)
+}
+
+/// The user id in a process's status text (`/proc/<pid>/status`): its one `Uid:` line, whose
+/// real, effective, saved and file-system ids must agree.
+pub fn uid_of_status(status: &str) -> Result<u32, String> {
+    let mut lines = status.lines().filter_map(|l| l.strip_prefix("Uid:"));
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return Err("the process's status has not exactly one Uid line".into());
+    };
+    let ids: Vec<u32> = line
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|_| format!("the process's Uid line cannot be read: {line:?}"))?;
+    match ids[..] {
+        [real, effective, saved, fs] if [effective, saved, fs].iter().all(|i| *i == real) => {
+            Ok(real)
+        }
+        _ => Err(format!(
+            "the process's user ids differ or are missing: {line:?}"
+        )),
+    }
+}
+
+/// The user id of the process holding a lock on the file with device `dev` and inode `ino`, by
+/// the kernel's word (`/proc/locks`, then `/proc/<pid>/status`): `Ok(None)` while nobody holds
+/// it. Anything that cannot be read or told is an `Err`.
+pub fn holder_uid(dev: u64, ino: u64) -> Result<Option<u32>, String> {
+    let locks = std::fs::read_to_string("/proc/locks")
+        .map_err(|e| format!("/proc/locks cannot be read: {e}"))?;
+    let major = nix::sys::stat::major(dev);
+    let minor = nix::sys::stat::minor(dev);
+    let Some(pid) = lock_holder_pid(&locks, major, minor, ino)? else {
+        return Ok(None);
+    };
+    let path = format!("/proc/{pid}/status");
+    let status = std::fs::read_to_string(&path)
+        .map_err(|e| format!("{path} (the server lock's holder) cannot be read: {e}"))?;
+    uid_of_status(&status).map(Some)
 }
