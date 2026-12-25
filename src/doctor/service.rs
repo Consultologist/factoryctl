@@ -30,7 +30,6 @@ fn reinstall(build: &str) -> String {
 }
 
 pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
-    one_build(sys, cfg, r);
     builds_apart(sys, cfg, r);
     server_lock(sys, cfg, r);
     units(sys, cfg, r);
@@ -46,16 +45,60 @@ pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     git_system_config(sys, r);
 }
 
-/// `one build`: the builds' folder holds this build's config and no other, counted as the guard,
-/// `run` and the root step count them (`config::only_this_build`): one build per server in this
-/// release.
-fn one_build(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
-    const NAME: &str = "one build";
+/// `builds` (0.4.0, #80): the builds whose configs are installed, listed as `list` and the
+/// other commands list them; one that cannot be listed fails. Several may be installed, and one
+/// runs at a time. This build's area in progress (`in_progress`, [`area_in_progress`]) is a `!`:
+/// factoryctl is upgraded between areas, since an area can last days and an upgrade is refused
+/// while a driver runs.
+pub fn builds_row(
+    sys: &Sys,
+    cfg: &BuildConfig,
+    in_progress: &dyn Fn() -> Result<Option<String>, String>,
+    r: &mut Report,
+) {
+    const NAME: &str = "builds";
     let dir = sys.at(crate::guard::CONFIG_DIR);
-    match crate::config::only_this_build(&dir, &cfg.name) {
-        Ok(()) => r.pass(NAME, ""),
-        Err(e) => r.fail(NAME, &logical(sys, &e.to_string())),
+    let names = match crate::config::config_files(&dir) {
+        Ok(files) => files.into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
+        Err(e) => {
+            r.fail(NAME, &logical(sys, &e.to_string()));
+            return;
+        }
+    };
+    let listed = format!("installed: {}; one build runs at a time", names.join(", "));
+    match in_progress() {
+        Ok(None) => r.pass(NAME, &listed),
+        Ok(Some(area)) => r.warn(
+            NAME,
+            &format!(
+                "{listed}; area {area} of build {} is in progress: upgrade factoryctl between \
+                 areas (once the area is built, or before its first session)",
+                cfg.name
+            ),
+        ),
+        Err(e) => r.warn(
+            NAME,
+            &format!(
+                "{listed}; whether an area of build {} is in progress cannot be told ({e}): \
+                 upgrade factoryctl between areas",
+                cfg.name
+            ),
+        ),
     }
+}
+
+/// The area of the build in progress, for the `builds` row: the area `driver.json` names (the
+/// running run's, or the last run's) when it is not built (`built`, read from GitHub only then);
+/// `None` with no `driver.json`, no area in it, or the area built.
+pub fn area_in_progress(
+    paths: &crate::state::StatePaths,
+    built: &dyn Fn() -> Result<BTreeSet<String>, String>,
+) -> Result<Option<String>, String> {
+    let status = crate::state::DriverStatus::read(paths).map_err(|e| e.to_string())?;
+    let Some(area) = status.and_then(|s| s.area) else {
+        return Ok(None);
+    };
+    Ok((!built()?.contains(&area)).then_some(area))
 }
 
 /// `builds apart` (choice 8, #85): this build's config against every other one in the builds'
@@ -66,7 +109,10 @@ fn builds_apart(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     const NAME: &str = "builds apart";
     let dir = sys.at(crate::guard::CONFIG_DIR);
     match crate::config::load_others(&dir, &cfg.name) {
-        Err(e) => r.fail(NAME, &logical(sys, &e.to_string())),
+        Err(e) => r.fail(
+            NAME,
+            &logical(sys, &crate::config::other_unreadable(&dir, &e)),
+        ),
         Ok(others) => match crate::config::check_builds_apart(cfg, &others, Some(sys.users)) {
             Ok(()) => r.pass(NAME, ""),
             Err(e) => r.fail(NAME, &e),

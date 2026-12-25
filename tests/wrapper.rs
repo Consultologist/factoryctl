@@ -2818,15 +2818,17 @@ fn refused_without_the_builds_own_settings() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// One build per server in this release: a config added beside the build's after the root step
-/// (valid or not) refuses the wrapper too, for a session and a doctor request alike, with no tool
-/// run, the home not filled and no credential placed. A `.bak` file is not a config.
+/// Several builds installed (0.4.0, choices 2, 8 and 9): a config added beside the build's after
+/// the root step that clashes with it or cannot be read refuses the wrapper too, with the word
+/// `builds_clash` and the file named, for a session, a doctor and an update request alike, with
+/// no tool run, the home not filled and no credential placed. A `.bak` file is not a config, and
+/// a second config apart from the build's refuses nothing.
 #[test]
 fn refused_beside_another_build() {
     type Add = fn(&Path);
     let rows: Vec<(&str, Add, bool)> = vec![
         (
-            "a second, valid config",
+            "a second, clashing config",
             |t| fs::write(t.join("etc/par.toml"), common::fixture_text(t)).unwrap(),
             true,
         ),
@@ -2838,6 +2840,11 @@ fn refused_beside_another_build() {
         (
             "a .bak beside it",
             |t| fs::write(t.join("etc/m39.toml.bak"), "[x").unwrap(),
+            false,
+        ),
+        (
+            "a second config, apart",
+            |t| fs::write(t.join("etc/par.toml"), common::par_text(t)).unwrap(),
             false,
         ),
     ];
@@ -2861,15 +2868,13 @@ fn refused_beside_another_build() {
             home.sort();
             let ok = if refused {
                 w.code == 1
-                    && w.out
-                        .starts_with("factoryctl: refused several build configs")
-                    && w.out.contains("m39.toml")
+                    && w.out.starts_with("factoryctl: refused builds_clash: ")
                     && w.out.contains("par.toml")
                     && w.out.matches('\n').count() == 1
                     && w.argvs.is_empty()
                     && home == ["Projects"]
             } else {
-                !w.out.contains("several build configs") && !w.argvs.is_empty()
+                !w.out.contains("builds_clash") && !w.argvs.is_empty()
             };
             if !ok {
                 bad.push(format!(

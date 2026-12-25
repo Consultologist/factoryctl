@@ -33,9 +33,10 @@ pub fn config_step(v: &Values) -> Step {
         title: "The build's config".to_string(),
         lines: vec![
             text(&format!(
-                "One build per server in this release: /etc/factoryctl/builds holds \
-                 /etc/factoryctl/builds/{}.toml and no other config (doctor's one build row \
-                 fails otherwise); change a config only when no build is running.",
+                "Each build has its own config, /etc/factoryctl/builds/{}.toml: several builds \
+                 may be installed, each with its own accounts, folders and repositories \
+                 (doctor's builds apart row checks them), and one runs at a time; change a \
+                 config only when no build is running.",
                 v.build
             )),
             text("The wizard writes the root-owned config a session cannot change."),
@@ -45,7 +46,7 @@ pub fn config_step(v: &Values) -> Step {
                 doc("05-configuration.md")
             )),
         ],
-        check: Check::Rows(vec!["config", "one build"]),
+        check: Check::Rows(vec!["config", "builds", "builds apart"]),
     }
 }
 

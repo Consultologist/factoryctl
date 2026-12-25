@@ -2184,7 +2184,7 @@ mod tool {
         Limits, TOOL_CONFIG, ToolConfig, load_tool, load_tool_owned, parse_tool, refusal,
         render_tool,
     };
-    use factoryctl::config::{config_files, load_all, load_only};
+    use factoryctl::config::{config_files, load_all, load_with_others};
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
@@ -2551,7 +2551,7 @@ mod tool {
         }
     }
 
-    /// The tool's file sits beside the builds' folder: `several_builds`, `list` and the guard
+    /// The tool's file sits beside the builds' folder: `load_with_others`, `list` and the guard
     /// (which all count with `config_files`) still see only the builds.
     #[test]
     fn the_builds_folder_still_holds_only_builds() {
@@ -2563,7 +2563,8 @@ mod tool {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, "m39");
         assert_eq!(load_all(&builds).unwrap().len(), 1);
-        assert!(load_only(&builds, "m39").is_ok());
+        let (cfg, others) = load_with_others(&builds, "m39").unwrap();
+        assert!(cfg.name == "m39" && others.is_empty());
     }
 }
 

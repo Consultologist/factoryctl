@@ -188,6 +188,41 @@ fn with_build_names_units() {
     assert!(out.contains("factoryctl-session-m39@.service"), "{out}");
 }
 
+/// Several builds installed (0.4.0, #80): `info` takes either build and names its own units, and
+/// lists both.
+#[test]
+fn either_of_two_builds() {
+    let root = root_with_config();
+    let dir = root.path().join("etc/factoryctl/builds");
+    fs::write(
+        dir.join("par.toml"),
+        common::par_text_beside(common::FIXTURE, Path::new("/home")),
+    )
+    .unwrap();
+    let mut runner = scripted();
+    runner.answer(
+        "/usr/bin/systemctl is-enabled factoryctl-session-par.socket",
+        0,
+        "enabled\n",
+    );
+    for build in ["m39", "par"] {
+        let (r, out) = report(root.path(), &runner, Some(build), true);
+        r.unwrap();
+        let v = as_json(&out);
+        assert_eq!(v["build"]["name"], build, "{out}");
+        assert_eq!(
+            v["build"]["socket_unit"],
+            format!("factoryctl-session-{build}.socket"),
+            "{out}"
+        );
+        assert_eq!(
+            v["where"]["builds"],
+            serde_json::json!(["m39", "par"]),
+            "{out}"
+        );
+    }
+}
+
 #[test]
 fn unknown_build_is_an_error() {
     let root = root_with_config();

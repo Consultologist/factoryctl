@@ -1,13 +1,14 @@
-//! One build per server in this release (decision 2, 2026-12-01): the shared listing of
-//! `/etc/factoryctl/builds`, `load_only`, the other configs `init` refuses, and the account rule
-//! across configs (E3).
+//! Several builds installed, one running at a time (0.4.0, #80): the shared listing of
+//! `/etc/factoryctl/builds`, `load_with_others` (every other config read and kept apart, a config
+//! that cannot be read or clashes refused by name), the other configs, `init` beside another
+//! build's config, and the account rule across configs (E3).
 
 mod common;
 
 use common::FIXTURE;
 use factoryctl::config::{
-    BuildConfig, ConfigError, check_builds_apart, config_files, load_all, load_only, load_own,
-    other_configs,
+    BuildConfig, ConfigError, check_builds_apart, config_files, load_all, load_own,
+    load_with_others, other_configs,
 };
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -17,21 +18,22 @@ fn write(dir: &Path, file: &str, text: &str) {
     fs::write(dir.join(file), text).unwrap();
 }
 
-/// What may sit beside `m39.toml` and what that makes of `load_only(dir, "m39")`: `None` for
-/// the config loaded as now, `Some(needles)` for an error naming each.
+/// What may sit beside `m39.toml` and what that makes of `load_with_others(dir, "m39")`:
+/// `Ok(n)` for the config loaded with `n` others, `Err(needles)` for an error naming each, and
+/// whether it is [`ConfigError::BuildsClash`] (another build's config) or the build's own.
 #[test]
-fn one_build_rows() {
+fn several_builds_rows() {
     struct Row {
         name: &'static str,
         files: &'static [(&'static str, &'static str)],
-        want: Option<&'static [&'static str]>,
+        want: Result<usize, (&'static [&'static str], bool)>,
     }
     const BAD: &str = "[build]\nnot_a_key = 1\n";
     let rows = [
         Row {
             name: "the one config",
             files: &[],
-            want: None,
+            want: Ok(0),
         },
         Row {
             name: "a .bak file and a README are not configs",
@@ -40,99 +42,143 @@ fn one_build_rows() {
                 ("README", "notes"),
                 ("par.toml~", BAD),
             ],
-            want: None,
+            want: Ok(0),
         },
         Row {
-            name: "a second valid config",
-            files: &[("par.toml", "VALID")],
-            want: Some(&[
-                "several build configs",
-                "m39.toml",
-                "par.toml",
-                "one build per server in this release",
-                "move the others out of",
-            ]),
+            name: "a second config, apart",
+            files: &[("par.toml", "APART")],
+            want: Ok(1),
+        },
+        Row {
+            name: "a second config, clashing (the same accounts and folders)",
+            files: &[("par.toml", "SAME")],
+            want: Err((
+                &[
+                    "the configs m39.toml and par.toml clash",
+                    "accounts.build.user of m39 is accounts.build.user of par",
+                ],
+                true,
+            )),
         },
         Row {
             name: "a second, invalid config",
             files: &[("par.toml", BAD)],
-            want: Some(&["several build configs", "m39.toml", "par.toml"]),
+            want: Err((
+                &[
+                    "par.toml",
+                    "every build config in",
+                    "is read, to keep the builds apart",
+                ],
+                true,
+            )),
         },
         Row {
             name: "a hidden *.toml is refused, as load_all refuses it",
-            files: &[(".par.toml", "VALID")],
-            want: Some(&[".par.toml", "not a valid build name"]),
+            files: &[(".par.toml", "APART")],
+            want: Err((&[".par.toml", "not a valid build name"], true)),
         },
     ];
     let mut failures = Vec::new();
     for row in rows {
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "m39.toml", FIXTURE);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("builds");
+        fs::create_dir(&dir).unwrap();
+        let m39 = common::with_homes_under(FIXTURE, tmp.path());
+        write(&dir, "m39.toml", &m39);
         for (file, text) in row.files {
-            let text = if *text == "VALID" { FIXTURE } else { text };
-            write(dir.path(), file, text);
+            let text = match *text {
+                "APART" => common::par_text(tmp.path()),
+                "SAME" => m39.clone(),
+                t => t.to_string(),
+            };
+            write(&dir, file, &text);
         }
-        let got = load_only(dir.path(), "m39");
-        match (&got, row.want) {
-            (Ok(cfg), None) if cfg.name == "m39" => {}
-            (Err(e), Some(needles)) if needles.iter().all(|n| e.to_string().contains(n)) => {}
+        let got = load_with_others(&dir, "m39");
+        match (&got, &row.want) {
+            (Ok((cfg, others)), Ok(n)) if cfg.name == "m39" && others.len() == *n => {}
+            (Err(e), Err((needles, clash)))
+                if needles.iter().all(|n| e.to_string().contains(n))
+                    && matches!(e, ConfigError::BuildsClash { .. }) == *clash => {}
             _ => failures.push(format!("{}: got {got:?}", row.name)),
         }
-        // `load_all` counts the same files: it fails or loads exactly when the listing does.
-        let listed = config_files(dir.path());
-        if row.want.is_none() {
+        // `load_all` counts the same files: it loads exactly when the listing does.
+        if let Ok(n) = row.want {
             assert_eq!(
-                listed.as_ref().map(|l| l.len()).ok(),
-                Some(1),
+                config_files(&dir).map(|l| l.len()).ok(),
+                Some(n + 1),
                 "{}",
                 row.name
             );
-            assert_eq!(load_all(dir.path()).unwrap().len(), 1, "{}", row.name);
+            assert_eq!(load_all(&dir).unwrap().len(), n + 1, "{}", row.name);
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Two configs apart: either build loads, with the other as its only other.
 #[test]
-fn a_second_config_that_cannot_be_read_still_counts() {
-    if nix::unistd::getuid().is_root() {
-        return; // root reads any file
+fn either_of_two_builds_apart_loads() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        "m39.toml",
+        &common::with_homes_under(FIXTURE, tmp.path()),
+    );
+    write(tmp.path(), "par.toml", &common::par_text(tmp.path()));
+    for (build, other) in [("m39", "par"), ("par", "m39")] {
+        let (cfg, others) = load_with_others(tmp.path(), build).unwrap();
+        assert_eq!(cfg.name, build);
+        assert_eq!(
+            others.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
+            vec![other]
+        );
     }
-    let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), "m39.toml", FIXTURE);
-    write(dir.path(), "par.toml", FIXTURE);
-    fs::set_permissions(
-        dir.path().join("par.toml"),
-        fs::Permissions::from_mode(0o000),
-    )
-    .unwrap();
-    let e = load_only(dir.path(), "m39").unwrap_err().to_string();
-    assert!(e.contains("par.toml") && e.contains("m39.toml"), "{e}");
 }
 
 #[test]
-fn the_one_config_must_be_the_build_asked_for() {
-    let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), "par.toml", FIXTURE);
-    let e = load_only(dir.path(), "m39").unwrap_err();
+fn a_second_config_that_cannot_be_read_is_refused_by_name() {
+    if nix::unistd::getuid().is_root() {
+        return; // root reads any file
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        "m39.toml",
+        &common::with_homes_under(FIXTURE, tmp.path()),
+    );
+    write(tmp.path(), "par.toml", &common::par_text(tmp.path()));
+    fs::set_permissions(
+        tmp.path().join("par.toml"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let e = load_with_others(tmp.path(), "m39").unwrap_err();
+    assert!(matches!(e, ConfigError::BuildsClash { .. }), "{e:?}");
     let s = e.to_string();
-    assert!(s.contains("par.toml") && s.contains("m39"), "{s}");
-    assert!(s.contains("one build per server in this release"), "{s}");
+    assert!(s.contains("cannot read") && s.contains("par.toml"), "{s}");
+    // The guard's read is not affected (choice 2).
+    assert_eq!(load_own(tmp.path(), "m39").unwrap().name, "m39");
+}
+
+#[test]
+fn the_build_s_own_config_is_its_own_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), "par.toml", &common::par_text(tmp.path()));
+    let e = load_with_others(tmp.path(), "m39").unwrap_err();
+    assert!(!matches!(e, ConfigError::BuildsClash { .. }), "{e:?}");
+    assert!(e.to_string().contains("m39.toml"), "{e}");
 }
 
 #[test]
 fn no_config_and_a_bad_name_are_refused() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(matches!(
-        load_only(dir.path(), "m39"),
-        Err(ConfigError::NoBuilds { .. })
-    ));
+    assert!(load_with_others(dir.path(), "m39").is_err());
     write(dir.path(), "m39.toml", FIXTURE);
     assert!(matches!(
-        load_only(dir.path(), "../m39"),
+        load_with_others(dir.path(), "../m39"),
         Err(ConfigError::BadName { .. })
     ));
-    assert!(load_only(&dir.path().join("absent"), "m39").is_err());
+    assert!(load_with_others(&dir.path().join("absent"), "m39").is_err());
 }
 
 #[test]
@@ -274,7 +320,7 @@ fn builds_apart_each_folder_and_letter_case() {
     }
 }
 
-// ---- init: refused beside another build's config (R4-4) ----
+// ---- init: beside another build's config (0.4.0, #80) ----
 
 use factoryctl::init::install::{Confirm, Target};
 
@@ -290,10 +336,10 @@ fn base_with_par(own: bool) -> tempfile::TempDir {
     base
 }
 
-/// Each `init` command for `m39` refuses while another build's config is installed, naming the
-/// files and what to do, and writes nothing.
+/// Each `init` command for `m39` refuses while another build's config that cannot be read is
+/// installed, naming the file and what to do, and writes nothing.
 #[test]
-fn init_refuses_beside_another_build() {
+fn init_refuses_beside_a_config_that_cannot_be_read() {
     let uid = nix::unistd::getuid().as_raw();
     type Cmd = fn(&Target, &Path) -> Result<(), String>;
     let rows: [(&str, bool, Cmd); 7] = [
@@ -379,8 +425,8 @@ fn init_refuses_beside_another_build() {
             Err(e) => {
                 let needles = [
                     "par.toml",
-                    "m39",
-                    "one build per server in this release: move the others out of",
+                    "is read, to keep the builds apart",
+                    "move it out of",
                 ];
                 if !needles.iter().all(|n| e.contains(n)) {
                     failures.push(format!("{name}: {e}"));
@@ -392,6 +438,64 @@ fn init_refuses_beside_another_build() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `init config file` installs a build beside another build's config apart from it, and
+/// refuses one that clashes with it, in the words `run`, the root step and `doctor` use, writing
+/// nothing; `init settings` of either build is not refused for the other's config.
+#[test]
+fn init_beside_another_build_apart_or_clashing() {
+    let uid = nix::unistd::getuid().as_raw();
+    let base = tempfile::tempdir().unwrap();
+    let builds = base.path().join("etc/factoryctl/builds");
+    fs::create_dir_all(&builds).unwrap();
+    for d in ["", "etc", "etc/factoryctl", "etc/factoryctl/builds"] {
+        fs::set_permissions(base.path().join(d), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let m39 = common::with_homes_under(FIXTURE, scratch.path());
+    write(&builds, "par.toml", &common::par_text(scratch.path()));
+    let t = Target {
+        base: base.path(),
+        owner: uid,
+    };
+    // Clashing: the same accounts as par's.
+    let clash = scratch.path().join("clash.toml");
+    fs::write(
+        &clash,
+        common::par_text(scratch.path()).replace("Consultologist/par\"", "Consultologist/other\""),
+    )
+    .unwrap();
+    let before = listing(base.path());
+    let e =
+        factoryctl::init::config_file(&t, "m39", &clash, &mut Confirm::NoTerminal, &mut Vec::new())
+            .unwrap_err();
+    assert!(
+        e.contains("the configs m39.toml and par.toml clash")
+            && e.contains("accounts.build.user of m39 is accounts.build.user of par")
+            && e.contains("Nothing was installed."),
+        "{e}"
+    );
+    assert_eq!(listing(base.path()), before);
+    // Apart: installed.
+    let file = scratch.path().join("m39-new.toml");
+    fs::write(&file, &m39).unwrap();
+    factoryctl::init::config_file(&t, "m39", &file, &mut Confirm::NoTerminal, &mut Vec::new())
+        .unwrap();
+    assert_eq!(fs::read_to_string(builds.join("m39.toml")).unwrap(), m39);
+    for build in ["m39", "par"] {
+        if let Err(e) = factoryctl::init::settings::init_settings(
+            &t,
+            build,
+            &mut Confirm::NoTerminal,
+            &mut Vec::new(),
+        ) {
+            assert!(
+                !e.contains("clash") && !e.contains("to keep the builds apart"),
+                "{build}: {e}"
+            );
+        }
+    }
 }
 
 /// Every path under `root`, sorted, with its size.

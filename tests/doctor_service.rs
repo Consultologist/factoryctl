@@ -230,6 +230,31 @@ impl World {
         };
         factoryctl::driver::claude_version_in(&sys)
     }
+    /// The `builds` row (0.4.0, #80) alone, with `in_progress` as the area in progress.
+    fn builds(&self, in_progress: Result<Option<String>, String>) -> (String, bool) {
+        let env = |_: &str| None;
+        let sys = Sys {
+            root: self.root.path(),
+            owner: nix::unistd::getuid().as_raw(),
+            users: &self.users,
+            runner: &self.runner,
+            env: &env,
+            now: time::OffsetDateTime::now_utc(),
+            uid: 1001,
+        };
+        let mut buf = Vec::new();
+        let failed = {
+            let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
+            factoryctl::doctor::service::builds_row(
+                &sys,
+                &self.cfg,
+                &|| in_progress.clone(),
+                &mut r,
+            );
+            r.failed()
+        };
+        (String::from_utf8(buf).unwrap(), failed)
+    }
     fn rows_on(&self, sys: &Sys) -> (String, bool) {
         let mut buf = Vec::new();
         let failed = {
@@ -253,8 +278,7 @@ fn dirs(root: &Path, p: &str) {
     }
 }
 
-const ROWS: [&str; 13] = [
-    "one build",
+const ROWS: [&str; 12] = [
     "builds apart",
     "server lock",
     "units",
@@ -1534,37 +1558,109 @@ fn claude_link_rows() {
     assert!(session.is_err());
 }
 
-/// One build per server in this release: `one build` fails with a second config of any kind,
-/// naming both files and what to do; a `.bak` file and a `README` are not configs.
+/// Several builds installed (0.4.0, #80): `builds` lists every config in the builds' folder (a
+/// `.bak` file and a `README` are not configs) and passes with a second one beside this build's;
+/// a name that is not a build name fails it; this build's area in progress is a `!` (upgrade
+/// between areas), and so is one that cannot be told.
 #[test]
-fn one_build_row() {
+fn builds_row() {
     let w = World::new();
     w.file("/etc/factoryctl/builds/m39.toml.bak", "x", 0o644);
     w.file("/etc/factoryctl/builds/README", "x", 0o644);
-    let (out, failed) = w.rows();
-    assert_pass(&out, "one build");
+    let (out, failed) = w.builds(Ok(None));
     assert!(!failed, "{out}");
-    for (name, text) in [("par.toml", common::FIXTURE), ("bad.toml", "[x")] {
-        let w = World::new();
-        w.file(&format!("/etc/factoryctl/builds/{name}"), text, 0o644);
-        let (out, failed) = w.rows();
-        assert!(failed, "{out}");
-        assert_fail(
-            &out,
-            "one build",
-            &[
-                "several build configs",
-                "m39.toml",
-                name,
-                "one build per server in this release: move the others out of /etc/factoryctl/builds",
-            ],
-        );
-    }
-    // The config swapped for another's.
+    assert_eq!(
+        out.trim(),
+        "✓ builds: installed: m39; one build runs at a time"
+    );
+    // A second build installed, apart or not: listed (`builds apart` judges them).
     let w = World::new();
-    fs::rename(w.at(CONFIG), w.at("/etc/factoryctl/builds/par.toml")).unwrap();
-    let (out, _) = w.rows();
-    assert_fail(&out, "one build", &["par.toml", "not m39's"]);
+    w.file(
+        "/etc/factoryctl/builds/par.toml",
+        &common::par_text(w._cfg_dir.path()),
+        0o644,
+    );
+    let (out, failed) = w.builds(Ok(None));
+    assert!(!failed, "{out}");
+    assert_pass(&out, "builds");
+    assert!(out.contains("installed: m39, par;"), "{out}");
+    // A name that is not a build name.
+    let w = World::new();
+    w.file("/etc/factoryctl/builds/.par.toml", "x", 0o644);
+    let (out, failed) = w.builds(Ok(None));
+    assert!(failed, "{out}");
+    assert_fail(&out, "builds", &[".par.toml", "not a valid build name"]);
+    // An area in progress: a `!`, not a fail.
+    let w = World::new();
+    let (out, failed) = w.builds(Ok(Some("03".into())));
+    assert!(!failed, "{out}");
+    assert_warn(
+        &out,
+        "builds",
+        &[
+            "installed: m39",
+            "area 03 of build m39 is in progress",
+            "upgrade factoryctl between areas",
+        ],
+    );
+    let (out, failed) = w.builds(Err("no network".into()));
+    assert!(!failed, "{out}");
+    assert_warn(
+        &out,
+        "builds",
+        &[
+            "cannot be told (no network)",
+            "upgrade factoryctl between areas",
+        ],
+    );
+}
+
+/// The area in progress: the area `driver.json` names, unless it is built; GitHub is read only
+/// when there is one.
+#[test]
+fn area_in_progress_from_driver_json() {
+    use factoryctl::doctor::service::area_in_progress;
+    use factoryctl::state::{DriverStatus, Mode, StatePaths};
+    use std::cell::Cell;
+    use std::collections::BTreeSet;
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StatePaths {
+        dir: tmp.path().to_path_buf(),
+    };
+    let reads = Cell::new(0);
+    let built = || {
+        reads.set(reads.get() + 1);
+        Ok(BTreeSet::from(["01".to_string(), "02".to_string()]))
+    };
+    assert_eq!(area_in_progress(&paths, &built), Ok(None));
+    let write = |area: Option<&str>| {
+        DriverStatus {
+            run: "2026-12-25T10:00:00Z".into(),
+            mode: Mode::Background,
+            area: area.map(str::to_string),
+            session: None,
+            session_started: None,
+            last_exit: Some(0),
+            waiting: None,
+            wait_until: None,
+        }
+        .write(&paths)
+        .unwrap();
+    };
+    write(None);
+    assert_eq!(area_in_progress(&paths, &built), Ok(None));
+    assert_eq!(reads.get(), 0, "GitHub read with no area");
+    write(Some("02"));
+    assert_eq!(area_in_progress(&paths, &built), Ok(None));
+    write(Some("03"));
+    assert_eq!(area_in_progress(&paths, &built), Ok(Some("03".to_string())));
+    let failing = || Err("no network".to_string());
+    assert_eq!(
+        area_in_progress(&paths, &failing),
+        Err("no network".to_string())
+    );
+    fs::write(paths.status(), "not json").unwrap();
+    assert!(area_in_progress(&paths, &built).is_err());
 }
 
 /// Choice 8 (#85): `builds apart` reads every other config in the builds' folder and fails on
@@ -1601,7 +1697,14 @@ fn builds_apart_row() {
     let w = World::new();
     w.file(par_file, "[x", 0o644);
     let (out, _) = w.rows();
-    assert_fail(&out, "builds apart", &["/etc/factoryctl/builds/par.toml"]);
+    assert_fail(
+        &out,
+        "builds apart",
+        &[
+            "/etc/factoryctl/builds/par.toml",
+            "every build config in /etc/factoryctl/builds is read, to keep the builds apart",
+        ],
+    );
 }
 
 #[test]

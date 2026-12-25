@@ -12,8 +12,7 @@
 //! network call and runs nothing it reads.
 
 use crate::config::{
-    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_only,
-    template_dir_in,
+    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, template_dir_in,
 };
 use crate::fingerprint::{
     self, Entry, Fingerprint, Kind, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, RawHashes, Sources,
@@ -1103,7 +1102,7 @@ pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
 
 /// The root step's check of the builds kept apart (choice 8, #85): `cfg` against every other
 /// installed config, the accounts looked up in `users`. `Err` is the refusal, worded for the
-/// driver (`several_builds`, an owner's stop), around the text
+/// driver (`builds_clash`, an owner's stop), around the text
 /// [`check_builds_apart`](crate::config::check_builds_apart) gives every caller.
 pub fn builds_apart(
     cfg: &BuildConfig,
@@ -1111,7 +1110,7 @@ pub fn builds_apart(
     users: &dyn crate::doctor::sys::Users,
 ) -> Result<(), String> {
     crate::config::check_builds_apart(cfg, others, Some(users))
-        .map_err(|e| worded_refusal("several_builds", &e))
+        .map_err(|e| worded_refusal("builds_clash", &e))
 }
 
 /// Who holds the lock on a file, by its device and inode: the holder's user id, `None` while
@@ -1121,7 +1120,7 @@ pub type LockHolder<'a> = &'a dyn Fn(u64, u64) -> Result<Option<u32>, String>;
 /// The root step's check of the server lock (choice 3, #80). The holder is told by its user id,
 /// as the kernel reports it (`holder`), never by the name in the file, which every driver user
 /// can rewrite: the name is for display only. `Err` is the refusal, worded for the driver
-/// (`several_builds`, an owner's stop), of a `session` request (or one that cannot be seen, so
+/// (`builds_clash`, an owner's stop), of a `session` request (or one that cannot be seen, so
 /// never let through unseen) unless the build's driver user (`driver_uid`) holds the lock, as
 /// its running `run` does: held by another user, held by nobody, a holder that cannot be told,
 /// and a lock not as the package makes it are all refused. An `update` or `doctor` request passes; `seen` is asked only when the session would be
@@ -1164,7 +1163,7 @@ pub fn server_lock_free(
     if matches!(seen(), Seen::Update | Seen::Doctor) {
         return Ok(());
     }
-    Err(worded_refusal("several_builds", &why))
+    Err(worded_refusal("builds_clash", &why))
 }
 
 fn gather_and_decide(
@@ -1185,16 +1184,15 @@ fn gather_and_decide(
         Err(e) => return Refuse(e),
     };
     found.build = Some(build.clone());
-    // One build per server in this release: exactly one config, this build's. Before anything
-    // else is read or acted on, a pending accept request included.
-    let cfg = match load_only(env.config_dir, &build) {
-        Ok(c) => c,
-        // One build per server, with its word for the driver (0.2.0, Task 15, review M2).
-        Err(
-            e @ (crate::config::ConfigError::SeveralBuilds { .. }
-            | crate::config::ConfigError::NotThisBuild { .. }
-            | crate::config::ConfigError::NoBuilds { .. }),
-        ) => return Refuse(worded_refusal("several_builds", &e.to_string())),
+    // The build's config, and every other installed one read and kept apart by what the configs
+    // show (0.4.0, choices 2, 8 and 9): before anything else is read or acted on, a pending
+    // accept request included. The accounts are looked up below, once who connected is known.
+    let (cfg, others) = match crate::config::load_with_others(env.config_dir, &build) {
+        Ok(x) => x,
+        // Another build's config, with its word for the driver (0.2.0, Task 15, review M2).
+        Err(e @ crate::config::ConfigError::BuildsClash { .. }) => {
+            return Refuse(worded_refusal("builds_clash", &e.to_string()));
+        }
         // A refusal of the config names the file, the line or the key, and the rule broken,
         // never a value of the file (final review I1), so the reply and the journal's entry may
         // carry it as it is.
@@ -1235,12 +1233,7 @@ fn gather_and_decide(
     if !groups.is_empty() {
         return Refuse(worded_refusal("groups", &groups.join("; ")));
     }
-    // The builds kept apart (choice 8, #85), every other config read: one that cannot be read
-    // refuses, naming it.
-    let others = match crate::config::load_others(env.config_dir, &build) {
-        Ok(o) => o,
-        Err(e) => return Refuse(worded_refusal("several_builds", &e.to_string())),
-    };
+    // The builds kept apart (choice 8, #85), the accounts looked up by user id and group.
     if let Err(e) = builds_apart(&cfg, &others, env.users) {
         return Refuse(e);
     }

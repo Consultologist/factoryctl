@@ -1,8 +1,9 @@
 //! `factoryctl list [--json]`: every configured build, with whether its driver runs, its last
-//! exit and any pending stop. Read-only; what this user cannot read says so.
+//! exit and any pending stop. Read-only; what this user cannot read says so. A config that
+//! cannot be read is listed by its name and its error, beside the others (0.4.0, #80).
 
 use super::{Read, Style, not_readable};
-use crate::config::{BuildConfig, load_all};
+use crate::config::{BuildConfig, ConfigError, config_files, load_build};
 use crate::state::lock::ServerLockAt;
 use crate::state::{DriverStatus, Mode, RunLock, StatePaths, Stop, read_stop};
 use serde_json::{Map, Value, json};
@@ -12,7 +13,8 @@ use std::path::{Path, PathBuf};
 /// One build's row. A field that could not be read is `None` and named in `unreadable`.
 struct Row {
     build: String,
-    repository: String,
+    /// `None` when the config cannot be read (`unreadable`'s `config` says why).
+    repository: Option<String>,
     running: Option<bool>,
     /// How the last driver was started (`driver.json`), when there is one.
     mode: Option<Option<String>>,
@@ -77,13 +79,27 @@ fn row(cfg: &BuildConfig, lock_dir: Result<PathBuf, String>, user: &str) -> Row 
     );
     Row {
         build: cfg.name.clone(),
-        repository: cfg.repository.clone(),
+        repository: Some(cfg.repository.clone()),
         running,
         mode,
         last_exit,
         waiting,
         stop,
         unreadable,
+    }
+}
+
+/// The row of a config that cannot be read: its name and why, nothing else known.
+fn bad_row(build: &str, e: &ConfigError) -> Row {
+    Row {
+        build: build.to_string(),
+        repository: None,
+        running: None,
+        mode: None,
+        last_exit: None,
+        waiting: None,
+        stop: None,
+        unreadable: vec![("config", e.to_string())],
     }
 }
 
@@ -133,10 +149,20 @@ pub fn run(
     style: Style,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let builds = load_all(dir).map_err(|e| e.to_string())?;
-    let rows: Vec<Row> = builds
+    let files = config_files(dir).map_err(|e| e.to_string())?;
+    if files.is_empty() {
+        return Err(ConfigError::NoBuilds {
+            dir: dir.to_path_buf(),
+        }
+        .to_string());
+    }
+    // A result per file: one that cannot be read never hides the others.
+    let rows: Vec<Row> = files
         .iter()
-        .map(|c| row(c, lock_dir_of(c), user))
+        .map(|(name, _)| match load_build(dir, name) {
+            Ok(c) => row(&c, lock_dir_of(&c), user),
+            Err(e) => bad_row(name, &e),
+        })
         .collect();
     // Looked at once, for every row: the build running on the server, if any.
     let held = server.probe();
@@ -171,7 +197,18 @@ pub fn run(
         (None, None) => style.yellow(&not_readable(user)),
     };
     for r in &rows {
-        writeln!(out, "{}  {}", r.build, r.repository).map_err(io)?;
+        let Some(repository) = &r.repository else {
+            let why = r.why("config").unwrap_or_default();
+            writeln!(
+                out,
+                "{}  {}",
+                r.build,
+                style.yellow(&format!("the config cannot be read: {}", super::plain(why)))
+            )
+            .map_err(io)?;
+            continue;
+        };
+        writeln!(out, "{}  {repository}", r.build).map_err(io)?;
         let running = said(
             r,
             "driver_running",

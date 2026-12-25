@@ -167,24 +167,32 @@ pub fn read_installed(t: &Target, rel: &Path) -> Result<Option<String>, String> 
     }
 }
 
-/// One build per server in this release (R4-4): `Err` when a config of another build than
-/// `build` is installed, naming every such file, `build`'s own (`<base>/etc/factoryctl/builds/
-/// <build>.toml`) and what to do, with `nothing` (what was not done) at the end. A config whose
-/// name is not a build name fails too, as the loaders refuse it.
-pub fn refuse_other_builds(t: &Target, build: &str, nothing: &str) -> Result<(), String> {
-    let dir = t.base.join("etc/factoryctl/builds");
-    let own = dir.join(format!("{build}.toml"));
-    let others =
-        crate::config::other_configs(&dir, build).map_err(|e| format!("{e}. {nothing}"))?;
-    if others.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "{} may hold only {build}'s config ({}), and {}. {nothing}",
-        dir.display(),
-        own.display(),
-        crate::config::other_configs_message(&dir, &others)
-    ))
+/// The builds' folder under the base.
+fn builds_dir(t: &Target) -> PathBuf {
+    t.base.join("etc/factoryctl/builds")
+}
+
+/// Every installed config other than `build`'s can be read (0.4.0, #80): `init` works beside
+/// another build's config, never beside one that cannot be read, since the builds could not be
+/// kept apart. `Err` names the file, with `nothing` (what was not done) at the end.
+pub fn others_readable(t: &Target, build: &str, nothing: &str) -> Result<(), String> {
+    let dir = builds_dir(t);
+    crate::config::load_others(&dir, build)
+        .map(|_| ())
+        .map_err(|e| format!("{}. {nothing}", crate::config::other_unreadable(&dir, &e)))
+}
+
+/// `cfg` kept apart from every other installed config by what the configs show (0.4.0, choice 8,
+/// #85; [`others_apart`](crate::config::others_apart)), in the words `run`, the root step and
+/// `doctor` use, with `nothing` at the end.
+pub fn apart_from_others(
+    t: &Target,
+    cfg: &crate::config::BuildConfig,
+    nothing: &str,
+) -> Result<(), String> {
+    crate::config::others_apart(&builds_dir(t), cfg)
+        .map(|_| ())
+        .map_err(|e| format!("{e}. {nothing}"))
 }
 
 /// Where the config of `build` is installed, relative to the base.
@@ -195,7 +203,8 @@ pub fn config_rel(build: &str) -> PathBuf {
 /// The installed config of `build` (`<base>/etc/factoryctl/builds/<build>.toml`), read through
 /// [`read_installed`] (the folders checked, no link followed, a size cap, no blocking on a pipe)
 /// and then the config's own validation. "Not installed" and "installed but invalid" are told
-/// apart, after [`refuse_other_builds`].
+/// apart, after [`others_readable`]; then the other configs are kept apart from it
+/// ([`apart_from_others`]).
 pub fn load_installed_build(t: &Target, build: &str) -> Result<crate::config::BuildConfig, String> {
     load_installed_text(t, build).map(|(_, cfg)| cfg)
 }
@@ -205,7 +214,7 @@ pub fn load_installed_text(
     t: &Target,
     build: &str,
 ) -> Result<(String, crate::config::BuildConfig), String> {
-    refuse_other_builds(t, build, "Nothing was written.")?;
+    others_readable(t, build, "Nothing was written.")?;
     let rel = config_rel(build);
     let shown = t.base.join(&rel);
     let Some(text) = read_installed(t, &rel)? else {
@@ -221,6 +230,7 @@ pub fn load_installed_text(
              init config file {build} <file> installs a corrected one); nothing was written."
         )
     })?;
+    apart_from_others(t, &cfg, "Nothing was written.")?;
     Ok((text, cfg))
 }
 

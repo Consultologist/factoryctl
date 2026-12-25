@@ -324,9 +324,10 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
             areas: todo.to_vec(),
         },
     )?;
-    // One build per server in this release: before GitHub is read or any session counted.
+    // The other builds' configs, read and kept apart (0.4.0, choice 9): before GitHub is read or
+    // any session counted.
     if let Some(first) = todo.first()
-        && let Err((reason, why)) = only_this_build(d)
+        && let Err((reason, why)) = builds_apart(d)
     {
         return owner(d, first, reason, why);
     }
@@ -453,20 +454,14 @@ fn after_merge(d: &Driver, area: &str) -> Step {
     clean_logs(d, &[])
 }
 
-/// The config folder holds this build's config and no other (one build per server in this
-/// release): a config added, moved out or swapped while the run is under way stops it for the
-/// owner (`several_builds`), since the guard would refuse every call of the next session.
-fn only_this_build(d: &Driver) -> Result<(), (OwnerReason, String)> {
-    use crate::config::ConfigError;
-    match crate::config::only_this_build(d.config_dir, &d.cfg.name) {
-        Ok(()) => Ok(()),
-        Err(
-            e @ (ConfigError::SeveralBuilds { .. }
-            | ConfigError::NotThisBuild { .. }
-            | ConfigError::NoBuilds { .. }),
-        ) => Err((OwnerReason::SeveralBuilds, e.to_string())),
-        Err(e) => Err((OwnerReason::Config, e.to_string())),
-    }
+/// Every other installed config still read and kept apart from this build's (0.4.0, choices 2,
+/// 8 and 9, #80, #85): a config added, changed or made unreadable while the run is under way
+/// stops it for the owner (`builds_clash`, naming the file) before the next session starts,
+/// never in the middle of one. The accounts are looked up by the root step before the session.
+fn builds_apart(d: &Driver) -> Result<(), (OwnerReason, String)> {
+    crate::config::others_apart(d.config_dir, d.cfg)
+        .map(|_| ())
+        .map_err(|e| (OwnerReason::BuildsClash, e.to_string()))
 }
 
 /// A look at every unbuilt area: the record as saved, or the run ends. An outage is waited out
@@ -1221,8 +1216,8 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     if let Some(i) = d.clock.interrupted() {
         return interrupt(d, i);
     }
-    // The config folder again (E5): a config added while the run was under way.
-    if let Err((reason, why)) = only_this_build(d) {
+    // The config folder again (E5): a config added or changed while the run was under way.
+    if let Err((reason, why)) = builds_apart(d) {
         return owner(d, area, reason, why);
     }
     let plan = match plan {
@@ -1992,11 +1987,11 @@ fn run_totals(d: &Driver) -> Option<crate::state::Totals> {
 }
 
 /// The reason to stop on for a refusal by the root step (its first line, trusted): its word
-/// ([`crate::session::refusal_word`]: `several_builds`, `user_manager`, `journal` (0.3.0, #94),
+/// ([`crate::session::refusal_word`]: `builds_clash`, `user_manager`, `journal` (0.3.0, #94),
 /// `groups` and `tool_config`, the last two as `config`), or else a changed configuration, as for a session (0.2.0, Task 15, review M2).
 fn refusal_reason(text: &str) -> OwnerReason {
     match crate::session::refusal_word(text) {
-        Some("several_builds") => OwnerReason::SeveralBuilds,
+        Some("builds_clash") => OwnerReason::BuildsClash,
         Some("user_manager") => OwnerReason::UserManager,
         Some("journal") => OwnerReason::Journal,
         Some(_) => OwnerReason::Config,

@@ -115,43 +115,11 @@ pub enum ConfigError {
     BadName { name: String },
     #[error("no build configurations (*.toml) in {}", dir.display())]
     NoBuilds { dir: PathBuf },
-    #[error(
-        "several build configs in {} ({}): one build per server in this release: move the others out of {}",
-        dir.display(),
-        shown(files),
-        dir.display()
-    )]
-    SeveralBuilds { dir: PathBuf, files: Vec<PathBuf> },
-    #[error(
-        "the only build config in {} is {}, not {build}'s: one build per server in this release, and only the build whose config is installed runs",
-        dir.display(),
-        file.display()
-    )]
-    NotThisBuild {
-        dir: PathBuf,
-        file: PathBuf,
-        build: String,
-    },
-}
-
-/// Paths, comma-separated, for a message.
-fn shown(files: &[PathBuf]) -> String {
-    files
-        .iter()
-        .map(|f| f.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// The message for configs of other builds found where a command for one build allows none:
-/// names every file and what to do.
-pub fn other_configs_message(dir: &Path, others: &[PathBuf]) -> String {
-    format!(
-        "another build's config is installed ({}): one build per server in this release: move \
-         the others out of {}",
-        shown(others),
-        dir.display()
-    )
+    /// Another installed build's config cannot be read, or clashes with this build's (0.4.0,
+    /// choices 2, 8 and 9, #80, #85): the text names the file, and is the one every caller
+    /// shows (`run`, the root step, the wrapper, `doctor` and `init`).
+    #[error("{message}")]
+    BuildsClash { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -667,8 +635,8 @@ pub(crate) fn parse_error(text: &str, e: &toml::de::Error, keys: &[&str]) -> Str
 
 /// The build configs in `dir`, as `(build, path)` sorted by name: every `*.toml`, nothing else
 /// (a `.bak` file, a `README` and the like are not configs). A `*.toml` whose name is not a valid
-/// build name (a hidden one among them) fails the listing. [`load_all`], [`load_only`] and
-/// [`other_configs`] all count with this, so the guard, `run`, the root step, `doctor` and `init`
+/// build name (a hidden one among them) fails the listing. [`load_all`] and [`other_configs`]
+/// (so [`load_with_others`]) count with this, so `list`, `run`, the root step, `doctor` and `init`
 /// count the same files.
 pub fn config_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, ConfigError> {
     let read_err = |source| ConfigError::Read {
@@ -717,15 +685,6 @@ pub fn load_all(dir: &Path) -> Result<Vec<BuildConfig>, ConfigError> {
         .collect()
 }
 
-/// The one config in `dir`, which must be `build`'s: one build per server in this release
-/// (decision 2, 2026-12-01). Two or more configs (valid or not, readable or not) are
-/// [`ConfigError::SeveralBuilds`], naming every file; one of another build is
-/// [`ConfigError::NotThisBuild`]; none is [`ConfigError::NoBuilds`].
-pub fn load_only(dir: &Path, build: &str) -> Result<BuildConfig, ConfigError> {
-    only_this_build(dir, build)?;
-    load_build(dir, build)
-}
-
 /// The guard's read (0.4.0, choice 2): `<dir>/<build>.toml` alone. The folder is not listed and
 /// no other file in it is opened, so another build's config, bad, new, unreadable or never
 /// ending, never changes how a running session is judged. `build` must be a valid name.
@@ -733,34 +692,8 @@ pub fn load_own(dir: &Path, build: &str) -> Result<BuildConfig, ConfigError> {
     load_build(dir, build)
 }
 
-/// [`load_only`]'s count alone: `dir` holds exactly one config, `build`'s (not read). For the
-/// checks made again while a run is under way.
-pub fn only_this_build(dir: &Path, build: &str) -> Result<(), ConfigError> {
-    if !valid_name(build) {
-        return Err(ConfigError::BadName {
-            name: build.to_string(),
-        });
-    }
-    let files = config_files(dir)?;
-    match files.as_slice() {
-        [] => Err(ConfigError::NoBuilds {
-            dir: dir.to_path_buf(),
-        }),
-        [(name, _)] if name == build => Ok(()),
-        [(_, file)] => Err(ConfigError::NotThisBuild {
-            dir: dir.to_path_buf(),
-            file: file.clone(),
-            build: build.to_string(),
-        }),
-        _ => Err(ConfigError::SeveralBuilds {
-            dir: dir.to_path_buf(),
-            files: files.into_iter().map(|(_, f)| f).collect(),
-        }),
-    }
-}
-
-/// The configs in `dir` that are not `build`'s, by path: what `init` refuses to work beside. A
-/// missing folder holds none.
+/// The configs in `dir` that are not `build`'s, by path ([`load_others`] loads them). A missing
+/// folder holds none.
 pub fn other_configs(dir: &Path, build: &str) -> Result<Vec<PathBuf>, ConfigError> {
     if matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         return Ok(Vec::new());
@@ -781,6 +714,45 @@ pub fn load_others(dir: &Path, build: &str) -> Result<Vec<BuildConfig>, ConfigEr
         .filter_map(|f| f.file_stem().and_then(|s| s.to_str()).map(str::to_string))
         .map(|name| load_build(dir, &name))
         .collect()
+}
+
+/// `build`'s config and every other installed one, kept apart (0.4.0, choices 2 and 8, #80,
+/// #85): what `run`, the root step, the wrapper, `doctor` and `init` read, so that any installed
+/// build runs while the others stay installed. `build`'s own config failing is its own error;
+/// another config that cannot be read or is not valid, or one that clashes with `build`'s by
+/// what the configs show ([`check_builds_apart`] without the accounts), is
+/// [`ConfigError::BuildsClash`], naming the file. The callers that can look up the accounts
+/// check them as well.
+pub fn load_with_others(
+    dir: &Path,
+    build: &str,
+) -> Result<(BuildConfig, Vec<BuildConfig>), ConfigError> {
+    let cfg = load_own(dir, build)?;
+    let others = others_apart(dir, &cfg)?;
+    Ok((cfg, others))
+}
+
+/// The other configs in `dir`, each loaded and kept apart from `cfg` by what the configs show
+/// ([`load_with_others`]'s second half, for a caller that has read `cfg` its own way).
+pub fn others_apart(dir: &Path, cfg: &BuildConfig) -> Result<Vec<BuildConfig>, ConfigError> {
+    let others = load_others(dir, &cfg.name).map_err(|e| ConfigError::BuildsClash {
+        message: other_unreadable(dir, &e),
+    })?;
+    check_builds_apart(cfg, &others, None)
+        .map_err(|message| ConfigError::BuildsClash { message })?;
+    Ok(others)
+}
+
+/// Another build's config that cannot be read (`e` names it): what to do, in the one wording
+/// every caller shows.
+pub fn other_unreadable(dir: &Path, e: &ConfigError) -> String {
+    format!(
+        "{e}: every build config in {} is read, to keep the builds apart, so no build runs \
+         beside one that cannot be read; correct it or move it out of {} (only when no build \
+         runs)",
+        dir.display(),
+        dir.display()
+    )
 }
 
 /// The folders of a build another build must not overlap, each with the key that names it.

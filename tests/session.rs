@@ -1707,9 +1707,12 @@ fn send_buffer_is_read_back() {
 #[test]
 fn refusal_words() {
     use factoryctl::session::{refusal_word, worded_refusal};
-    for w in ["several_builds", "user_manager", "groups"] {
+    for w in ["builds_clash", "user_manager", "groups"] {
         assert_eq!(refusal_word(&worded_refusal(w, "the text: more")), Some(w));
     }
+    // 0.4.0 (choice 9): `builds_clash` replaced `several_builds`, which the root step no longer
+    // says.
+    assert_eq!(refusal_word("several_builds: the text"), None);
     assert_eq!(
         refusal_word("the build user's configuration changed: ~/.x"),
         None

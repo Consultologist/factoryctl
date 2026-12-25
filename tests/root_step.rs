@@ -913,12 +913,14 @@ fn assert_refused(got: &(String, ExitCode), part: &str) {
     assert_eq!(got.1, ExitCode::from(3), "{got:?}");
 }
 
-/// One build per server in this release: with a second config of any kind beside the build's,
-/// the root step refuses the session, naming both files, before it acts on a pending accept
-/// request (the request stays and no baseline is made). A `.bak` file and a `README` are not
-/// configs; the build's config replaced by another's is refused too.
+/// Several builds installed (0.4.0, #80, choices 2, 8 and 9): with a second config beside the
+/// build's that clashes with it or cannot be read, the root step refuses the session with the
+/// driver's word `builds_clash`, naming the file, before it acts on a pending accept request
+/// (the request stays and no baseline is made). A `.bak` file and a `README` are not configs; a
+/// second config apart from the build's passes, and the accept request is acted on. The build's
+/// own config missing is its own refusal, naming it.
 #[test]
-fn one_build_rows() {
+fn several_builds_rows() {
     type Spoil = fn(&World);
     let rows: Vec<(&str, Spoil, Option<&[&str]>)> = vec![
         ("the one config", |_| {}, None),
@@ -932,22 +934,28 @@ fn one_build_rows() {
             None,
         ),
         (
-            "a second valid config",
+            "a second config, apart",
+            |w| {
+                let etc = w.tmp.path().join("etc");
+                fs::write(etc.join("par.toml"), common::par_text(w.tmp.path())).unwrap();
+            },
+            None,
+        ),
+        (
+            "a second config, clashing",
             |w| {
                 let etc = w.tmp.path().join("etc");
                 fs::copy(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
             },
             Some(&[
-                "several build configs",
-                "m39.toml",
-                "par.toml",
-                "one build per server in this release: move the others out of",
+                "the configs m39.toml and par.toml clash",
+                "accounts.build.user of m39 is accounts.build.user of par",
             ]),
         ),
         (
             "a second, invalid config",
             |w| fs::write(w.tmp.path().join("etc/par.toml"), "[build]\nx = 1\n").unwrap(),
-            Some(&["several build configs", "m39.toml", "par.toml"]),
+            Some(&["par.toml", "is read, to keep the builds apart"]),
         ),
         (
             "a second config that cannot be read",
@@ -956,15 +964,11 @@ fn one_build_rows() {
                 fs::write(&f, "x").unwrap();
                 fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
             },
-            Some(&["several build configs", "m39.toml", "par.toml"]),
-        ),
-        (
-            "the build's config swapped for another",
-            |w| {
-                let etc = w.tmp.path().join("etc");
-                fs::rename(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
-            },
-            Some(&["par.toml", "not m39's"]),
+            Some(&[
+                "cannot read",
+                "par.toml",
+                "is read, to keep the builds apart",
+            ]),
         ),
     ];
     let mut failures = Vec::new();
@@ -974,10 +978,15 @@ fn one_build_rows() {
         spoil(&w);
         let got = w.run();
         let ok = match want {
-            None => got.1 != ExitCode::from(3) || !got.0.contains("several build configs"),
+            None => {
+                got == (
+                    format!("factoryctl: accepted {NONCE} first baseline\n"),
+                    ExitCode::SUCCESS,
+                )
+            }
             Some(needles) => {
-                // With its word for the driver (0.2.0, Task 15, review M2).
-                got.0.starts_with("factoryctl: refused several_builds: ")
+                // With its word for the driver (0.2.0, Task 15, review M2; 0.4.0, choice 9).
+                got.0.starts_with("factoryctl: refused builds_clash: ")
                     && got.1 == ExitCode::from(3)
                     && needles.iter().all(|n| got.0.contains(n))
                     // Refused before the request was acted on.
@@ -985,6 +994,57 @@ fn one_build_rows() {
                     && !w.baseline_dir().exists()
             }
         };
+        if !ok {
+            failures.push(format!("{name}: got {got:?}"));
+        }
+    }
+    // The build's own config moved away: its own refusal, no word, naming the file.
+    let w = World::new();
+    let etc = w.tmp.path().join("etc");
+    fs::rename(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
+    let got = w.run();
+    if !(got.0.starts_with("factoryctl: refused cannot read ") && got.0.contains("m39.toml")) {
+        failures.push(format!("the build's own config moved away: got {got:?}"));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The builds apart end to end (0.4.0, choice 8, #85): each clash of a second config in the
+/// builds' folder, the accounts looked up as the root step looks them up (the user ids and
+/// groups included), refuses the session with `builds_clash` and the words
+/// `config::check_builds_apart` gives every caller, naming both files; the second config apart
+/// passes.
+#[test]
+fn builds_apart_end_to_end() {
+    let mut w = World::new().accepted();
+    common::add_par_users(&mut w.users);
+    let par = w.tmp.path().join("etc/par.toml");
+    fs::write(&par, common::par_text(w.tmp.path())).unwrap();
+    assert_eq!(
+        w.run(),
+        ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
+    );
+    let n = common::clashes(w.tmp.path()).len();
+    let mut failures = Vec::new();
+    for i in 0..n {
+        let mut w = World::new().accepted();
+        let (name, text, edit, words) = common::clashes(w.tmp.path()).swap_remove(i);
+        common::add_par_users(&mut w.users);
+        edit(&mut w.users);
+        fs::write(w.tmp.path().join("etc/par.toml"), &text).unwrap();
+        let want = factoryctl::config::check_builds_apart(
+            &common::fixture_build(w.tmp.path()),
+            &[common::par_from(&text)],
+            Some(&w.users),
+        )
+        .unwrap_err();
+        let got = w.run();
+        let ok = got.0.starts_with("factoryctl: refused builds_clash: ")
+            && got.1 == ExitCode::from(3)
+            && got.0.contains("m39.toml")
+            && got.0.contains("par.toml")
+            && words.iter().all(|x| got.0.contains(x))
+            && got.0.trim_end() == format!("factoryctl: refused builds_clash: {want}");
         if !ok {
             failures.push(format!("{name}: got {got:?}"));
         }
@@ -1693,8 +1753,8 @@ fn bad_build_name_refused() {
         assert_refused(&w.run_as(0, Some(name), false), "not a valid build name");
     }
     assert_refused(&w.run_as(0, None, false), "FACTORYCTL_BUILD");
-    // One build per server: the only config is m39's, not the one asked for.
-    assert_refused(&w.run_as(0, Some("other"), false), "not other's");
+    // A build with no config installed: its own file named.
+    assert_refused(&w.run_as(0, Some("other"), false), "other.toml");
     assert!(!w.var().exists());
 }
 
@@ -5088,8 +5148,8 @@ fn accept_not_journaled_with_false() {
 }
 
 /// Choice 8 (#85): the root step's check of the builds apart, as `gather_and_decide` makes it
-/// after the build's own config loads (another build's config, while one build per server holds,
-/// is refused before it): each clash refused with the driver's word and the words
+/// after the build's own config loads (what the configs show is refused before it, by
+/// `load_with_others`): each clash refused with the driver's word and the words
 /// `config::check_builds_apart` gives every caller; a build apart accepted.
 #[test]
 fn builds_apart_refuses_each_clash() {
@@ -5112,7 +5172,7 @@ fn builds_apart_refuses_each_clash() {
                 .unwrap_err();
         assert_eq!(
             builds_apart(&cfg, &[par], &u),
-            Err(factoryctl::session::worded_refusal("several_builds", &want)),
+            Err(factoryctl::session::worded_refusal("builds_clash", &want)),
             "{name}"
         );
     }
@@ -5139,7 +5199,7 @@ fn session_refused_while_another_build_holds_the_server_lock() {
     let got = w.run();
     assert_refused(&got, "holds the server lock");
     assert!(
-        got.0.starts_with("factoryctl: refused several_builds: ") && got.0.contains("m39"),
+        got.0.starts_with("factoryctl: refused builds_clash: ") && got.0.contains("m39"),
         "{got:?}"
     );
     assert_eq!(w.peeks.get(), 1, "the request was not looked at once");
@@ -5179,7 +5239,7 @@ fn session_refused_while_another_build_holds_the_server_lock() {
     let got = w.run();
     assert_refused(&got, "does not hold the server lock");
     assert!(
-        got.0.starts_with("factoryctl: refused several_builds: "),
+        got.0.starts_with("factoryctl: refused builds_clash: "),
         "{got:?}"
     );
     for seen in [Seen::Update, Seen::Doctor] {

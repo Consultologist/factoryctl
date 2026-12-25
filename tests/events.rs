@@ -844,17 +844,43 @@ fn advice_names_the_full_commands() {
     );
 }
 
-/// One build per server in this release: the reason `run` stops with when a second config is
-/// installed, and its advice.
+/// `several_builds`, the reason of 0.2.0 to 0.3.0's one build per server, is still read and
+/// shown from a log written before 0.4.0: its word kept, and its advice says what 0.4.0 changed.
 #[test]
-fn several_builds_reason() {
+fn several_builds_reason_still_rendered_for_old_logs() {
     let r: OwnerReason = serde_json::from_str("\"several_builds\"").unwrap();
     assert_eq!(r, OwnerReason::SeveralBuilds);
     assert_eq!(serde_json::to_string(&r).unwrap(), "\"several_builds\"");
     let a = r.advice();
     assert!(
-        a.contains("one build per server in this release")
-            && a.contains("move the others out of /etc/factoryctl/builds"),
+        a.contains("A release before 0.4.0") && a.contains("several builds may be installed"),
+        "{a}"
+    );
+    // An old line, as 0.3.0 wrote it, read back and shown with its word and its advice.
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("driver.log");
+    let line = r#"{"format":1,"time":"2026-12-10T10:15:00Z","build":"m39","run":"2026-12-10T10:00:00Z","event":"stopped_for_owner","area":"07","pr":null,"reason":"several_builds","detail":"several build configs in /etc/factoryctl/builds"}"#;
+    std::fs::write(&f, format!("{line}\n")).unwrap();
+    let (events, skipped) = read_events(&f).unwrap();
+    assert_eq!((events.len(), skipped), (1, 0));
+    let text = render_text(&events[0]);
+    assert!(
+        text.contains("several_builds") && text.contains("A release before 0.4.0"),
+        "{text}"
+    );
+    assert_eq!(serde_json::to_string(&events[0]).unwrap(), line);
+}
+
+/// `builds_clash` (0.4.0, choice 9): the reason a run stops with when another build's config
+/// cannot be read or clashes, or another build holds the server lock, and its advice.
+#[test]
+fn builds_clash_reason() {
+    let r: OwnerReason = serde_json::from_str("\"builds_clash\"").unwrap();
+    assert_eq!(r, OwnerReason::BuildsClash);
+    assert_eq!(serde_json::to_string(&r).unwrap(), "\"builds_clash\"");
+    let a = r.advice();
+    assert!(
+        a.contains("cannot be read or clashes") && a.contains("only when no build runs"),
         "{a}"
     );
 }

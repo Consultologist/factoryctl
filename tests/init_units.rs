@@ -326,9 +326,10 @@ fn init_units_takes_a_loaded_config() {
     assert!(socket(&base).exists());
 }
 
-/// One build per server in this release: with a second config installed, `init units` refuses
-/// either build. One at a time (the other's config moved out), each run names its own socket in
-/// one `Next:` line, and each build's units are its own.
+/// Several builds installed (0.4.0, #80): with a second config that clashes with the first,
+/// `init units` refuses either build, naming both configs, and writes nothing. With the second
+/// apart, both stay installed and each run names its own socket in one `Next:` line, and each
+/// build's units are its own.
 #[test]
 fn two_builds_give_two_next_lines() {
     let env = Env::new();
@@ -336,7 +337,8 @@ fn two_builds_give_two_next_lines() {
     env.with_config(&base);
     let builds = base.join("etc/factoryctl/builds");
     fs::write(builds.join("m40.toml"), FIXTURE).unwrap();
-    let users = healthy_users();
+    let mut users = healthy_users();
+    common::add_par_users(&mut users);
     let t = Target {
         base: &base,
         owner: uid(),
@@ -345,27 +347,19 @@ fn two_builds_give_two_next_lines() {
         let e = init_units_installed(&t, &users, build, &mut Confirm::NoTerminal, &mut Vec::new())
             .unwrap_err();
         assert!(
-            e.contains("one build per server in this release"),
+            e.contains("the configs") && e.contains("m39.toml") && e.contains("m40.toml"),
             "{build}: {e}"
         );
+        assert!(e.contains("clash"), "{build}: {e}");
     }
     assert!(!base.join("etc/systemd/system").exists());
-    let aside = base.join("aside");
-    fs::create_dir_all(&aside).unwrap();
+    fs::write(
+        builds.join("m40.toml"),
+        common::par_text_beside(FIXTURE, Path::new("/home")),
+    )
+    .unwrap();
     let mut all = String::new();
-    for (build, other) in [("m39", "m40"), ("m40", "m39")] {
-        fs::rename(
-            builds.join(format!("{other}.toml")),
-            aside.join(format!("{other}.toml")),
-        )
-        .unwrap();
-        if aside.join(format!("{build}.toml")).exists() {
-            fs::rename(
-                aside.join(format!("{build}.toml")),
-                builds.join(format!("{build}.toml")),
-            )
-            .unwrap();
-        }
+    for build in ["m39", "m40"] {
         let mut out = Vec::new();
         init_units_installed(&t, &users, build, &mut Confirm::NoTerminal, &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();

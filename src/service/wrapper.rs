@@ -17,7 +17,7 @@
 use crate::config::tool::{TOOL_CONFIG, load_tool_owned, refusal as tool_refusal};
 use crate::config::{
     BuildConfig, Effort, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, effort_in_force,
-    effort_text, load_only, template_dir_in, validate::is_plan_path,
+    effort_text, load_with_others, template_dir_in, validate::is_plan_path,
 };
 use crate::driver::ORGANISATION_POLICY;
 use crate::fingerprint::sha256_hex;
@@ -2267,8 +2267,14 @@ pub fn wrapper(
 ) -> u8 {
     let checked = (|| {
         let build = build_from_env(env.build)?;
-        // One build per server in this release: a config added after the root step still refuses.
-        let cfg = load_only(env.config_dir, &build).map_err(|e| e.to_string())?;
+        // Every other installed config read and kept apart (0.4.0, choices 2, 8 and 9): one added
+        // or changed after the root step still refuses, before `claude` starts.
+        let (cfg, _others) = load_with_others(env.config_dir, &build).map_err(|e| match e {
+            crate::config::ConfigError::BuildsClash { .. } => {
+                crate::session::worded_refusal("builds_clash", &e.to_string())
+            }
+            e => e.to_string(),
+        })?;
         // Who connected, before any byte of the request is read (0.2.0, Task 16): the build's
         // own driver user or root, nobody else.
         let driver_uid = (env.uid_of)(&cfg.driver_user)

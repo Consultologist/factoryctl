@@ -624,11 +624,11 @@ mod tests {
         assert!(!text.contains("[home] deploy_keys"), "{text}");
     }
 
-    /// One build per server in this release: before step 2's commands (the config), the text
-    /// says so, names the one file the builds' folder keeps, and says a config changes only when
-    /// no build is running; `doctor`'s `one build` row checks it.
+    /// Several builds installed, one running at a time (0.4.0, #80): before step 2's commands
+    /// (the config), the text says so, names the build's own file, and says a config changes only
+    /// when no build is running; `doctor`'s `builds` and `builds apart` rows check it.
     #[test]
-    fn setup_says_one_build_per_server() {
+    fn setup_says_several_builds_one_at_a_time() {
         for (v, file) in [
             (fixture_values(), "/etc/factoryctl/builds/m39.toml"),
             (
@@ -643,14 +643,17 @@ mod tests {
                 panic!("step 2 starts with no text: {:?}", config.lines);
             };
             for want in [
-                "One build per server in this release",
+                "several builds may be installed",
+                "one runs at a time",
                 file,
                 "change a config only when no build is running",
             ] {
                 assert!(first.contains(want), "{want:?} not in {first:?}");
             }
             assert!(
-                matches!(&config.check, Check::Rows(r) if r.contains(&"one build")),
+                matches!(&config.check, Check::Rows(r) if r.contains(&"builds")
+                    && r.contains(&"builds apart")
+                    && !r.contains(&"one build")),
                 "{:?}",
                 config.check
             );

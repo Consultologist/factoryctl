@@ -38,12 +38,13 @@ pub fn config_file(
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<Installed, String> {
-    install::refuse_other_builds(t, build, "Nothing was installed.")?;
+    install::others_readable(t, build, "Nothing was installed.")?;
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
     let text = read_input(file)?;
-    config::parse_build(build, &text, file).map_err(|e| {
+    let cfg = config::parse_build(build, &text, file).map_err(|e| {
         format!("{e}. Correct the file, then run this again; nothing was installed.")
     })?;
+    install::apart_from_others(t, &cfg, "Nothing was installed.")?;
     finish_config(t, build, &rel, &text, confirm, out)
 }
 
@@ -92,15 +93,16 @@ pub fn config_ask(
     out: &mut dyn Write,
 ) -> Result<Installed, String> {
     // Before the first question: the admin is stopped at the mistake, not after answering.
-    install::refuse_other_builds(t, build, "Nothing was asked or installed.")?;
+    install::others_readable(t, build, "Nothing was asked or installed.")?;
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
     let answers = ask::ask(build, input, out)?;
     let text = ask::render(build, &answers);
-    config::parse_build(build, &text, &t.base.join(&rel)).map_err(|e| {
+    let cfg = config::parse_build(build, &text, &t.base.join(&rel)).map_err(|e| {
         format!(
             "The answers do not make a valid config: {e}. Run this again; nothing was installed."
         )
     })?;
+    install::apart_from_others(t, &cfg, "Nothing was installed.")?;
     finish_config(t, build, &rel, &text, &mut Confirm::Ask(input), out)
 }
 
@@ -125,9 +127,8 @@ pub fn init_accounts_installed(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let cfg = install::load_installed_build(t, build)?;
-    // Every other config, for the builds kept apart (choice 8, #85). None while one build per
-    // server holds (`load_installed_build` refused them), but read, so the rule keeps holding
-    // when several builds return.
+    // Every other config, for the builds kept apart (choice 8, #85), the accounts looked up as
+    // well.
     let dir = t.base.join("etc/factoryctl/builds");
     let others =
         config::load_others(&dir, build).map_err(|e| format!("{e}. Nothing was changed."))?;

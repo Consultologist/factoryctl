@@ -115,8 +115,7 @@ fn check_pair(
     Ok(())
 }
 
-/// `init accounts <build>` on the loaded config, with every other build's config (`others`,
-/// empty while one build per server holds) and the account database (`users`, for the user ids
+/// `init accounts <build>` on the loaded config, with every other build's config (`others`) and the account database (`users`, for the user ids
 /// and groups) for the builds kept apart ([`crate::config::check_builds_apart`]).
 pub fn init_accounts(
     sys: &dyn AccountSystem,
