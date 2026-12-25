@@ -1868,18 +1868,31 @@ set_actions <<<"$DEFAULT_ACTIONS"
 in_c cat /tmp/run.out >"$WORK/run.out"
 as_driver "cat $STATE/driver.log" >"$WORK/driver-log.out"
 session_log=$(as_driver "grep '\"event\":\"session_started\"' $STATE/driver.log | tail -n1 | sed 's/.*\"log\":\"\\([^\"]*\\)\".*/\\1/'")
-as_driver "head -n1 '$session_log'" >"$WORK/run-session.out" 2>&1 || true
+as_driver "head -n40 '$session_log'" >"$WORK/run-session.out" 2>&1 || true
 say "   run foreground (exit $RUN_RC):"
 sed 's/^/   | /' "$WORK/run.out"
-say "   its first session's first line: $(cat "$WORK/run-session.out"); GitHub's stand-in was called: $(in_c sort /tmp/fake-gh.log | uniq -c | awk '{ print $1"x", $3 }' | tr '\n' ' ')"
+say "   its first session's log, up to its first factoryctl: line: $(awk '{ print } /^factoryctl: / { exit }' "$WORK/run-session.out" | tr '\n' '|'); GitHub's stand-in was called: $(in_c sort /tmp/fake-gh.log | uniq -c | awk '{ print $1"x", $3 }' | tr '\n' ' ')"
 check "D7. run foreground after accept config: preflight passed, the first session ran, the run stopped for the stop file (exit 0)" \
     sh -c "[ '$RUN_RC' = 0 ] && grep -q 'area 00: session [0-9]* started' '$WORK/run.out' && grep -q 'run ended, exit 0, stop_session' '$WORK/run.out'"
 # Since 0.3.0 (#72) the update before the session is the first connection, and its root step
 # applies the request: the session's own root step then has nothing to accept.
 check "D7. the update before the first session applied the request: config_accepted, then session_started, in the driver's log" \
     sh -c "grep -oE '\"event\":\"(config_accepted|session_started)\"' '$WORK/driver-log.out' | tail -n2 | tr '\n' ' ' | grep -qx '\"event\":\"config_accepted\" \"event\":\"session_started\" '"
-check "D7. the first session's root step had nothing left to accept: factoryctl: ready" \
-    [ "$(cat "$WORK/run-session.out")" = "factoryctl: ready" ]
+# The session's log (plan 3, Task 0): first the update's line, what it did to the area's
+# worktree (written by the update in its own log, and copied here, or there already when both
+# logs fell in one second and are one file), then only the driver's own notes, then the reply,
+# whose first line is the root step's.
+d7_session_log() {
+    awk -v said="factoryctl-driver: the update said: update: worktree /home/builder/Projects/worktrees/m39-area-00: " '
+        BEGIN { ok = 1; reached = 0 }
+        NR == 1 { if (index($0, said) != 1) { ok = 0; exit } next }
+        /^factoryctl: / { reached = 1; if ($0 != "factoryctl: ready") ok = 0; exit }
+        /^factoryctl-driver: / { next }
+        { ok = 0; exit }
+        END { exit !(ok && reached) }' "$WORK/run-session.out"
+}
+check "D7. the first session's log: the update's worktree line first, then factoryctl: ready (its root step had nothing left to accept)" \
+    d7_session_log
 check "D7. the request was spent and removed; GitHub's stand-in answered every call (no 404)" \
     sh -c "! docker exec '$NAME' test -e $STATE/accept-config && ! docker exec '$NAME' grep -q '^MISS' /tmp/fake-gh.log"
 check "D7. after the run: no process of builder" no_builder_processes

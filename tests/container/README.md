@@ -453,7 +453,9 @@ are seen, as above. That limit stays (C7, #107).
   and no ruling (its text never in the reply, no receipt posted without `/etc/stub-claude-receipt`).
   R6 and row 13 send their rulings the same way.
 - **D7** the update before the first session spends the pending accept request (`config_accepted`
-  before `session_started`); the session's own first line is `ready`.
+  before `session_started`); the session's log opens with the update's line on the area's worktree
+  (0.4.0 plan 3, Task 0), then only the driver's own notes, then the reply, whose first line is
+  `ready`.
 
 ## Updates, approved plans and base-branch changes (0.3.0 plan 2: K3 to K5, PL0 to PL4, IM, BC)
 
