@@ -103,7 +103,8 @@ pub struct Driver<'a> {
     pub tool_config: &'a Path,
     /// Who must own it: 0 but in tests.
     pub tool_config_owner: u32,
-    /// The areas known built: the last look's, and those merged since (0.3.0, #94). Start it empty.
+    /// The areas known built: the last look's, and those merged since (0.3.0, #94). A look does
+    /// not read their merged PRs again (0.4.0, #128). Start it empty: nothing is kept across runs.
     pub built_seen: BuiltSeen,
     /// Whether a `journal_missed` was notified for the session under way, or the one about to
     /// start (0.3.0, #94): once per session. Start it empty.
@@ -141,7 +142,8 @@ impl NamedStop {
 pub struct JournalTold(std::cell::RefCell<Option<String>>);
 
 /// The areas known built, for the clean-up of the session logs (0.3.0, #94): `None` until a look
-/// has read them, so no clean-up is made before one.
+/// has read them, so no clean-up is made before one. The next look takes them on trust while
+/// they keep the built label (0.4.0, #128); an area's pass never does.
 #[derive(Debug, Default)]
 pub struct BuiltSeen(std::cell::RefCell<Option<std::collections::BTreeSet<String>>>);
 
@@ -156,6 +158,11 @@ impl BuiltSeen {
         if let Some(b) = self.0.borrow_mut().as_mut() {
             b.insert(area.to_string());
         }
+    }
+
+    /// Whether `area` is among them.
+    fn has(&self, area: &str) -> bool {
+        self.0.borrow().as_ref().is_some_and(|b| b.contains(area))
     }
 
     fn get(&self) -> Option<std::collections::BTreeSet<String>> {

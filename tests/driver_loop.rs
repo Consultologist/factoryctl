@@ -12411,11 +12411,62 @@ fn a_run_over_twenty_built_areas_counts_its_reads() {
         "20 built areas and 1 unbuilt, GitHub reads: issue list {lists}, merged PRs {merged}, \
          comments {comments}, open PRs {open}, all {all}"
     );
-    // The start's look and 21 passes. Each look reads the merged PR of all 20 built areas, and
-    // each pass one more for its own area; the comments are the unbuilt area's, once per look.
+    // The start's look and 21 passes. The start's look reads the merged PR of all 20 built
+    // areas; later looks skip those, so each pass reads only its own area's (the built check for
+    // 01 to 20, and area 21's "no open PR" check). The comments are the unbuilt area's, once per
+    // look.
     assert_eq!(lists, 22);
-    assert_eq!(merged, 22 * 20 + 21);
+    assert_eq!(merged, 20 + 21);
     assert_eq!(comments, 22);
+}
+
+/// The merged-PR reads of `area` so far.
+fn merged_pr_reads(gh: &FakeGh, cfg: &BuildConfig, area: &str) -> usize {
+    let want = pulls_path(cfg, area, "closed");
+    gh.calls().iter().filter(|(_, p, _)| *p == want).count()
+}
+
+/// An area found built is not read again by the run's later looks (0.4.0, #128): only the
+/// start's look and its own pass read its merged PR. Nothing is kept for the next run.
+#[test]
+fn a_look_skips_the_merged_pr_of_an_area_found_built_in_this_run() {
+    let mut w = world(&["07", "08"]);
+    w.cfg.sessions.max_sessions = 0;
+    let mut gh = FakeGh::new();
+    let list = vec![
+        issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+        issue(&w.cfg, "08", &[]),
+    ];
+    issues(&mut gh, &w.cfg, vec![list]);
+    built_on_github(&mut gh, &w.cfg, "07");
+    no_pr(&mut gh, &w.cfg, "08");
+    for run in 1..=2 {
+        let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+        // Three looks (the start, 07's pass, 08's pass), and two reads: the start's look and
+        // 07's pass.
+        assert_eq!(merged_pr_reads(&gh, &w.cfg, "07"), 2 * run);
+    }
+}
+
+/// A built area whose merged PR is gone during the run: the looks no longer notice, and its own
+/// pass still does, before any session.
+#[test]
+fn a_built_area_that_lost_its_merged_pr_is_found_by_its_own_pass() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    let built = issue(&w.cfg, "07", &[&w.cfg.labels.built]);
+    issues(&mut gh, &w.cfg, vec![vec![built]]);
+    // Merged for the start's look, gone from then on.
+    built_on_github(&mut gh, &w.cfg, "07");
+    let closed = pulls_path(&w.cfg, "07", "closed");
+    gh.on(Method::Get, &closed, Ok(json!([])));
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::LabelWithoutMerge);
+    assert_eq!(merged_pr_reads(&gh, &w.cfg, "07"), 2);
+    assert!(starter.calls().is_empty());
 }
 
 /// The look's list serves its pass: one read for each look (at the start, in each pass, just

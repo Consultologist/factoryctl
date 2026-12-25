@@ -177,11 +177,16 @@ fn look_once(
         }
         let issue = found.first();
         // Built (its label, with its merged PR behind it): no longer watched, its record dropped.
+        // One found built earlier in this run is not read again while labelled (0.4.0, #128):
+        // its own pass still checks the PR, and stops the run if it is gone.
         if let Some(i) = issue
             && i.labels.contains(&cfg.labels.built)
-            && tried(clock, || merged_area_pr(gh, cfg, area))
-                .map_err(|e| failed_read(format!("looking for a merged PR of area {area}"), &e))?
-                .is_some()
+            && (d.built_seen.has(area)
+                || tried(clock, || merged_area_pr(gh, cfg, area))
+                    .map_err(|e| {
+                        failed_read(format!("looking for a merged PR of area {area}"), &e)
+                    })?
+                    .is_some())
         {
             built.insert(area.clone());
             continue;
