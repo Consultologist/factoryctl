@@ -372,7 +372,7 @@ pub const FIXTURE_PLUGINS: &[&str] = &["superpowers@claude-plugins-official"];
 /// A right managed-settings file for the fixture's build.
 pub fn settings_text() -> String {
     let plugins = FIXTURE_PLUGINS.iter().map(|p| p.to_string()).collect();
-    factoryctl::init::settings::merge(None, &plugins).unwrap()
+    factoryctl::init::settings::merge(None, &plugins, "m39").unwrap()
 }
 
 /// The tools' names under `tmp/tools`, in [`ToolSet::paths`]' order.

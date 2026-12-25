@@ -652,7 +652,7 @@ fn root_step_with(stop: bool) -> (String, ExitCode, usize) {
     fs::create_dir_all(&settings).unwrap();
     fs::write(
         settings.join("managed-settings.json"),
-        factoryctl::init::settings::merge(None, &plugins).unwrap(),
+        factoryctl::init::settings::merge(None, &plugins, "m39").unwrap(),
     )
     .unwrap();
     let template = t.join("etc/templates/m39");

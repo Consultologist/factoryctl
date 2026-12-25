@@ -499,7 +499,7 @@ fn managed_settings(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         Err(e) => return r.fail(NAME, &format!("{} {fix}", logical(sys, &e))),
     };
     let plugins: BTreeSet<String> = cfg.plugins.iter().cloned().collect();
-    let problems = probe::managed_settings_problems(&v, &plugins);
+    let problems = probe::managed_settings_problems(&v, &plugins, &cfg.name);
     if problems.is_empty() {
         r.pass(NAME, "");
     }

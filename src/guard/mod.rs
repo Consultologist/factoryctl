@@ -13,9 +13,9 @@ pub mod reading;
 pub mod shell;
 pub mod tools;
 
-use crate::config::{HomeLookup, SystemHomes, load_only};
+use crate::config::{HomeLookup, SystemHomes, load_own, valid_name};
 use event::HookEvent;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::mpsc;
@@ -23,12 +23,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tools::{Decision, decide};
 
-/// Where the guard reads every build's config. A constant on purpose: no environment variable
+/// Where the guard reads its build's config. A constant on purpose: no environment variable
 /// or flag may change it, or a session could point the guard at a config of its own.
 pub const CONFIG_DIR: &str = "/etc/factoryctl/builds";
 
-/// The variable naming the session's build, which the session unit sets. The guard applies that
-/// build's rules only, and only when its config is the one installed (decision 20).
+/// The variable naming the session's build, which the session unit sets. Since 0.4.0 (choice 1)
+/// the guard's build is the managed hook's argument, never this variable: a session can set or
+/// unset its own environment (a nested `claude` under `env -u`), but not its managed settings.
+/// When set, it must equal the hook's build, so a session that names another build is refused.
 pub const BUILD_VAR: &str = "FACTORYCTL_BUILD";
 
 /// The guard decides within this time from its start, or refuses.
@@ -37,16 +39,17 @@ pub const DEADLINE: Duration = Duration::from_secs(5);
 /// The largest hook event read; a larger one is refused.
 const MAX_EVENT_BYTES: u64 = 4 * 1024 * 1024;
 
-/// The guard's decision on the raw hook event, against the session's own build's config:
-/// `build` is `FACTORYCTL_BUILD`, and `config_dir` must hold exactly one config, that build's
-/// (one build per server in this release). Anything else refuses every call: the variable
-/// missing, not UTF-8 or naming another build, a second config, or a config that cannot be
-/// loaded. So a config moved out or swapped while a session runs never leaves that session
-/// guarded by another build's rules.
+/// The guard's decision on the raw hook event, against its own build's config: `build` is the
+/// managed hook's argument (`/usr/bin/factoryctl guard <build>`), and only `<config_dir>/<build>.toml`
+/// is read ([`load_own`]), so another build's config, bad or new, never changes it. `env_build`
+/// is `FACTORYCTL_BUILD`: unset is fine; set, it must be UTF-8 and equal `build`. Anything else
+/// refuses every call: the variable naming another build, a build that is not a valid name, or
+/// a config that cannot be loaded (moved out or swapped while a session runs).
 pub fn evaluate(
     stdin: &[u8],
     config_dir: &Path,
-    build: Option<&OsStr>,
+    build: &str,
+    env_build: Option<&OsStr>,
     homes: &dyn HomeLookup,
 ) -> Decision {
     #[cfg(feature = "panic-test")]
@@ -57,17 +60,25 @@ pub fn evaluate(
     if HookEvent::parse(stdin).is_ok_and(|e| e.tool_name == "__panic__") {
         panic!("panic-test: a panic asked for by the event");
     }
-    let build = match build.map(OsStr::to_str) {
-        None => {
+    match env_build.map(OsStr::to_str) {
+        None => {}
+        Some(None) => return Decision::Refuse(format!("{BUILD_VAR} is not UTF-8")),
+        Some(Some(b)) if b == build => {}
+        // The session sets the variable: only a valid name is repeated in the reason.
+        Some(Some(b)) if !valid_name(b) => {
             return Decision::Refuse(format!(
-                "{BUILD_VAR} is not set: the guard runs only in a factoryctl session, whose unit \
-                 names its build"
+                "{BUILD_VAR} is set but not a valid build name, while the managed hook names \
+                 {build}: a session judged by one build's rules never names another"
             ));
         }
-        Some(None) => return Decision::Refuse(format!("{BUILD_VAR} is not UTF-8")),
-        Some(Some(b)) => b,
-    };
-    let cfg = match load_only(config_dir, build) {
+        Some(Some(b)) => {
+            return Decision::Refuse(format!(
+                "{BUILD_VAR} is {b}, but the managed hook names {build}: a session judged by one \
+                 build's rules never names another"
+            ));
+        }
+    }
+    let cfg = match load_own(config_dir, build) {
         Ok(c) => c,
         Err(e) => return Decision::Refuse(format!("cannot load the build config: {e}")),
     };
@@ -115,16 +126,45 @@ fn install_panic_hook() {
     }));
 }
 
-/// `factoryctl guard` given any argument: refuse (exit 2) without reading the event. The
-/// guard's command line never reaches clap, whose `--help` and `--version` exit 0.
-pub fn refuse_arguments() -> std::process::ExitCode {
+/// The guard's build from its arguments (those after `guard`): exactly one, a valid build name,
+/// as the managed hook writes it ([`crate::doctor::probe::guard_command`]). Else the refusal's
+/// reason. The guard's command line never reaches clap, whose `--help` and `--version` exit 0.
+pub fn guard_build(args: &[OsString]) -> Result<String, String> {
+    let one = "factoryctl guard takes one argument, its build's name, as the managed hook runs \
+               it (/usr/bin/factoryctl guard <build>)";
+    match args {
+        [arg] => match arg.to_str() {
+            Some(b) if valid_name(b) => Ok(b.to_string()),
+            _ => Err(
+                "factoryctl guard's argument is not a valid build name (letters, digits and ._-, \
+                 not starting with . _ or -)"
+                    .to_string(),
+            ),
+        },
+        [] => Err(format!("{one}; it was given none")),
+        more => Err(format!("{one}; it was given {}", more.len())),
+    }
+}
+
+/// `factoryctl guard <args>`: the guard of the one build named ([`guard_build`]), or a refusal
+/// (exit 2) without reading the event.
+pub fn guard_entry(args: &[OsString]) -> std::process::ExitCode {
     install_panic_hook();
-    emit_refusal("factoryctl guard takes no arguments");
+    match guard_build(args) {
+        Ok(build) => guard_main(build),
+        Err(reason) => refuse_arguments(&reason),
+    }
+}
+
+/// Refuse (exit 2) without reading the event.
+fn refuse_arguments(reason: &str) -> std::process::ExitCode {
+    install_panic_hook();
+    emit_refusal(reason);
     std::process::exit(2)
 }
 
-/// Read the event from stdin, at most [`MAX_EVENT_BYTES`], and decide.
-fn read_and_decide() -> Decision {
+/// Read the event from stdin, at most [`MAX_EVENT_BYTES`], and decide for `build`.
+fn read_and_decide(build: &str) -> Decision {
     let mut bytes = Vec::new();
     if let Err(e) = io::stdin()
         .lock()
@@ -136,23 +176,25 @@ fn read_and_decide() -> Decision {
     if bytes.len() as u64 > MAX_EVENT_BYTES {
         return Decision::Refuse("the hook event is too large".to_string());
     }
-    let build = std::env::var_os(BUILD_VAR);
+    let env_build = std::env::var_os(BUILD_VAR);
     evaluate(
         &bytes,
         Path::new(CONFIG_DIR),
-        build.as_deref(),
+        build,
+        env_build.as_deref(),
         &SystemHomes,
     )
 }
 
-/// `factoryctl guard`: decide on the event on stdin and exit 0 (allow, nothing printed) or 2
-/// (refuse). Exits the process itself, so a worker still blocked on stdin cannot hold it open.
-pub fn guard_main() -> std::process::ExitCode {
+/// `factoryctl guard <build>`: decide on the event on stdin and exit 0 (allow, nothing printed)
+/// or 2 (refuse). Exits the process itself, so a worker still blocked on stdin cannot hold it
+/// open.
+fn guard_main(build: String) -> std::process::ExitCode {
     let start = Instant::now();
     install_panic_hook();
     let (tx, rx) = mpsc::channel();
     let spawned = thread::Builder::new().spawn(move || {
-        let _ = tx.send(read_and_decide());
+        let _ = tx.send(read_and_decide(&build));
     });
     let decision = match spawned {
         Err(e) => Decision::Refuse(format!("the guard could not start its worker: {e}")),
@@ -178,6 +220,38 @@ pub fn guard_main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    /// Choice 1: exactly one argument, a valid build name; anything else is the refusal's reason.
+    #[test]
+    fn guard_build_is_its_one_argument() {
+        assert_eq!(guard_build(&args(&["fx"])), Ok("fx".to_string()));
+        assert_eq!(guard_build(&args(&["m39.b-2"])), Ok("m39.b-2".to_string()));
+        for bad in [
+            args(&[]),
+            args(&["fx", "other"]),
+            args(&["a;b"]),
+            args(&[""]),
+            args(&["--help"]),
+            args(&["../fx"]),
+            args(&[".fx"]),
+            vec![OsString::from(
+                std::os::unix::ffi::OsStrExt::from_bytes(b"f\xffx") as &OsStr,
+            )],
+        ] {
+            let got = guard_build(&bad);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("factoryctl guard")),
+                "{bad:?}: {got:?}"
+            );
+        }
+        assert!(guard_build(&args(&[])).is_err_and(|e| e.ends_with("it was given none")));
+        assert!(guard_build(&args(&["a", "b"])).is_err_and(|e| e.ends_with("it was given 2")));
+    }
 
     #[test]
     fn panic_hook_refuses() {

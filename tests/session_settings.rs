@@ -25,7 +25,7 @@ fn plugins() -> BTreeSet<String> {
 
 /// A right file's text, as `init settings` writes it for [`plugins`].
 fn good_text() -> String {
-    merge(None, &plugins()).unwrap()
+    merge(None, &plugins(), "m39").unwrap()
 }
 
 fn good() -> Value {
@@ -259,6 +259,35 @@ fn check_refuses() {
             &["not JSON"],
         ),
         (
+            "the hook names another build",
+            Box::new(|_, d| {
+                edited(d, |v| {
+                    v["hooks"]["PreToolUse"][0]["hooks"][0]["command"] =
+                        json!("/usr/bin/factoryctl guard par")
+                })
+            }),
+            None,
+            false,
+            "etc/m39/managed-settings.json",
+            &[
+                "\"/usr/bin/factoryctl guard par\"",
+                "\"/usr/bin/factoryctl guard m39\"",
+            ],
+        ),
+        (
+            "the hook names no build (0.3.0)",
+            Box::new(|_, d| {
+                edited(d, |v| {
+                    v["hooks"]["PreToolUse"][0]["hooks"][0]["command"] =
+                        json!("/usr/bin/factoryctl guard")
+                })
+            }),
+            None,
+            false,
+            "etc/m39/managed-settings.json",
+            &["\"/usr/bin/factoryctl guard m39\""],
+        ),
+        (
             "no guard hook",
             Box::new(|_, d| edited(d, |v| v["hooks"]["PreToolUse"] = json!([]))),
             None,
@@ -461,7 +490,7 @@ fn check_refuses() {
         let (stop, dir) = tree(tmp.path());
         spoil(&stop, &dir);
         let stop_at = if from_dir { dir.clone() } else { stop.clone() };
-        let got = check(&dir, owner.unwrap_or(my_uid()), &stop_at, &plugins());
+        let got = check(&dir, owner.unwrap_or(my_uid()), &stop_at, &plugins(), "m39");
         let path = stop.join(named);
         match got {
             Ok(id) => bad.push(format!("{name}: accepted ({id:?})")),
@@ -489,7 +518,7 @@ fn policy_helper_on_its_own_line() {
         v["policyHelper"] = json!("/x");
         v["model"] = json!("opus");
     });
-    let e = check(&dir, my_uid(), &stop, &plugins()).unwrap_err();
+    let e = check(&dir, my_uid(), &stop, &plugins(), "m39").unwrap_err();
     let lines: Vec<&str> = e.lines().filter(|l| l.contains("policyHelper")).collect();
     assert_eq!(lines.len(), 1, "{e}");
     assert!(!lines[0].contains("\"model\""), "{e}");
@@ -506,7 +535,7 @@ fn reviewed_keys_pass() {
         v["disableAllHooks"] = json!(false);
         v["env"]["DISABLE_UPDATES"] = json!("1");
     });
-    check(&dir, my_uid(), &stop, &plugins()).unwrap();
+    check(&dir, my_uid(), &stop, &plugins(), "m39").unwrap();
 }
 
 /// A right file gives the device and inode `stat` gives.
@@ -514,7 +543,7 @@ fn reviewed_keys_pass() {
 fn check_accepts_and_names_the_file() {
     let tmp = tempfile::tempdir().unwrap();
     let (stop, dir) = tree(tmp.path());
-    let got = check(&dir, my_uid(), &stop, &plugins()).unwrap();
+    let got = check(&dir, my_uid(), &stop, &plugins(), "m39").unwrap();
     let m = fs::metadata(dir.join(SETTINGS_FILE)).unwrap();
     assert_eq!(
         got,
@@ -528,7 +557,10 @@ fn check_accepts_and_names_the_file() {
     fs::write(&new, good_text()).unwrap();
     chmod(&new, 0o644);
     fs::rename(&new, dir.join(SETTINGS_FILE)).unwrap();
-    assert_ne!(check(&dir, my_uid(), &stop, &plugins()).unwrap(), got);
+    assert_ne!(
+        check(&dir, my_uid(), &stop, &plugins(), "m39").unwrap(),
+        got
+    );
 }
 
 /// A folder that is not under `stop`, or not an absolute path without `..`, is refused.
@@ -537,10 +569,17 @@ fn check_refuses_a_folder_outside_stop() {
     let tmp = tempfile::tempdir().unwrap();
     let (stop, dir) = tree(tmp.path());
     let other = tempfile::tempdir().unwrap();
-    let e = check(&dir, my_uid(), other.path(), &plugins()).unwrap_err();
+    let e = check(&dir, my_uid(), other.path(), &plugins(), "m39").unwrap_err();
     assert!(e.contains(&*dir.to_string_lossy()), "{e}");
-    let e = check(Path::new("etc/m39"), my_uid(), &stop, &plugins()).unwrap_err();
+    let e = check(Path::new("etc/m39"), my_uid(), &stop, &plugins(), "m39").unwrap_err();
     assert!(e.contains("etc/m39"), "{e}");
-    let e = check(&stop.join("etc/../etc/m39"), my_uid(), &stop, &plugins()).unwrap_err();
+    let e = check(
+        &stop.join("etc/../etc/m39"),
+        my_uid(),
+        &stop,
+        &plugins(),
+        "m39",
+    )
+    .unwrap_err();
     assert!(e.contains(".."), "{e}");
 }

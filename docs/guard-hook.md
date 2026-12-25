@@ -16,7 +16,7 @@ reasoning is in [06-safety.md](06-safety.md), layers 4 and 5.
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/factoryctl guard",
+            "command": "/usr/bin/factoryctl guard <build>",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -32,8 +32,22 @@ reasoning is in [06-safety.md](06-safety.md), layers 4 and 5.
 
 - `matcher: "*"`: every tool goes through the guard, MCP tools and tools added later included; the
   guard refuses the ones it does not know ([06, layer 4](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)).
-- `command: "/usr/bin/factoryctl guard"`: the absolute path, so a changed `PATH` cannot make the hook
-  "not found" ([06, layer 4, "never fails open"](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)).
+- `command: "/usr/bin/factoryctl guard <build>"`: the absolute path, so a changed `PATH` cannot make
+  the hook "not found" ([06, layer 4, "never fails open"](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)),
+  and the build's name, `fx` in `/usr/bin/factoryctl guard fx` (**Decided**, the owner,
+  2026-12-22, 0.4.0 choice 1). The guard takes its build from this one argument alone and reads
+  only that build's config, `/etc/factoryctl/builds/<build>.toml`, so another build's config, bad
+  or new, never changes a running session's guard. `FACTORYCTL_BUILD`, which the session unit
+  sets, is not where the build comes from: a session can change its own environment, not its
+  managed settings. Unset it is fine (a nested `claude` under `env -u FACTORYCTL_BUILD` is still
+  judged by its build's rules); set, it must equal the argument, or every call is refused. With
+  no argument, two, or one that is not a valid build name, the guard refuses (exit 2) before it
+  reads the event. 0.3.0's hook, `/usr/bin/factoryctl guard` without a build, is refused by the
+  root step, `run` and `doctor` (the hook must name the build) and replaced by `init settings`;
+  so is a hook naming another build, or a second guard hook. Safe on Claude Code 2.1.330 as
+  tested: managed settings outrank the rest, and with `allowManagedHooksOnly` no user hook runs
+  at all; a session that writes another build's name into its own `settings.json` cannot change
+  the hook's command (to check on the server, with a real nested `claude`).
 - `timeout: 30`: seconds. It must stay **well above the guard's own 5-second deadline**, so the guard
   refuses by itself and Claude Code's timeout never decides (a timed-out hook lets the call through
   unless `onFailure` is set) ([06, layer 4](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)).
@@ -96,9 +110,11 @@ build's own file: it sets the keys above, shows the diff and asks (the confirm r
 keys it does not own:** the merged text is checked before anything is written, and a key that is
 not one of the above, a second hook entry or another hook event is named, with nothing written; the
 admin removes it.
-- The guard's entry is put first. In any other `PreToolUse` entry with matcher `"*"`, only the hook
-  that runs `/usr/bin/factoryctl guard` is dropped: the entry is removed when that leaves it no
-  hook, and kept with its other hooks otherwise. Entries with other matchers are kept.
+- The guard's entry, naming the build, is put first. In any other `PreToolUse` entry with matcher
+  `"*"`, every hook that runs the guard in any form is dropped: `/usr/bin/factoryctl guard` alone
+  (0.3.0's) or followed by anything (another build's, or an older copy of this one). The entry is
+  removed when that leaves it no hook, and kept with its other hooks otherwise. Entries with other
+  matchers are kept.
 - `enabledPlugins`: every entry whose value is `false` is kept (a `false` blocks a plugin at every
   scope), unless its key is one of the build's plugins, which is set `true`; the build's plugins
   are set `true`; every other entry is removed.

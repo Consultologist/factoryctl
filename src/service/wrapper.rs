@@ -2226,7 +2226,7 @@ fn check_session_settings(env: &WrapperEnv, cfg: &BuildConfig, build: &str) -> R
     let plugins: BTreeSet<String> = cfg.plugins.iter().cloned().collect();
     let one_line = |e: String| e.replace('\n', " ");
     let own_dir = source_dir(env.settings_root, build);
-    let own = check_settings(&own_dir, owner, stop, &plugins).map_err(|e| {
+    let own = check_settings(&own_dir, owner, stop, &plugins, build).map_err(|e| {
         one_line(format!(
             "the build's own managed settings are not right (run sudo factoryctl init settings \
              {build}): {e}"
@@ -2241,7 +2241,7 @@ fn check_session_settings(env: &WrapperEnv, cfg: &BuildConfig, build: &str) -> R
             own_dir.display()
         ))
     };
-    let seen = check_settings(env.session_settings, owner, stop, &plugins).map_err(stale)?;
+    let seen = check_settings(env.session_settings, owner, stop, &plugins, build).map_err(stale)?;
     if seen != own {
         return Err(stale("it is another file.".to_string()));
     }

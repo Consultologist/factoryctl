@@ -87,7 +87,11 @@ runs `factoryctl guard` from the stub's actions, not from a real Claude Code, so
 unit sets `FACTORYCTL_BUILD` for the session; that Claude Code 2.1.330 hands the variable on to its
 hooks was shown by Task 8's run
 ([`reference/claude-code-notes.md`](../../reference/claude-code-notes.md#a-hook-gets-the-sessions-environment-2026-12-02-020-task-8)),
-and the two together carry the claim that the guard sees its session's build. Plan 4d added the
+and the two together carried the claim that the guard sees its session's build. Since 0.4.0
+(plan 3, choice 1) the guard's build is the managed hook's argument (`factoryctl guard m39`): O1
+also runs it with `FACTORYCTL_BUILD` unset (allowed, judged by m39's config) and set to another
+build (refused); that a real nested `claude`, or a session's own `settings.json` naming another
+build, cannot change the hook's command is checked on the server, not here. Plan 4d added the
 account rows (A1 to A5: `init accounts`, the shared-group refusal, the question before adding to an
 existing `/etc/at.deny`) and the X rows (X0 to X6: the session service's side of `stop abort`, and
 each session's own IPC and `/dev/shm`).
@@ -602,7 +606,7 @@ After the P rows, through the real service and driver as in the R rows (the stan
 greeting, the driver lingering, a pending accept request), everything put back at the end.
 
 - **SK** (#76, #77) with `skills_refused = ["superpowers:brainstorming"]`, the stub's actions run
-  the hook command the session's own managed settings name (`/usr/bin/factoryctl guard`, through
+  the hook command the session's own managed settings name (`/usr/bin/factoryctl guard m39`, through
   `sh -c`, the event on standard input, as Claude Code runs a command hook): `Skill` with the listed
   skill, by its full and its short name, is refused (exit 2) naming the setting; another skill of
   the plugin, `LSP`'s `hover` and `ToolSearch` loading `LSP` (#116) are allowed; `LSP`'s `rename`

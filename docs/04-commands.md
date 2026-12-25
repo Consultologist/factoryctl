@@ -108,7 +108,7 @@ subcommand has no page. The `.deb` installs them ([08](08-distribution.md)).
 | `factoryctl version [--json]` | anyone | no |
 | `factoryctl info [<build>] [--json]` | anyone; a build's driver-only parts say when they cannot be read | no |
 | `factoryctl session` | systemd, as the build user, for each connection to the session socket (the driver connects) | a session's work |
-| `factoryctl guard` | Claude Code, as the build user | no (allows or refuses) |
+| `factoryctl guard <build>` | Claude Code, as the build user | no (allows or refuses) |
 
 **A typical day:**
 ```text
@@ -1387,17 +1387,20 @@ what the receipt shows; a deploy key that still signs in but can no longer push 
 test a push, and nothing in `doctor` does; the receipt's head shows it for the area branch, but not
 for the content repositories); and a session that says it did work it did not do.
 
-## `factoryctl guard`
+## `factoryctl guard <build>`
 
-The Claude Code `PreToolUse` hook, configured in the managed settings for every tool (matcher `*`).
+The Claude Code `PreToolUse` hook, configured in the managed settings for every tool (matcher `*`),
+as `/usr/bin/factoryctl guard <build>`. **Decided (the owner, 2026-12-22, 0.4.0 choice 1):** its
+one argument is its build, and it reads only that build's config (choice 2); `FACTORYCTL_BUILD`,
+when set, must equal it, and unset is fine. No argument, two, or one that is not a valid build
+name is refused (exit 2) before the event is read ([guard-hook.md](guard-hook.md#fields)).
 Reads the hook's JSON event on standard input; exits 0 to allow, or exits 2 with a reason on standard
 error (which Claude reads) and the JSON deny decision on standard output to refuse. The hook has an
 explicit short `timeout` and `onFailure: "block"` (tested: any failure of the hook then blocks), and
 the guard keeps its own deadline inside the timeout
 ([06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)): a timed-out hook does not
-block, so the guard must never be the one that times out. It finds the build from the event's working directory, and
-applies every build's protected paths when it cannot tell
-([06](06-safety.md#5-the-sessions-read-only-trusted-settings)). Its rules are in
+block, so the guard must never be the one that times out. It applies its own build's rules only.
+Its rules are in
 [06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook). Must be fast and must never fail
 open: every error, and a panic, exits 2.
 
@@ -1874,7 +1877,7 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `credentials folder` | `/etc/factoryctl/credentials/<build>/` is a root-owned folder, not a link, mode `0710`, group `factoryctl-drivers` (D10); when a folder above it is closed to the driver user (an older parent at `0700`), a warning that the root half checks it |
 | | `tools` | `claude`, `git`, `ssh`, `gh`, `gpg` and `sh` at their fixed paths, root-owned with their folders, binaries and not scripts |
 | | `claude version` | (also a row of the run section below, which `doctor` prints too) passes only when the installed version is, as a string, one this factoryctl was tested with (0.2.0's Task 18; each is 2.1.295 or later, for the hook's `onFailure`); any other, newer or older, fails naming the install line; a `!` when 0.1.0 left an acceptance record for the build, which is ignored |
-| | `managed settings` | the build's own `/etc/factoryctl/claude-code/<build>/managed-settings.json` (0.2.0) exists, is a regular root-owned file readable by others and valid JSON, and every folder from `/` down to it is a real root-owned folder (not a link), not writable by group or others and **searchable by others** (the root step's rule, so `doctor` never passes what a session refuses; being in a folder's group is not enough); only the reviewed keys are there (`init settings` above); `hooks.PreToolUse` has one entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `forceRemoteSettingsRefresh` true (0.2.0, Task 13); `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` and `env.DISABLE_UPDATES` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object in which each of this build's `[guard] plugins` is `true` and no other key has a value but `false` (**Decided**, the owner, 2026-11-25 and 2026-11-30; `init settings <build>` writes it). Each failure names `sudo factoryctl init settings <build>` |
+| | `managed settings` | the build's own `/etc/factoryctl/claude-code/<build>/managed-settings.json` (0.2.0) exists, is a regular root-owned file readable by others and valid JSON, and every folder from `/` down to it is a real root-owned folder (not a link), not writable by group or others and **searchable by others** (the root step's rule, so `doctor` never passes what a session refuses; being in a folder's group is not enough); only the reviewed keys are there (`init settings` above); `hooks.PreToolUse` has one entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard <build>` (naming this build, and no other guard hook, 0.4.0), `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `forceRemoteSettingsRefresh` true (0.2.0, Task 13); `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` and `env.DISABLE_UPDATES` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object in which each of this build's `[guard] plugins` is `true` and no other key has a value but `false` (**Decided**, the owner, 2026-11-25 and 2026-11-30; `init settings <build>` writes it). Each failure names `sudo factoryctl init settings <build>` |
 | | `settings folder` | the build's folder `/etc/factoryctl/claude-code/<build>/` holds `managed-settings.json` alone: any other entry, hidden ones included, fails, naming each (Claude Code may read any file there) |
 | | `old settings` | a `!` while the server's own `/etc/claude-code/managed-settings.json` still has the guard's hook (every other account's Claude Code is then under the guard), or cannot be checked here; it says how to look and what to remove by hand, keeping the admin's own keys, and nothing is removed for the admin. It passes when the file is missing or has no such hook. The file is not factoryctl's: its owner and mode are not judged |
 | | `git system config` | `/etc/gitconfig` is a root-owned file setting `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |

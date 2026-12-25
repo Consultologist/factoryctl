@@ -6,7 +6,7 @@ mod common;
 
 use common::FIXTURE;
 use factoryctl::config::{
-    ConfigError, check_roles_across, config_files, load_all, load_only, other_configs,
+    ConfigError, check_roles_across, config_files, load_all, load_only, load_own, other_configs,
 };
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -348,4 +348,37 @@ fn listing(root: &Path) -> Vec<(String, u64)> {
     }
     all.sort();
     all
+}
+
+/// `load_own` (the guard's read, 0.4.0 choice 2): the named build's config file alone. Nothing
+/// else in the folder is listed or opened: another config, bad, unreadable, never ending (a
+/// FIFO) or with a name that is not a build name, changes nothing.
+#[test]
+fn load_own_reads_the_build_s_file_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "m39.toml", FIXTURE);
+    write(dir.path(), "bad.toml", "[build]\nnot_a_key = 1\n");
+    write(dir.path(), "a;b.toml", "x");
+    write(dir.path(), "par.toml", FIXTURE);
+    fs::set_permissions(
+        dir.path().join("par.toml"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    nix::unistd::mkfifo(&dir.path().join("fifo.toml"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let cfg = load_own(dir.path(), "m39").unwrap();
+    assert_eq!(cfg.name, "m39");
+    // Its own file missing, unreadable or bad is an error naming it.
+    let e = load_own(dir.path(), "zed").unwrap_err().to_string();
+    assert!(e.contains("zed.toml"), "{e}");
+    let e = load_own(dir.path(), "bad").unwrap_err().to_string();
+    assert!(e.contains("bad.toml"), "{e}");
+    assert!(matches!(
+        load_own(dir.path(), "../m39"),
+        Err(ConfigError::BadName { .. })
+    ));
+    assert!(matches!(
+        load_own(dir.path(), "a;b"),
+        Err(ConfigError::BadName { .. })
+    ));
 }

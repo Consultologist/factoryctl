@@ -346,7 +346,7 @@ fn managed_settings_one_per_build() {
         common::FIXTURE,
     )
     .unwrap();
-    let hooked = factoryctl::init::settings::merge(None, &Default::default()).unwrap();
+    let hooked = factoryctl::init::settings::merge(None, &Default::default(), "m39").unwrap();
     settings(root.path(), &hooked);
     // The server's own file, with the hook: not reported.
     dirs(root.path(), "etc/claude-code");

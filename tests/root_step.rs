@@ -1147,7 +1147,7 @@ fn settings_text() -> String {
     let plugins = ["superpowers@claude-plugins-official".to_string()]
         .into_iter()
         .collect();
-    factoryctl::init::settings::merge(None, &plugins).unwrap()
+    factoryctl::init::settings::merge(None, &plugins, "m39").unwrap()
 }
 
 /// Each kind of failure of the build's own managed settings is a refusal naming it, before any

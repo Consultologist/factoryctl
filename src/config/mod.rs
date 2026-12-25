@@ -726,6 +726,13 @@ pub fn load_only(dir: &Path, build: &str) -> Result<BuildConfig, ConfigError> {
     load_build(dir, build)
 }
 
+/// The guard's read (0.4.0, choice 2): `<dir>/<build>.toml` alone. The folder is not listed and
+/// no other file in it is opened, so another build's config, bad, new, unreadable or never
+/// ending, never changes how a running session is judged. `build` must be a valid name.
+pub fn load_own(dir: &Path, build: &str) -> Result<BuildConfig, ConfigError> {
+    load_build(dir, build)
+}
+
 /// [`load_only`]'s count alone: `dir` holds exactly one config, `build`'s (not read). For the
 /// checks made again while a run is under way.
 pub fn only_this_build(dir: &Path, build: &str) -> Result<(), ConfigError> {

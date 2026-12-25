@@ -784,7 +784,7 @@ fn session_settings(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, proble
     let build = &p.cfg.name;
     let dir = crate::session_settings::source_dir(p.settings_root, build);
     let plugins: std::collections::BTreeSet<String> = p.cfg.plugins.iter().cloned().collect();
-    let checked = crate::session_settings::check(&dir, p.tool_owner, p.tool_root, &plugins)
+    let checked = crate::session_settings::check(&dir, p.tool_owner, p.tool_root, &plugins, build)
         .and_then(|_| crate::session_settings::searchable_by_others(&dir, p.tool_root));
     if let Err(e) = checked {
         problems.push(format!(

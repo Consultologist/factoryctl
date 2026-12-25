@@ -46,7 +46,7 @@ const GOOD_MANAGED: &str = r#"{
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/factoryctl guard",
+            "command": "/usr/bin/factoryctl guard m39",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -814,7 +814,7 @@ fn managed_other_command_fails() {
     assert_fail(
         &out,
         "managed settings",
-        &["hooks.PreToolUse", "\"/usr/bin/factoryctl guard\""],
+        &["hooks.PreToolUse", "\"/usr/bin/factoryctl guard m39\""],
     );
 }
 
@@ -1161,6 +1161,40 @@ fn settings_folder_other_entry_fails() {
 /// The server's own `/etc/claude-code/managed-settings.json`: a `!` when it still has the
 /// guard's hook or cannot be read, saying nothing is removed; nothing to say when it is missing
 /// or has no such hook.
+/// Choice 1 (0.4.0): the hook names the build. One naming another build, or the old form
+/// without a build (0.3.0's), fails the row, naming the command expected.
+#[test]
+fn managed_hook_naming_another_build_fails() {
+    for cmd in ["/usr/bin/factoryctl guard par", "/usr/bin/factoryctl guard"] {
+        let w = World::new();
+        w.managed(|v| hook(v)["command"] = cmd.into());
+        let (out, _) = w.rows();
+        assert_fail(
+            &out,
+            "managed settings",
+            &["\"/usr/bin/factoryctl guard m39\""],
+        );
+    }
+}
+
+/// The server's own file is looked at for any guard hook: 0.3.0's form without a build, and a
+/// hook naming any build.
+#[test]
+fn old_settings_sees_every_form_of_the_hook() {
+    for cmd in [
+        "/usr/bin/factoryctl guard",
+        "/usr/bin/factoryctl guard m39",
+        "/usr/bin/factoryctl guard par",
+    ] {
+        let w = World::new();
+        let mut v: serde_json::Value = serde_json::from_str(GOOD_MANAGED).unwrap();
+        hook(&mut v)["command"] = cmd.into();
+        w.file(SERVER_MANAGED, &v.to_string(), 0o644);
+        let (out, _) = w.rows();
+        assert_warn(&out, "old settings", &[SERVER_MANAGED, "guard's hook"]);
+    }
+}
+
 #[test]
 fn old_settings_rows() {
     let w = World::new();

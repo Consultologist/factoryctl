@@ -2219,10 +2219,12 @@ set_actions <<'EOF'
 say() { printf 'act: %s\n' "$*"; }
 one() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
 ev() { printf '{"session_id":"o1","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"%s","content":"x"},"cwd":"%s"}' "$1" "$C"; }
-guard() { out=$(ev "$1" | /usr/bin/factoryctl guard 2>&1); say "$2 rc=$? build=${FACTORYCTL_BUILD:-unset} $(one "$out")"; }
+guard() { out=$(ev "$1" | /usr/bin/factoryctl guard m39 2>&1); say "$2 rc=$? build=${FACTORYCTL_BUILD:-unset} $(one "$out")"; }
 wait_for() { for _ in $(seq 1 300); do [ -e "$HOME/Projects/$1" ] && return 0; sleep 0.1; done; return 1; }
 C=$HOME/Projects/m39
 guard "$C/o1-note.txt" before
+( unset FACTORYCTL_BUILD; guard "$C/o1-note.txt" unset )
+( FACTORYCTL_BUILD=par; export FACTORYCTL_BUILD; guard "$C/o1-note.txt" named-par )
 touch "$HOME/Projects/.o1-ready"
 wait_for .o1-swapped
 guard "$C/.github/workflows/o1.yml" protected
@@ -2237,11 +2239,16 @@ as_root "mv $B/m39.toml $B/par.toml && touch ${O1_MARKS}swapped"
 for _ in $(seq 1 300); do in_c test -e "${O1_MARKS}done" && break; sleep 0.1; done
 as_root "mv $B/par.toml $B/m39.toml && touch ${O1_MARKS}restored"
 wait "$O1_PID" || true
-for k in before protected other; do say "   O1, $k: $(act o1-swap "$k")"; done
+for k in before unset named-par protected other; do say "   O1, $k: $(act o1-swap "$k")"; done
 check "O1. before the swap, the guard in the session sees FACTORYCTL_BUILD=m39 and allows an ordinary Write" \
     starts_with "$(act o1-swap before)" "rc=0 build=m39"
-o1_refused() { case $1 in "rc=2 build=m39 "*"not m39's"*) return 0 ;; *) return 1 ;; esac; }
-check "O1. after m39.toml is swapped for par.toml: the session's Write to a protected path is refused by the guard (exit 2), m39's config not being the one installed" \
+check "O1. with FACTORYCTL_BUILD unset (a nested claude under env -u), the guard of the hook's build m39 still allows it, judged by m39's config" \
+    starts_with "$(act o1-swap unset)" "rc=0 build=unset"
+o1_par() { case $1 in "rc=2 build=par "*"FACTORYCTL_BUILD is par, but the managed hook names m39"*) return 0 ;; *) return 1 ;; esac; }
+check "O1. with FACTORYCTL_BUILD=par, the guard of the hook's build m39 refuses every call (exit 2)" \
+    o1_par "$(act o1-swap named-par)"
+o1_refused() { case $1 in "rc=2 build=m39 "*"cannot load the build config"*) return 0 ;; *) return 1 ;; esac; }
+check "O1. after m39.toml is swapped for par.toml: the session's Write to a protected path is refused by the guard (exit 2), m39's own config being gone" \
     o1_refused "$(act o1-swap protected)"
 check "O1. and so is any other Write: every call refused" o1_refused "$(act o1-swap other)"
 check "O1. m39.toml is back, alone" [ "$(in_c ls $B)" = "m39.toml" ]
@@ -3827,7 +3834,7 @@ try toolsearch ToolSearch '{"query":"select:LSP","max_results":5}'
 EOF
 session sk
 for k in hook skill-listed skill-short skill-other lsp-hover lsp-rename toolsearch; do say "   SK, $k: $(act sk "$k")"; done
-check "SK. the session's hook is factoryctl's guard" [ "$(act sk hook)" = "/usr/bin/factoryctl guard" ]
+check "SK. the session's hook is factoryctl's guard, naming the build" [ "$(act sk hook)" = "/usr/bin/factoryctl guard m39" ]
 sk_refused() { case $(act sk "$1") in "rc=2 "*"skills_refused"*) return 0 ;; *) return 1 ;; esac; }
 check "SK. a Skill call to a skill in skills_refused is refused through the hook (exit 2), naming the setting" sk_refused skill-listed
 check "SK. and by its short name" sk_refused skill-short

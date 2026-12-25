@@ -47,15 +47,13 @@ impl Tree {
             .display()
             .to_string()
     }
+    /// The guard of the managed hook `/usr/bin/factoryctl guard m39`, `FACTORYCTL_BUILD` unset.
     fn eval(&self, dir: &Path, ev: &Value) -> Decision {
-        self.eval_as(dir, Some("m39"), ev)
-    }
-    /// With `FACTORYCTL_BUILD` set to `build` (`None`: not set).
-    fn eval_as(&self, dir: &Path, build: Option<&str>, ev: &Value) -> Decision {
         evaluate(
             &serde_json::to_vec(ev).unwrap(),
             dir,
-            build.map(OsStr::new),
+            "m39",
+            None,
             &self.homes,
         )
     }
@@ -211,7 +209,7 @@ fn malformed_events_refuse() {
     let failures: Vec<String> = rows
         .iter()
         .filter_map(|(name, bytes, want)| {
-            match evaluate(bytes, &t.etc(), Some(OsStr::new("m39")), &t.homes) {
+            match evaluate(bytes, &t.etc(), "m39", Some(OsStr::new("m39")), &t.homes) {
                 Decision::Refuse(r) if r.contains(want) => None,
                 got => Some(format!("{name}: got {got:?}")),
             }
@@ -286,21 +284,59 @@ fn a_huge_command_is_decided_in_time() {
     }
 }
 
+/// Choice 2: the guard reads its own build's config only. Another build's config, bad, new,
+/// unreadable or never ending (a FIFO), never changes how a running session is judged.
 #[test]
-fn one_bad_config_refuses_all() {
-    let t = Tree::new();
-    let wt = t.wt();
-    fs::write(t.etc().join("bad.toml"), "[build]\nnot_a_key = 1\n").unwrap();
-    let ev = event(
-        "Write",
-        json!({"file_path": format!("{wt}/src/a.rs"), "content": ""}),
-        &wt,
-    );
-    let got = t.eval(&t.etc(), &ev);
-    assert_refused(&got, "cannot load the build config: ");
-    assert_refused(&got, "bad.toml");
-    let ev = event("Read", json!({"file_path": "a"}), &wt);
-    assert_refused(&t.eval(&t.etc(), &ev), "bad.toml");
+fn other_builds_config_is_not_read() {
+    type Setup = fn(&Tree);
+    let rows: [(&str, Setup); 5] = [
+        ("another config that is not valid", |t| {
+            fs::write(t.etc().join("bad.toml"), "[build]\nnot_a_key = 1\n").unwrap()
+        }),
+        ("another build's valid config", |t| {
+            fs::copy(t.etc().join("m39.toml"), t.etc().join("par.toml"))
+                .map(|_| ())
+                .unwrap()
+        }),
+        ("a config whose name is not a build name", |t| {
+            fs::write(t.etc().join("a;b.toml"), "x").unwrap()
+        }),
+        ("another config that cannot be read", |t| {
+            fs::create_dir(t.etc().join("par.toml")).unwrap()
+        }),
+        ("another config that never ends", |t| {
+            nix::unistd::mkfifo(&t.etc().join("par.toml"), nix::sys::stat::Mode::S_IRWXU).unwrap()
+        }),
+    ];
+    let mut failures = Vec::new();
+    for (name, setup) in rows {
+        let t = Tree::new();
+        setup(&t);
+        let wt = t.wt();
+        let write = event(
+            "Write",
+            json!({"file_path": format!("{wt}/src/a.rs"), "content": ""}),
+            &wt,
+        );
+        let protected = event(
+            "Write",
+            json!({"file_path": format!("{wt}/CLAUDE.md"), "content": ""}),
+            &wt,
+        );
+        let start = Instant::now();
+        let allowed = t.eval(&t.etc(), &write);
+        let refused = t.eval(&t.etc(), &protected);
+        if allowed != Decision::Allow {
+            failures.push(format!("{name}: a worktree write got {allowed:?}"));
+        }
+        if !matches!(refused, Decision::Refuse(_)) {
+            failures.push(format!("{name}: a protected write got {refused:?}"));
+        }
+        if start.elapsed() > Duration::from_secs(2) {
+            failures.push(format!("{name}: took {:?}", start.elapsed()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -322,9 +358,10 @@ fn missing_config_dir_refuses() {
     );
 }
 
-/// Decision 20: the guard applies the rules of the session's own build only, named by
-/// `FACTORYCTL_BUILD` (the session unit sets it), and only when that build's config is the one
-/// installed. Every other case refuses every call, a Read included.
+/// Choice 1 (0.4.0): the guard's build is the one its managed hook names, its only argument;
+/// `FACTORYCTL_BUILD`, when set, must equal it, and unset is fine (a nested `claude` run with
+/// `env -u FACTORYCTL_BUILD` stays under its build's rules). Only that build's config is read,
+/// so a swapped or missing one refuses every call, a Read included.
 #[test]
 fn guard_needs_its_build() {
     let wt_write = |t: &Tree| {
@@ -337,11 +374,27 @@ fn guard_needs_its_build() {
     };
     let read = |t: &Tree| event("Read", json!({"file_path": "a"}), &t.wt());
     type Setup = fn(&Tree);
-    let rows: [(&str, Option<&OsStr>, Setup, Option<&str>); 8] = [
-        ("the right build", Some(OsStr::new("m39")), |_| {}, None),
+    /// The row's name, the hook's build, `FACTORYCTL_BUILD`, the setup, the refusal expected.
+    type Row<'a> = (&'a str, &'a str, Option<&'a OsStr>, Setup, Option<&'a str>);
+    let rows: [Row; 11] = [
+        (
+            "the hook's build, variable unset",
+            "m39",
+            None,
+            |_| {},
+            None,
+        ),
+        (
+            "the hook's build, variable the same",
+            "m39",
+            Some(OsStr::new("m39")),
+            |_| {},
+            None,
+        ),
         (
             "a .bak and a README beside it",
-            Some(OsStr::new("m39")),
+            "m39",
+            None,
             |t| {
                 fs::write(t.etc().join("m39.toml.bak"), "x").unwrap();
                 fs::write(t.etc().join("README"), "x").unwrap();
@@ -349,52 +402,84 @@ fn guard_needs_its_build() {
             None,
         ),
         (
-            "FACTORYCTL_BUILD missing",
-            None,
-            |_| {},
-            Some("FACTORYCTL_BUILD is not set"),
-        ),
-        (
-            "FACTORYCTL_BUILD not UTF-8",
-            Some(OsStr::from_bytes(b"m3\xff")),
-            |_| {},
-            Some("FACTORYCTL_BUILD is not UTF-8"),
-        ),
-        (
-            "FACTORYCTL_BUILD empty",
-            Some(OsStr::new("")),
-            |_| {},
-            Some("not a valid build name"),
-        ),
-        (
-            "another build's name",
-            Some(OsStr::new("par")),
-            |_| {},
-            Some("not par's"),
-        ),
-        (
             "two configs",
-            Some(OsStr::new("m39")),
+            "m39",
+            None,
             |t| {
                 fs::copy(t.etc().join("m39.toml"), t.etc().join("par.toml"))
                     .map(|_| ())
                     .unwrap()
             },
-            Some("several build configs"),
+            None,
+        ),
+        (
+            "the variable names another build",
+            "m39",
+            Some(OsStr::new("par")),
+            |_| {},
+            Some("FACTORYCTL_BUILD is par, but the managed hook names m39"),
+        ),
+        (
+            "the variable names another build, whose config is there",
+            "m39",
+            Some(OsStr::new("par")),
+            |t| {
+                fs::copy(t.etc().join("m39.toml"), t.etc().join("par.toml"))
+                    .map(|_| ())
+                    .unwrap()
+            },
+            Some("FACTORYCTL_BUILD is par, but the managed hook names m39"),
+        ),
+        (
+            "the variable not UTF-8",
+            "m39",
+            Some(OsStr::from_bytes(b"m3\xff")),
+            |_| {},
+            Some("FACTORYCTL_BUILD is not UTF-8"),
+        ),
+        (
+            "the variable empty",
+            "m39",
+            Some(OsStr::new("")),
+            |_| {},
+            Some(
+                "FACTORYCTL_BUILD is set but not a valid build name, while the managed hook names m39",
+            ),
+        ),
+        (
+            "the hook names a build that is not a name",
+            "",
+            None,
+            |_| {},
+            Some("not a valid build name"),
+        ),
+        (
+            "the hook names a build with no config",
+            "par",
+            None,
+            |_| {},
+            Some("cannot load the build config: "),
         ),
         (
             "the running build's config swapped for another",
-            Some(OsStr::new("m39")),
+            "m39",
+            None,
             |t| fs::rename(t.etc().join("m39.toml"), t.etc().join("par.toml")).unwrap(),
-            Some("not m39's"),
+            Some("cannot load the build config: "),
         ),
     ];
     let mut failures = Vec::new();
-    for (name, build, setup, want) in rows {
+    for (name, build, env, setup, want) in rows {
         let t = Tree::new();
         setup(&t);
         for ev in [wt_write(&t), read(&t)] {
-            let got = evaluate(&serde_json::to_vec(&ev).unwrap(), &t.etc(), build, &t.homes);
+            let got = evaluate(
+                &serde_json::to_vec(&ev).unwrap(),
+                &t.etc(),
+                build,
+                env,
+                &t.homes,
+            );
             match (&got, want) {
                 (Decision::Allow, None) => {}
                 (Decision::Refuse(r), Some(w)) if r.contains(w) => {}

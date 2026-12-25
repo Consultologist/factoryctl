@@ -212,7 +212,7 @@ fn settings_in(tool_root: &std::path::Path) -> PathBuf {
     let file = dir.join("managed-settings.json");
     std::fs::write(
         &file,
-        factoryctl::init::settings::merge(None, &plugins).unwrap(),
+        factoryctl::init::settings::merge(None, &plugins, "m39").unwrap(),
     )
     .unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();

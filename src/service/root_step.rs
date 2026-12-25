@@ -1010,7 +1010,7 @@ fn check_builds_settings(
     let dir = source_dir(settings_root, &cfg.name);
     let fix = format!("run sudo factoryctl init settings {}", cfg.name);
     let plugins: BTreeSet<String> = cfg.plugins.iter().cloned().collect();
-    check_settings(&dir, owner, stop, &plugins).map_err(|e| {
+    check_settings(&dir, owner, stop, &plugins, &cfg.name).map_err(|e| {
         format!("the build's managed settings are not right ({fix}): {e}").replace('\n', " ")
     })?;
     searchable_by_others(&dir, stop)?;
