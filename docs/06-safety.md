@@ -939,8 +939,8 @@ under every build user's home.
       with the session's token (limit 12). The bound is the token's permissions (it cannot merge;
       no Contents write, no Actions, no Secrets), the rulesets (layer 2) and the gate;
 - commands that set a branch's upstream (`git branch -u`, `--track`, `git push -u`). They are
-  allowed because sessions rely on them: the runbook's `git worktree add -b` tracks the integration
-  branch. Git's default push mode will not push to a differently named upstream, and a push to the
+  allowed because sessions have relied on them: until 0.4.0 the runbook's `git worktree add -b`
+  tracked the integration branch (since 0.4.0 the update makes the worktree, with `--no-track`). Git's default push mode will not push to a differently named upstream, and a push to the
   base or integration branch by any route is refused by its ruleset (layer 2);
 - a repository the session creates elsewhere (bare or not), with its own configuration, and pushes
   from. No text rule can follow that. The rulesets (layer 2) hold on the base and integration
@@ -1334,7 +1334,8 @@ Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorit
 - **Worktrees lie outside the checkout:** one inside it would be walked as part of the checkout, and
   its protected files would fail the check.
 - **When it runs (0.3.0, #72):** before every session, in this order: no process of the build user
-  (layer 1); **the update**, the session service's `update <build>` request; no process of the build
+  (layer 1); **the update**, the session service's `update <build> <area>` request (the area since
+  0.4.0); no process of the build
   user again (an update with no answer may have left one); the check of the checkout; and, when the
   checkout is current, the check of the area's worktree. The walk resolves each folder by path, so
   it relies on no process of the build user running while it reads. The approved plan is read right
@@ -1374,6 +1375,23 @@ Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorit
   since 0.4.0, and the root step comes first); an update with no answer whose root step outlasted those 10 minutes would not be seen by
   the second process check, but systemd's start timeout ends a unit's `ExecStartPre=` first (the
   default `DefaultTimeoutStartSec=`, 90 s unless the server changes it; the session unit sets none).
+  The 600 s against the 510 s of git limits leaves 90 s for the root step: to watch in the server
+  test.
+- **Where the session starts (0.4.0, #121; the owner's choices, 2026-12-24).** In the area's
+  worktree, which the update made or refreshed, after a fetch that worked (`updated`, `update
+  current` or `not-moved`), never after `fetch-failed`. An update that could not make or refresh it
+  (`worktree-failed`) stops the run for the owner (`worktree`) before the session is counted, and
+  so does no worktree at the tamper check after a fetch that worked; after a failed fetch or no
+  answer, with no worktree, the driver tries again as for a failed update, then waits it out as an
+  outage. The session service starts `claude` only in a real folder (not a link) holding a `.git`
+  file, and never falls back to the checkout. The prompt names the worktree and the runbook's path
+  in the checkout (`<checkout>/<runbook>`), so the runbook read is always the checkout's, which the
+  tamper check compared with the base branch. Still *to verify* in the server test, on Claude Code
+  2.1.330 with the worktree as the working folder: that the `LSP` tool finds the project, that the
+  guard's hook runs as before, that the worktree's `CLAUDE.md` is read, whether `claude -p` needs a
+  trusted folder at all, and whether trusting `<worktrees>` in the template's `.claude.json` trusts
+  every folder under it (what that exposes is a folder of the build user's own worktrees, all
+  compared with the integration branch before each session).
 
 **The build user's configuration: a root step in the session service.** The files that change what
 a session does, listed in layer 5, were written in 3b by Claude Code itself with modes that shut the

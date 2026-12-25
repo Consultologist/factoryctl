@@ -499,6 +499,8 @@ run, and nothing was downloaded).
 - **Checked on 2.1.330** (the owner, on the server, as the build user): `claude --help` shows
   `--effort <level>   Effort level for the current session (low, medium, high, xhigh, max)`.
   factoryctl passes one of those five as `--effort <level>` to every session.
-- **In a session the flag is the only source of the level:** a build's managed settings are
-  factoryctl's own and never hold `effortLevel`, and the settings template may hold only `model`.
-  Whether a user or managed `effortLevel` would outrank the flag is **to verify**.
+- **The flag is the only source of the level that factoryctl sets:** a build's managed settings
+  are factoryctl's own and never hold `effortLevel`, and the settings template may hold only
+  `model`. Whether a user or managed `effortLevel`, a `CLAUDE_CODE_EFFORT_LEVEL` variable in the
+  session's environment, or a skill's or subagent's own `effort` would outrank the flag is **to
+  verify**.

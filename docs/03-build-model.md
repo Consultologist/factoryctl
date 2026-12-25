@@ -84,14 +84,18 @@ the integration branch into `main`.
                   └──────────────┘
 ```
 
-1. **Before each session**, factoryctl checks: the stop file, the area issue's labels (and, with
+1. **Before each session**, factoryctl checks: the stop file (since 0.4.0 a stop may wait for a
+   later area, `stop session|area --after <area>`,
+   [04](04-commands.md#factoryctl-stop-mode-build)), the area issue's labels (and, with
    `issues_by = "owner"`, that the owner created it: `issue_missing`), then, since 0.3.0, it updates
-   the checkout (fetch and fast-forward, through the session socket), makes the tamper check of the
+   the checkout (fetch and fast-forward, through the session socket; since 0.4.0 the same request
+   makes or refreshes the area's worktree, #121), makes the tamper check of the
    checkout and of the area's worktree ([06](06-safety.md#6-the-tamper-check-before-every-session)),
    checks the approved plan (with `plans_by = "owner"`), and before an area's first session looks
    for protected changes on the base branch ([below](#a-protected-change-on-the-base-branch)).
    [04](04-commands.md#factoryctl-run-backgroundforeground-build---from-area) gives the whole order.
-2. **A session** runs `claude -p` as the build user, with a fixed prompt: run area NN of build B,
+2. **A session** runs `claude -p` as the build user, in the area's worktree (since 0.4.0, #121; a
+   session never starts without it, nor in the checkout instead), with a fixed prompt: run area NN of build B,
    unattended; read the runbook in full and follow it until its last step's done line holds or a
    block is recorded; follow only the owner's comments; then stop. Its last paragraph (0.3.0, #77)
    says what to do when a skill asks for a choice or an approval: first follow the rulings, the plan
@@ -466,9 +470,10 @@ Nothing else in factoryctl compares the area's branch with the integration branc
 - **A protected path in the area's pull request:** if the area branch takes in the base branch's
   changes some other way than from the integration branch (merging `origin/<base>` directly, or
   resolving a conflict in a protected file), its file list holds protected paths and the gate stops,
-  `protected_path` (`gate::decide`, rule 5). The runbook has a session take the integration branch once,
-  when it makes the worktree (`runbook`); whether a session brings it in again unasked is not
-  settled.
+  `protected_path` (`gate::decide`, rule 5). The update takes the integration branch once, when it
+  makes the worktree, and again only into a worktree with no work yet (on its branch, clean, no commit
+  the integration branch lacks, its branch not on GitHub), since 0.4.0 (#121; until then the
+  runbook's step did, `runbook`); whether a session brings it in again unasked is not settled.
 
 ### Changes to no protected path
 

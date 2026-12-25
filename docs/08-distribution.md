@@ -598,12 +598,77 @@ Then start the build.
 
 ### Upgrading from 0.3.0 to 0.4.0
 
-**Not released yet:** this section grows as 0.4.0 is built. With **no build running**
-([stop every build](#upgrading-stop-every-build-first)), after `sudo apt update && sudo apt install
-factoryctl`:
+**Not released yet:** this section is written as 0.4.0 is built (plan 2 merged; the release's own
+plan adds the version, the changelog entry and the package test `upgrade_from_0_3_0`). The config's
+format stays 3 and the tool's 1: the new keys are optional in the files, but the sessions need an
+effort level from one of them. Until each step is done the build is refused, never unguarded. With
+**no build running** ([stop every build](#upgrading-stop-every-build-first)), after `sudo apt
+update && sudo apt install factoryctl`, in this order:
 
-- **The journal namespace's varlink socket** (#130): run `sudo systemctl daemon-reload`, then `sudo
-  systemctl restart systemd-journald-varlink@factoryctl.socket`. The package's `postinst` runs
-  neither. The restart also restarts the namespace's journald. Restarting only
-  `systemd-journald@factoryctl.service` is not enough: the socket stays `0666` (seen in a container
-  on systemd 259.9). Until then `doctor`'s `journal socket` row fails.
+1. **The driver token gets Environments: read** (#124), between runs, in the token's settings on
+   GitHub (fine-grained, the build's repositories only; read-only, and neither token may write it,
+   [07](07-build-server.md#the-two-tokens-permissions)). Listing an environment's secrets needs it;
+   without it `doctor`'s `environments` row warns (`!`) for each environment with secrets and the
+   owner checks them by hand. An organisation that approves tokens may ask for the changed token to
+   be approved again (*to verify*).
+2. **The journal namespace's varlink socket** (#130): the package installs a second drop-in,
+   `/usr/lib/systemd/system/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf`
+   (`SocketMode=0600`). Run `sudo systemctl daemon-reload`, then `sudo systemctl restart
+   systemd-journald-varlink@factoryctl.socket`. The package's `postinst` runs neither. The restart
+   also restarts the namespace's journald. Restarting only `systemd-journald@factoryctl.service` is
+   not enough: the socket stays `0666` (seen in a container on systemd 259.9; the container suite's
+   J7 makes the socket `0666` and checks these two steps make it `0600`). Until then `doctor`'s
+   `journal socket` row fails.
+3. **The effort level** (#123): set `[sessions] effort` (`"low"`, `"medium"`, `"high"`, `"xhigh"`
+   or `"max"`) in the build's config, or in `/etc/factoryctl/factoryctl.toml` for every build of
+   the server (`sudo factoryctl init tool` asks for it, or add the `[sessions]` table by hand); the
+   build's wins ([05](05-configuration.md#sessions)). **Remove any `--effort` from `claude_args`**:
+   0.4.0 refuses it there, in either spelling, and refuses the config. With no level, `run` and
+   `doctor` refuse, naming both keys, and the session service refuses every session. A build's
+   config is changed with `sudo factoryctl init config file <build> <file>`. An `[areas] branch`
+   holding `/` is refused too (#121: it names the area's worktree folder).
+4. **Each build's runbook** (#121): the update before every session now makes the area's worktree,
+   and the session starts in it. A runbook from 0.3.0's skeleton has a step "Make the worktree"
+   (`git worktree add --no-track -b …`): remove it, and say instead that the session starts in the
+   area's worktree, `<worktrees>/<area branch>`, and works only inside it (`factoryctl runbook
+   <build>` prints the new skeleton, [04](04-commands.md#factoryctl-runbook-build)). The runbook is
+   on the base branch, so the owner commits the change there before the first run. A session that
+   still runs the old step finds the worktree there and its `git worktree add` fails; the prompt
+   tells it the step is already done.
+5. **The session template's trust** (#121): sessions start in `<worktrees>/<area branch>`, not in
+   the checkout. Add `projects.<worktrees>.hasTrustDialogAccepted = true` beside the checkout's in
+   the template's `.claude.json`: `factoryctl stage config <build>`, the edit in the staged copy,
+   then `factoryctl accept config <build>` (setup's template step says so). Whether `claude -p`
+   needs a trusted folder at all, and whether trusting `<worktrees>` covers each worktree under it,
+   is *to verify* in the server test before the release.
+6. **`sudo factoryctl doctor <build>`**: every row passes. New: `workflow writes` (#131; advisory,
+   `run` does not check it); `journal socket` now covers the varlink socket; `config` names the
+   effort level; `environments` warns where the token lacks Environments: read; `stop file` shows a
+   stop naming an area as a `!`.
+
+**A build under way.** A worktree made by a 0.3.0 session is of the same shape as the update's
+(`git worktree add`, an absolute `gitdir:` line), so the update finds it and leaves it, or
+fast-forwards it to the integration branch when it is on its branch, clean, with no commit the
+integration branch lacks and its branch not on GitHub (*to verify* on the
+server: a worktree made under 0.3.0 found and used). A worktree the update cannot use stops the run
+(`worktree`) before the session is counted.
+
+**Going back to 0.3.0** refuses what 0.4.0 added: 0.3.0 refuses `[sessions] effort` in the build's
+config and the `[sessions]` table in `factoryctl.toml` as unknown keys, and a stop file holding
+`session after <area>` or `area after <area>` as one it cannot read. Remove them first (`stop clear
+<build>` for the stop), and put `--effort` back in `claude_args` if it is wanted.
+
+#### What changes, nothing to do
+
+- **Stops at a named area** (#114): `stop session|area <build> --after <area>`; the stop file may
+  hold `area after <area>`, `run_ended` gains `after`, the new event `stop_cleared` is notified,
+  and `status --json` and `list --json` give `stop_after` ([04](04-commands.md#factoryctl-stop-mode-build)).
+- **The gate** also stops (`needs_decision`) when the area's issue is labelled `needs-decision`, as
+  read with its comments, not only its pull request.
+- **The look** reads the area issues once per pass, and no longer reads again the merged pull
+  request of an area it found built earlier in the run (#128): a built area whose merged pull
+  request is gone is noticed by the next run.
+- **New stop reason** `worktree` (#121): the update could not make or refresh the area's worktree,
+  or it is not there after the update.
+- **`session_started`** names the effort level and where it came from; the session's log holds the
+  same words, the session service's line before Claude Code's own.

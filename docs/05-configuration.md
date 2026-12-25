@@ -284,7 +284,8 @@ path, and matches shell text, is in [06](06-safety.md#4-the-guard-factoryctl-gua
 | `max_sessions` | sessions per area before giving up (exit 4), **counted across runs** (B2): a restart does not reset it | required | `8` (counted per run) |
 | `wait_minutes` | pause after a failed session that named no limit, outage or sign-in failure; the fallback wait after one is `max(wait_minutes, 15)` minutes (0.2.0, Task 11) | required | `60` (30 was the script's default; 60 was used) |
 | `limit_wait_hours` | **0.2.0 (Task 11):** the most one area may wait on usage limits, outages and sign-in retries, **in all, across every run**, counted sessions' waits included: a whole number of hours from 1 to 720 ([03](03-build-model.md), point 4; [06](06-safety.md#failed-sessions-and-the-cap-on-waiting)) | required | `192` (8 days: a weekly limit, with room) |
-| `claude_args` | extra arguments for `claude -p` (for example a model) | required | `[]` |
+| `claude_args` | extra arguments for `claude -p` (for example a model); never `--effort` (below) | required | `[]` |
+| `effort` | **0.4.0 (#123).** The sessions' effort level, passed as `claude -p … --effort <level>` after `claude_args`: `"low"`, `"medium"`, `"high"`, `"xhigh"` or `"max"` (the levels `claude --help` lists on 2.1.330). Left out, the server's `[sessions] effort` in [factoryctl's own settings](#the-tools-own-settings) applies; the build's wins when both are set. With neither, `run` and `doctor` (`config`) refuse, naming both keys, and the session service refuses every session; no level is filled in | the server's | not set (M39's driver passed no `--effort`) |
 | `stop_on_skill_choice` | **0.3.0.** A boolean, the prompt's last paragraph ([04](04-commands.md#factoryctl-session)). When a skill asks a session for a choice or an approval, the session first follows the rulings, the plan and the runbook; where they say to stop it records a block; otherwise `false`: it takes the skill's recommended choice and records it in the pull request, and `true`: it records a block | required | `false` |
 
 `max_sessions` is counted in the driver's state. To give an area more sessions after exit 4, the
@@ -433,6 +434,9 @@ max_megabytes = 1024
 keep_days = 365
 max_megabytes = 64
 stop_on_write_failure = false
+
+[sessions]              # 0.4.0, #123; may be left out
+effort = "high"
 ```
 
 | Key | Meaning | Default |
@@ -443,6 +447,7 @@ stop_on_write_failure = false
 | `[journal] keep_days` | the journal namespace keeps entries this many days, or the server's limit if that is shorter; `0` is refused (systemd reads an age of `0` as no limit) | left out: the server's alone |
 | `[journal] max_megabytes` | the namespace uses at most this many megabytes, or the server's `SystemMaxUse=` if that is smaller; at least 4; `0` is refused (systemd reads a size of `0` as a limit of nothing) | left out: the server's alone |
 | `[journal] stop_on_write_failure` | when the journal did not keep the root step's entry: `true` refuses the request (`journal`, the run stops before the session is counted), `false` lets it go on and notifies the owner (`journal_missed`) | required |
+| `[sessions] effort` | **0.4.0 (#123).** The effort level of the sessions of every build whose config sets no `[sessions] effort` (the build's wins): `"low"`, `"medium"`, `"high"`, `"xhigh"` or `"max"`. New keys are optional, so `format` stays `1` | left out: each build's config must set its own |
 
 The logs' limits apply to each build apart, as [04](04-commands.md#old-session-logs) says, with
 what is never deleted. The journal's limits become `/etc/systemd/journald@factoryctl.conf`, as
@@ -790,7 +795,9 @@ the keys too (`accounts.build.home is not the home the system gives the build ac
   `--setting-sources`, `--permission-mode`, `--dangerously-skip-permissions`,
   `--allowedTools`/`--disallowedTools`, `--mcp-config`, `--strict-mcp-config`, `--add-dir`, `-p`,
   `--output-format` and `--input-format` (0.2.0, Task 16, B11: the owner's unread rulings come on
-  `claude`'s standard input as text), in any spelling (`--x=y` and `--x y`).
+  `claude`'s standard input as text), in any spelling (`--x=y` and `--x y`); and, since 0.4.0
+  (#123), `--effort` in either spelling, since `[sessions] effort` is the one place the level is
+  set.
 - `ntfy_topic` and `ntfy_server` are set exactly when `method = "ntfy"`.
 - `silent_hours` at least 1, required with `ntfy`, refused with `none`.
 - `checkout` and `worktrees` not inside one another, either way, nor equal.

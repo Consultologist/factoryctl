@@ -378,7 +378,8 @@ follow the server's `journald.conf`, so `init tool` works its limits out:
 `init tool` shows each pair and its result before it writes. `doctor`'s `journal settings` row fails
 when the file is missing or a drop-in for the namespace exists, and warns when the file differs from
 what the server's limits and `factoryctl.toml` give now (the server's changed since): run `init tool`
-again. Its `journal socket` row checks the sockets are root's `0600`, and `journal entry` warns when a
+again. Its `journal socket` row checks the sockets are root's `0600` (since 0.4.0 the varlink
+socket too, when it is there), and `journal entry` warns when a
 `doctor` request's entry was not written ([04](04-commands.md#factoryctl-doctor-build)). The facts still
 to verify on the server's systemd are in
 [`reference/systemd-notes.md`](../reference/systemd-notes.md#the-journal-namespace-factoryctl-facts-to-verify-on-the-server-030-94-ruling-r19).
@@ -901,9 +902,13 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   superpowers). An update is a deliberate step between runs: `factoryctl stage config <build>`, the
   update made in the staged copy, then `factoryctl accept config <build>`
   ([06](06-safety.md#6-the-tamper-check-before-every-session)).
-- **Trust:** accepted once in the checkout. Since plan 3c a session's `~/.claude.json` is the
-  template's, so the trust must be recorded there; whether a `-p` session needs it is *to verify*
-  with a real `claude` (the container test's row 13).
+- **Trust:** accepted once in the checkout and, since 0.4.0 (#121), in the worktrees folder:
+  sessions start in the area's worktree, `<worktrees>/<area branch>`, which the update before each
+  session makes or refreshes. Since plan 3c a session's `~/.claude.json` is the template's, so the
+  trust must be recorded there (`projects.<checkout>.hasTrustDialogAccepted` and
+  `projects.<worktrees>.hasTrustDialogAccepted`, setup's template step); whether a `-p` session
+  needs it is *to verify* with a real `claude` (the container test's row 13), and whether trusting
+  `<worktrees>` covers each worktree under it is *to verify* in the server test.
 - **Usage limits:** a session that hits a limit ends (it does not wait, unlike interactive mode:
   factoryctl does not set `CLAUDE_CODE_RETRY_WATCHDOG`, [06](06-safety.md#failed-sessions-and-the-cap-on-waiting)).
   **Decided (0.2.0, Task 11):** factoryctl waits until 2 minutes after the reset Claude Code gives
