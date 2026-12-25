@@ -695,8 +695,9 @@ struct World {
     /// How many times the root step looked at the request.
     peeks: std::cell::Cell<u32>,
     /// Who holds the server lock, as the root step reads it from the kernel (`/proc/locks`):
-    /// `None` for no holder; and the device and inode it was asked about.
-    holder: std::cell::RefCell<Result<Option<u32>, String>>,
+    /// unset, the build's driver user (as `uid_of` names it), as a running `run` does; and the
+    /// device and inode it was asked about.
+    holder: std::cell::RefCell<Option<Result<Option<u32>, String>>>,
     holder_asked: std::cell::RefCell<Vec<(u64, u64)>>,
 }
 
@@ -720,7 +721,7 @@ impl World {
                 area: "07".to_string(),
             }),
             peeks: std::cell::Cell::new(0),
-            holder: std::cell::RefCell::new(Ok(None)),
+            holder: std::cell::RefCell::new(None),
             holder_asked: std::cell::RefCell::new(Vec::new()),
         };
         // The server lock, as the package makes it (choice 3, #80), free.
@@ -868,7 +869,10 @@ impl World {
             server_lock: common::server_lock_at(&self.server_lock()),
             lock_holder: &|dev, ino| {
                 self.holder_asked.borrow_mut().push((dev, ino));
-                self.holder.borrow().clone()
+                self.holder
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| Ok(uid_of("driver")))
             },
         })
     }
@@ -5118,8 +5122,9 @@ fn builds_apart_refuses_each_clash() {
 /// kernel reports it (`/proc/locks`, then the process's status), never by the name written in the
 /// file, which any driver user can rewrite. Another user holding it (or one that cannot be told)
 /// refuses a `session` request (and one it cannot see), naming the file's holder only for
-/// display, with the driver's word for an owner's stop, journaled; an `update` or `doctor` request
-/// is not refused for it; nobody holding it, or the build's own driver user, lets the session
+/// display, with the driver's word for an owner's stop, journaled; so does nobody holding it (a
+/// session request comes only from a running `run`, which holds it); an `update` or `doctor`
+/// request is not refused for either. Only the build's own driver user holding it lets the session
 /// start. The request is looked at once.
 #[test]
 fn session_refused_while_another_build_holds_the_server_lock() {
@@ -5129,7 +5134,7 @@ fn session_refused_while_another_build_holds_the_server_lock() {
     let meta = fs::metadata(w.server_lock()).unwrap();
     // Another process holds it, the file saying `m39` (forged): refused.
     fs::write(w.server_lock(), "m39").unwrap();
-    *w.holder.borrow_mut() = Ok(Some(driver + 1));
+    *w.holder.borrow_mut() = Some(Ok(Some(driver + 1)));
     w.peeks.set(0);
     let got = w.run();
     assert_refused(&got, "holds the server lock");
@@ -5160,21 +5165,31 @@ fn session_refused_while_another_build_holds_the_server_lock() {
         area: "07".to_string(),
     };
     // The holder cannot be told: refused (never let through).
-    *w.holder.borrow_mut() = Err("/proc/locks: cannot be read".into());
+    *w.holder.borrow_mut() = Some(Err("/proc/locks: cannot be read".into()));
     assert_refused(&w.run(), "/proc/locks");
     // m39's own driver user holds it, the file saying `par` (rewritten by another): ready.
     fs::write(w.server_lock(), "par").unwrap();
-    *w.holder.borrow_mut() = Ok(Some(driver));
+    *w.holder.borrow_mut() = Some(Ok(Some(driver)));
     assert_eq!(
         w.run(),
         ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
     );
-    // Nobody holds it: ready.
-    *w.holder.borrow_mut() = Ok(None);
-    assert_eq!(
-        w.run(),
-        ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
+    // Nobody holds it: no `run` of m39 is running, so no session starts; update and doctor do.
+    *w.holder.borrow_mut() = Some(Ok(None));
+    let got = w.run();
+    assert_refused(&got, "does not hold the server lock");
+    assert!(
+        got.0.starts_with("factoryctl: refused several_builds: "),
+        "{got:?}"
     );
+    for seen in [Seen::Update, Seen::Doctor] {
+        *w.seen.borrow_mut() = seen.clone();
+        assert_eq!(
+            w.run(),
+            ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS),
+            "{seen:?}"
+        );
+    }
 }
 
 /// The server lock not as the package makes it (missing, a link, the folder without its sticky

@@ -1122,9 +1122,9 @@ pub type LockHolder<'a> = &'a dyn Fn(u64, u64) -> Result<Option<u32>, String>;
 /// as the kernel reports it (`holder`), never by the name in the file, which every driver user
 /// can rewrite: the name is for display only. `Err` is the refusal, worded for the driver
 /// (`several_builds`, an owner's stop), of a `session` request (or one that cannot be seen, so
-/// never let through unseen) when the lock is held by another user than the build's driver user
-/// (`driver_uid`), when its holder cannot be told, or when the lock is not as the package makes
-/// it. An `update` or `doctor` request passes; `seen` is asked only when the session would be
+/// never let through unseen) unless the build's driver user (`driver_uid`) holds the lock, as
+/// its running `run` does: held by another user, held by nobody, a holder that cannot be told,
+/// and a lock not as the package makes it are all refused. An `update` or `doctor` request passes; `seen` is asked only when the session would be
 /// refused.
 pub fn server_lock_free(
     at: crate::state::lock::ServerLockAt,
@@ -1137,8 +1137,13 @@ pub fn server_lock_free(
     let why = match at.identity() {
         Err(e) => e,
         Ok((dev, ino)) => match holder(dev, ino) {
-            Ok(None) => return Ok(()),
             Ok(Some(uid)) if uid == driver_uid => return Ok(()),
+            // A session request comes only from a running `run`, which holds the lock.
+            Ok(None) => format!(
+                "build {build}'s driver does not hold the server lock {}: a session starts only \
+                 while its `run` holds it, so that one build runs at a time",
+                at.path.display()
+            ),
             Ok(Some(uid)) => {
                 let named = at.probe().ok().flatten().unwrap_or_else(|| "?".to_string());
                 format!(

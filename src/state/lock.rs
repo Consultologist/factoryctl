@@ -380,65 +380,69 @@ impl ServerLockAt<'_> {
     }
 }
 
-/// The pid holding a lock on the file with device `major`:`minor` and inode `ino`, read from the
-/// text of `/proc/locks` (proc(5): `<n>: [-> ]<kind> <mode> <READ|WRITE> <pid> <major>:<minor>:<inode>
-/// <start> <end>`, major and minor in hex, the inode in decimal). `Ok(None)` when no entry names
-/// the file. Refused (`Err`), so that the caller refuses too: any line that cannot be read (it
-/// could be the file's), more than one entry for the file (a waiter, a second holder), or a pid
-/// of 0 (a holder not visible from here).
+/// The pid holding the lock `run` takes (an exclusive `FLOCK`, access `WRITE`) on the file with
+/// device `major`:`minor` and inode `ino`, read from the text of `/proc/locks` (proc(5) and the
+/// kernel's fs/locks.c: `<n>: [-> ]<kind> <mode> <access> <pid> <major>:<minor>:<inode> <start>
+/// <end>`, major and minor in hex, the inode in decimal; `<pid> <none>:0` for a lock with no
+/// inode; an OFD lock's pid is -1). `Ok(None)` when no holder of that lock names the file.
+///
+/// Lines for other files are never refused, whatever else they hold; waiters (`->`) and other
+/// kinds of lock on the file are not holders. Refused (`Err`), so that the caller refuses too: a
+/// line too broken to tell whether it is the file's, an entry of the file's that cannot be read,
+/// more than one holder, and a holder's pid of 0 or less (not visible from here).
 pub fn lock_holder_pid(
     locks: &str,
     major: u64,
     minor: u64,
     ino: u64,
 ) -> Result<Option<u32>, String> {
+    let hex = |t: &str| {
+        (!t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u64::from_str_radix(t, 16).ok())
+            .flatten()
+    };
+    let dec = |t: &str| {
+        (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| t.parse::<u64>().ok())
+            .flatten()
+    };
     let mut found: Option<u32> = None;
     for line in locks.lines() {
         let bad = || format!("/proc/locks has a line that cannot be read: {line:?}");
-        let mut words = line.split_whitespace();
-        let index = words.next().ok_or_else(bad)?;
-        let digits = index.strip_suffix(':').ok_or_else(bad)?;
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let (Some(index), rest) = (words.first(), words.get(1..).unwrap_or_default()) else {
+            return Err(bad());
+        };
+        if index.strip_suffix(':').and_then(dec).is_none() {
             return Err(bad());
         }
-        let rest: Vec<&str> = words.collect();
-        let rest = match rest.first() {
-            Some(&"->") => rest.get(1..).unwrap_or_default(),
-            _ => &rest[..],
-        };
-        // kind, mode, access, pid, device and inode, start, end
-        let [_kind, _mode, _access, pid, file, _start, _end] = rest else {
-            return Err(bad());
-        };
-        let pid: u32 = pid.parse().map_err(|_| bad())?;
-        let mut parts = file.split(':');
-        let (Some(maj), Some(min), Some(inode), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err(bad());
-        };
-        let hex = |t: &str| {
-            (!t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then(|| u64::from_str_radix(t, 16).ok())
-                .flatten()
-        };
-        let (Some(maj), Some(min)) = (hex(maj), hex(min)) else {
-            return Err(bad());
-        };
-        if inode.is_empty() || !inode.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad());
-        }
-        let inode: u64 = inode.parse().map_err(|_| bad())?;
-        if (maj, min, inode) != (major, minor, ino) {
+        // A waiter, not a holder, whatever its file.
+        if rest.first() == Some(&"->") {
             continue;
         }
-        if pid == 0 {
-            return Err(
-                "/proc/locks names the server lock's holder as pid 0: not visible here".into(),
-            );
+        // kind, mode, access, pid, then the device and inode
+        let [kind, _mode, access, pid, file, ..] = rest else {
+            return Err(bad());
+        };
+        if file.starts_with("<none>") {
+            continue;
         }
+        let parts: Vec<&str> = file.split(':').collect();
+        let [maj, min, inode] = parts[..] else {
+            return Err(bad());
+        };
+        let (Some(maj), Some(min), Some(inode)) = (hex(maj), hex(min), dec(inode)) else {
+            return Err(bad());
+        };
+        if (maj, min, inode) != (major, minor, ino) || *kind != "FLOCK" || *access != "WRITE" {
+            continue;
+        }
+        let pid: i64 = pid.parse().map_err(|_| bad())?;
+        let pid = u32::try_from(pid).ok().filter(|p| *p > 0).ok_or_else(|| {
+            format!("/proc/locks names the server lock's holder as pid {pid}: not visible here")
+        })?;
         if found.is_some() {
-            return Err("/proc/locks has more than one entry for the server lock".into());
+            return Err("/proc/locks has more than one holder of the server lock".into());
         }
         found = Some(pid);
     }

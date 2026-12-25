@@ -701,7 +701,8 @@ fn root_step_with(stop: bool) -> (String, ExitCode, usize) {
             owner: me,
             group: None,
         },
-        lock_holder: &|_, _| Ok(None),
+        // The build's driver holds the server lock, as a running `run` does.
+        lock_holder: &move |_, _| Ok(Some(me)),
     });
     let sent = *journal.0.borrow();
     (line, code, sent)

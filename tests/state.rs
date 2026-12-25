@@ -1581,8 +1581,12 @@ fn run_lock_carries_the_server_lock() {
 
 use factoryctl::state::lock::{holder_uid, lock_holder_pid, uid_of_status};
 
-/// `/proc/locks` read strictly: the one entry on the file's device (major and minor in hex) and
-/// inode gives its pid; none, not held; several, or any line that cannot be read, refused.
+/// `/proc/locks` read strictly where it matters: the one holder of the lock `run` takes (an
+/// exclusive `FLOCK`, `WRITE`) on the file's device (major and minor in hex) and inode gives its
+/// pid; none, not held. Lines for other files are never refused, whatever they hold (an OFD lock's
+/// pid -1, a lock with no inode `<none>:0`, a lease); waiters (`->`) and other kinds of lock on the
+/// file are not holders. Refused: two holders, a holder with pid 0 or less, and a line too broken
+/// to tell whether it is the file's, or one that is the file's but cannot be read.
 #[test]
 fn lock_holder_pid_table() {
     // The file: major 0x103 (259), minor 3, inode 14201909.
@@ -1595,29 +1599,64 @@ fn lock_holder_pid_table() {
         ("another file only", other.to_string(), Ok(None)),
         ("ours", format!("{other}{ours}"), Ok(Some(4242))),
         (
+            "an OFD lock elsewhere, pid -1",
+            format!("3: OFDLCK ADVISORY  READ  -1 00:06:9162 0 EOF\n{ours}"),
+            Ok(Some(4242)),
+        ),
+        (
+            "a lock with no inode",
+            "4: FLOCK  ADVISORY  WRITE 812 <none>:0 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
+            "a lease elsewhere",
+            "5: LEASE  ACTIVE    READ  901 00:2a:77 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
+            "another file, pid not a number",
+            "2: FLOCK  ADVISORY  WRITE x 103:03:14291023 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
             "another device, same inode",
             "3: FLOCK  ADVISORY  WRITE 9 103:04:14201909 0 EOF\n".into(),
             Ok(None),
         ),
         (
-            "decimal minor read as hex",
+            "decimal major is another device",
             "3: FLOCK  ADVISORY  WRITE 9 259:03:14201909 0 EOF\n".into(),
             Ok(None),
         ),
         (
-            "a waiter too",
+            "a waiter is not a holder",
             format!("{ours}2: -> FLOCK  ADVISORY  WRITE 77 103:03:14201909 0 EOF\n"),
-            Err(()),
+            Ok(Some(4242)),
+        ),
+        (
+            "a waiter alone: not held",
+            "2: -> FLOCK  ADVISORY  WRITE 77 103:03:14201909 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
+            "a POSIX lock on the file is not the holder",
+            format!("6: POSIX  ADVISORY  WRITE 55 103:03:14201909 0 EOF\n{ours}"),
+            Ok(Some(4242)),
+        ),
+        (
+            "a shared flock on the file is not the holder",
+            "6: FLOCK  ADVISORY  READ 55 103:03:14201909 0 EOF\n".into(),
+            Ok(None),
         ),
         (
             "two holders",
-            format!("{ours}5: FLOCK  ADVISORY  READ 78 103:03:14201909 0 EOF\n"),
+            format!("{ours}5: FLOCK  ADVISORY  WRITE 78 103:03:14201909 0 EOF\n"),
             Err(()),
         ),
-        ("a line unread", format!("{other}garbage\n"), Err(())),
+        ("too broken to tell", format!("{other}garbage\n"), Err(())),
         (
-            "pid not a number",
-            "2: FLOCK  ADVISORY  WRITE x 103:03:14201909 0 EOF\n".into(),
+            "too few fields to tell",
+            "2: FLOCK  ADVISORY  WRITE 4242\n".into(),
             Err(()),
         ),
         (
@@ -1626,13 +1665,18 @@ fn lock_holder_pid_table() {
             Err(()),
         ),
         (
-            "too few fields",
-            "2: FLOCK  ADVISORY  WRITE 4242 103:03:14201909\n".into(),
+            "ours, pid not a number",
+            "2: FLOCK  ADVISORY  WRITE x 103:03:14201909 0 EOF\n".into(),
             Err(()),
         ),
         (
-            "pid 0 (not visible here)",
+            "ours, pid 0 (not visible here)",
             "2: FLOCK  ADVISORY  WRITE 0 103:03:14201909 0 EOF\n".into(),
+            Err(()),
+        ),
+        (
+            "ours, pid -1",
+            "2: FLOCK  ADVISORY  WRITE -1 103:03:14201909 0 EOF\n".into(),
             Err(()),
         ),
     ];
