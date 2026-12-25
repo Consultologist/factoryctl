@@ -589,7 +589,14 @@ pub struct UpdateRun {
     pub answer: Result<Updated, String>,
     /// As [`SessionRun::unjournaled`].
     pub unjournaled: Option<String>,
+    /// What the update said it did to the area's worktree (final review, item 4): the line just
+    /// before the answer when it starts [`WORKTREE_LINE`], control characters escaped, for the
+    /// session's log. The build user's side's word: a hint, never a decision.
+    pub worktree: Option<String>,
 }
+
+/// How the wrapper's line naming what the update did to the area's worktree starts.
+pub const WORKTREE_LINE: &str = "update: worktree ";
 
 /// A watched `doctor` request: what the root step accepted on the connection, if it did
 /// (whatever came after), and the check lines (the root step's first line left out) with the
@@ -1091,9 +1098,13 @@ impl SocketStarter {
         limit: Duration,
     ) -> Result<UpdateRun, StartError> {
         let mut last = Vec::new();
-        let mut keep = |line: Vec<u8>| last = line;
+        let mut before = Vec::new();
+        let mut keep = |line: Vec<u8>| before = std::mem::replace(&mut last, line);
         let request = format!("update {build} {area}\n");
         let (run, ended) = self.watched_request(stream, &request, watch, now, limit, &mut keep)?;
+        let worktree = before
+            .starts_with(WORKTREE_LINE.as_bytes())
+            .then(|| escape_controls(&String::from_utf8_lossy(&before)));
         last.push(b'\n');
         let shown = self.path.display();
         let answer = match run.reply {
@@ -1126,6 +1137,7 @@ impl SocketStarter {
             accepted: run.accepted,
             answer,
             unjournaled: run.unjournaled,
+            worktree,
         })
     }
 

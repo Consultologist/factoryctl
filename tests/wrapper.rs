@@ -2982,7 +2982,8 @@ fn update_makes_the_worktree() {
             vec![ON_MAIN],
             [OLD, NEW],
             vec![local, "git worktree add <wt> m39-area-03"],
-            "factoryctl: updated 1111111111111111111111111111111111111111 \
+            "update: worktree <wt>: added on its local branch\n\
+             factoryctl: updated 1111111111111111111111111111111111111111 \
              2222222222222222222222222222222222222222\n",
         ),
         (
@@ -2994,7 +2995,7 @@ fn update_makes_the_worktree() {
                 remote,
                 "git worktree add --no-track -b m39-area-03 <wt> refs/remotes/origin/m39-area-03",
             ],
-            "factoryctl: update current\n",
+            "update: worktree <wt>: made, on a new local branch\nfactoryctl: update current\n",
         ),
         (
             "not moved, no branch anywhere: from the integration branch",
@@ -3009,7 +3010,8 @@ fn update_makes_the_worktree() {
                 remote,
                 "git worktree add --no-track -b m39-area-03 <wt> refs/remotes/origin/m39-build",
             ],
-            "factoryctl: update not-moved the checkout is not on main: no fast-forward\n",
+            "update: worktree <wt>: made, on a new local branch\n\
+             factoryctl: update not-moved the checkout is not on main: no fast-forward\n",
         ),
         (
             "fetch failed: no worktree",
@@ -3369,9 +3371,15 @@ fn update_request_runs_git_alone() {
     let fake = scripted(&prefix, &[(BRANCH, Ans::Code(0, "main\n"))], [OLD, NEW]);
     let w = wrap(tmp.path(), Some("m39"), 1001, b"update m39 03\n", &fake);
     assert_eq!(w.code, 0, "{:?}", w.out);
+    // What the update did to the worktree is said before the answer (final review, item 4).
     assert_eq!(
         w.out,
-        format!("factoryctl: updated {} {}\n", OLD.trim(), NEW.trim())
+        format!(
+            "update: worktree {}: found and left as it is\nfactoryctl: updated {} {}\n",
+            cfg.worktrees.join("m39-area-03").display(),
+            OLD.trim(),
+            NEW.trim()
+        )
     );
     assert_eq!(
         w.argvs,
@@ -3434,7 +3442,8 @@ fn update_answers() {
             &[ON_MAIN],
             [OLD, OLD],
             0,
-            "factoryctl: update current\n",
+            "update: worktree <tmp>/home/builder/Projects/worktrees/m39-area-03: found and left \
+             as it is\nfactoryctl: update current\n",
         ),
         (
             "fetch failed, its message escaped",
@@ -3449,7 +3458,8 @@ fn update_answers() {
             &[(BRANCH, Ans::Code(0, "x\n"))],
             [OLD, OLD],
             0,
-            "factoryctl: update not-moved the checkout is not on main: no fast-forward\n",
+            "update: worktree <tmp>/home/builder/Projects/worktrees/m39-area-03: found and left \
+             as it is\nfactoryctl: update not-moved the checkout is not on main: no fast-forward\n",
         ),
         (
             "moved, but to what cannot be told",
@@ -3466,7 +3476,10 @@ fn update_answers() {
         let fake = scripted(&tools_prefix(tmp.path()), script, heads);
         let w = wrap(tmp.path(), Some("m39"), 1001, b"update m39 03\n", &fake);
         // The messages name the program run, by its absolute path.
-        let out = w.out.replace(&tools_prefix(tmp.path()), "");
+        let out = w
+            .out
+            .replace(&tools_prefix(tmp.path()), "")
+            .replace(&tmp.path().display().to_string(), "<tmp>");
         if w.code != code || out != want {
             bad.push(format!("{name}: exit {}, {:?}", w.code, w.out));
         }

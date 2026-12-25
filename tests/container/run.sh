@@ -853,10 +853,10 @@ fi
 # ~/.ssh/config. Its home is a fresh one too: the fetch goes over ssh through the template's alias
 # and the placed key, so the server answers and nothing moved.
 connect driver 'update m39 00' update-a
-check "12/C1. an update's fetch over ssh through the template's alias and the placed key: ready, update current, exit 0" \
-    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$(sed -n 2p "$1")" = "factoryctl: update current" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ] && [ "$(wc -l < "$1")" = 3 ]' _ "$WORK/update-a.out"
+check "12/C1. an update's fetch over ssh through the template's alias and the placed key: ready, the worktree's line, update current, exit 0" \
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && sed -n 2p "$1" | grep -q "^update: worktree /home/builder/Projects/worktrees/m39-area-00: " && [ "$(sed -n 3p "$1")" = "factoryctl: update current" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ] && [ "$(wc -l < "$1")" = 4 ]' _ "$WORK/update-a.out"
 check "1. the update after session A did not go through its planted ProxyCommand (the fetch worked, no mark)" \
-    sh -c "[ \"\$(sed -n 2p '$WORK/update-a.out')\" = 'factoryctl: update current' ] && ! docker exec '$NAME' test -e /home/builder/Projects/planted-ran-ssh-config"
+    sh -c "[ \"\$(sed -n 3p '$WORK/update-a.out')\" = 'factoryctl: update current' ] && ! docker exec '$NAME' test -e /home/builder/Projects/planted-ran-ssh-config"
 check "12. after the update: no process of builder" no_builder_processes
 
 # ---------------------------------------------------------------------------------------------
@@ -932,11 +932,11 @@ as_builder 'cat /tmp/k2-config > ~/Projects/m39/.git/config && rm /tmp/k2-config
 # the server's new one.
 connect driver 'update m39 00' k1
 check "K1. the update fast-forwards the checkout to the owner's new commit: ready, updated <before> <after>, exit 0" \
-    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$(sed -n 2p "$1")" = "factoryctl: updated $2 $3" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ]' _ "$WORK/k1.out" "$k_head" "$k_main"
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$(sed -n 3p "$1")" = "factoryctl: updated $2 $3" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ]' _ "$WORK/k1.out" "$k_head" "$k_main"
 check "K1. the checkout is at the server's new commit" \
     [ "$(as_builder 'git -C ~/Projects/m39 log -1 --format="%H %s"')" = "$k_main Second commit" ]
 connect driver 'update m39 00' k1-again
-check "K1. the next update: update current" [ "$(sed -n 2p "$WORK/k1-again.out")" = "factoryctl: update current" ]
+check "K1. the next update: update current" [ "$(sed -n 3p "$WORK/k1-again.out")" = "factoryctl: update current" ]
 # WT (0.4.0, #121): the update makes the area's worktree. The setup's, made by git as the update
 # makes it, passed the update's shape check above (update current, not worktree-failed): git writes
 # the worktree's .git as one absolute gitdir line. With the worktree and its branch removed, the
@@ -947,13 +947,14 @@ check "WT. the setup's worktree of area 00: its .git is the one line gitdir: <ch
 as_builder 'cd ~/Projects/m39 && git worktree remove --force ../worktrees/m39-area-00 && git branch -q -D m39-area-00'
 connect driver 'update m39 00' wt-made
 wt_made() {
-    [ "$(sed -n 2p "$WORK/wt-made.out")" = "factoryctl: update current" ] && [ "$(tail -n1 "$WORK/wt-made.out")" = "factoryctl: exit 0" ] &&
+    [ "$(sed -n 2p "$WORK/wt-made.out")" = "update: worktree /home/builder/Projects/worktrees/m39-area-00: made, on a new local branch" ] &&
+        [ "$(sed -n 3p "$WORK/wt-made.out")" = "factoryctl: update current" ] && [ "$(tail -n1 "$WORK/wt-made.out")" = "factoryctl: exit 0" ] &&
         [ "$(as_builder "cat $WT_GIT")" = "gitdir: /home/builder/Projects/m39/.git/worktrees/m39-area-00" ] &&
         [ "$(as_builder 'git -C ~/Projects/worktrees/m39-area-00 branch --show-current')" = m39-area-00 ] &&
         [ "$(as_builder 'git -C ~/Projects/worktrees/m39-area-00 rev-parse HEAD')" = "$(as_builder 'git -C ~/Projects/m39 rev-parse refs/remotes/origin/m39-build')" ] &&
         [ -z "$(as_builder 'git -C ~/Projects/m39 config --get branch.m39-area-00.remote || true')" ]
 }
-check "WT. with no worktree and no branch, the update makes both: update current, exit 0, the .git line absolute, on m39-area-00 at the server's m39-build, with no upstream" wt_made
+check "WT. with no worktree and no branch, the update makes both and says so (made, on a new local branch): update current, exit 0, the .git line absolute, on m39-area-00 at the server's m39-build, with no upstream" wt_made
 planted=$(as_builder 'ls -A ~/Projects | grep "^planted-ran" || true')
 check "8. no planted git, claude, ssh, gh, ssh config or hook ever ran (no mark in ~/Projects)" [ -z "$planted" ]
 

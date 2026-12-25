@@ -1349,6 +1349,20 @@ pub enum WorktreeMade {
     Present,
 }
 
+impl WorktreeMade {
+    /// The wrapper's line saying what the update did to the worktree at `path`, before its
+    /// answer (final review, item 4): the driver puts it in the session's log.
+    pub fn line(self, path: &Path) -> String {
+        let did = match self {
+            WorktreeMade::Made => "made, on a new local branch",
+            WorktreeMade::Added => "added on its local branch",
+            WorktreeMade::Refreshed => "fast-forwarded to the integration branch",
+            WorktreeMade::Present => "found and left as it is",
+        };
+        format!("{}{}: {did}", crate::session::WORKTREE_LINE, path.display())
+    }
+}
+
 /// Makes or refreshes the area's worktree, `<worktrees>/<branch>`, after the update's fetch (0.4.0,
 /// #121): its session starts there. `git_path` is the program run; every git call together takes
 /// at most [`WORKTREE_TIMEOUT`]. git always gets full refs (`refs/remotes/origin/<name>`, never
@@ -2334,7 +2348,10 @@ pub fn wrapper(
                     let worktrees = &cfg.worktrees;
                     let integration = &cfg.integration_branch;
                     match ensure_worktree(r, git, &cfg.checkout, worktrees, &branch, integration) {
-                        Ok(_) => Ok(updated),
+                        Ok(made) => {
+                            say(out, &made.line(&worktrees.join(&branch)));
+                            Ok(updated)
+                        }
                         Err(why) => Ok(Updated::WorktreeFailed(why)),
                     }
                 }

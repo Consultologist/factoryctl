@@ -2368,6 +2368,11 @@ fn before_session(
         let spent = spend_request(d, log, accepted, refused)?;
         let unjournaled = sent.as_ref().ok().and_then(|r| r.unjournaled.as_ref());
         journal_missed(d, area, "update", unjournaled, log)?;
+        // What the update said it did to the worktree, the build user's side's word (final
+        // review, item 4).
+        if let Some(said) = sent.as_ref().ok().and_then(|r| r.worktree.as_ref()) {
+            note(log, &format!("factoryctl-driver: the update said: {said}"));
+        }
         // Logged whatever stops the run next.
         if let Ok(UpdateRun {
             answer: Ok(Updated::Moved { from, to }),

@@ -268,10 +268,11 @@ area's worktree ([06](06-safety.md#6-the-tamper-check-before-every-session)):
   worktree at the tamper check after an update whose fetch worked stops the run too (`worktree`);
   after a failed fetch or no answer, when the update made none, it is tried again as a failed update
   is, a minute apart, then waited out as an outage. A session never starts without its worktree.
-  What the update did to the worktree (made it, added it on the area's local branch, fast-forwarded
-  it, or left it as it was) is not written to the session's log or an event: a known gap
-  (`TODO/2026-12-24-0.4.0-plan-2-carried.md`). A worktree behind the integration branch is still
-  noted in the log, as before.
+  What the update said it did to the worktree (made it, added it on the area's local branch,
+  fast-forwarded it, or left it as it was) is written to the session's log before the session, as
+  `factoryctl-driver: the update said: update: worktree <path>: <what>`: the build user's side's
+  word, a hint that decides nothing; no event carries it. A worktree behind the integration branch
+  is still noted in the log, as before.
 - **GitHub not read:** when GitHub's tree cannot be read, the check is tried three times, a minute
   apart, then `github_error`, or for an outage the capped wait below.
 
@@ -1036,7 +1037,11 @@ argument runs as the build user, after the root step has sent the first line:
    checkout moved is not said), `<why>` carrying git's message, its lines joined with
    ` / `, escaped as control lines are, and cut to fit 4096 bytes. When what the checkout is at
    cannot be told after the fast-forward, the line is `factoryctl: refused <why>`, which the driver
-   reads as no answer. A failed prune is a line starting `update:`. The build user's side writes this line, so a leftover process could too:
+   reads as no answer. A failed prune is a line starting `update:`. Just before the answer, when
+   the fetch worked and the worktree step did (0.4.0), one line names what it did to the area's
+   worktree: `update: worktree <path>: made, on a new local branch`, `… added on its local
+   branch`, `… fast-forwarded to the integration branch` or `… found and left as it is`; the driver
+   writes it, escaped, to the session's log. The build user's side writes these lines, so a leftover process could too:
    the driver takes it as a hint only, and its tamper check decides.
 4. **The session.** In the area's worktree, `<worktrees>/<area branch>` (since 0.4.0, #121; the
    checkout until then), which the update before it made: when it is not there (a folder, not a

@@ -1782,6 +1782,7 @@ fn update_answers_read_back() {
                     accepted: None,
                     answer: Ok(answer.clone()),
                     unjournaled: None,
+                    worktree: None,
                 }),
                 "{line}"
             );
@@ -1829,6 +1830,31 @@ fn update_refused_and_accepted_by_the_root_step() {
 }
 
 /// Anything but one of the four lines, then `exit 0`, is no answer: never `Current`.
+/// The line the wrapper writes just before its answer, naming what the update did to the area's
+/// worktree (final review, item 4), is kept as `worktree`, escaped; any other line there is not.
+#[test]
+fn update_keeps_what_it_did_to_the_worktree() {
+    let current = "factoryctl: update current\n";
+    let rows: [(&str, Option<&str>); 4] = [
+        (
+            "update: worktree /w/m39-area-03: made, on a new local branch\n",
+            Some("update: worktree /w/m39-area-03: made, on a new local branch"),
+        ),
+        (
+            "update: worktree /w/m39-area-03: found\x1b[2J and left as it is\n",
+            Some("update: worktree /w/m39-area-03: found\\x1b[2J and left as it is"),
+        ),
+        ("update: git worktree prune failed (exit 1): x\n", None),
+        ("", None),
+    ];
+    for (before, want) in rows {
+        let reply = ready(format!("{before}{current}factoryctl: exit 0\n").as_bytes());
+        let run = update_with(&reply).unwrap();
+        assert_eq!(run.answer, Ok(Updated::Current), "{before:?}");
+        assert_eq!(run.worktree.as_deref(), want, "{before:?}");
+    }
+}
+
 #[test]
 fn update_without_an_answer_is_an_error() {
     let current = "factoryctl: update current\n";

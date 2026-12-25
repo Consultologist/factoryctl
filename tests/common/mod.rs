@@ -177,6 +177,7 @@ impl FakeStarter {
             accepted: None,
             answer,
             unjournaled: None,
+            worktree: None,
         }));
     }
 
@@ -322,6 +323,7 @@ impl SessionStarter for FakeStarter {
                 accepted: None,
                 answer: Ok(Updated::Current),
                 unjournaled: None,
+                worktree: None,
             }))
     }
 

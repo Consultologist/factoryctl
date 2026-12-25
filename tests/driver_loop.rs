@@ -3635,6 +3635,7 @@ fn saved_before_use() {
                 accepted: None,
                 answer: Ok(Updated::Current),
                 unjournaled: None,
+                worktree: None,
             })
         }
         fn session(
@@ -7954,6 +7955,36 @@ fn parts_with(tamper: Vec<Result<Checked, TamperFailure>>) -> Parts {
     }
 }
 
+/// What the update said it did to the area's worktree goes into the session's log, before the
+/// session's own output, as the build user's side's word (final review, item 4); an update that
+/// says nothing of it adds no line.
+#[test]
+fn the_update_s_worktree_line_is_in_the_session_log() {
+    const SAID: &str = "update: worktree /w/m39-area-07: found and left as it is";
+    for said in [Some(SAID), None] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update_run(Ok(UpdateRun {
+            accepted: None,
+            answer: Ok(Updated::Current),
+            unjournaled: None,
+            worktree: said.map(str::to_string),
+        }));
+        starter.push_session(exited(0), &["{\"type\":\"result\"}"]);
+        run(&w, gh, &starter, &Parts::good(), None);
+        let log = w.paths.session_log("07", w.clock.now());
+        let text = std::fs::read_to_string(&log).unwrap();
+        let line = format!("factoryctl-driver: the update said: {SAID}\n");
+        match said {
+            Some(_) => {
+                assert!(text.starts_with(&line), "{text}");
+                assert!(text.contains("result"), "{text}");
+            }
+            None => assert!(!text.contains("the update said"), "{text}"),
+        }
+    }
+}
+
 /// A build of one area and one session, no pull request: a run that starts its session ends on
 /// the limit.
 fn one_session() -> (World, FakeGh) {
@@ -8178,6 +8209,7 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
                 accepted: None,
                 answer: Ok(Updated::FetchFailed("no route to host".into())),
                 unjournaled: None,
+                worktree: None,
             }),
         ),
         (
@@ -8186,6 +8218,7 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
                 accepted: None,
                 answer: Err("no route to host".into()),
                 unjournaled: None,
+                worktree: None,
             }),
         ),
         (
@@ -8198,6 +8231,7 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
                 accepted: None,
                 answer: Ok(Updated::NotMoved("no route to host".into())),
                 unjournaled: None,
+                worktree: None,
             }),
         ),
     ];
@@ -8518,6 +8552,7 @@ fn update_spends_the_accept_request() {
             accepted: accepted(NONCE, ".claude/settings.json"),
             answer,
             unjournaled: None,
+            worktree: None,
         }));
         starter.push_session(exited(0), &[]);
         let got = run(&w, gh, &starter, &Parts::good(), None);
@@ -8552,6 +8587,7 @@ fn update_accepting_another_request_stops() {
         accepted: accepted(NONCE, ".claude/settings.json"),
         answer: Ok(Updated::Current),
         unjournaled: None,
+        worktree: None,
     }));
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(3, RunEndReason::Owner));
@@ -8605,6 +8641,7 @@ fn stop_between_two_updates() {
                 accepted: None,
                 answer: Ok(Updated::FetchFailed("down".into())),
                 unjournaled: None,
+                worktree: None,
             }),
             behind(),
         ),
@@ -8614,6 +8651,7 @@ fn stop_between_two_updates() {
                 accepted: None,
                 answer: Ok(Updated::Current),
                 unjournaled: None,
+                worktree: None,
             }),
             Err(TamperFailure::Unreachable("down".into())),
         ),
@@ -8778,6 +8816,7 @@ fn move_logged_beside_a_foreign_accept() {
         accepted: accepted(NONCE, ".claude/settings.json"),
         answer: Ok(moved()),
         unjournaled: None,
+        worktree: None,
     }));
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(3, RunEndReason::Owner));
@@ -12331,6 +12370,7 @@ fn journal_missed_is_notified_once_per_session() {
             accepted: None,
             answer: Ok(Updated::Current),
             unjournaled: Some("no journal socket".into()),
+            worktree: None,
         }));
         starter.push_session(unjournaled(SessionReply::Exited(0), "journal full"), &[]);
         let mut doctor = common::fixture_rows_pass();
@@ -12467,6 +12507,7 @@ fn journal_missed_before_a_failed_spend() {
         accepted: accepted(NONCE, "~/.gitconfig (changed)"),
         answer: Ok(Updated::Current),
         unjournaled: Some("journal full".into()),
+        worktree: None,
     }));
     let parts = Parts::good();
     run(&w, gh, &starter, &parts, None);
@@ -12486,6 +12527,7 @@ fn journal_missed_once_across_retries() {
             accepted: None,
             answer: Ok(Updated::Current),
             unjournaled: Some("no journal socket".into()),
+            worktree: None,
         }));
     }
     starter.push_session(
