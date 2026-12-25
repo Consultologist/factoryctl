@@ -232,6 +232,12 @@ done
 say "versions: $(in_c sh -c '. /etc/os-release; echo "$PRETTY_NAME"'); $(in_c systemctl --version | head -1); $(in_c git --version); $(in_c gpg --version | head -1); $(in_c sh -c 'ssh -V 2>&1'); $(in_c gh --version | head -1); $(in_c factoryctl version)"
 say "image: $(docker image inspect --format '{{.Id}}' "$IMAGE"); base: $(docker image inspect --format '{{.Id}}' ubuntu:26.04)"
 say "system state: $state"
+# The server lock (0.4.0 plan 3, #80): the folder and the file as the package's tmpfiles.d makes
+# them, from its own two lines (the package itself is not installed here).
+grep '^[df] /run/factoryctl-drivers' "$REPO/packaging/tmpfiles.d/factoryctl.conf" | grep -v '^#' >"$WORK/server-lock.conf"
+docker cp "$WORK/server-lock.conf" "$NAME:/root/server-lock.conf"
+in_c systemd-tmpfiles --create /root/server-lock.conf
+say "server lock: $(in_c stat -c '%n %U:%G %a' /run/factoryctl-drivers /run/factoryctl-drivers/server.lock | tr '\n' ' ')"
 docker cp "$WORK/mq-probe" "$NAME:/usr/local/bin/mq-probe"
 in_c sh -c 'chown root:root /usr/local/bin/mq-probe && chmod 0755 /usr/local/bin/mq-probe'
 ids=$(in_c sh -c 'echo "$(id -u builder):$(id -g builder)"')
@@ -447,7 +453,38 @@ in_c cat /etc/systemd/system/factoryctl-session-m39@.service | sed 's/^/   | /'
 # seconds for a request from a file, 300 by default). Then waits until no instance of
 # the service is left; if one is still there after 15 s, that is a FAIL.
 ELAPSED=0
+# The server lock (0.4.0 plan 3, #80): the root step lets a session start only while the build's
+# driver user holds it, as its running `run` does. connect has $SERVER_LOCK_HOLDER (driver by
+# default; another user; or "none") hold it, by flock(1) in the background, for the whole
+# connection; a `run` already holding it is left to hold it.
+SERVER_LOCK=/run/factoryctl-drivers/server.lock
+SERVER_LOCK_HOLDER=driver
+lock_entry() { # the server lock's FLOCK entries in /proc/locks (not waiters)
+    local ino
+    ino=$(in_c stat -c %i "$SERVER_LOCK")
+    in_c cat /proc/locks | grep -v -- '->' | grep -E " FLOCK .*:$ino " || true
+}
+hold_server_lock() { # hold_server_lock <user>
+    docker exec -d -u "$1" "$NAME" flock -w 5 "$SERVER_LOCK" sleep 3599
+    for _ in $(seq 1 50); do
+        [ -n "$(lock_entry)" ] && return 0
+        sleep 0.1
+    done
+    say "   (the server lock was not held after 5 s)"
+}
+release_server_lock() {
+    in_c pkill -f 'sleep 3599' >/dev/null 2>&1 || true
+    for _ in $(seq 1 50); do
+        in_c pgrep -f 'sleep 3599' >/dev/null 2>&1 || return 0
+        sleep 0.1
+    done
+}
 connect() {
+    if [ "$SERVER_LOCK_HOLDER" != none ]; then hold_server_lock "$SERVER_LOCK_HOLDER"; fi
+    connect_held "$@"
+    if [ "$SERVER_LOCK_HOLDER" != none ]; then release_server_lock; fi
+}
+connect_held() {
     local user=$1 request=$2 name=$3 client gone=no
     if [ "$request" = "-" ]; then
         # stdin stays open and empty; socat ends 0.1 s after the service closes the connection
@@ -705,6 +742,56 @@ check "U4. with a plan: exit 0, and the plan's text is not in the reply" \
     sh -c '[ "$(tail -n1 "$1")" = "factoryctl: exit 0" ] && ! grep -qF "the first file" "$1" && ! grep -qF "漢字" "$1"' _ "$WORK/u4.out"
 check "U4. no receipt posted where no issue is known (/etc/stub-claude-receipt absent)" has u4 '{"type":"system","subtype":"receipt","posted":"no"}'
 as_root 'rm -f /tmp/u-request /tmp/u-body.json /tmp/u4-request /tmp/u4-body.json /tmp/u4-text'
+
+# SL1 to SL4 (0.4.0 plan 3, #80): the root step lets a session start only while the build's driver
+# user holds the server lock, told by the holder's user id as the kernel reports it, never by the
+# name in the file. First what a "+" step of the unit (in the unit's namespaces, as the root step
+# is) sees of its own pid and of /proc/locks: a drop-in runs a probe just before the root step,
+# and is removed after.
+docker exec -i "$NAME" sh -c 'cat > /usr/local/bin/plus-probe && chmod 0755 /usr/local/bin/plus-probe' <<'PROBE'
+#!/bin/sh
+ino=$(stat -c %i /run/factoryctl-drivers/server.lock)
+{
+    echo "own status: $(grep -E '^(Pid|NSpid):' /proc/self/status | tr '\t\n' '  ')"
+    echo "/proc/1/comm: $(cat /proc/1/comm)"
+    echo "server lock inode $ino; its /proc/locks lines:"
+    grep ":$ino " /proc/locks
+    for p in $(grep ":$ino " /proc/locks | grep -v -- '->' | awk '{print $5}'); do
+        echo "pid $p: $(grep -E '^(Name|Uid):' "/proc/$p/status" 2>&1 | tr '\t\n' '  ')"
+    done
+} > /var/lib/factoryctl/plus-probe 2>&1
+PROBE
+# (beside the drop-ins kept for every row: env.conf and rootview.conf)
+in_c sh -c 'printf "%s\n" "[Service]" "ExecStartPre=" "ExecStartPre=+/usr/local/bin/plus-probe" "ExecStartPre=+/usr/bin/factoryctl session --fingerprint" > "$1/probe.conf"' _ "$DROPINS"
+in_c systemctl daemon-reload
+as_root "echo par > $SERVER_LOCK"
+r0=$(runs)
+session sl-probe
+say "   what a + step of the unit saw (the driver holding the server lock, its file saying par):"
+in_c cat /var/lib/factoryctl/plus-probe 2>&1 | sed 's/^/   | /' || true
+SL_DRIVER_UID=$(in_c id -u driver)
+check "SL1. a + step of the unit sees the driver's flock in /proc/locks under a pid whose status names the driver's uid ($SL_DRIVER_UID)" \
+    sh -c "docker exec '$NAME' cat /var/lib/factoryctl/plus-probe | grep -qE '^pid [1-9][0-9]*: .*Uid: +$SL_DRIVER_UID +$SL_DRIVER_UID +$SL_DRIVER_UID +$SL_DRIVER_UID'"
+in_c rm -f "$DROPINS/probe.conf" /var/lib/factoryctl/plus-probe /usr/local/bin/plus-probe
+in_c systemctl daemon-reload
+check "SL2. the driver holds the server lock (its file saying par): the session ran once and exited 0" \
+    sh -c '[ "$1" = "$(($2 + 1))" ] && [ "$3" = "factoryctl: exit 0" ]' _ "$(runs)" "$r0" "$(last sl-probe)"
+as_root 'useradd -m -s /bin/bash -G factoryctl-drivers sl-other'
+SL_OTHER_UID=$(in_c id -u sl-other)
+as_root "echo m39 > $SERVER_LOCK"
+r0=$(runs)
+SERVER_LOCK_HOLDER=sl-other session sl-other
+check "SL3. another user holds the server lock (its file saying m39): the session is refused, naming the holder's uid ($SL_OTHER_UID)" \
+    first_has sl-other "factoryctl: refused several_builds: another build is running on this server: user id $SL_OTHER_UID, not build m39's driver user"
+check "SL3. no session ran" [ "$(runs)" = "$r0" ]
+SERVER_LOCK_HOLDER=sl-other connect driver 'doctor m39' sl-other-doctor
+check "SL3. a doctor request is not refused for it" sh -c '! grep -qF "server lock" "$1"' _ "$WORK/sl-other-doctor.out"
+as_root 'loginctl terminate-user sl-other 2>/dev/null; userdel -r sl-other 2>/dev/null' || true
+SERVER_LOCK_HOLDER=none session sl-none
+check "SL4. nobody holds the server lock: the session is refused (the driver does not hold it)" \
+    first_has sl-none "factoryctl: refused several_builds: build m39's driver does not hold the server lock"
+check "SL4. no session ran" [ "$(runs)" = "$r0" ]
+as_root "truncate -s 0 $SERVER_LOCK"
 as_root 'loginctl terminate-user other-driver 2>/dev/null; userdel -r other-driver 2>/dev/null'
 
 # ---------------------------------------------------------------------------------------------
@@ -1814,10 +1901,13 @@ touch "$HOME/Projects/.x-long"
 sleep 300
 EOF
 # X0: a client that shuts its writing down after the request (socat at its input's end, without
-# ignoreeof) has hung up: the long session is ended at once, exit 143 (SIGTERM).
+# ignoreeof) has hung up: the long session is ended at once, exit 143 (SIGTERM). The driver user
+# holds the server lock, as its running `run` would (0.4.0 plan 3, #80).
+hold_server_lock driver
 docker exec -u driver "$NAME" bash -c \
     "t0=\$(date +%s.%N); printf 'session m39 00\n' | timeout 120 socat -t 30 - UNIX-CONNECT:$SOCK; t1=\$(date +%s.%N); awk -v a=\$t0 -v b=\$t1 'BEGIN { printf \"took %.1f\n\", b - a }'" \
     >"$WORK/x0.out" 2>&1 || true
+release_server_lock
 say "   x0: received:"
 sed 's/^/   | /' "$WORK/x0.out"
 check "X0. a client that half-closes after its request has hung up: the long session ends exit 143 within 10 s" \
@@ -3188,11 +3278,15 @@ e_wait e_lock_free || fail "E6. the lock was not free after the stand-in"
 # E7: while a session runs with no driver holding the lock.
 set_actions <<<'touch "$HOME/Projects/.e-session"; sleep 120'
 as_root 'rm -f /home/builder/Projects/.e-session'
+# The server lock held by the driver user, as a running `run` would hold it (0.4.0 plan 3, #80),
+# though no `run` (and so no run lock) is there.
+hold_server_lock driver
 docker exec -d -u driver "$NAME" sh -c "printf 'session m39 00\n' | exec timeout 100 socat -t 0.1 -,ignoreeof UNIX-CONNECT:$SOCK"
 e_wait in_c test -e /home/builder/Projects/.e-session || fail "E7. the session never ran"
 e_tty e-session y area m39 03
 check "E7. while a session runs: refused, its unit named, the config as it was" e_refused e-session '(factoryctl-session-m39@'
 in_c pkill -u driver -x socat || true
+release_server_lock
 e_wait e_no_session || fail "E7. the session did not end"
 as_root 'rm -f /home/builder/Projects/.e-session'
 set_actions <<<"$DEFAULT_ACTIONS"
@@ -4522,8 +4616,11 @@ check "S6. no process of builder is left after the control's login" no_builder_p
 # socket from socat, as root, since 0.2.0 (Task 16) refuses a connection it cannot tell the peer
 # of; the exit shown is socat's (0 when the step exited 0, 1 otherwise).
 root_step_time() {
+    # The driver user holds the server lock, as its running `run` would (0.4.0 plan 3, #80).
+    hold_server_lock driver
     in_c bash -c 't0=$(date +%s.%N); env -i FACTORYCTL_BUILD=m39 PATH=/usr/bin socat -t 30 - EXEC:"/usr/bin/factoryctl session --fingerprint",stderr < /dev/null > /tmp/rs.out 2>&1; rc=$?; t1=$(date +%s.%N);
         printf "%s exit %s: %s\n" "$(awk -v a=$t0 -v b=$t1 "BEGIN { printf \"%.2f s\", b - a }")" "$rc" "$(head -n1 /tmp/rs.out)"'
+    release_server_lock
 }
 say "   the root step by hand, ~/Projects as it is: $(root_step_time); $(root_step_time); $(root_step_time)"
 as_builder 'set -e; mkdir -p Projects/big/node_modules; cd Projects/big/node_modules;
