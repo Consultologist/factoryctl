@@ -7964,6 +7964,74 @@ fn one_session() -> (World, FakeGh) {
     (w, gh)
 }
 
+/// `session_started`'s effort level (#123), as the driver works it out from the build's config and
+/// the tool's own settings: the build's level wins, the server's is the fallback, and with a tool
+/// config that cannot be read the field is left out (final review, item 3).
+#[test]
+fn session_started_names_the_effort_level() {
+    use factoryctl::config::{Effort, EffortFrom};
+    use factoryctl::events::SessionEffort;
+    let server = format!(
+        "{}[sessions]\neffort = \"high\"\n",
+        tool_text("keep_days = 3650")
+    );
+    // Each case: its name, the build's level, the tool config's text (`None` as the world has
+    // it, empty for no file), and the field wanted.
+    type Case<'a> = (
+        &'a str,
+        Option<Effort>,
+        Option<&'a str>,
+        Option<SessionEffort>,
+    );
+    let cases: [Case; 4] = [
+        (
+            "the build's level wins",
+            Some(Effort::Low),
+            Some(&server),
+            Some(SessionEffort {
+                level: Effort::Low,
+                from: EffortFrom::Build,
+            }),
+        ),
+        (
+            "the server's as the fallback",
+            None,
+            Some(&server),
+            Some(SessionEffort {
+                level: Effort::High,
+                from: EffortFrom::Server,
+            }),
+        ),
+        ("neither: left out", None, None, None),
+        (
+            "the tool config cannot be read",
+            Some(Effort::Low),
+            Some(""),
+            None,
+        ),
+    ];
+    for (name, build, tool, want) in cases {
+        let (mut w, gh) = one_session();
+        w.cfg.sessions.effort = build;
+        match tool {
+            Some("") => std::fs::remove_file(&w.tool_config).unwrap(),
+            Some(text) => std::fs::write(&w.tool_config, text).unwrap(),
+            None => {}
+        }
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &[]);
+        run(&w, gh, &starter, &Parts::good(), None);
+        let got = events(&w)
+            .into_iter()
+            .find_map(|e| match e.event {
+                Event::SessionStarted { effort, .. } => Some(effort),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}: no session_started: {:?}", names(&w)));
+        assert_eq!(got, want, "{name}");
+    }
+}
+
 /// No session was started or counted.
 fn assert_no_session(w: &World, starter: &FakeStarter, name: &str) {
     assert!(starter.calls().is_empty(), "{name}");
