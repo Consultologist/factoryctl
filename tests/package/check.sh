@@ -43,7 +43,7 @@ reset() {
     pkill -x factoryctl 2>/dev/null
     [ -e /usr/bin/pgrep.off ] && mv /usr/bin/pgrep.off /usr/bin/pgrep
     dpkg -P factoryctl >/dev/null 2>&1
-    rm -rf /etc/factoryctl /var/lib/factoryctl
+    rm -rf /etc/factoryctl /var/lib/factoryctl /run/factoryctl-drivers
     getent group factoryctl-drivers >/dev/null && groupdel factoryctl-drivers
     return 0
 }
@@ -446,6 +446,14 @@ if [ "$(mode_of /etc/factoryctl)" = "755 root:root" ] && [ "$(mode_of /etc/facto
     pass folders
 else fail folders "$(mode_of /etc/factoryctl) $(mode_of /etc/factoryctl/builds) $(mode_of /var/lib/factoryctl) $(mode_of /etc/factoryctl/credentials) $(mode_of /etc/factoryctl/claude-code)"; fi
 
+# server_lock: one build running at a time (0.4.0, #80): the folder sticky, the file root's, both
+# factoryctl-drivers', made by the tmpfiles.d file
+sl=/run/factoryctl-drivers/server.lock
+if [ "$(mode_of /run/factoryctl-drivers)" = "1770 root:factoryctl-drivers" ] && [ -f "$sl" ] && [ ! -L "$sl" ] \
+    && [ "$(mode_of "$sl")" = "660 root:factoryctl-drivers" ]; then
+    pass server_lock
+else fail server_lock "$(mode_of /run/factoryctl-drivers) $(mode_of "$sl")"; fi
+
 # driver_unit
 u=/usr/lib/systemd/user/factoryctl-driver@.service
 if [ "$(mode_of $u)" = "644 root:root" ] && grep -qx 'ExecStart=/usr/bin/factoryctl run foreground %i' $u \
@@ -511,6 +519,16 @@ else
 fi
 chmod 0755 /etc/factoryctl /etc/factoryctl/builds /etc/factoryctl/claude-code; chmod 0700 /var/lib/factoryctl
 chmod 0710 /etc/factoryctl/credentials
+
+# server_lock_repaired: unlike the five folders, the server lock's folder and file are put back
+# as the package makes them by `systemd-tmpfiles --create` (as at every boot): no ":" on them
+chmod 0777 /run/factoryctl-drivers; rm -f /run/factoryctl-drivers/server.lock
+if ! tout=$(systemd-tmpfiles --create factoryctl.conf 2>&1); then
+    fail server_lock_repaired "tmpfiles failed: $tout"
+elif [ "$(mode_of /run/factoryctl-drivers)" = "1770 root:factoryctl-drivers" ] \
+    && [ "$(mode_of /run/factoryctl-drivers/server.lock)" = "660 root:factoryctl-drivers" ]; then
+    pass server_lock_repaired
+else fail server_lock_repaired "$(mode_of /run/factoryctl-drivers) $(mode_of /run/factoryctl-drivers/server.lock)"; fi
 
 # reinstall_keeps_state
 state

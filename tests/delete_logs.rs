@@ -102,6 +102,7 @@ impl Fx {
             lock_dir: &self.lock_dir,
             notifier: &NoNotify,
             now: now(),
+            server_lock: factoryctl::state::lock::ServerLockAt::installed(),
         }
     }
 

@@ -3,6 +3,7 @@
 
 use super::{Read, Style, not_readable};
 use crate::config::{BuildConfig, load_all};
+use crate::state::lock::ServerLockAt;
 use crate::state::{DriverStatus, Mode, RunLock, StatePaths, Stop, read_stop};
 use serde_json::{Map, Value, json};
 use std::io::Write;
@@ -121,10 +122,12 @@ impl Row {
     }
 }
 
-/// Lists the builds in `dir`. `lock_dir_of` gives each build's lock folder (its driver user's).
+/// Lists the builds in `dir`. `lock_dir_of` gives each build's lock folder (its driver user's);
+/// `server` is the server lock (choice 3, #80), whose holder is the build running on the server.
 pub fn run(
     dir: &Path,
     lock_dir_of: &dyn Fn(&BuildConfig) -> Result<PathBuf, String>,
+    server: ServerLockAt,
     user: &str,
     json: bool,
     style: Style,
@@ -135,9 +138,30 @@ pub fn run(
         .iter()
         .map(|c| row(c, lock_dir_of(c), user))
         .collect();
+    // Looked at once, for every row: the build running on the server, if any.
+    let held = server.probe();
     let io = |e: std::io::Error| e.to_string();
     if json {
-        let all: Vec<Value> = rows.iter().map(Row::json).collect();
+        let all: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                let mut v = r.json();
+                if let Some(map) = v.as_object_mut() {
+                    match &held {
+                        Ok(holder) => {
+                            map.insert("server_lock_held_by".into(), json!(holder));
+                        }
+                        Err(why) => {
+                            map.insert("server_lock_held_by".into(), Value::Null);
+                            if let Some(Value::Object(u)) = map.get_mut("unreadable") {
+                                u.insert("server_lock".into(), json!(why));
+                            }
+                        }
+                    }
+                }
+                v
+            })
+            .collect();
         let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
         return writeln!(out, "{text}").map_err(io);
     }
@@ -193,5 +217,13 @@ pub fn run(
         }
         writeln!(out, "  stop: {stop}").map_err(io)?;
     }
+    let server = match &held {
+        Ok(None) => "no build is running".to_string(),
+        Ok(Some(holder)) => style.green(&format!(
+            "build {holder} is running; any other build's run is refused until it ends"
+        )),
+        Err(why) => style.yellow(&super::plain(why)),
+    };
+    writeln!(out, "server: {server}").map_err(io)?;
     Ok(())
 }

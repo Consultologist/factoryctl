@@ -797,3 +797,26 @@ pub fn clashes_beside(m39: &str, home: &Path) -> Vec<Clash> {
         ),
     ]
 }
+
+/// The server lock's folder and file as the package's tmpfiles.d makes them (choice 3, #80), in
+/// `dir`: `<dir>/factoryctl-drivers` mode 1770 and `server.lock` in it mode 0660, both the test
+/// user's (a test's `owner`). Returns the file's path.
+pub fn server_lock_in(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = dir.join("factoryctl-drivers");
+    fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o1770)).unwrap();
+    let f = folder.join("server.lock");
+    fs::write(&f, "").unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o660)).unwrap();
+    f
+}
+
+/// The server lock at `path`, checked against the test user as its owner.
+pub fn server_lock_at(path: &Path) -> factoryctl::state::lock::ServerLockAt<'_> {
+    factoryctl::state::lock::ServerLockAt {
+        path,
+        owner: nix::unistd::getuid().as_raw(),
+        group: None,
+    }
+}

@@ -993,9 +993,13 @@ pub struct RootEnv<'a> {
     pub user_manager: &'a dyn Fn(&str) -> crate::user_manager::Facts,
     /// factoryctl's journal, where each decision is recorded (0.3.0, #94).
     pub journal: &'a dyn crate::service::journal::Journal,
-    /// What the request is, as its line is peeked at on the connection: called once, after the
-    /// decision.
+    /// What the request is, as its line is peeked at on the connection: called at most once,
+    /// when the decision needs it (another build holds the server lock) or after the decision.
     pub request: &'a dyn Fn() -> crate::service::journal::Seen,
+    /// The server lock (choice 3, #80), the installed one
+    /// ([`ServerLockAt::installed`](crate::state::lock::ServerLockAt::installed)) in production:
+    /// a `session` request is refused while another build holds it.
+    pub server_lock: crate::state::lock::ServerLockAt<'a>,
 }
 
 /// The build's own managed settings: [`check_settings`] from `stop` with `owner`, then
@@ -1040,7 +1044,10 @@ struct Found {
 /// and is refused (`journal: …`) with `true`, an accepted baseline staying recorded.
 pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
     let mut found = Found::default();
-    let d = gather_and_decide(env, &mut found);
+    // The request, looked at once, when first needed.
+    let looked = std::cell::OnceCell::new();
+    let seen = || looked.get_or_init(|| (env.request)()).clone();
+    let d = gather_and_decide(env, &mut found, &seen);
     let decided = match &d {
         RootDecision::Ready => Decided::Ready,
         RootDecision::Accept { paths, .. } => Decided::Accepted {
@@ -1055,7 +1062,7 @@ pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
     let written = if env.euid == 0 {
         let entry = journal::Entry {
             build: found.build.clone(),
-            request: (env.request)(),
+            request: seen(),
             decided,
         };
         journal::record(env.journal, &entry)
@@ -1104,7 +1111,38 @@ pub fn builds_apart(
         .map_err(|e| worded_refusal("several_builds", &e))
 }
 
-fn gather_and_decide(env: &RootEnv, found: &mut Found) -> RootDecision {
+/// The root step's check of the server lock (choice 3, #80): `Err` is the refusal when another
+/// build holds it and the request is a `session` (or one that cannot be seen, so never let through
+/// unseen), worded for the driver (`several_builds`, an owner's stop). An `update` or `doctor`
+/// request, and a lock that is free, this build's, or not as the package makes it (`run` refuses
+/// that itself), pass. `seen` is asked only when another build holds it.
+pub fn server_lock_free(
+    at: crate::state::lock::ServerLockAt,
+    build: &str,
+    seen: &dyn Fn() -> crate::service::journal::Seen,
+) -> Result<(), String> {
+    use crate::service::journal::Seen;
+    let Ok(Some(holder)) = at.probe() else {
+        return Ok(());
+    };
+    if holder == build || matches!(seen(), Seen::Update | Seen::Doctor) {
+        return Ok(());
+    }
+    Err(worded_refusal(
+        "several_builds",
+        &format!(
+            "build {holder} is running on this server (it holds {}), and one build runs at a \
+             time: no session of build {build} starts until it ends",
+            crate::state::lock::SERVER_LOCK
+        ),
+    ))
+}
+
+fn gather_and_decide(
+    env: &RootEnv,
+    found: &mut Found,
+    seen: &dyn Fn() -> crate::service::journal::Seen,
+) -> RootDecision {
     use RootDecision::Refuse;
     if env.euid != 0 {
         return Refuse(format!(
@@ -1175,6 +1213,11 @@ fn gather_and_decide(env: &RootEnv, found: &mut Found) -> RootDecision {
         Err(e) => return Refuse(worded_refusal("several_builds", &e.to_string())),
     };
     if let Err(e) = builds_apart(&cfg, &others, env.users) {
+        return Refuse(e);
+    }
+    // One build running at a time (choice 3, #80): no session while another build holds the
+    // server lock, before anything is acted on, a pending accept request included.
+    if let Err(e) = server_lock_free(env.server_lock, &cfg.name, seen) {
         return Refuse(e);
     }
     // No user manager of the build user (0.2.0, Task 17), before anything is acted on.
@@ -2092,6 +2135,7 @@ pub fn root_main() -> ExitCode {
             use std::os::fd::AsFd;
             crate::service::journal::seen_on(io::stdin().as_fd(), PEEK_WAIT)
         },
+        server_lock: crate::state::lock::ServerLockAt::installed(),
     });
     let mut out = io::stdout().lock();
     if out

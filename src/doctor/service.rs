@@ -32,6 +32,7 @@ fn reinstall(build: &str) -> String {
 pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     one_build(sys, cfg, r);
     builds_apart(sys, cfg, r);
+    server_lock(sys, cfg, r);
     units(sys, cfg, r);
     socket(sys, cfg, r);
     template(sys, cfg, r);
@@ -70,6 +71,37 @@ fn builds_apart(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             Ok(()) => r.pass(NAME, ""),
             Err(e) => r.fail(NAME, &e),
         },
+    }
+}
+
+/// `server lock` (choice 3, #80): the folder and the file as the package's tmpfiles.d makes them
+/// (the owner, the sticky bit, the group `factoryctl-drivers`, nothing for others), else a fail
+/// naming how to make them again; another build holding it is a `!` (this build's run is
+/// refused until it ends); free, or held by this build's driver, passes.
+fn server_lock(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    const NAME: &str = "server lock";
+    let path = sys.at(crate::state::lock::SERVER_LOCK);
+    let at = crate::state::lock::ServerLockAt {
+        path: &path,
+        owner: sys.owner,
+        group: sys.users.group_gid(DRIVERS_GROUP),
+    };
+    let shown = |e: &str| logical(sys, e);
+    if let Err(e) = at.check() {
+        r.fail(NAME, &shown(&e));
+        return;
+    }
+    match at.probe() {
+        Err(e) => r.fail(NAME, &shown(&e)),
+        Ok(Some(holder)) if holder != cfg.name => r.warn(
+            NAME,
+            &format!(
+                "build {holder} is running; run {} is refused until it ends",
+                cfg.name
+            ),
+        ),
+        Ok(Some(_)) => r.pass(NAME, "held by this build's driver"),
+        Ok(None) => r.pass(NAME, ""),
     }
 }
 

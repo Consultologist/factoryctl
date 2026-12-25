@@ -76,6 +76,7 @@ impl Fx {
             lock_dir: &self.lock_dir,
             notifier: &NoNotify,
             now: OffsetDateTime::parse("2026-12-01T12:00:00Z", &Rfc3339).unwrap(),
+            server_lock: factoryctl::state::lock::ServerLockAt::installed(),
         }
     }
 

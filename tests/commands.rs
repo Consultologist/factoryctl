@@ -93,6 +93,8 @@ struct Fx {
     cfg: BuildConfig,
     paths: StatePaths,
     lock_dir: std::path::PathBuf,
+    /// The server lock (choice 3, #80), as the package makes it, the test user's.
+    server_lock: std::path::PathBuf,
     meta: Meta,
     notifier: Rec,
     now: OffsetDateTime,
@@ -108,11 +110,13 @@ impl Fx {
         cfg.state = tmp.path().join("state");
         let paths = StatePaths::for_build(&cfg);
         let lock_dir = tmp.path().join("run");
+        let server_lock = common::server_lock_in(tmp.path());
         Fx {
             _tmp: tmp,
             cfg,
             paths,
             lock_dir,
+            server_lock,
             meta: Meta {
                 current: DRIVER_UID,
             },
@@ -128,6 +132,7 @@ impl Fx {
             lock_dir: &self.lock_dir,
             notifier: &self.notifier,
             now: self.now,
+            server_lock: common::server_lock_at(&self.server_lock),
         }
     }
     fn events(&self) -> Vec<factoryctl::events::Envelope> {
@@ -1169,6 +1174,7 @@ fn unreadable_state_says_not_readable_as_the_user() {
     list::run(
         &fx.cfg_dir(),
         &|_| Ok(fx.lock_dir.clone()),
+        common::server_lock_at(&fx.server_lock),
         "tester",
         false,
         PLAIN,
@@ -1222,6 +1228,7 @@ fn list_out(fx: &Fx, json: bool) -> String {
     list::run(
         &fx.cfg_dir(),
         &|_| Ok(fx.lock_dir.clone()),
+        common::server_lock_at(&fx.server_lock),
         "tester",
         json,
         PLAIN,
@@ -1284,6 +1291,7 @@ fn list_json_shape() {
             "waiting": null,
             "wait_until": null,
             "stop": "session",
+            "server_lock_held_by": null,
             "unreadable": {}
         }])
     );
@@ -1520,6 +1528,7 @@ fn status_json_shape() {
                         "cost_usd": 0.25, "models": ["claude-haiku-5"]}},
                     "02": {"sessions": 1, "unknown": 1, "usage": null}
                 },
+                "server_lock_held_by": null,
                 "unreadable": {}
             },
             "areas": [
@@ -4371,4 +4380,87 @@ fn stop_after_with_a_driver_naming_no_area_yet_sets_it() {
         "{text}"
     );
     assert_eq!(read_stop(&fx.paths).unwrap(), named(StopMode::Area, "00"));
+}
+
+// ---- the server lock (choice 3, #80) ----
+
+/// `list` names the build holding the server lock, in its text and in each row's JSON; free, it
+/// says no build is running; not as the package makes it, it says why.
+#[test]
+fn list_names_the_server_lock_holder() {
+    let fx = list_fx();
+    let out = list_out(&fx, false);
+    assert!(out.contains("server: no build is running"), "{out}");
+    let rows: Value = serde_json::from_str(&list_out(&fx, true)).unwrap();
+    assert_eq!(rows[0]["server_lock_held_by"], Value::Null, "{rows}");
+    let par = common::server_lock_at(&fx.server_lock)
+        .acquire("par")
+        .unwrap();
+    let out = list_out(&fx, false);
+    assert!(
+        out.contains(
+            "server: build par is running; any other build's run is refused until it ends"
+        ),
+        "{out}"
+    );
+    let rows: Value = serde_json::from_str(&list_out(&fx, true)).unwrap();
+    assert_eq!(rows[0]["server_lock_held_by"], "par", "{rows}");
+    // The probe does not take the lock from its holder.
+    assert_eq!(
+        common::server_lock_at(&fx.server_lock).probe(),
+        Ok(Some("par".to_string()))
+    );
+    drop(par);
+    std::fs::remove_file(&fx.server_lock).unwrap();
+    let out = list_out(&fx, false);
+    assert!(
+        out.contains("server: ") && out.contains("does not exist"),
+        "{out}"
+    );
+    let rows: Value = serde_json::from_str(&list_out(&fx, true)).unwrap();
+    assert!(
+        rows[0]["unreadable"]["server_lock"]
+            .as_str()
+            .unwrap()
+            .contains("does not exist"),
+        "{rows}"
+    );
+}
+
+/// `status` of m39 while build par holds the server lock: named in the JSON, and its text says
+/// m39's run is refused until par ends; held by m39 itself, nothing more is said.
+#[test]
+fn status_names_another_build_holding_the_server_lock() {
+    let fx = status_fx();
+    let got = status_json(&fx, status_gh(&fx));
+    assert_eq!(got["driver"]["server_lock_held_by"], Value::Null, "{got}");
+    let par = common::server_lock_at(&fx.server_lock)
+        .acquire("par")
+        .unwrap();
+    let got = status_json(&fx, status_gh(&fx));
+    assert_eq!(got["driver"]["server_lock_held_by"], "par", "{got}");
+    let mut out = Vec::new();
+    status::run(&fx.env(), &status_gh(&fx), "tester", false, PLAIN, &mut out).unwrap();
+    let out = string(out);
+    assert!(
+        out.contains("Server: build par is running; run m39 is refused until it ends"),
+        "{out}"
+    );
+    drop(par);
+    let own = common::server_lock_at(&fx.server_lock)
+        .acquire("m39")
+        .unwrap();
+    let mut out = Vec::new();
+    status::run(&fx.env(), &status_gh(&fx), "tester", false, PLAIN, &mut out).unwrap();
+    assert!(!string(out).contains("Server:"));
+    drop(own);
+    std::fs::remove_file(&fx.server_lock).unwrap();
+    let got = status_json(&fx, status_gh(&fx));
+    assert!(
+        got["driver"]["unreadable"]["server_lock"]
+            .as_str()
+            .unwrap()
+            .contains("does not exist"),
+        "{got}"
+    );
 }

@@ -46,6 +46,10 @@ pub struct DriverPart {
     /// Each area's tokens and cost, across runs, from `usage.json` (0.3.0, #82): only areas of the
     /// build with a session recorded. The cost is Claude Code's own estimate at list prices.
     pub usage: Option<BTreeMap<String, Totals>>,
+    /// The build holding the server lock (choice 3, #80), this one or another, or `?` when the
+    /// name it wrote is not a build name; `null` while none does, or when it cannot be read
+    /// (named in `unreadable` as `server_lock`).
+    pub server_lock_held_by: Option<String>,
     /// Field name to why it could not be read.
     pub unreadable: BTreeMap<String, String>,
 }
@@ -213,6 +217,13 @@ fn driver_part(env: &Env, user: &str) -> DriverPart {
             .filter(|(_, t)| t.sessions > 0)
             .collect::<BTreeMap<_, _>>()
     });
+    let server_lock_held_by = match env.server_lock.probe() {
+        Ok(holder) => holder,
+        Err(why) => {
+            unreadable.insert("server_lock".to_string(), why);
+            None
+        }
+    };
     DriverPart {
         running,
         run: status.as_ref().map(|s| s.run.clone()),
@@ -235,6 +246,7 @@ fn driver_part(env: &Env, user: &str) -> DriverPart {
         waits,
         last_event,
         usage,
+        server_lock_held_by,
         unreadable,
     }
 }
@@ -486,6 +498,18 @@ pub fn run(
         None => writeln!(out, "Driver: {}", said("running")),
     }
     .map_err(io)?;
+    // Another build running holds the server lock (choice 3, #80): this one's run is refused.
+    if let Some(holder) = d.server_lock_held_by.as_deref()
+        && holder != env.cfg.name
+    {
+        let line = format!(
+            "build {holder} is running; run {} is refused until it ends",
+            env.cfg.name
+        );
+        writeln!(out, "Server: {}", style.yellow(&line)).map_err(io)?;
+    } else if d.unreadable.contains_key("server_lock") {
+        writeln!(out, "Server: {}", said("server_lock")).map_err(io)?;
+    }
     if let Some(why) = d.unreadable.get("driver.json") {
         writeln!(out, "  run: {}", style.yellow(&plain(why))).map_err(io)?;
     } else if let Some(run) = &d.run {

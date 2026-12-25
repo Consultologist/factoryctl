@@ -358,6 +358,7 @@ fn main() -> ExitCode {
         Some(Command::List { json }) => list::run(
             std::path::Path::new(factoryctl::guard::CONFIG_DIR),
             &|cfg| commands::lock_dir_for(cfg, &SystemMeta),
+            factoryctl::state::lock::ServerLockAt::installed(),
             &commands::current_user(),
             json,
             stdout,
@@ -384,6 +385,7 @@ fn main() -> ExitCode {
                         lock_dir: &dir,
                         notifier: &factoryctl::notify::NoNotify,
                         now: time::OffsetDateTime::now_utc(),
+                        server_lock: factoryctl::state::lock::ServerLockAt::installed(),
                     }
                     .driver_running()
                 });
@@ -425,6 +427,7 @@ fn with_env(build: &str, f: impl FnOnce(&Env) -> Result<(), String>) -> Result<(
         lock_dir: &lock_dir,
         notifier: notifier.as_ref(),
         now: time::OffsetDateTime::now_utc(),
+        server_lock: factoryctl::state::lock::ServerLockAt::installed(),
     })
 }
 

@@ -692,6 +692,8 @@ struct World {
     journal: FakeJournal,
     /// The request the root step sees on the connection.
     seen: std::cell::RefCell<Seen>,
+    /// How many times the root step looked at the request.
+    peeks: std::cell::Cell<u32>,
 }
 
 impl World {
@@ -713,7 +715,10 @@ impl World {
             seen: std::cell::RefCell::new(Seen::Session {
                 area: "07".to_string(),
             }),
+            peeks: std::cell::Cell::new(0),
         };
+        // The server lock, as the package makes it (choice 3, #80), free.
+        common::server_lock_in(&w.tmp.path().join("run"));
         // Searchable by others, as `/` is: the build user reaches the settings from here.
         fs::set_permissions(w.tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let etc = w.tmp.path().join("etc");
@@ -769,6 +774,9 @@ impl World {
     }
     fn var(&self) -> PathBuf {
         self.tmp.path().join("var/lib/factoryctl")
+    }
+    fn server_lock(&self) -> PathBuf {
+        self.tmp.path().join("run/factoryctl-drivers/server.lock")
     }
     fn baseline_dir(&self) -> PathBuf {
         self.var().join("m39")
@@ -847,7 +855,11 @@ impl World {
                 self.manager.borrow().clone()
             },
             journal: &self.journal,
-            request: &|| self.seen.borrow().clone(),
+            request: &|| {
+                self.peeks.set(self.peeks.get() + 1);
+                self.seen.borrow().clone()
+            },
+            server_lock: common::server_lock_at(&self.server_lock()),
         })
     }
     fn run(&self) -> (String, ExitCode) {
@@ -2718,6 +2730,7 @@ fn accept_config_hash_matches_the_root_step() {
         lock_dir: &lock_dir,
         notifier: &factoryctl::notify::NoNotify,
         now: time::OffsetDateTime::UNIX_EPOCH,
+        server_lock: factoryctl::state::lock::ServerLockAt::installed(),
     };
     let template = w.template();
     stage::config(&env, &template, &mut Vec::new()).unwrap();
@@ -5089,4 +5102,54 @@ fn builds_apart_refuses_each_clash() {
             "{name}"
         );
     }
+}
+
+/// Choice 3 (#80): while another build holds the server lock, the root step refuses a `session`
+/// request (and a request it cannot see), naming the holder, with the driver's word for an
+/// owner's stop, journaled; an `update` or `doctor` request is not refused for it, and neither
+/// is a session while the lock is free or this build holds it. The request is looked at once.
+#[test]
+fn session_refused_while_another_build_holds_the_server_lock() {
+    let w = World::new().accepted();
+    let at_path = w.server_lock();
+    let at = common::server_lock_at(&at_path);
+    let par = at.acquire("par").unwrap();
+    w.peeks.set(0);
+    let got = w.run();
+    assert_refused(&got, "build par is running");
+    assert!(
+        got.0.starts_with("factoryctl: refused several_builds: ")
+            && got.0.contains("build par is running")
+            && got.0.contains("m39"),
+        "{got:?}"
+    );
+    assert_eq!(w.peeks.get(), 1, "the request was not looked at once");
+    let f = w.journal.last();
+    assert_eq!(field(&f, "FACTORYCTL_DECISION"), Some("refused"));
+    assert_eq!(field(&f, "FACTORYCTL_REQUEST"), Some("session"));
+    *w.seen.borrow_mut() = Seen::Unknown("no request line".into());
+    let got = w.run();
+    assert!(got.0.contains("build par is running"), "{got:?}");
+    for seen in [Seen::Update, Seen::Doctor] {
+        *w.seen.borrow_mut() = seen.clone();
+        assert_eq!(
+            w.run(),
+            ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS),
+            "{seen:?}"
+        );
+    }
+    drop(par);
+    *w.seen.borrow_mut() = Seen::Session {
+        area: "07".to_string(),
+    };
+    assert_eq!(
+        w.run(),
+        ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
+    );
+    let own = at.acquire("m39").unwrap();
+    assert_eq!(
+        w.run(),
+        ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
+    );
+    drop(own);
 }

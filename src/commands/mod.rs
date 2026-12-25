@@ -41,6 +41,9 @@ pub struct Env<'a> {
     pub lock_dir: &'a Path,
     pub notifier: &'a dyn Notifier,
     pub now: OffsetDateTime,
+    /// The server lock (choice 3, #80): the installed one in production; `status` names another
+    /// build holding it.
+    pub server_lock: lock::ServerLockAt<'a>,
 }
 
 /// Loads the build's config from `/etc/factoryctl/builds` and its state paths.

@@ -302,6 +302,7 @@ impl World {
             tool_config: &self.tool_config,
             tool_config_owner: nix::unistd::getuid().as_raw(),
             others: &[],
+            server_lock: factoryctl::state::lock::ServerLockAt::installed(),
         }
     }
 }

@@ -178,6 +178,9 @@ pub struct Preflight<'a> {
     /// Every other installed build's config, which this build's must be apart from (choice 8,
     /// #85; [`check_builds_apart`](crate::config::check_builds_apart)).
     pub others: &'a [BuildConfig],
+    /// The server lock (choice 3, #80), [`ServerLockAt::installed`](lock::ServerLockAt::installed)
+    /// in production: taken after the build's run lock, so one build runs at a time.
+    pub server_lock: lock::ServerLockAt<'a>,
 }
 
 /// Why the checks refused the run.
@@ -578,6 +581,18 @@ pub fn preflight(
             }
         }])
     })?;
+    // 2b. One build running at a time on the server (choice 3, #80): another build holding the
+    // server lock refuses, naming it, as a second driver of this build does; nothing is
+    // written, and this build's run lock is let go.
+    let lock = match p.server_lock.acquire(&cfg.name) {
+        Ok(server) => lock.with_server(server),
+        Err(e) => {
+            drop(lock);
+            return Err(Refusal::before_lock(vec![server_lock_refusal(
+                &e, &cfg.name,
+            )]));
+        }
+    };
     if let Err(problem) = unchanged() {
         return Err(Refusal {
             problems: vec![problem],
@@ -612,6 +627,20 @@ pub fn preflight(
         return Err(problems.refusal(lock));
     }
     Ok(lock)
+}
+
+/// Why `run` of `build` cannot take the server lock (choice 3, #80).
+fn server_lock_refusal(e: &lock::ServerLockError, build: &str) -> String {
+    match e {
+        lock::ServerLockError::Held(held) => format!(
+            "build {} is running on this server (it holds {}), and one build runs at a time: \
+             run {build} is refused until it ends. Wait for it to end, or stop it with \
+             `factoryctl stop session {0}` as its driver user.",
+            held.shown(),
+            lock::SERVER_LOCK
+        ),
+        lock::ServerLockError::Unusable(why) => why.clone(),
+    }
 }
 
 /// A check of plan 2's: `Err` with its problems.

@@ -33,8 +33,18 @@ fn tmpfiles_line() {
             "d /var/lib/factoryctl :0700 root :root -",
             "d /etc/factoryctl/credentials :0710 root :factoryctl-drivers -",
             "d /etc/factoryctl/claude-code :0755 root :root -",
+            "d /run/factoryctl-drivers 1770 root factoryctl-drivers -",
+            "f /run/factoryctl-drivers/server.lock 0660 root factoryctl-drivers -",
         ]
     );
+    // The server lock's two lines are repaired at every boot and every `--create` (no `:`), and
+    // the header says which lines are made once and which are kept as they are.
+    let text = read("packaging/tmpfiles.d/factoryctl.conf");
+    assert!(
+        !text.contains("Created once, never changed after: the folders,"),
+        "{text}"
+    );
+    assert!(text.contains("server lock"), "{text}");
 }
 
 #[test]

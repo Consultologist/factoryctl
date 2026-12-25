@@ -694,6 +694,11 @@ fn root_step_with(stop: bool) -> (String, ExitCode, usize) {
         request: &|| Seen::Session {
             area: AREA.to_string(),
         },
+        server_lock: factoryctl::state::lock::ServerLockAt {
+            path: &t.join("run/factoryctl-drivers/server.lock"),
+            owner: me,
+            group: None,
+        },
     });
     let sent = *journal.0.borrow();
     (line, code, sent)

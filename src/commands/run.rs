@@ -221,6 +221,7 @@ pub(crate) fn with_real_preflight<T>(
         tool_config: Path::new(crate::config::tool::TOOL_CONFIG),
         tool_config_owner: 0,
         others,
+        server_lock: lock::ServerLockAt::installed(),
     };
     f(&p)
 }

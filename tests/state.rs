@@ -1372,3 +1372,206 @@ mod prune_logs {
         assert_eq!(size_text(3 * 1024 * MIB), "3.0 GiB");
     }
 }
+
+// The server lock (choice 3, #80): one build running at a time on the server.
+
+use factoryctl::state::lock::{Held, SERVER_LOCK, ServerLock, ServerLockError};
+use std::os::unix::fs::PermissionsExt;
+
+#[test]
+fn server_lock_path() {
+    assert_eq!(SERVER_LOCK, "/run/factoryctl-drivers/server.lock");
+}
+
+/// Held by build A: B is refused naming A, and the holder is A; free after A ends, then B holds
+/// it and is named.
+#[test]
+fn server_lock_one_build_at_a_time() {
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let at = common::server_lock_at(&f);
+    assert_eq!(at.probe(), Ok(None));
+    let a = at.acquire("a").unwrap();
+    assert_eq!(at.probe(), Ok(Some("a".to_string())));
+    match at.acquire("b") {
+        Err(ServerLockError::Held(Held { build })) => assert_eq!(build.as_deref(), Some("a")),
+        other => panic!("B was not refused naming A: {other:?}"),
+    }
+    drop(a);
+    assert_eq!(at.probe(), Ok(None));
+    let _b = at.acquire("b").unwrap();
+    assert_eq!(at.probe(), Ok(Some("b".to_string())));
+    assert_eq!(fs::read_to_string(&f).unwrap(), "b");
+}
+
+/// A name left in the file by a build that ended (no lock held) is stale: the lock is free.
+#[test]
+fn server_lock_stale_name_is_free() {
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    fs::write(&f, "a-much-longer-name").unwrap();
+    let at = common::server_lock_at(&f);
+    assert_eq!(at.probe(), Ok(None));
+    assert_eq!(ServerLock::holder_at(&f), None);
+    let _b = at.acquire("b").unwrap();
+    // The old name is replaced whole, not overwritten at its start.
+    assert_eq!(fs::read_to_string(&f).unwrap(), "b");
+}
+
+/// A holder whose name in the file is not a build name is shown as `?`: never the text itself.
+#[test]
+fn server_lock_unsafe_holder_name() {
+    use nix::fcntl::{Flock, FlockArg};
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    for name in ["../a b\x1b[31m", "", "\n", "a;rm -rf /"] {
+        fs::write(&f, name).unwrap();
+        let holder = Flock::lock(fs::File::open(&f).unwrap(), FlockArg::LockExclusive).unwrap();
+        let at = common::server_lock_at(&f);
+        assert_eq!(at.probe(), Ok(Some("?".to_string())), "{name:?}");
+        match at.acquire("b") {
+            Err(ServerLockError::Held(Held { build: None })) => {}
+            other => panic!("{name:?}: {other:?}"),
+        }
+        drop(holder);
+    }
+}
+
+/// A probe (`list`, `status`, `doctor`, the root step) holding the lock for a moment during B's
+/// take: B's retry takes it. Held for longer than the retries, B is refused.
+#[test]
+fn server_lock_retries_past_a_probe() {
+    use nix::fcntl::{Flock, FlockArg};
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let at = common::server_lock_at(&f);
+    let probe = Flock::lock(fs::File::open(&f).unwrap(), FlockArg::LockExclusive).unwrap();
+    let gone = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(probe);
+    });
+    let started = std::time::Instant::now();
+    let b = at.acquire("b");
+    gone.join().unwrap();
+    assert!(b.is_ok(), "{b:?}");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(150));
+    drop(b);
+    // Three retries 100 ms apart, then refused: about 300 ms.
+    let probe = Flock::lock(fs::File::open(&f).unwrap(), FlockArg::LockExclusive).unwrap();
+    let started = std::time::Instant::now();
+    assert!(matches!(at.acquire("b"), Err(ServerLockError::Held(_))));
+    let took = started.elapsed();
+    assert!(
+        took >= std::time::Duration::from_millis(300) && took < std::time::Duration::from_secs(2),
+        "{took:?}"
+    );
+    drop(probe);
+}
+
+/// The folder or the file not as the package's tmpfiles.d makes them: refused, naming the path
+/// and the `systemd-tmpfiles --create` that makes them again; never created, never followed.
+#[test]
+fn server_lock_unusable_refused() {
+    let hint = "sudo systemd-tmpfiles --create factoryctl.conf";
+    let unusable = |f: &std::path::Path, owner_is_me: bool, words: &[&str]| {
+        let at = if owner_is_me {
+            common::server_lock_at(f)
+        } else {
+            factoryctl::state::lock::ServerLockAt {
+                path: f,
+                owner: 0,
+                group: None,
+            }
+        };
+        match at.acquire("b") {
+            Err(ServerLockError::Unusable(e)) => {
+                assert!(e.contains(hint), "{e}");
+                for w in words {
+                    assert!(e.contains(w), "no {w:?} in {e}");
+                }
+                e
+            }
+            other => panic!("{words:?}: {other:?}"),
+        }
+    };
+    // Missing: not created.
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    fs::remove_file(&f).unwrap();
+    unusable(&f, true, &[&f.display().to_string(), "does not exist"]);
+    assert!(!f.exists(), "the lock file was created");
+    assert!(common::server_lock_at(&f).probe().is_err());
+    // A link, to a file that would otherwise pass: not followed.
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let real = f.with_file_name("real.lock");
+    fs::rename(&f, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &f).unwrap();
+    unusable(&f, true, &["link"]);
+    assert!(common::server_lock_at(&f).probe().is_err());
+    // Not root's (the production owner, 0), through the public entry point too.
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    unusable(&f, false, &["root"]);
+    match ServerLock::acquire_at(&f, "b") {
+        Err(ServerLockError::Unusable(e)) => assert!(e.contains("root") && e.contains(hint)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ServerLock::holder_at(&f), None);
+    // The folder without its sticky bit (any driver could unlink another's file).
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let dir = f.parent().unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o770)).unwrap();
+    unusable(&f, true, &["sticky"]);
+    // The folder or the file open to others.
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o1777)).unwrap();
+    unusable(&f, true, &["others"]);
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o1770)).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o664)).unwrap();
+    unusable(&f, true, &["others"]);
+    // Not a plain file (a folder; a FIFO would block a plain open).
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    fs::remove_file(&f).unwrap();
+    nix::unistd::mkfifo(&f, nix::sys::stat::Mode::from_bits_truncate(0o660)).unwrap();
+    unusable(&f, true, &["not a plain file"]);
+    // The folder a link.
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let dir = f.parent().unwrap().to_path_buf();
+    let moved = t.path().join("elsewhere");
+    fs::rename(&dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &dir).unwrap();
+    unusable(&f, true, &["link"]);
+}
+
+/// The group, when it is given (doctor, as root): another group is refused.
+#[test]
+fn server_lock_group_checked_when_given() {
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let me = nix::unistd::getgid().as_raw();
+    let mut at = common::server_lock_at(&f);
+    at.group = Some(me);
+    assert!(at.check().is_ok());
+    at.group = Some(me + 1);
+    let e = at.check().unwrap_err();
+    assert!(e.contains("factoryctl-drivers"), "{e}");
+}
+
+/// The run lock carries the server lock: both are freed together when the run ends.
+#[test]
+fn run_lock_carries_the_server_lock() {
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let at = common::server_lock_at(&f);
+    let dir = t.path().join("run");
+    let run = RunLock::acquire_in(&dir, "a")
+        .unwrap()
+        .with_server(at.acquire("a").unwrap());
+    assert_eq!(at.probe(), Ok(Some("a".to_string())));
+    drop(run);
+    assert_eq!(at.probe(), Ok(None));
+    assert!(!RunLock::is_held_in(&dir, "a").unwrap());
+}

@@ -93,14 +93,14 @@ in `Cargo.toml` and the files are under `packaging/`. Maintainer: `Consultologis
 | `/usr/bin/factoryctl` | the binary, root-owned |
 | `/usr/lib/systemd/user/factoryctl-driver@.service` | the driver's user unit ([04](04-commands.md)); it is not enabled |
 | `/usr/lib/sysusers.d/factoryctl.conf` | `g factoryctl-drivers -`: the system group whose members may open the session socket; `postinst` applies it |
-| `/usr/lib/tmpfiles.d/factoryctl.conf` | the folders, each made once and never changed after (the `:` before the mode and group limits them to creation): `/etc/factoryctl` and `/etc/factoryctl/builds` (`0755 root:root`), `/var/lib/factoryctl` (`0700 root:root`, the baselines of the session service's root step), `/etc/factoryctl/credentials` (`0710 root:factoryctl-drivers`) and `/etc/factoryctl/claude-code` (`0755 root:root`, the builds' managed settings folders, 0.2.0) |
+| `/usr/lib/tmpfiles.d/factoryctl.conf` | the folders, each made once and never changed after (the `:` before the mode and group limits them to creation): `/etc/factoryctl` and `/etc/factoryctl/builds` (`0755 root:root`), `/var/lib/factoryctl` (`0700 root:root`, the baselines of the session service's root step), `/etc/factoryctl/credentials` (`0710 root:factoryctl-drivers`) and `/etc/factoryctl/claude-code` (`0755 root:root`, the builds' managed settings folders, 0.2.0); and, made and repaired at every boot and every `systemd-tmpfiles --create` (no `:`), the server lock that lets one build run at a time (0.4.0): `/run/factoryctl-drivers` (`1770 root:factoryctl-drivers`) and `server.lock` in it (`0660 root:factoryctl-drivers`) |
 | `/usr/share/man/man1/factoryctl*.1` | 40 man pages, one per command and mode, generated from `clap` (`clap_mangen`); a test fails when a subcommand has none |
 | `/usr/share/bash-completion/completions/factoryctl`, `/usr/share/zsh/vendor-completions/_factoryctl`, `/usr/share/fish/vendor_completions.d/factoryctl.fish` | completions (`clap_complete`); the hidden `session` and `guard` are left out |
 | `/usr/share/doc/factoryctl/` | the README, `copyright` (cargo-deb installs the `LICENSE` file under that name) and `docs/` (these documents) |
 | `/usr/share/doc/factoryctl/examples/` | reference copies of the session service's socket and service templates, with a `README` saying so. **`init units` does not read them:** it renders from the templates compiled into the binary, so a package file cannot change what a build's units say |
 
 **No folder is shipped in the `.deb`.** cargo-deb 3.8.0 cannot ship empty directories, so the
-`tmpfiles.d` file makes all five, which means `dpkg -S` does not name them. The credentials folder
+`tmpfiles.d` file makes all five (and the server lock's folder and file), which means `dpkg -S` does not name them. The credentials folder
 needs its group to exist before it is made, which `postinst` arranges (sysusers first, then
 tmpfiles). An existing folder, such as an old `0700` credentials folder, is never widened by an
 upgrade: that stays `init credentials`' job, after its entry check.

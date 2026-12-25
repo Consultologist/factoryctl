@@ -69,6 +69,8 @@ fn ids(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
+const SERVER_LOCK: &str = "/run/factoryctl-drivers/server.lock";
+
 fn all_ids() -> Vec<String> {
     ids(&[
         "claude-token",
@@ -145,6 +147,9 @@ impl World {
         );
         let git = w.git_argv();
         w.runner.answer(&git, 0, "explicit\n");
+        // The server lock, as the package's tmpfiles.d makes it (choice 3, #80), free.
+        w.dir("/run/factoryctl-drivers", 0o1770);
+        w.file(SERVER_LOCK, "", 0o660);
         w
     }
     fn at(&self, p: &str) -> PathBuf {
@@ -248,9 +253,10 @@ fn dirs(root: &Path, p: &str) {
     }
 }
 
-const ROWS: [&str; 12] = [
+const ROWS: [&str; 13] = [
     "one build",
     "builds apart",
+    "server lock",
     "units",
     "socket",
     "template",
@@ -1643,4 +1649,55 @@ fn template_missing_advice() {
         &["could not tell whether a staged copy is waiting ("],
     );
     assert!(!out.contains("Make it"), "{out}");
+}
+
+/// Choice 3 (#80): the `server lock` row. Free, or held by this build's driver: passes. Held by
+/// another build: a `!` naming it, saying this build's run is refused until it ends. Not as the
+/// package's tmpfiles.d makes it (missing, a link, another group, no sticky bit): fails with how
+/// to make it again.
+#[test]
+fn server_lock_row() {
+    let w = World::new();
+    let lock = w.at(SERVER_LOCK);
+    let at = factoryctl::state::lock::ServerLockAt {
+        path: &lock,
+        owner: nix::unistd::getuid().as_raw(),
+        group: None,
+    };
+    let par = at.acquire("par").unwrap();
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    assert_warn(
+        &out,
+        "server lock",
+        &["build par is running; run m39 is refused until it ends"],
+    );
+    drop(par);
+    let own = at.acquire("m39").unwrap();
+    let (out, _) = w.rows();
+    assert_pass(&out, "server lock");
+    drop(own);
+    let hint = "sudo systemd-tmpfiles --create factoryctl.conf";
+    fs::remove_file(&lock).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "server lock", &["does not exist", hint]);
+    std::os::unix::fs::symlink(w.at("/etc/gitconfig"), &lock).unwrap();
+    let (out, _) = w.rows();
+    assert_fail(&out, "server lock", &["link", hint]);
+    fs::remove_file(&lock).unwrap();
+    w.file(SERVER_LOCK, "", 0o660);
+    w.chmod("/run/factoryctl-drivers", 0o770);
+    let (out, _) = w.rows();
+    assert_fail(&out, "server lock", &["sticky", hint]);
+    w.chmod("/run/factoryctl-drivers", 0o1770);
+    // Another group than factoryctl-drivers: checked as root can tell it.
+    let mut w = World::new();
+    let me = nix::unistd::getgid().as_raw();
+    w.users.groups.retain(|g| g.0 != "factoryctl-drivers");
+    w.users
+        .groups
+        .push(("factoryctl-drivers".into(), me + 1, vec!["driver".into()]));
+    let (out, _) = w.rows();
+    assert_fail(&out, "server lock", &["not factoryctl-drivers", hint]);
 }
