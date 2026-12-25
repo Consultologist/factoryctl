@@ -22,7 +22,7 @@ main ─────────────────────────
 | **The parent issue** | one issue for the whole build, with the area issues as sub-issues | the first session |
 | **Area issues** | one per area, titled by a fixed pattern | the first session; the owner with `issues_by = "owner"` (0.3.0) |
 | **Approved plans** | with `plans_by = "owner"` (0.3.0): one file per area on the base branch, approved by its SHA-256 in the config (`[areas.plans]`) and handed to every session of the area ([below](#approved-plans-and-the-owners-issues)) | the owner, with `add plan`, before the area's first session |
-| **Area branches** | one per area, from the integration branch | each area's first session |
+| **Area branches** | one per area, from the integration branch | the update before the area's first session makes it locally, and the session pushes it (since 0.4.0, #121; until then the area's first session) |
 | **Worktrees** | one per area, at `<worktrees>/<area branch>`, so sessions never share a working tree; the area's sessions start there (0.4.0, #121) | the update before each area's first session (since 0.4.0, #121; until then the session) |
 | **Area pull requests** | one per area, into the integration branch, ready (not draft) | the area's last session |
 

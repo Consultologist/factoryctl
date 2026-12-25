@@ -3279,8 +3279,17 @@ fn ensure_worktree_with_real_git() {
     // any git runs on it, and the program never ran.
     let h = worktrees.join("area-h");
     assert_eq!(ensure("area-h"), Ok(WorktreeMade::Made));
+    // The planted git dir is on `refs/heads/area-h`, with a commit and an index, so that a git
+    // that read the planted `.git` would get past the branch check to `git status`, which runs
+    // the fsmonitor program (final review, item 5).
     let planted = tmp.path().join("planted");
-    git(tmp.path(), &["init", "-q", planted.to_str().unwrap()]);
+    git(
+        tmp.path(),
+        &["init", "-q", "-b", "area-h", planted.to_str().unwrap()],
+    );
+    fs::write(planted.join("f"), "f").unwrap();
+    git(&planted, &["add", "f"]);
+    git(&planted, &["commit", "-q", "-m", "planted"]);
     let marker = tmp.path().join("planted-ran");
     let script = tmp.path().join("planted.sh");
     fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();

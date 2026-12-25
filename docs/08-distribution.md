@@ -601,7 +601,9 @@ Then start the build.
 **Not released yet:** this section is written as 0.4.0 is built (plan 2 merged; the release's own
 plan adds the version, the changelog entry and the package test `upgrade_from_0_3_0`). The config's
 format stays 3 and the tool's 1: the new keys are optional in the files, but the sessions need an
-effort level from one of them. Until each step is done the build is refused, never unguarded. With
+effort level from one of them. Until steps 2 and 3 are done the build is refused, never unguarded.
+Steps 1, 4 and 5 are not refused: without step 1 `doctor`'s `environments` row warns (`!`), and
+steps 4 and 5 are not checked, so do them before the first run. With
 **no build running** ([stop every build](#upgrading-stop-every-build-first)), after `sudo apt
 update && sudo apt install factoryctl`, in this order:
 

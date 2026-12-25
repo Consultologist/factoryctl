@@ -421,7 +421,9 @@ always.
   next area's first session, as a `session` stop.
 - `--after` is refused, and nothing written, for an area not in `[areas] ids`; with a driver
   running, for an area before the one it runs now (read from `driver.json`; when that cannot be
-  read the stop is set, with a warning); with none, for an area GitHub shows built (its one issue
+  read the stop is set, with a warning; when `driver.json` names no area yet, early in the run, the
+  stop is accepted unchecked, and one naming an area the run has already passed can stop it early,
+  at the next area's start: early, never late); with none, for an area GitHub shows built (its one issue
   with the built label and a merged pull request; a read that fails sets the stop, with a
   warning). With no driver running, the question below says the stop is kept for the next run,
   which stops at that area, and `run` then starts with it pending (`doctor`'s `stop file` row
