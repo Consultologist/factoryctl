@@ -318,6 +318,23 @@ pub fn prepare(tmp: &Path) {
     chmod(tmp, 0o755);
     let home = tmp.join("home/builder");
     fs::create_dir_all(home.join("Projects")).unwrap();
+    // Area 03's worktree, as the update before its session makes it (0.4.0, #121): the session
+    // starts there, and is refused without it.
+    let worktree = home.join("Projects/worktrees/m39-area-03");
+    fs::create_dir_all(&worktree).unwrap();
+    let admin = home.join("Projects/Consultologist-Blazor/.git/worktrees/m39-area-03");
+    fs::create_dir_all(&admin).unwrap();
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", admin.display()),
+    )
+    .unwrap();
+    fs::write(admin.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", worktree.join(".git").display()),
+    )
+    .unwrap();
     let t = tmp.join("templates/m39");
     fs::create_dir_all(t.join(".ssh")).unwrap();
     chmod(&t.join(".ssh"), 0o755);

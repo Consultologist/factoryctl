@@ -4997,7 +4997,7 @@ fn seen_in_rows() {
                 area: "07".to_string(),
             },
         ),
-        (b"update m39\n", Seen::Update),
+        (b"update m39 07\n", Seen::Update),
         (b"doctor m39\n", Seen::Doctor),
     ] {
         assert_eq!(seen_in(bytes), want, "{bytes:?}");
@@ -5007,7 +5007,9 @@ fn seen_in_rows() {
         b"",
         b"launch m39\n",
         b"session m39 0\x017\n",
-        b"update  m39\n",
+        b"update  m39 07\n",
+        // The area is required since 0.4.0 (#121).
+        b"update m39\n",
     ] {
         assert!(
             matches!(seen_in(bytes), Seen::Unknown(ref why) if !why.is_empty()),
@@ -5023,12 +5025,12 @@ fn seen_on_peeks_without_reading() {
     use std::io::Read;
     use std::os::fd::AsFd;
     let (mut driver, service) = std::os::unix::net::UnixStream::pair().unwrap();
-    driver.write_all(b"update m39\n").unwrap();
+    driver.write_all(b"update m39 07\n").unwrap();
     let wait = std::time::Duration::from_millis(500);
     assert_eq!(seen_on(service.as_fd(), wait), Seen::Update);
-    let mut got = [0u8; 11];
+    let mut got = [0u8; 14];
     (&service).read_exact(&mut got).unwrap();
-    assert_eq!(&got, b"update m39\n");
+    assert_eq!(&got, b"update m39 07\n");
 
     let started = std::time::Instant::now();
     let got = seen_on(service.as_fd(), std::time::Duration::from_millis(200));

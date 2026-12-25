@@ -231,6 +231,7 @@ impl World {
             w.socket(&format!("{SOCKET_DIR}/{s}"), true);
         }
         w.socket(&format!("{SOCKET_DIR}/stdout"), false);
+        w.socket(&format!("{SOCKET_DIR}/io.systemd.journal"), false);
         w
     }
     /// A socket at `p`, root's alone (0600): a datagram one, or a stream one.
@@ -1806,6 +1807,24 @@ fn journal_socket_rows() {
             },
             "is not a socket",
         ),
+        (
+            "others may use the varlink socket",
+            |w| w.chmod(&format!("{SOCKET_DIR}/io.systemd.journal"), 0o666),
+            "/run/systemd/journal.factoryctl/io.systemd.journal is mode 0666",
+        ),
+        (
+            "the varlink socket's fix",
+            |w| w.chmod(&format!("{SOCKET_DIR}/io.systemd.journal"), 0o660),
+            "sudo systemctl restart systemd-journald-varlink@factoryctl.socket",
+        ),
+        (
+            "the varlink socket not a socket",
+            |w| {
+                fs::remove_file(w.at(&format!("{SOCKET_DIR}/io.systemd.journal"))).unwrap();
+                w.file(&format!("{SOCKET_DIR}/io.systemd.journal"), "", 0o600);
+            },
+            "/run/systemd/journal.factoryctl/io.systemd.journal is not a socket",
+        ),
     ];
     for (name, spoil, says) in rows {
         let w = World::new();
@@ -1825,6 +1844,22 @@ fn journal_socket_rows() {
         lines_of(&out, "journal socket")
             .iter()
             .any(|l| l.starts_with('✗') && l.contains("not root's")),
+        "{out}"
+    );
+}
+
+/// The varlink socket's unit starts with the namespace's journald, on its first use (#130): until
+/// then there is no file, and nothing to open.
+#[test]
+fn journal_varlink_socket_absent_passes() {
+    let w = World::new();
+    fs::remove_file(w.at(&format!("{SOCKET_DIR}/io.systemd.journal"))).unwrap();
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    assert!(
+        lines_of(&out, "journal socket")
+            .iter()
+            .all(|l| l.starts_with('✓')),
         "{out}"
     );
 }

@@ -23,10 +23,22 @@ Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
 `setup` rows, S1 to S6, A1 to A5, plan 4d's, X0 to X6, the 0.2.0 plan's one-build rows, O1
 and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10, plan 2's rows, K1 to K5, PL0
-to PL4, IM and BC, and plan 3's, J1 to J6, PN1 to PN4, E11 to E13, SK, US, LG and TC), and every
+to PL4, IM and BC, and plan 3's, J1 to J6, PN1 to PN4, E11 to E13, SK, US, LG and TC, or 0.4.0
+plan 2's, J7, WT and NS), and every
 connection prints the raw lines it received (indented, after `|`).
 
-**Last run: 2026-12-23, on `build-0.4.0-plan-1` at `0d4ce03` (0.4.0 plan 1: no row changes, since
+**Last run: 2026-12-25, on `build-0.4.0-plan-2` at `2f6e443` (0.4.0 plan 2, the final review's
+fixes: row 12 checks `--effort` right after factoryctl's own flags, before `claude_args`; the
+update's answer is read on the third line, after the line naming what it did to the worktree, which
+C1 and WT check), 531 rows pass and 1 skipped (X5's Node; row 13 not run), in about 50 minutes, on
+Ubuntu 26.04.1 with systemd 259.9. Before it: 2026-12-25, on `build-0.4.0-plan-2` after `c3dfb78`
+(0.4.0 plan 2, Task 8: row 12's argv check for `--effort` (#123), WT (#121), NS (#114), and J7 with
+the upgrade from 0.3.0 (#130)), 531 rows pass and 1 skipped (X5's Node; row 13 not run). Before
+that: 2026-12-24, on `build-0.4.0-plan-2` (0.4.0 plan 2, Task 5, #121:
+sessions start in the area's worktree; the setup makes `m39-build` on the server and area 00's
+worktree, the update requests name area 00, and rows 12, K1, K3, K4 and K5 follow the worktree),
+524 rows pass and 1 skipped (X5's Node; row 13 not run), in about 50 minutes, on Ubuntu 26.04.1
+with systemd 259.9. Before it: 2026-12-23, on `build-0.4.0-plan-1` at `0d4ce03` (0.4.0 plan 1: no row changes, since
 every `stop` that sets a stop is given while a driver runs), 523 rows pass and 1 skipped (X5's
 Node; row 13 not run), in about 47 minutes, on Ubuntu 26.04.1 with systemd 259.9. Before it:
 2026-12-22, on `main` at `2ad83d0` (0.3.0 released, with the fixes #115, #116 and #117:
@@ -126,8 +138,8 @@ whole). Then `doctor`'s `claude login` and `organisation policy` must pass with 
   by `run.sh` (placeholders only, `notify.method = "none"`, `binds = ["~/Projects"]`, one
   `read_only_binds`: `~/ms-playwright` from `/opt/ms-playwright`, root's);
   `/etc/factoryctl/factoryctl.toml`, the tool's own config (0.3.0, #94), root-owned, written by
-  the `Dockerfile` with the design's example values (without it the root step refuses every
-  session);
+  the `Dockerfile` with the design's example values and `[sessions] effort = "high"` (0.4.0, #123;
+  without the file the root step refuses every session);
 - the journal namespace `factoryctl` (0.3.0, #94), set up by `run.sh` as on a server: the
   package's drop-in for its socket (`packaging/systemd/`, under `/usr/lib/systemd/system/`), the
   server's own journald limits in `/etc/systemd/journald.conf.d/50-server.conf` (`SystemMaxUse=32M`,
@@ -173,7 +185,7 @@ systemd gives it to `/run/stoppost-env` (the rows check `EXIT_CODE`, `EXIT_STATU
 them, the hashes of the template and of each repository's `.git` config and hooks (row 9).
 
 Connections are made with `socat` as `driver` (or `builder`), sending the exact request line
-`session m39 00` (or `doctor m39`, or `update m39`); accept requests are written by the real `factoryctl accept
+`session m39 00` (or `doctor m39`, or `update m39 00`, the area since 0.4.0); accept requests are written by the real `factoryctl accept
 config m39`, run as `driver` (at a pseudo-terminal from `script` when a staged copy is confirmed),
 and staged copies by `factoryctl stage config m39`. Nothing reaches the network but the image's
 package installation (and row 13, when it is run).
@@ -413,7 +425,8 @@ area 00's sessions used set so the run ends where the row needs it.
 ## The update (0.3.0 plan 2: K1, K2), and the body (U1 to U4)
 
 Since 0.3.0 a session runs no git before `claude`: the checkout's prune, fetch and fast-forward is a
-request of its own, `update m39`, which the driver sends before every session. Row 12's check of
+request of its own, `update m39` (`update m39 00` since 0.4.0, which also makes or refreshes area
+00's worktree), which the driver sends before every session. Row 12's check of
 that compares what git leaves in the checkout when it fetches or moves `HEAD` (`FETCH_HEAD` and
 `HEAD`'s reflog: inode, size, change time) before and after session A, besides finding no
 housekeeping or update line in its output: before the final review of plan 2 it looked for those
@@ -531,7 +544,7 @@ is the config byte for byte, `root:root` `0644`, alone in its folder.
   it runs its program) cannot be made from outside the process: `tests/add_helper.rs` has it.
 - **E9** after every command above: no helper left and the lock free.
 
-## The root step's journal (0.3.0, #94: J1 to J6)
+## The root step's journal (0.3.0, #94: J1 to J6; 0.4.0, #130: J7)
 
 - **J1** (after the setup) `init tool` at a terminal exits 0 and writes
   `/etc/systemd/journald@factoryctl.conf` root `0644` with `Storage=persistent`, `MaxFileSec=1day`
@@ -548,8 +561,8 @@ is the config byte for byte, `root:root` `0644`, alone in its folder.
   container (printed; each found).
 - **J3** the build user's and the driver user's writes to each of the three sockets are refused
   (permission denied), and a session's too; none is in the journal. The namespace's varlink socket
-  `io.systemd.journal` is `0666` (its own unit's; the package's drop-in does not cover it): it answers
-  root's `Synchronize`, and refuses a `Rotate` from the build user and from the driver user.
+  `io.systemd.journal` (its own unit's, with its own drop-in, #130) answers root's `Synchronize`,
+  and the build user and the driver user cannot connect to it.
 - **J4** the namespace's units stopped and its socket file removed; **J5** journald keeping only
   emergencies (`MaxLevelStore=emerg`, a test drop-in), so the entry is never found. In each, with
   `stop_on_write_failure = false` the reply starts with `factoryctl: unjournaled <why>`, then
@@ -558,6 +571,30 @@ is the config byte for byte, `root:root` `0644`, alone in its folder.
 - **J6** printed for `reference/systemd-notes.md`: what journald of the namespace says with
   `SystemMaxUse=0`, and its files and their header; then `doctor m39` shows both journal rows `✓`
   again.
+- **J7** (#130) the varlink socket is `0600`: as the rows left it, after a restart of the namespace's
+  journald, and after `daemon-reload` and another restart, each exit 0. Then the upgrade from 0.3.0
+  as docs/08 gives it: the socket made `0666` (as 0.3.0 left it; the `chmod` exits 0 and `stat`
+  shows `666`), then `systemctl daemon-reload` and `systemctl restart
+  systemd-journald-varlink@factoryctl.socket`, each exit 0: `0600` again.
+
+## 0.4.0 plan 2's rows (row 12's effort, WT, NS)
+
+- **Row 12** (#121) session A's stub runs in area 00's worktree (`cwd`
+  `/home/builder/Projects/worktrees/m39-area-00`): the setup makes `m39-build` on the server and
+  that worktree with `git worktree add --no-track`, as the update makes it. (#123) The last two words
+  of `claude`'s argv, read by the stub's actions from `/proc/$PPID/cmdline`, are `--effort high`
+  (the tool config's level, the build's config setting none), and the reply holds the wrapper's line
+  `effort high (the server's settings)`.
+- **WT** (#121) the setup's worktree's `.git` is the one line `gitdir:
+  /home/builder/Projects/m39/.git/worktrees/m39-area-00` (git writes it absolute), which the
+  update's shape check passes (the earlier updates answer `update current`, not `worktree-failed`).
+  Then, with the worktree removed and its branch deleted, `update m39 00` makes both again: `update
+  current`, exit 0, the same `.git` line, on `m39-area-00` at the server's `m39-build`, with no
+  upstream in the checkout's `.git/config`.
+- **NS** (#114) as R2, with `stop area m39 --after 00` given while area 00's session runs (it says
+  `Stop area after 00 set for build m39`): the area merges (`area_built`), and the run ends before
+  area 01's first session, `run_ended` `stop_area` with `"after":"00"`, exit 0; the stop file is
+  removed.
 
 ## 0.3.0 plan 3's other rows (SK, US, LG, TC)
 

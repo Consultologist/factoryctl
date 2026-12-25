@@ -15,7 +15,7 @@ pub use counts::{Counts, Start};
 pub use lock::RunLock;
 pub use plans::{AreaPlans, PlansRecord};
 pub use status::{DriverStatus, Mode};
-pub use stop::{StopMode, clear_stop, read_stop, write_stop};
+pub use stop::{Stop, StopMode, clear_stop, read_stop, write_stop};
 pub use usage::{SessionUsage, Totals, Usage, UsageRecord};
 
 use crate::config::BuildConfig;

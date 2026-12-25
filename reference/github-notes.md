@@ -252,6 +252,12 @@ a row above already holds it:
 | the tag ruleset check reads `rulesets?includes_parents=true` and each ruleset, as `run`'s `tag ruleset` check does | REST, "Rules", "Rulesets" | as above (2026-11-21) |
 | a ruleset's own answer has `bypass_actors`, each an `actor_type` (`Integration`, `OrganizationAdmin`, `RepositoryRole`, `Team`, `DeployKey`, and a user's type) and an `actor_id` (`null` for some types); the repository admin role is `RepositoryRole` with `actor_id` 5; a user's actor is `User` with the user's id, as `GET users/<login>` gives it | REST, "Rulesets" (`bypass_actors`), "Users" | *to verify*, all of it; seen only that the owner's (an admin's) answer includes `bypass_actors` (2026-11-23, above). `doctor` warns when the field is missing (ruling R30) |
 
+## An environment's secrets and the token's permission, 2026-12-22 (#124)
+
+Checked by the owner on the test repository: `GET repos/<repo>/environments/<env>/secrets` with the
+driver token (an account with the Write role) answered `200 OK` once the token had
+**Environments: read**. Secrets: read and Actions: read alone are not enough for it.
+
 ## The area branches' rules, 2026-12-18 (0.3.0, #96)
 
 Not run, and GitHub's documentation was not read for this change (no network). `doctor`'s `area

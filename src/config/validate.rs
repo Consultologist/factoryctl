@@ -488,6 +488,14 @@ fn area_placeholders(raw: &Raw, area_branch: &str) -> Result<(), String> {
     if !area_branch.contains("{area}") {
         return Err("areas.branch must contain {area}".to_string());
     }
+    // The area's worktree is `<worktrees>/<area branch>`, and git names its admin folder after the
+    // last part of the path: the root step expects the whole branch there (0.4.0, #121).
+    if area_branch.contains('/') {
+        return Err(format!(
+            "areas.branch must not hold /: it names the area's worktree folder under \
+             build.worktrees, one level down (it is {area_branch:?})"
+        ));
+    }
     if !raw.areas.issue_title_prefix.contains("{area}") {
         return Err("areas.issue_title_prefix must contain {area}".to_string());
     }
@@ -742,7 +750,21 @@ fn claude_args(raw: &Raw) -> Result<(), String> {
 /// One `sessions.claude_args` item: not a flag that could override a safety flag (the wizard
 /// asks this as the list is answered).
 pub fn check_claude_arg(arg: &str) -> Result<(), String> {
+    // A bare `--` ends claude's options: what follows it, and any flag after it, would be
+    // read as the prompt's words, not as options (final review, item 1).
+    if arg == "--" {
+        return Err(
+            "sessions.claude_args must not contain --: it would end claude's options".to_string(),
+        );
+    }
     let name = arg.split_once('=').map_or(arg, |(n, _)| n);
+    if name == "--effort" {
+        return Err(
+            "sessions.claude_args must not contain --effort: set [sessions] effort instead, in \
+             the build's config or in factoryctl's own settings"
+                .to_string(),
+        );
+    }
     // The flag's name is factoryctl's own word; a value after its = is not repeated (final
     // review I1).
     if let Some(flag) = FORBIDDEN_ARGS.iter().find(|f| **f == name) {

@@ -34,7 +34,9 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
+use crate::config::effort_in_force;
 use crate::config::{BuildConfig, Plans};
+use crate::events::SessionEffort;
 use crate::events::{
     Envelope, Event, EventLog, FORMAT, OwnerReason, RunEndReason, SessionEndReason, WaitReason,
     WaitWhy, render_text, rfc3339,
@@ -43,6 +45,7 @@ use crate::fingerprint::{collect_tree, content_hash, normalised};
 use crate::gate::commits::Squashed;
 use crate::gate::run::Clock;
 use crate::github::Gh;
+use crate::github::area::AreaIssue;
 use crate::github::area::area_branch;
 use crate::notify::{Notifier, notifies};
 use crate::protected::Protected;
@@ -53,7 +56,7 @@ use crate::session::{
 };
 use crate::state::after::{self, AfterSession, Snapshot};
 use crate::state::{
-    AcceptRequest, Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop,
+    AcceptRequest, Counts, DriverStatus, Mode, StateError, StatePaths, Stop, StopMode, clear_stop,
     read_accept_request, read_stop,
 };
 use crate::tamper::{Checked, TamperFailure, Worktree};
@@ -100,11 +103,36 @@ pub struct Driver<'a> {
     pub tool_config: &'a Path,
     /// Who must own it: 0 but in tests.
     pub tool_config_owner: u32,
-    /// The areas known built: the last look's, and those merged since (0.3.0, #94). Start it empty.
+    /// The areas known built: the last look's, and those merged since (0.3.0, #94). A look does
+    /// not read their merged PRs again (0.4.0, #128). Start it empty: nothing is kept across runs.
     pub built_seen: BuiltSeen,
     /// Whether a `journal_missed` was notified for the session under way, or the one about to
     /// start (0.3.0, #94): once per session. Start it empty.
     pub journal_told: JournalTold,
+    /// What the run keeps for a stop naming an area (0.4.0, #114). Start it empty.
+    pub named_stop: NamedStop,
+}
+
+/// What the run keeps for a stop naming an area (0.4.0, #114): `area after <a>` is obeyed when
+/// the run starts an area after `a`, having gone through `a`; `session after <a>` at the end of
+/// the next session of `a` that ends after it was given, or of a wait in `a`. One the run passes
+/// without obeying is cleared, with `stop_cleared`.
+#[derive(Debug, Default)]
+pub struct NamedStop {
+    /// The run's areas, from `--from` on.
+    todo: std::cell::RefCell<Vec<String>>,
+    /// A `session after <the running area>` stop was pending when the area's last session ended:
+    /// the top of the next step obeys it.
+    due: std::cell::Cell<bool>,
+    /// The area the stop the run obeyed named, for `run_ended`.
+    obeyed: std::cell::RefCell<Option<String>>,
+}
+
+impl NamedStop {
+    /// The run ends on a stop naming `area`.
+    pub(super) fn obeyed(&self, area: &str) {
+        *self.obeyed.borrow_mut() = Some(area.to_string());
+    }
 }
 
 /// The area whose next session, or the session under way, has notified a `journal_missed` (0.3.0,
@@ -114,7 +142,8 @@ pub struct Driver<'a> {
 pub struct JournalTold(std::cell::RefCell<Option<String>>);
 
 /// The areas known built, for the clean-up of the session logs (0.3.0, #94): `None` until a look
-/// has read them, so no clean-up is made before one.
+/// has read them, so no clean-up is made before one. The next look takes them on trust while
+/// they keep the built label (0.4.0, #128); an area's pass never does.
 #[derive(Debug, Default)]
 pub struct BuiltSeen(std::cell::RefCell<Option<std::collections::BTreeSet<String>>>);
 
@@ -129,6 +158,11 @@ impl BuiltSeen {
         if let Some(b) = self.0.borrow_mut().as_mut() {
             b.insert(area.to_string());
         }
+    }
+
+    /// Whether `area` is among them.
+    fn has(&self, area: &str) -> bool {
+        self.0.borrow().as_ref().is_some_and(|b| b.contains(area))
     }
 
     fn get(&self) -> Option<std::collections::BTreeSet<String>> {
@@ -222,6 +256,10 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
         Err(Halt::LogFailed) => (RunEndReason::Owner, String::new()),
     };
     let end = RunEnd::of(reason);
+    let after = match end.reason {
+        RunEndReason::StopArea | RunEndReason::StopSession => d.named_stop.obeyed.take(),
+        _ => None,
+    };
     // Tried even after a failed write: the log then names the exit if it can.
     let _ = emit(
         d,
@@ -230,6 +268,7 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
             reason: end.reason.clone(),
             detail,
             totals: run_totals(d),
+            after,
         },
     );
     status.last_exit = Some(i32::from(end.code));
@@ -276,6 +315,7 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
         return Err(Halt::Setup(why));
     };
     let todo = ids.get(start..).unwrap_or_default();
+    *d.named_stop.todo.borrow_mut() = todo.to_vec();
     emit(
         d,
         Event::RunStarted {
@@ -317,6 +357,17 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
     }
     for area in todo {
         run_area(d, area, status)?;
+    }
+    // A stop naming an area that is still there was never obeyed: the run built its last area.
+    if let (Some(last), Ok(Some(stop @ Stop { after: Some(_), .. }))) =
+        (todo.last(), read_stop(d.paths))
+    {
+        stop_cleared(
+            d,
+            last,
+            &stop,
+            "the run built its last area without the stop acting".to_string(),
+        )?;
     }
     // The end of the run that built every area from `from` on: each of them is built.
     clean_logs(d, todo)?;
@@ -437,11 +488,23 @@ fn looked(
     }
 }
 
-/// A look at every unbuilt area: what is recorded of `area`, an outage (`Err`, what failed: the
+/// What a pass takes from its look, for its area.
+struct PassLook {
+    record: crate::state::comments::AreaRecord,
+    /// The area's issues (0.4.0, #128: read once per pass).
+    issues: Vec<AreaIssue>,
+}
+
+/// A look at every unbuilt area: what it gives of `area`, an outage (`Err`, what failed: the
 /// caller waits it out), or the run ends.
-fn look_record(d: &Driver, area: &str) -> Step<Result<crate::state::comments::AreaRecord, String>> {
+fn look_record(d: &Driver, area: &str) -> Step<Result<PassLook, String>> {
     match look_all(d, area)? {
-        Looked::Clean { record, .. } => Ok(Ok(record.area(area))),
+        Looked::Clean {
+            record, mut issues, ..
+        } => Ok(Ok(PassLook {
+            record: record.area(area),
+            issues: issues.remove(area).unwrap_or_default(),
+        })),
         Looked::Outage(detail) => Ok(Err(detail)),
         Looked::Stop(a, reason, detail) => owner_or_interrupt(d, &a, reason, detail),
         Looked::Interrupted(i) => interrupt(d, i),
@@ -692,8 +755,8 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         top_of_step(d, area, starting)?;
         starting = false;
         // The look of each pass, every unbuilt area, before anything else.
-        let record = match look_record(d, area)? {
-            Ok(r) => r,
+        let PassLook { record, issues } = match look_record(d, area)? {
+            Ok(l) => l,
             Err(detail) => {
                 github_wait(d, area, &mut rows.last_why, status, detail)?;
                 continue;
@@ -715,7 +778,16 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 }
             }
         }
-        let next = area_pass(d.gh, d.clock, d.cfg, d.protected, area, &record, d.paths);
+        let next = area_pass(
+            d.gh,
+            d.clock,
+            d.cfg,
+            d.protected,
+            area,
+            &issues,
+            &record,
+            d.paths,
+        );
         // A wait cut short by an interrupt ends with what it had ("not yet", or a GitHub error
         // that might have cleared): the run ends on the interrupt instead. A merge whose marking
         // failed (`MergedNotMarked`) is never hidden so: it stays the owner's.
@@ -902,19 +974,114 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
 
 /// The top of every step: a signal, or an abort the watch saw (in a wait it cut short), then
 /// the stop file, after a session and after every wait. An `area` stop waits for the area to be
-/// merged (or to block), so it is obeyed only when `starting` an area.
+/// merged (or to block), so it is obeyed only when `starting` an area. A stop naming an area
+/// (0.4.0, #114): [`named_stop`].
 fn top_of_step(d: &Driver, area: &str, starting: bool) -> Step {
     if let Some(i) = d.clock.interrupted() {
         return interrupt(d, i);
     }
-    match read_stop(d.paths) {
+    // Only the top right after the session that set it may use it.
+    let due = d.named_stop.due.replace(false);
+    match read_stop(d.paths).map(|s| s.map(|s| gone_is_plain(d, s))) {
         Ok(None) => Ok(()),
-        Ok(Some(StopMode::Session)) => obey(d, RunEndReason::StopSession),
-        Ok(Some(StopMode::Abort)) => obey(d, RunEndReason::StopAbort),
-        Ok(Some(StopMode::Area)) if starting => obey(d, RunEndReason::StopArea),
-        Ok(Some(StopMode::Area)) => Ok(()),
+        Ok(Some(Stop {
+            mode: StopMode::Abort,
+            ..
+        })) => obey(d, RunEndReason::StopAbort),
+        Ok(Some(Stop { mode, after: None })) => match mode {
+            StopMode::Area if !starting => Ok(()),
+            StopMode::Area => obey(d, RunEndReason::StopArea),
+            _ => obey(d, RunEndReason::StopSession),
+        },
+        Ok(Some(stop)) => named_stop(d, area, starting, due, stop),
         Err(e) => owner(d, area, OwnerReason::Config, e.to_string()),
     }
+}
+
+/// A stop naming an area at the top of a step in `area` (0.4.0, #114). When `starting` an area:
+/// `area after <a>` is obeyed once the run has gone through `a`, and so is `session after <a>`
+/// (as a session stop: its session's end was missed, so it fails closed); a stop naming an area
+/// before the run's first (`--from`) is cleared ([`stop_cleared`], choice 8). Otherwise
+/// `session after <area>` is obeyed when `due`: it was pending when the area's last session
+/// ended. A stop naming an area no longer in the build never comes here ([`gone_is_plain`]).
+fn named_stop(d: &Driver, area: &str, starting: bool, due: bool, stop: Stop) -> Step {
+    let Some(named) = stop.after.clone() else {
+        return Ok(());
+    };
+    if !starting {
+        if stop.mode == StopMode::Session && named == area && due {
+            d.named_stop.obeyed(&named);
+            return obey(d, RunEndReason::StopSession);
+        }
+        return Ok(());
+    }
+    let (at_named, at_area) = {
+        let todo = d.named_stop.todo.borrow();
+        let at = |a: &str| todo.iter().position(|id| id == a);
+        (at(&named), at(area))
+    };
+    let Some(at_area) = at_area else {
+        return Ok(());
+    };
+    let detail = match at_named {
+        Some(n) if n >= at_area => return Ok(()),
+        Some(_) if stop.mode == StopMode::Area => {
+            d.named_stop.obeyed(&named);
+            return obey(d, RunEndReason::StopArea);
+        }
+        // A `session` stop whose area this run went through with no session of it ending after
+        // the stop was read (one ended, but the run was then stopped before the step that obeys
+        // it, say): obeyed now, before the next area's first session, never cleared (fail closed).
+        Some(_) => {
+            d.named_stop.obeyed(&named);
+            return obey(d, RunEndReason::StopSession);
+        }
+        None => format!("the run started after area {named}, so it never goes through it"),
+    };
+    stop_cleared(d, area, &stop, detail)
+}
+
+/// A stop naming an area that is no longer one of the build's (the config changed since it was
+/// written) acts as the stop of its mode naming none: it fails closed, never cleared. `run`
+/// refuses to start with one.
+pub(super) fn gone_is_plain(d: &Driver, stop: Stop) -> Stop {
+    match &stop.after {
+        Some(a) if !d.cfg.areas.ids.contains(a) => Stop {
+            mode: stop.mode,
+            after: None,
+        },
+        _ => stop,
+    }
+}
+
+/// Clears a stop naming an area that the run will not obey (0.4.0, #114, choice 8), and says so
+/// with `stop_cleared`. The file is read again first: one that changed since `stop` was read (the
+/// owner wrote another in between) is left for the next step. One that cannot be removed stops
+/// the run for the owner, since every step would meet it again.
+fn stop_cleared(d: &Driver, area: &str, stop: &Stop, detail: String) -> Step {
+    match read_stop(d.paths) {
+        Ok(Some(now)) if now == *stop => {}
+        // Gone, changed, or now unreadable: nothing is removed; the next read decides.
+        _ => return Ok(()),
+    }
+    if let Err(e) = clear_stop(d.paths) {
+        return owner(
+            d,
+            area,
+            OwnerReason::Config,
+            format!(
+                "the stop `{}` cannot act ({detail}), and removing it failed: {e}",
+                stop.text()
+            ),
+        );
+    }
+    emit(
+        d,
+        Event::StopCleared {
+            stop: stop.text(),
+            detail,
+        },
+    )
 }
 
 /// Stops on the stop file: removes it, so the next `run` starts cleanly. A signal is not the
@@ -1101,7 +1268,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // The look just before the session is counted: every unbuilt area, and the snapshot the step
     // after the session marks from.
     let snapshot = match look_all(d, area)? {
-        Looked::Clean { record, looks } => snapshot_of(&record, &looks, area),
+        Looked::Clean { record, looks, .. } => snapshot_of(&record, &looks, area),
         Looked::Outage(detail) => return github_wait(d, area, &mut rows.last_why, status, detail),
         Looked::Stop(a, reason, detail) => return owner_or_interrupt(d, &a, reason, detail),
         Looked::Interrupted(i) => return interrupt(d, i),
@@ -1196,7 +1363,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     if let Some(why) = not_updated {
         note(&log, &why);
     }
-    note_worktree(d, area, n, &log, rows, worktree);
+    note_worktree(d, area, &log, rows, worktree);
     if let Some(at) = recorded_now {
         note(&log, &area_start::recorded_line(d, area, &at));
     }
@@ -1326,6 +1493,12 @@ fn announced(
             .ok();
         (size, d.starter.send_buffer().map(|b| b as u64))
     };
+    // The level the wrapper will work out from the same two files (#123). A tool config that
+    // cannot be read here is refused by the root step, which says why.
+    let effort = crate::config::tool::load_tool_owned(d.tool_config, d.tool_config_owner)
+        .ok()
+        .and_then(|tool| effort_in_force(d.cfg, &tool).ok())
+        .map(|(level, from)| SessionEffort { level, from });
     emit(
         d,
         Event::SessionStarted {
@@ -1336,6 +1509,7 @@ fn announced(
             handed: body.handed(),
             request_bytes,
             send_buffer,
+            effort,
         },
     )?;
     // 7. the session.
@@ -1353,6 +1527,16 @@ fn after_session(
     exit: Option<i32>,
     login: Login,
 ) -> Step {
+    // A `session after <this area>` stop given before the session ended is obeyed at the top
+    // of the next step (0.4.0, #114, choice 9); one given later waits for the next session.
+    if let Ok(Some(Stop {
+        mode: StopMode::Session,
+        after: Some(a),
+    })) = read_stop(d.paths)
+        && a == run.area
+    {
+        d.named_stop.due.set(true);
+    }
     if exit.is_some() && run.after.exit != exit {
         save_exit(d, run, exit)?;
     }
@@ -1392,16 +1576,24 @@ enum Retry {
 }
 
 /// What asks the run to stop now, away from the top of the loop: an interrupt, then the stop
-/// file (an `area` stop is not obeyed mid-area; `abort` is as `session`). `Err`: the stop file
-/// cannot be read.
+/// file (an `area` stop is not obeyed mid-area, nor one naming an area; `abort` is as
+/// `session`). `Err`: the stop file cannot be read.
 fn stop_asked(d: &Driver) -> Result<Option<RunEndReason>, String> {
     if let Some(i) = d.clock.interrupted() {
         return Ok(Some(interrupt_reason(i)));
     }
-    match read_stop(d.paths) {
-        Ok(None) | Ok(Some(StopMode::Area)) => Ok(None),
-        Ok(Some(StopMode::Session)) => Ok(Some(RunEndReason::StopSession)),
-        Ok(Some(StopMode::Abort)) => Ok(Some(RunEndReason::StopAbort)),
+    // A stop naming an area acts only at the top of a step, or in a wait ([`named_stop`]); one
+    // naming an area no longer in the build acts as the plain stop of its mode.
+    match read_stop(d.paths).map(|s| s.map(|s| gone_is_plain(d, s))) {
+        Ok(Some(Stop {
+            mode: StopMode::Abort,
+            ..
+        })) => Ok(Some(RunEndReason::StopAbort)),
+        Ok(Some(Stop {
+            mode: StopMode::Session,
+            after: None,
+        })) => Ok(Some(RunEndReason::StopSession)),
+        Ok(_) => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -1429,7 +1621,7 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
             if let Some(why) = ready.not_updated {
                 note(run.log, &why);
             }
-            note_worktree(d, &area, run.n, run.log, run.rows, ready.worktree);
+            note_worktree(d, &area, run.log, run.rows, ready.worktree);
         }
         Err(Before::Owner(reason, why)) => return Ok(Retry::Owner((area, reason, why))),
         Err(Before::Stop(reason)) => return Ok(Retry::Stop(reason)),
@@ -1439,7 +1631,7 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
         return Ok(Retry::Owner((area, reason, why)));
     }
     match look_all(d, &area)? {
-        Looked::Clean { record, looks } => {
+        Looked::Clean { record, looks, .. } => {
             // The new snapshot replaces the old, and so do the rulings sent (B7): never an old
             // snapshot resent.
             run.after.snapshot = snapshot_of(&record, &looks, &area);
@@ -2061,6 +2253,7 @@ pub fn record_setup_failure(
         detail: problems.join("; "),
         // The checks failed before any session.
         totals: Some(crate::state::Totals::default()),
+        after: None,
     };
     let written = paths
         .ensure()
@@ -2165,7 +2358,7 @@ fn before_session(
             return Ok(Err(stop));
         }
         let watch = || d.clock.interrupted();
-        let sent = d.starter.update(&d.cfg.name, &watch, &|| now_text(d));
+        let sent = d.starter.update(&d.cfg.name, area, &watch, &|| now_text(d));
         // Any accept request is spent by the call that just returned, as after a session.
         let accepted = sent.as_ref().ok().and_then(|r| r.accepted.clone());
         let refused = match &sent {
@@ -2175,6 +2368,11 @@ fn before_session(
         let spent = spend_request(d, log, accepted, refused)?;
         let unjournaled = sent.as_ref().ok().and_then(|r| r.unjournaled.as_ref());
         journal_missed(d, area, "update", unjournaled, log)?;
+        // What the update said it did to the worktree, the build user's side's word (final
+        // review, item 4).
+        if let Some(said) = sent.as_ref().ok().and_then(|r| r.worktree.as_ref()) {
+            note(log, &format!("factoryctl-driver: the update said: {said}"));
+        }
         // Logged whatever stops the run next.
         if let Ok(UpdateRun {
             answer: Ok(Updated::Moved { from, to }),
@@ -2223,6 +2421,23 @@ fn before_session(
         if let Some(stop) = stop_before(d, None) {
             return Ok(Err(stop));
         }
+        // The area's worktree, where the session starts, could not be made (0.4.0, #121).
+        if let Ok(Updated::WorktreeFailed(why)) = &answer {
+            let path = worktree_path(d, area);
+            eprintln!(
+                "factoryctl: the update could not make or refresh the worktree {}; {}",
+                path.display(),
+                words::said_in_full(why)
+            );
+            return Ok(Err(Before::Owner(
+                OwnerReason::Worktree,
+                format!(
+                    "the update could not make or refresh the worktree {}; {}",
+                    path.display(),
+                    words::said(why)
+                ),
+            )));
+        }
         // Whatever the answer says (a session's leftover process could have written it): an
         // update that ended leaves no process, and one still running could change the checkout
         // during the check.
@@ -2243,7 +2458,34 @@ fn before_session(
             eprintln!("factoryctl: {}", f.in_full());
         }
         let not_updated = failed.as_ref().map(NotUpdated::shown);
+        // Whether the update made or refreshed the worktree: only after a fetch that worked.
+        let made = matches!(
+            answer,
+            Ok(Updated::Moved { .. } | Updated::Current | Updated::NotMoved(_))
+        );
         let (why, waits) = match checked {
+            // The session starts in the worktree (0.4.0, #121): none there is never a session.
+            Ok(Passed::Both {
+                worktree: Worktree::Absent,
+                ..
+            }) => {
+                let path = worktree_path(d, area);
+                match not_updated {
+                    Some(why) if !made => (
+                        format!("there is no worktree at {}, and {why}", path.display()),
+                        true,
+                    ),
+                    _ => {
+                        return Ok(Err(Before::Owner(
+                            OwnerReason::Worktree,
+                            format!(
+                                "there is no worktree at {} after an update that said it made it",
+                                path.display()
+                            ),
+                        )));
+                    }
+                }
+            }
             Ok(Passed::Both { links, worktree }) => {
                 return Ok(Ok(Ready {
                     folder_links: links,
@@ -2360,6 +2602,7 @@ fn not_updated(answer: &Result<Updated, String>) -> Option<NotUpdated> {
         Ok(Updated::Moved { .. } | Updated::Current) => return None,
         Ok(Updated::FetchFailed(why)) => ("the update's fetch failed", why),
         Ok(Updated::NotMoved(why)) => ("the update did not move it", why),
+        Ok(Updated::WorktreeFailed(why)) => ("the update could not make the worktree", why),
         Err(why) => ("the update gave no answer", why),
     };
     Some(NotUpdated {
@@ -2404,18 +2647,12 @@ fn worktree_path(d: &Driver, area: &str) -> PathBuf {
     d.cfg.worktrees.join(area_branch(d.cfg, area))
 }
 
-/// Notes in the log of session `n` of `area` a worktree that is behind, or not there although the
-/// area has had a session before this one: each once for the area and run, and never an event.
-fn note_worktree(d: &Driver, area: &str, n: u32, log: &Path, rows: &mut Rows, worktree: Worktree) {
+/// Notes in the log of a session of `area` a worktree that is behind: once for the area and run,
+/// and never an event. A worktree that is not there never gets a session (0.4.0, #121).
+fn note_worktree(d: &Driver, area: &str, log: &Path, rows: &mut Rows, worktree: Worktree) {
     let path = worktree_path(d, area);
     let line = match worktree {
-        Worktree::Current => return,
-        Worktree::Absent if n <= 1 => return,
-        Worktree::Absent => format!(
-            "there is no worktree at {}, although the area has had a session: nothing there was \
-             checked",
-            path.display()
-        ),
+        Worktree::Current | Worktree::Absent => return,
         Worktree::Behind => format!(
             "the worktree {} is behind {branch}: its protected files are those of the commit \
              where the area's branch left {branch}, so a session there reads those, not the \

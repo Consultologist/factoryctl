@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
 use crate::session::Interrupt;
-use crate::state::{StatePaths, StopMode, read_stop};
+use crate::state::{StatePaths, Stop, StopMode, read_stop};
 
 static RECEIVED: AtomicBool = AtomicBool::new(false);
 
@@ -67,7 +67,10 @@ impl<'a> Watch<'a> {
             self.warned.set(false);
         }
         match read {
-            Ok(Some(StopMode::Abort)) => Some(Interrupt::Abort),
+            Ok(Some(Stop {
+                mode: StopMode::Abort,
+                ..
+            })) => Some(Interrupt::Abort),
             Ok(_) => None,
             Err(e) => {
                 if !self.warned.replace(true) {

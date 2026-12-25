@@ -50,7 +50,7 @@ Every behaviour of the M39 tooling that factoryctl must keep (or deliberately ch
 (merged / another session / the owner is needed).
 
 **The session:** the same `claude -p` flags, except `--settings` (the hook now comes from the managed
-settings); the same prompt, with the build's values and the rule on comments; the log file named
+settings) and, since 0.4.0, with `--effort <level>` added; the same prompt, with the build's values and the rule on comments; the log file named
 `area-<area>-<UTC>.jsonl`.
 
 **The guard:** every rule in [06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook), and
@@ -58,7 +58,8 @@ the M39 test samples pass.
 
 **The helpers**
 - [ ] `run` refuses while the stop file exists (new: M39's driver stopped silently instead)
-- [ ] `stop session` (M39's only behaviour) / `stop clear`; new: `stop area` and `stop status`
+- [ ] `stop session` (M39's only behaviour) / `stop clear`; new: `stop area`, `stop status`, and
+      since 0.4.0 `--after <area>`
 - [ ] `watch` follows the newest log, switches logs, skips non-JSON lines, filters by area
 - [ ] `list`
 
@@ -96,6 +97,17 @@ the M39 test samples pass.
   fast-forwarded by hand. The driver now sends an update through the session socket first, and a
   checkout only behind the base branch is not tampering
   ([03](03-build-model.md#a-protected-change-on-the-base-branch)).
+- **factoryctl makes the area's worktree (0.4.0, #121; the owner's choices, 2026-12-24):** M39's
+  runbook had each area's first session run `git worktree add <worktrees>/<area branch> -b <area
+  branch> origin/<integration>` and work there, while `claude -p` started in the checkout. The update before every session now
+  makes or refreshes `<worktrees>/<area branch>` (from the area's branch on GitHub when it is there,
+  else from the integration branch, with no upstream), the session starts in it, and never in the
+  checkout; an update that cannot make it stops the run (`worktree`). The runbook has no such step
+  ([08](08-distribution.md#upgrading-from-030-to-040)).
+- **Stops at a named area (0.4.0, #114):** `stop session|area --after <area>` (M39: a stop acted
+  only at the running area).
+- **The effort level is a setting (0.4.0, #123):** every session gets `--effort <level>` from
+  `[sessions] effort` (M39's driver passed none).
 - **With approved plans or the owner's issues (0.3.0, #62, #63, #64)**, the session gets the owner's
   plan and leaves a receipt for it after every session, and an area starts only on the owner's issue
   (M39: the first session filed every issue and each area's session wrote its plan, which stays the

@@ -843,18 +843,63 @@ fn draft_before_merge_not_yet() {
 #[test]
 fn needs_decision_before_merge_needs_owner() {
     let (_t, cfg, protected) = m39();
-    let mut labelled = detail(&cfg, HEAD);
+    // In any case: GitHub's label names are case-insensitive (final review, item 2).
+    for name in ["needs-decision", "Needs-Decision"] {
+        let mut labelled = detail(&cfg, HEAD);
+        labelled["labels"] = json!([{"name": "m39-area"}, {"name": name}]);
+        let gh = changed_before_merge(&cfg, labelled);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        assert_eq!(
+            got,
+            GateOutcome::NeedsOwner(
+                OwnerReason::NeedsDecision,
+                "PR #12 is labelled needs-decision".to_string()
+            ),
+            "{name}"
+        );
+        assert!(puts(&gh).is_empty(), "{name}");
+    }
+}
+
+/// A needs-decision label the owner adds to the area's issue while the gate waits for checks: the
+/// gate's next reading of the issue stops for the owner, with no merge. Without the label it merges.
+/// Either way the issue is read once a pass, as before.
+#[test]
+fn needs_decision_on_the_issue_stops_the_gate() {
+    let (_t, cfg, protected) = m39();
+    let mut labelled = issue(ISSUE, true);
     labelled["labels"] = json!([{"name": "m39-area"}, {"name": "needs-decision"}]);
-    let gh = changed_before_merge(&cfg, labelled);
-    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
-    assert_eq!(
-        got,
-        GateOutcome::NeedsOwner(
-            OwnerReason::NeedsDecision,
-            "PR #12 is labelled needs-decision".to_string()
-        )
-    );
-    assert!(puts(&gh).is_empty());
+    let mut other_case = issue(ISSUE, true);
+    other_case["labels"] = json!([{"name": "m39-area"}, {"name": "Needs-Decision"}]);
+    let rows = [
+        ("labelled during the wait", labelled, false),
+        ("labelled in another case", other_case, false),
+        ("not labelled", issue(ISSUE, true), true),
+    ];
+    for (name, second, merges) in rows {
+        let mut script = Script::good(&cfg);
+        script.runs = vec![
+            (runs_path(HEAD), Ok(pending())),
+            (runs_path(HEAD), Ok(green())),
+        ];
+        script.issues = vec![Ok(json!([issue(ISSUE, true)])), Ok(json!([second]))];
+        let gh = script.fake(&cfg);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        if merges {
+            assert!(matches!(got, GateOutcome::Merged { .. }), "{name}: {got:?}");
+        } else {
+            assert_eq!(
+                got,
+                GateOutcome::NeedsOwner(
+                    OwnerReason::NeedsDecision,
+                    "issue #5 is labelled needs-decision".to_string()
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(puts(&gh).len(), usize::from(merges), "{name}");
+        assert_eq!(count(&gh, ISSUES), 2, "{name}");
+    }
 }
 
 fn count(gh: &FakeGh, path: &str) -> usize {

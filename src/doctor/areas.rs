@@ -19,7 +19,7 @@ use crate::driver::base_change::{compared, stop_detail};
 use crate::driver::plan::{approved_text, check_plan_commits, no_entry, not_a_plan, too_long};
 use crate::events::OwnerReason;
 use crate::gate::built::{Built, is_built};
-use crate::github::area::{AreaIssue, area_pr, issues_by_area, merged_area_pr};
+use crate::github::area::{AreaIssue, area_pr, has_label, issues_by_area, merged_area_pr};
 use crate::github::{Gh, GhError};
 use crate::protected::Protected;
 use crate::session::{MAX_BODY, room_for_rulings};
@@ -131,7 +131,7 @@ fn marked_by_the_driver(
     area: &str,
     issue: &AreaIssue,
 ) -> Result<bool, GhError> {
-    if issue.labels.contains(&cfg.labels.needs_decision) {
+    if has_label(&issue.labels, &cfg.labels.needs_decision) {
         return Ok(false);
     }
     if area_pr(gh, cfg, area)?.is_some() {

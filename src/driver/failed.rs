@@ -18,7 +18,7 @@ use super::{
 use crate::events::{BaseChange, Event, OwnerReason, RunEndReason, WaitWhy, minutes_text, rfc3339};
 use crate::session::{AccountError, DoctorFailure, Interrupt, SessionEnd, SessionStop};
 use crate::state::plans::AreaPlans;
-use crate::state::{Counts, DriverStatus, StateError, StopMode, read_stop};
+use crate::state::{Counts, DriverStatus, StateError, Stop, StopMode, read_stop};
 use crate::tamper::Worktree;
 
 /// A session shorter than this, that did no work, is a quick failure.
@@ -459,7 +459,8 @@ fn waiting_over(d: &Driver, status: &mut DriverStatus) {
 }
 
 /// Sleeps `minutes`, looking at the watch and the stop file at least once a minute: a signal,
-/// `stop abort` or `stop session` ends the wait (and the run); `stop area` does not.
+/// `stop abort` or `stop session` ends the wait (and the run), as does `stop session --after`
+/// naming `area`; `stop area` does not.
 pub(super) fn pause(d: &Driver, area: &str, minutes: u64) -> Step<Option<RunEndReason>> {
     let mut left = Duration::from_secs(minutes.saturating_mul(60));
     while !left.is_zero() {
@@ -469,10 +470,25 @@ pub(super) fn pause(d: &Driver, area: &str, minutes: u64) -> Step<Option<RunEndR
         if let Some(i) = d.clock.interrupted() {
             return Ok(Some(interrupt_reason(i)));
         }
-        match read_stop(d.paths) {
-            Ok(None) | Ok(Some(StopMode::Area)) => {}
-            Ok(Some(StopMode::Session)) => return Ok(Some(RunEndReason::StopSession)),
-            Ok(Some(StopMode::Abort)) => return Ok(Some(RunEndReason::StopAbort)),
+        match read_stop(d.paths).map(|s| s.map(|s| super::gone_is_plain(d, s))) {
+            Ok(Some(Stop {
+                mode: StopMode::Abort,
+                ..
+            })) => return Ok(Some(RunEndReason::StopAbort)),
+            Ok(Some(Stop {
+                mode: StopMode::Session,
+                after: None,
+            })) => return Ok(Some(RunEndReason::StopSession)),
+            // A wait in the area a `session` stop names ends it (0.4.0, #114, choice 9), even a
+            // wait before any session of the area: it errs toward stopping early.
+            Ok(Some(Stop {
+                mode: StopMode::Session,
+                after: Some(a),
+            })) if a == area => {
+                d.named_stop.obeyed(&a);
+                return Ok(Some(RunEndReason::StopSession));
+            }
+            Ok(_) => {}
             Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
         }
     }

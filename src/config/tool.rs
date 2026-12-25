@@ -6,7 +6,7 @@
 //! `format` is this file's own number, apart from the build config's. A limit that is not wanted
 //! is left out (TOML has no `null`); no value is ever filled in.
 
-use super::ConfigError;
+use super::{ConfigError, Effort};
 use serde::Deserialize;
 use std::fs;
 use std::io::Read;
@@ -51,6 +51,9 @@ pub struct ToolConfig {
     pub journal: Limits,
     /// What an entry the journal did not keep does: stop the run (`true`) or notify the owner.
     pub stop_on_write_failure: bool,
+    /// The effort level of the sessions of a build that sets none (#123); `None`: each build
+    /// sets its own.
+    pub sessions_effort: Option<Effort>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,6 +62,13 @@ struct Raw {
     format: Option<i64>,
     logs: Option<RawLogs>,
     journal: Option<RawJournal>,
+    sessions: Option<RawSessions>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSessions {
+    effort: Option<Effort>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,11 +109,12 @@ fn whole(section: &str, key: &str, v: Option<i64>) -> Result<Option<u32>, String
 }
 
 /// The keys of the tool config, which a parse error may name ([`super::parse_error`]).
-const KEYS: [&str; 4] = [
+const KEYS: [&str; 5] = [
     "format",
     "keep_days",
     "max_megabytes",
     "stop_on_write_failure",
+    "effort",
 ];
 
 /// Check the text of a tool config. `shown` is the path named in errors.
@@ -186,6 +197,7 @@ pub fn parse_tool(text: &str, shown: &Path) -> Result<ToolConfig, ConfigError> {
         logs,
         journal: journal_limits,
         stop_on_write_failure,
+        sessions_effort: raw.sessions.and_then(|s| s.effort),
     })
 }
 
@@ -307,5 +319,12 @@ pub fn render_tool(cfg: &ToolConfig) -> String {
         "stop_on_write_failure = {}\n",
         cfg.stop_on_write_failure
     ));
+    if let Some(level) = cfg.sessions_effort {
+        s.push_str(&format!(
+            "\n# The effort level of the sessions of a build whose config sets none.\n[sessions]\n\
+             effort = \"{}\"\n",
+            level.as_str()
+        ));
+    }
     s
 }

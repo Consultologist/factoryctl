@@ -43,6 +43,9 @@ max_megabytes = 1024
 keep_days = 365
 max_megabytes = 64
 stop_on_write_failure = false
+
+[sessions]
+effort = "high"
 EOF
 RUN chown root:root /usr/bin/factoryctl /etc/factoryctl/builds/m39.toml \
       /etc/factoryctl/factoryctl.toml \

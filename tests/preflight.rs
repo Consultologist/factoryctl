@@ -1042,6 +1042,40 @@ fn pending_stop_refused() {
     named(&errs, &["stop", "factoryctl stop clear m39"]);
 }
 
+/// 0.4.0, #114: a stop naming an area is meant for later in the run: `run` starts with it
+/// pending, and the file stays for the driver.
+#[test]
+fn pending_named_stop_runs() {
+    for text in ["area after 07\n", "session after 07\n"] {
+        let w = World::new();
+        w.paths.ensure().unwrap();
+        std::fs::write(w.paths.stop(), text).unwrap();
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        w.run(&gh, &no_env, &FakeMeta::good()).unwrap();
+        assert_eq!(std::fs::read_to_string(w.paths.stop()).unwrap(), text);
+    }
+}
+
+/// Fix round 1: a stop naming an area no longer in the build fails closed: `run` refuses,
+/// saying to clear it or set it again.
+#[test]
+fn pending_stop_on_a_gone_area_refused() {
+    for text in ["area after 99\n", "session after 99\n"] {
+        let w = World::new();
+        w.paths.ensure().unwrap();
+        std::fs::write(w.paths.stop(), text).unwrap();
+        let (errs, _) = w.refused();
+        named(
+            &errs,
+            &[
+                "area 99 is not one of the build's areas",
+                "factoryctl stop clear m39",
+                "set it again",
+            ],
+        );
+    }
+}
+
 #[test]
 fn corrupt_stop_refused() {
     let w = World::new();
@@ -1921,4 +1955,25 @@ fn approved_plan_not_read_refused() {
         named(&refusal.problems, &["area 07", "could not be checked"]);
         assert_eq!(refusal.transient, transient, "{name}");
     }
+}
+
+/// #123: with no effort level in the build's config or the server's, `run` refuses before the
+/// lock, naming both keys.
+#[test]
+fn no_effort_level_refused() {
+    let w = World::new();
+    let tool = common::TOOL_TOML.split("\n[sessions]").next().unwrap();
+    std::fs::write(&w.tool_config, tool).unwrap();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let Err(refusal) = w.run(&gh, &no_env, &FakeMeta::good()) else {
+        panic!("run started with no effort level");
+    };
+    assert!(refusal.lock.is_none(), "refused after the lock");
+    let errs = &refusal.problems;
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("[sessions] effort in the build's config")
+                && e.contains("[sessions] effort in /etc/factoryctl/factoryctl.toml")),
+        "{errs:#?}"
+    );
 }

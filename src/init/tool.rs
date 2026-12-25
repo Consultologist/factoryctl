@@ -8,6 +8,7 @@ use super::install::{Confirm, Installed, Target, install_file};
 use super::journal::{
     NAMESPACE_CONF, SERVICE_UNIT, SOCKET_UNIT, read_server_limits, render, stricter, summary,
 };
+use crate::config::Effort;
 use crate::config::tool::{
     Limits, MIN_JOURNAL_MEGABYTES, TOOL_CONFIG, ToolConfig, ZERO_DAYS_WHY, ZERO_MEGABYTES_WHY,
     parse_tool,
@@ -103,6 +104,27 @@ fn ask_yes_no(prompt: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> Res
     }
 }
 
+/// The server's effort level, or an empty answer for none.
+fn ask_effort(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<Option<Effort>, String> {
+    loop {
+        say(
+            out,
+            "The effort level of the sessions of a build that sets none: low, medium, high, \
+             xhigh or max (empty: none here, so each build's config sets its own): ",
+        )?;
+        let line = read_line(input, out)?;
+        match line.as_str() {
+            "" => return Ok(None),
+            "low" => return Ok(Some(Effort::Low)),
+            "medium" => return Ok(Some(Effort::Medium)),
+            "high" => return Ok(Some(Effort::High)),
+            "xhigh" => return Ok(Some(Effort::Xhigh)),
+            "max" => return Ok(Some(Effort::Max)),
+            _ => say(out, "Answer low, medium, high, xhigh or max, or nothing.\n")?,
+        }
+    }
+}
+
 /// The questions, in the file's order. No answer has a default: an empty one leaves a limit out.
 pub fn ask(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<ToolConfig, String> {
     say(
@@ -165,10 +187,12 @@ pub fn ask(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<ToolConfig, S
         input,
         out,
     )?;
+    let sessions_effort = ask_effort(input, out)?;
     Ok(ToolConfig {
         logs,
         journal,
         stop_on_write_failure,
+        sessions_effort,
     })
 }
 

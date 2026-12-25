@@ -596,6 +596,7 @@ fn foreground_inner(
         tool_config_owner: 0,
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     run_with(&d, from.as_deref(), lock)
 }

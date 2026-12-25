@@ -2,6 +2,7 @@
 //! `log`, `events`, `status` and adapters read this file, so the shape is a public interface
 //! (docs/04, "The events and their fields").
 
+use crate::config::{Effort, EffortFrom, effort_text};
 use crate::service::root_step::named;
 use crate::service::shown;
 use crate::state::{StatePaths, Totals, Usage};
@@ -115,6 +116,7 @@ reason_enum!(OwnerReason {
     CommitListShort => "commit_list_short",
     Journal => "journal",
     MergedElsewhere => "merged_elsewhere",
+    Worktree => "worktree",
 });
 
 impl OwnerReason {
@@ -292,6 +294,13 @@ impl OwnerReason {
                  required your review), and set the pull request's base back, or open a new one \
                  into the integration branch. The area is not marked built; run the build again."
             }
+            OwnerReason::Worktree => {
+                "The update before the session could not make or refresh the area's worktree, or \
+                 it is not there after the update said it made it (the detail names the folder, \
+                 and git's words): as the build user, look at `git worktree list` in the checkout \
+                 and at the folder, put right what the detail names (a folder in the way, a branch \
+                 checked out elsewhere), then run the build again."
+            }
             OwnerReason::Unknown(_) => "",
         }
     }
@@ -364,6 +373,13 @@ pub struct Squashed {
     pub path: String,
 }
 
+/// A session's effort level, in `session_started`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEffort {
+    pub level: Effort,
+    pub from: EffortFrom,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -391,6 +407,10 @@ pub enum Event {
         /// (R3-10); omitted when none was sent, or it cannot be told.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         send_buffer: Option<u64>,
+        /// The session's effort level and where it came from (#123), worked out by the driver as
+        /// the wrapper works it out; omitted on a line from before it, or when it cannot be told.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<SessionEffort>,
     },
     SessionEnded {
         area: String,
@@ -462,6 +482,10 @@ pub enum Event {
         /// and in lines from before 0.3.0.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         totals: Option<Totals>,
+        /// The area the stop obeyed named (`stop_area`, `stop_session`; 0.4.0, #114); omitted
+        /// when it named none, and in lines from before 0.4.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     /// `grant sessions` gave an area `count` more sessions.
     SessionsGranted { area: String, count: u32 },
@@ -570,6 +594,9 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
     },
+    /// A stop naming an area that the run will not obey was cleared (0.4.0, #114): `stop` as the
+    /// stop file held it (`area after 14`), `detail` why it cannot act.
+    StopCleared { stop: String, detail: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -853,7 +880,11 @@ pub fn render_text(e: &Envelope) -> String {
             handed,
             request_bytes,
             send_buffer,
+            effort,
         } => {
+            let effort = effort
+                .map(|e| format!(", {}", effort_text(e.level, e.from)))
+                .unwrap_or_default();
             let links = if folder_links.is_empty() {
                 String::new()
             } else {
@@ -869,7 +900,7 @@ pub fn render_text(e: &Envelope) -> String {
                 }
                 _ => String::new(),
             };
-            format!("area {area}: session {session} started ({log}){links}{sent}")
+            format!("area {area}: session {session} started ({log}){links}{sent}{effort}")
         }
         Event::SessionEnded {
             area,
@@ -969,15 +1000,26 @@ pub fn render_text(e: &Envelope) -> String {
             reason,
             detail,
             totals,
+            after,
         } => {
             let used = match totals {
                 None => String::new(),
                 Some(t) if t.sessions == 0 => "; no session in the run".to_string(),
                 Some(t) => format!("; the run's {}", totals_text(t)),
             };
+            let after = match after {
+                Some(a) => format!(" (after area {a})"),
+                None => String::new(),
+            };
             format!(
-                "run ended, exit {exit_code}, {}{}{used}",
+                "run ended, exit {exit_code}, {}{after}{}{used}",
                 reason.as_str(),
+                detail_text(detail)
+            )
+        }
+        Event::StopCleared { stop, detail } => {
+            format!(
+                "stop `{stop}` cleared: it cannot act{}",
                 detail_text(detail)
             )
         }

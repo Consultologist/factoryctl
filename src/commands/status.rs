@@ -7,7 +7,8 @@ use crate::driver::{BaseChange, base_changes};
 use crate::events::{Envelope, FORMAT, base_change_names, render_text};
 use crate::gate::built::{Built, is_built};
 use crate::github::area::{
-    CheckRuns, area_branch, area_issues, area_pr, check_runs, numbers, pr_detail, repo, str_of,
+    CheckRuns, area_branch, area_issues, area_pr, check_runs, has_label, numbers, pr_detail, repo,
+    str_of,
 };
 use crate::github::{Gh, GhError, Method, enc, parse_time};
 use crate::protected::Protected;
@@ -25,7 +26,11 @@ pub struct DriverPart {
     pub session: Option<u32>,
     pub session_started: Option<String>,
     pub last_exit: Option<i32>,
+    /// The pending stop's mode.
     pub stop: Option<String>,
+    /// The area a pending stop names (0.4.0, #114); omitted when it names none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_after: Option<String>,
     pub accept_config_pending: Option<bool>,
     /// Sessions granted beyond `max_sessions`, per area; only areas with a grant.
     pub grants: Option<BTreeMap<String, u32>>,
@@ -132,7 +137,7 @@ fn driver_part(env: &Env, user: &str) -> DriverPart {
         "stop",
         Read::from_state(read_stop(env.paths)),
     )
-    .map(|s| s.map(|m| m.as_str().to_string()));
+    .flatten();
     let accept = take(
         &mut unreadable,
         user,
@@ -219,7 +224,8 @@ fn driver_part(env: &Env, user: &str) -> DriverPart {
         session: status.as_ref().and_then(|s| s.session),
         session_started: status.as_ref().and_then(|s| s.session_started.clone()),
         last_exit: status.as_ref().and_then(|s| s.last_exit),
-        stop: stop.flatten(),
+        stop: stop.as_ref().map(|s| s.mode.as_str().to_string()),
+        stop_after: stop.and_then(|s| s.after),
         accept_config_pending: accept,
         grants,
         waiting: status
@@ -358,7 +364,7 @@ fn area_inner(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<AreaPart, Gh
         }
         Built::No => {}
     }
-    if issue.labels.iter().any(|l| l == &cfg.labels.needs_decision) {
+    if has_label(&issue.labels, &cfg.labels.needs_decision) {
         part.state = "blocked";
         return Ok(part);
     }
@@ -508,7 +514,13 @@ pub fn run(
     }
     match (&d.stop, d.unreadable.get("stop")) {
         (_, Some(why)) => writeln!(out, "  stop: {}", style.yellow(&plain(why))),
-        (Some(m), None) => writeln!(out, "  stop: {} pending", style.yellow(m)),
+        (Some(m), None) => {
+            let text = match &d.stop_after {
+                Some(a) => format!("{m} after {}", plain(a)),
+                None => m.clone(),
+            };
+            writeln!(out, "  stop: {} pending", style.yellow(&text))
+        }
         (None, None) => writeln!(out, "  stop: none pending"),
     }
     .map_err(io)?;

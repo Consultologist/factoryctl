@@ -385,6 +385,15 @@ fn invalid_configs() {
             "areas.ids",
         ),
         (edit("[areas]\n", "[areas]\nbranch = \"x\"\n"), "{area}"),
+        // The worktree is one folder down (0.4.0, #121).
+        (
+            edit("[areas]\n", "[areas]\nbranch = \"build/area-{area}\"\n"),
+            "must not hold /",
+        ),
+        (
+            edit("[areas]\n", "[areas]\nbranch = \"{build}/{area}\"\n"),
+            "must not hold /",
+        ),
         (
             edit(
                 "issue_title_prefix = \"M39 build, area {area}:\"",
@@ -2301,6 +2310,7 @@ mod tool {
                     max_megabytes: Some(64),
                 },
                 stop_on_write_failure: false,
+                sessions_effort: None,
             }
         );
         let c = load(&with("= false", "= true")).unwrap();
@@ -2521,6 +2531,7 @@ mod tool {
                     max_megabytes: None,
                 },
                 stop_on_write_failure: true,
+                sessions_effort: None,
             },
             ToolConfig {
                 logs: Limits {
@@ -2532,6 +2543,7 @@ mod tool {
                     max_megabytes: Some(64),
                 },
                 stop_on_write_failure: false,
+                sessions_effort: None,
             },
         ] {
             let text = render_tool(&c);
@@ -2989,4 +3001,131 @@ fn an_account_refusal_names_the_keys() {
         e.contains("accounts.driver.user") && e.contains("accounts.build.user") && !e.contains(low),
         "{e}"
     );
+}
+
+// ---- the effort level (#123) ----
+
+mod effort {
+    use super::{edit, load_text};
+    use crate::common::{FIXTURE, TOOL_TOML};
+    use factoryctl::config::tool::{ToolConfig, parse_tool, render_tool};
+    use factoryctl::config::{ConfigError, Effort, EffortFrom, effort_in_force};
+    use std::path::Path;
+
+    const LEVELS: [(&str, Effort); 5] = [
+        ("low", Effort::Low),
+        ("medium", Effort::Medium),
+        ("high", Effort::High),
+        ("xhigh", Effort::Xhigh),
+        ("max", Effort::Max),
+    ];
+
+    fn build_with(level: &str) -> String {
+        edit(
+            "claude_args = []",
+            &format!("claude_args = []\neffort = \"{level}\""),
+        )
+    }
+
+    fn tool(level: Option<&str>) -> ToolConfig {
+        let base = TOOL_TOML.split("\n[sessions]").next().unwrap();
+        let text = match level {
+            Some(l) => format!("{base}\n[sessions]\neffort = \"{l}\"\n"),
+            None => base.to_string(),
+        };
+        parse_tool(&text, Path::new("t")).unwrap()
+    }
+
+    fn refused(r: Result<impl std::fmt::Debug, ConfigError>) -> String {
+        r.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn each_level_is_read_from_both_files() {
+        for (word, level) in LEVELS {
+            let build = load_text(&build_with(word)).unwrap();
+            assert_eq!(build.sessions.effort, Some(level));
+            assert_eq!(tool(Some(word)).sessions_effort, Some(level));
+        }
+        assert_eq!(load_text(FIXTURE).unwrap().sessions.effort, None);
+        assert_eq!(tool(None).sessions_effort, None);
+    }
+
+    #[test]
+    fn an_unknown_level_is_refused_naming_the_five() {
+        let build = refused(load_text(&build_with("ultra-secret")));
+        let text = format!(
+            "{}\n[sessions]\neffort = \"ultra-secret\"\n",
+            TOOL_TOML.split("\n[sessions]").next().unwrap()
+        );
+        let server = refused(parse_tool(&text, Path::new("t")));
+        for e in [build, server] {
+            assert!(e.contains("for effort"), "{e}");
+            for (word, _) in LEVELS {
+                assert!(e.contains(&format!("`{word}`")), "{word}: {e}");
+            }
+            assert!(!e.contains("ultra-secret"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_builds_level_wins_and_neither_is_refused() {
+        let unset = load_text(FIXTURE).unwrap();
+        let set = load_text(&build_with("low")).unwrap();
+        assert_eq!(
+            effort_in_force(&set, &tool(None)),
+            Ok((Effort::Low, EffortFrom::Build))
+        );
+        assert_eq!(
+            effort_in_force(&unset, &tool(Some("max"))),
+            Ok((Effort::Max, EffortFrom::Server))
+        );
+        assert_eq!(
+            effort_in_force(&set, &tool(Some("max"))),
+            Ok((Effort::Low, EffortFrom::Build))
+        );
+        let e = effort_in_force(&unset, &tool(None)).unwrap_err();
+        assert!(e.contains("[sessions] effort in the build's config"), "{e}");
+        assert!(
+            e.contains("[sessions] effort in /etc/factoryctl/factoryctl.toml"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn effort_in_claude_args_is_refused_in_both_spellings() {
+        for args in [r#"["--effort", "high"]"#, r#"["--effort=high"]"#] {
+            let e = refused(load_text(&edit(
+                "claude_args = []",
+                &format!("claude_args = {args}"),
+            )));
+            assert!(e.contains("must not contain --effort"), "{args}: {e}");
+            assert!(e.contains("[sessions] effort"), "{args}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_bare_double_dash_in_claude_args_is_refused() {
+        let e = refused(load_text(&edit(
+            "claude_args = []",
+            r#"claude_args = ["--model", "opus", "--"]"#,
+        )));
+        assert!(e.contains("must not contain --"), "{e}");
+        assert!(factoryctl::config::check_claude_arg("--").is_err());
+        assert!(factoryctl::config::check_claude_arg("--model").is_ok());
+    }
+
+    #[test]
+    fn an_unset_server_level_is_left_out_of_the_rendered_file() {
+        let none = render_tool(&tool(None));
+        assert!(!none.contains("[sessions]"), "{none}");
+        assert!(!none.contains("effort"), "{none}");
+        let set = tool(Some("xhigh"));
+        let text = render_tool(&set);
+        assert!(
+            text.contains("\n[sessions]\neffort = \"xhigh\"\n"),
+            "{text}"
+        );
+        assert_eq!(parse_tool(&text, Path::new("t")).unwrap(), set);
+    }
 }

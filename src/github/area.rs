@@ -11,6 +11,14 @@ use super::{Gh, GhError, Method, enc, get_all, get_pages};
 use crate::config::BuildConfig;
 use crate::service::escape_into;
 
+/// Whether `labels` holds `name`, ignoring ASCII case: GitHub's label names are
+/// case-insensitive, so a hand-made `Needs-Decision` is the build's `needs-decision` (as
+/// `ensure_labels` and `doctor`'s labels row read it). Every needs-decision check goes through
+/// this one function (final review, item 2).
+pub fn has_label(labels: &[String], name: &str) -> bool {
+    labels.iter().any(|l| l.eq_ignore_ascii_case(name))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AreaIssue {
     pub number: u64,

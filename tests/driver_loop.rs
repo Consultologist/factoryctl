@@ -6,6 +6,7 @@ mod common;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -29,7 +30,9 @@ use factoryctl::session::{
     Accepted, Body, DoctorRun, Interrupt, MAX_BODY, Ruling, SessionReply, SessionRun,
     SessionStarter, StartError, UpdateRun, Updated,
 };
-use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
+use factoryctl::state::{
+    Counts, DriverStatus, Mode, StatePaths, Stop, StopMode, read_stop, write_stop,
+};
 use factoryctl::tamper::{Checked, TamperFailure, Worktree};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -225,6 +228,9 @@ struct Watching<'a> {
     stop_at: Option<(usize, StopMode)>,
     /// Done to the state folder during the given call (from 1), before it returns.
     on_call: Vec<(usize, StateAction)>,
+    /// Done to the state folder at the first login check (`doctor_watched`), in the step after
+    /// a session: once the session has ended.
+    on_doctor: Cell<Option<StateAction>>,
     calls: Cell<usize>,
     used_during: RefCell<Vec<u32>>,
     /// `driver.json`'s session number and start during each call.
@@ -238,6 +244,7 @@ impl<'a> Watching<'a> {
             paths,
             stop_at: None,
             on_call: Vec::new(),
+            on_doctor: Cell::new(None),
             calls: Cell::new(0),
             used_during: RefCell::new(Vec::new()),
             status_during: RefCell::new(Vec::new()),
@@ -249,10 +256,11 @@ impl SessionStarter for Watching<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -292,6 +300,9 @@ impl SessionStarter for Watching<'_> {
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> factoryctl::session::DoctorRun {
+        if let Some(f) = self.on_doctor.take() {
+            f(self.paths);
+        }
         self.inner.doctor_watched(build, watch, now)
     }
 }
@@ -409,10 +420,11 @@ impl SessionStarter for CountSessions<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -672,6 +684,7 @@ fn run_with_tamper(
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     run_driver(&d, from)
 }
@@ -956,6 +969,7 @@ fn session_stop_removes_file() {
             reason: RunEndReason::StopSession,
             detail: String::new(),
             totals: unknown(1),
+            after: None,
         }
     );
 }
@@ -1005,6 +1019,7 @@ fn area_stop_waits_for_merge() {
             reason: RunEndReason::StopArea,
             detail: String::new(),
             totals: unknown(2),
+            after: None,
         }
     );
 }
@@ -1024,7 +1039,10 @@ fn area_stop_does_not_hide_a_block() {
     starter.inner.push_session(exited(0), &[]);
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(3, RunEndReason::Owner));
-    assert_eq!(read_stop(&w.paths).unwrap(), Some(StopMode::Area));
+    assert_eq!(
+        read_stop(&w.paths).unwrap(),
+        Some(Stop::from(StopMode::Area))
+    );
 }
 
 #[test]
@@ -1172,10 +1190,11 @@ impl SessionStarter for CopyingConfig<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -1483,6 +1502,7 @@ fn from_unknown_area_exits_5() {
             reason: RunEndReason::Setup,
             detail: "--from 99: not an area of build m39 (its areas: 07, 08)".into(),
             totals: none_used(),
+            after: None,
         }
     );
 }
@@ -2610,10 +2630,11 @@ impl SessionStarter for AfterReaderGone<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -2912,6 +2933,7 @@ fn abort_during_session_skips_the_gate() {
             reason: RunEndReason::StopAbort,
             detail: String::new(),
             totals: unknown(1),
+            after: None,
         }
     );
     assert!(!names(&w).contains(&"area_built".to_string()));
@@ -2931,7 +2953,10 @@ fn signal_during_session() {
         .push_session(interrupted_run(Interrupt::Signal), &[]);
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(1, RunEndReason::Interrupted));
-    assert_eq!(read_stop(&w.paths).unwrap(), Some(StopMode::Area));
+    assert_eq!(
+        read_stop(&w.paths).unwrap(),
+        Some(Stop::from(StopMode::Area))
+    );
     let evs = events(&w);
     let n = evs.len();
     assert!(matches!(
@@ -2949,6 +2974,7 @@ fn signal_during_session() {
             reason: RunEndReason::Interrupted,
             detail: String::new(),
             totals: unknown(1),
+            after: None,
         }
     );
     assert_eq!(
@@ -3146,10 +3172,11 @@ impl SessionStarter for Marking<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -3208,6 +3235,7 @@ fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts:
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -3419,6 +3447,7 @@ fn run_keep(w: &World, gh: &FakeGh, starter: &dyn SessionStarter, parts: &Parts)
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -3598,6 +3627,7 @@ fn saved_before_use() {
         fn update(
             &self,
             _: &str,
+            _area: &str,
             _: &dyn Fn() -> Option<Interrupt>,
             _now: &dyn Fn() -> String,
         ) -> Result<UpdateRun, StartError> {
@@ -3605,6 +3635,7 @@ fn saved_before_use() {
                 accepted: None,
                 answer: Ok(Updated::Current),
                 unjournaled: None,
+                worktree: None,
             })
         }
         fn session(
@@ -4772,10 +4803,11 @@ impl SessionStarter for Timed<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -5466,10 +5498,11 @@ impl SessionStarter for PendingAtDoctor<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -5926,6 +5959,7 @@ fn run_notified(
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -6261,6 +6295,7 @@ fn run_down_at(
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     let end = run_driver(&d, None);
     (end, down.seen.into_inner())
@@ -6539,6 +6574,7 @@ fn outage_waits_share_the_cap() {
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     let got = run_driver(&d, None);
     assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
@@ -6669,6 +6705,7 @@ fn claude_and_github_both_down() {
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     let got = run_driver(&d, None);
     let seen = down.seen.into_inner();
@@ -7626,10 +7663,11 @@ fn killed_in_the_step_checks_first() {
             fn update(
                 &self,
                 build: &str,
+                area: &str,
                 watch: &dyn Fn() -> Option<Interrupt>,
                 now: &dyn Fn() -> String,
             ) -> Result<UpdateRun, StartError> {
-                self.inner.update(build, watch, now)
+                self.inner.update(build, area, watch, now)
             }
             fn session(
                 &self,
@@ -7837,10 +7875,11 @@ impl SessionStarter for StampsAccepted<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -7916,6 +7955,36 @@ fn parts_with(tamper: Vec<Result<Checked, TamperFailure>>) -> Parts {
     }
 }
 
+/// What the update said it did to the area's worktree goes into the session's log, before the
+/// session's own output, as the build user's side's word (final review, item 4); an update that
+/// says nothing of it adds no line.
+#[test]
+fn the_update_s_worktree_line_is_in_the_session_log() {
+    const SAID: &str = "update: worktree /w/m39-area-07: found and left as it is";
+    for said in [Some(SAID), None] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update_run(Ok(UpdateRun {
+            accepted: None,
+            answer: Ok(Updated::Current),
+            unjournaled: None,
+            worktree: said.map(str::to_string),
+        }));
+        starter.push_session(exited(0), &["{\"type\":\"result\"}"]);
+        run(&w, gh, &starter, &Parts::good(), None);
+        let log = w.paths.session_log("07", w.clock.now());
+        let text = std::fs::read_to_string(&log).unwrap();
+        let line = format!("factoryctl-driver: the update said: {SAID}\n");
+        match said {
+            Some(_) => {
+                assert!(text.starts_with(&line), "{text}");
+                assert!(text.contains("result"), "{text}");
+            }
+            None => assert!(!text.contains("the update said"), "{text}"),
+        }
+    }
+}
+
 /// A build of one area and one session, no pull request: a run that starts its session ends on
 /// the limit.
 fn one_session() -> (World, FakeGh) {
@@ -7924,6 +7993,74 @@ fn one_session() -> (World, FakeGh) {
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
     (w, gh)
+}
+
+/// `session_started`'s effort level (#123), as the driver works it out from the build's config and
+/// the tool's own settings: the build's level wins, the server's is the fallback, and with a tool
+/// config that cannot be read the field is left out (final review, item 3).
+#[test]
+fn session_started_names_the_effort_level() {
+    use factoryctl::config::{Effort, EffortFrom};
+    use factoryctl::events::SessionEffort;
+    let server = format!(
+        "{}[sessions]\neffort = \"high\"\n",
+        tool_text("keep_days = 3650")
+    );
+    // Each case: its name, the build's level, the tool config's text (`None` as the world has
+    // it, empty for no file), and the field wanted.
+    type Case<'a> = (
+        &'a str,
+        Option<Effort>,
+        Option<&'a str>,
+        Option<SessionEffort>,
+    );
+    let cases: [Case; 4] = [
+        (
+            "the build's level wins",
+            Some(Effort::Low),
+            Some(&server),
+            Some(SessionEffort {
+                level: Effort::Low,
+                from: EffortFrom::Build,
+            }),
+        ),
+        (
+            "the server's as the fallback",
+            None,
+            Some(&server),
+            Some(SessionEffort {
+                level: Effort::High,
+                from: EffortFrom::Server,
+            }),
+        ),
+        ("neither: left out", None, None, None),
+        (
+            "the tool config cannot be read",
+            Some(Effort::Low),
+            Some(""),
+            None,
+        ),
+    ];
+    for (name, build, tool, want) in cases {
+        let (mut w, gh) = one_session();
+        w.cfg.sessions.effort = build;
+        match tool {
+            Some("") => std::fs::remove_file(&w.tool_config).unwrap(),
+            Some(text) => std::fs::write(&w.tool_config, text).unwrap(),
+            None => {}
+        }
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &[]);
+        run(&w, gh, &starter, &Parts::good(), None);
+        let got = events(&w)
+            .into_iter()
+            .find_map(|e| match e.event {
+                Event::SessionStarted { effort, .. } => Some(effort),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}: no session_started: {:?}", names(&w)));
+        assert_eq!(got, want, "{name}");
+    }
 }
 
 /// No session was started or counted.
@@ -7962,11 +8099,12 @@ impl SessionStarter for AtUpdate<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
         (self.on)(self.inner.update_count() + 1);
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -8071,6 +8209,7 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
                 accepted: None,
                 answer: Ok(Updated::FetchFailed("no route to host".into())),
                 unjournaled: None,
+                worktree: None,
             }),
         ),
         (
@@ -8079,6 +8218,7 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
                 accepted: None,
                 answer: Err("no route to host".into()),
                 unjournaled: None,
+                worktree: None,
             }),
         ),
         (
@@ -8091,6 +8231,7 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
                 accepted: None,
                 answer: Ok(Updated::NotMoved("no route to host".into())),
                 unjournaled: None,
+                worktree: None,
             }),
         ),
     ];
@@ -8411,6 +8552,7 @@ fn update_spends_the_accept_request() {
             accepted: accepted(NONCE, ".claude/settings.json"),
             answer,
             unjournaled: None,
+            worktree: None,
         }));
         starter.push_session(exited(0), &[]);
         let got = run(&w, gh, &starter, &Parts::good(), None);
@@ -8445,6 +8587,7 @@ fn update_accepting_another_request_stops() {
         accepted: accepted(NONCE, ".claude/settings.json"),
         answer: Ok(Updated::Current),
         unjournaled: None,
+        worktree: None,
     }));
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(3, RunEndReason::Owner));
@@ -8498,6 +8641,7 @@ fn stop_between_two_updates() {
                 accepted: None,
                 answer: Ok(Updated::FetchFailed("down".into())),
                 unjournaled: None,
+                worktree: None,
             }),
             behind(),
         ),
@@ -8507,6 +8651,7 @@ fn stop_between_two_updates() {
                 accepted: None,
                 answer: Ok(Updated::Current),
                 unjournaled: None,
+                worktree: None,
             }),
             Err(TamperFailure::Unreachable("down".into())),
         ),
@@ -8671,6 +8816,7 @@ fn move_logged_beside_a_foreign_accept() {
         accepted: accepted(NONCE, ".claude/settings.json"),
         answer: Ok(moved()),
         unjournaled: None,
+        worktree: None,
     }));
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(3, RunEndReason::Owner));
@@ -8918,32 +9064,96 @@ fn worktree_behind_is_logged_once() {
     );
 }
 
-/// No worktree: nothing is said before the area's first session, its retry included, and one line
-/// once it has had one. The run goes on.
+/// The session starts in the area's worktree, which the update makes (0.4.0, #121): none there
+/// after an update that made it (moved, current or not moved: the fetch worked) stops the run for
+/// the owner as `worktree`, before anything is counted, never a session in the checkout.
 #[test]
-fn absent_worktree_is_logged_after_the_first_session() {
-    for (sessions, want) in [(1, 0), (3, 1)] {
-        let mut w = world(&["07"]);
-        w.cfg.sessions.max_sessions = sessions;
-        let mut gh = FakeGh::new();
-        issues(&mut gh, &w.cfg, vec![vec![]]);
+fn absent_worktree_after_the_update_stops() {
+    let rows: Vec<(&str, Result<Updated, String>)> = vec![
+        ("current", Ok(Updated::Current)),
+        ("moved", Ok(moved())),
+        ("not moved", Ok(Updated::NotMoved("dirty".into()))),
+    ];
+    for (name, answer) in rows {
+        let (w, gh) = one_session();
         let starter = FakeStarter::new();
-        starter.push_session_err("cannot connect: refused");
-        for _ in 0..sessions {
-            starter.push_session(exited(0), &[]);
-        }
+        starter.push_update(answer);
         let parts = parts_with_worktree(vec![], vec![Ok(Worktree::Absent)]);
         let got = run(&w, gh, &starter, &parts, None);
-        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{sessions}");
-        assert_eq!(used(&w, "07"), sessions);
-        let logs = session_logs(&w);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::Worktree, "{name}");
+        let path = w.cfg.worktrees.join("m39-area-07");
         assert_eq!(
-            logs.matches("there is no worktree at").count(),
-            want,
-            "{logs}"
+            detail,
+            format!(
+                "there is no worktree at {} after an update that said it made it",
+                path.display()
+            ),
+            "{name}"
         );
-        assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+        assert_no_session(&w, &starter, name);
     }
+    assert!(!OwnerReason::Worktree.advice().is_empty());
+}
+
+/// After a failed fetch, or no answer, the update made no worktree: none there is tried again a
+/// minute later, as a failed update is, and the session starts once the next update made it.
+#[test]
+fn absent_worktree_after_a_failed_update_is_tried_again() {
+    for failure in [Ok(Updated::FetchFailed("down".into())), Err("down".into())] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(failure.clone());
+        starter.push_session(exited(0), &[]);
+        let parts = parts_with_worktree(vec![], vec![Ok(Worktree::Absent), Ok(Worktree::Current)]);
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{failure:?}");
+        assert_eq!(starter.update_count(), 2, "{failure:?}");
+        assert_eq!(w.clock.sleeps()[..1], [MINUTE], "{failure:?}");
+        assert_eq!(starter.calls().len(), 1, "{failure:?}");
+        assert_eq!(count_of(&w, "stopped_for_owner"), 0, "{failure:?}");
+    }
+}
+
+/// The update could not make the worktree (`worktree-failed`): the run stops for the owner as
+/// `worktree` at once, naming the folder and git's words, marked as the service's own and
+/// cleaned (#103); no tamper check, no session.
+#[test]
+fn worktree_failed_stops_for_the_owner() {
+    const SECRET: &str = "ghp_MADEUPTOKEN0000000000000000000000";
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update(Ok(Updated::WorktreeFailed(format!(
+        "git worktree add --no-track -b m39-area-07 x failed (exit 128): fatal: \
+         https://bot:{SECRET}@example.com/x is in the way"
+    ))));
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Worktree);
+    let path = w.cfg.worktrees.join("m39-area-07");
+    let head = format!(
+        "the update could not make or refresh the worktree {}; the service said: git worktree \
+         add --no-track -b m39-area-07 x failed (exit 128)",
+        path.display()
+    );
+    assert!(detail.starts_with(&head), "{detail}");
+    assert!(detail.ends_with("(unverified)"), "{detail}");
+    assert!(!detail.contains(SECRET), "{detail}");
+    assert_eq!(parts.tamper.0.calls(), 0);
+    assert_no_session(&w, &starter, "worktree-failed");
+}
+
+/// The update request names the area whose worktree it makes: the area of the session after it.
+#[test]
+fn update_names_the_area() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(starter.update_areas(), ["07"]);
 }
 
 // ---- the commit an area started from (final review, I1) ----
@@ -9169,11 +9379,12 @@ impl SessionStarter for MergeAtUpdate<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
         self.moved.set(true);
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -9261,6 +9472,7 @@ fn run_moving(
         tool_config_owner: nix::unistd::getuid().as_raw(),
         built_seen: Default::default(),
         journal_told: Default::default(),
+        named_stop: Default::default(),
     };
     run_driver(&d, None)
 }
@@ -12158,6 +12370,7 @@ fn journal_missed_is_notified_once_per_session() {
             accepted: None,
             answer: Ok(Updated::Current),
             unjournaled: Some("no journal socket".into()),
+            worktree: None,
         }));
         starter.push_session(unjournaled(SessionReply::Exited(0), "journal full"), &[]);
         let mut doctor = common::fixture_rows_pass();
@@ -12294,6 +12507,7 @@ fn journal_missed_before_a_failed_spend() {
         accepted: accepted(NONCE, "~/.gitconfig (changed)"),
         answer: Ok(Updated::Current),
         unjournaled: Some("journal full".into()),
+        worktree: None,
     }));
     let parts = Parts::good();
     run(&w, gh, &starter, &parts, None);
@@ -12313,6 +12527,7 @@ fn journal_missed_once_across_retries() {
             accepted: None,
             answer: Ok(Updated::Current),
             unjournaled: Some("no journal socket".into()),
+            worktree: None,
         }));
     }
     starter.push_session(
@@ -12327,4 +12542,639 @@ fn journal_missed_once_across_retries() {
     assert_eq!(starter.calls().len(), 1);
     assert_eq!(count_of(&w, "journal_missed"), 5);
     assert_eq!(journal_notices(&parts), 1);
+}
+
+// ---- the issue list, once per pass (0.4.0, #128) ----
+
+/// How many times the area issues' list was read.
+fn issue_list_reads(gh: &FakeGh) -> usize {
+    let list = format!("{R}/issues?labels=");
+    let calls = gh.calls();
+    calls
+        .iter()
+        .filter(|(_, p, _)| p.starts_with(&list))
+        .count()
+}
+
+/// The measurement of #128: the walk over twenty built areas to the first unbuilt one, its GitHub
+/// reads counted by kind and printed for CI's log. The walk is the look at the run's start and one
+/// pass (a look and an area pass) per area; no session is left, so it ends at area 21.
+#[test]
+fn a_run_over_twenty_built_areas_counts_its_reads() {
+    let ids: Vec<String> = (1..=21).map(|n| format!("{n:02}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut w = owner_issues(&ids);
+    w.cfg.sessions.max_sessions = 0;
+    let mut gh = FakeGh::new();
+    let built = [w.cfg.labels.built.as_str()];
+    let list = ids.iter().map(|&a| {
+        let labels: &[&str] = if a == "21" { &[] } else { &built };
+        by(issue(&w.cfg, a, labels), "owner")
+    });
+    let list: Vec<Value> = list.collect();
+    issues(&mut gh, &w.cfg, vec![list]);
+    for a in ids.iter().filter(|a| **a != "21") {
+        built_on_github(&mut gh, &w.cfg, a);
+    }
+    no_pr(&mut gh, &w.cfg, "21");
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+
+    let calls = gh.calls();
+    let pulls = |state: &str| {
+        let want = format!("{R}/pulls?state={state}&");
+        calls
+            .iter()
+            .filter(|(_, p, _)| p.starts_with(&want))
+            .count()
+    };
+    let (lists, merged, open) = (issue_list_reads(&gh), pulls("closed"), pulls("open"));
+    let comments = gh.comment_reads().len();
+    let all = calls.len() + comments;
+    // Straight to stderr, past the test harness's capture, so that CI's log shows the counts.
+    let _ = writeln!(
+        std::io::stderr(),
+        "20 built areas and 1 unbuilt, GitHub reads: issue list {lists}, merged PRs {merged}, \
+         comments {comments}, open PRs {open}, all {all}"
+    );
+    // The start's look and 21 passes. The start's look reads the merged PR of all 20 built
+    // areas; later looks skip those, so each pass reads only its own area's (the built check for
+    // 01 to 20, and area 21's "no open PR" check). The comments are the unbuilt area's, once per
+    // look.
+    assert_eq!(lists, 22);
+    assert_eq!(merged, 20 + 21);
+    assert_eq!(comments, 22);
+}
+
+/// The merged-PR reads of `area` so far.
+fn merged_pr_reads(gh: &FakeGh, cfg: &BuildConfig, area: &str) -> usize {
+    let want = pulls_path(cfg, area, "closed");
+    gh.calls().iter().filter(|(_, p, _)| *p == want).count()
+}
+
+/// An area found built is not read again by the run's later looks (0.4.0, #128): only the
+/// start's look and its own pass read its merged PR. Nothing is kept for the next run.
+#[test]
+fn a_look_skips_the_merged_pr_of_an_area_found_built_in_this_run() {
+    let mut w = world(&["07", "08"]);
+    w.cfg.sessions.max_sessions = 0;
+    let mut gh = FakeGh::new();
+    let list = vec![
+        issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+        issue(&w.cfg, "08", &[]),
+    ];
+    issues(&mut gh, &w.cfg, vec![list]);
+    built_on_github(&mut gh, &w.cfg, "07");
+    no_pr(&mut gh, &w.cfg, "08");
+    for run in 1..=2 {
+        let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+        // Three looks (the start, 07's pass, 08's pass), and two reads: the start's look and
+        // 07's pass.
+        assert_eq!(merged_pr_reads(&gh, &w.cfg, "07"), 2 * run);
+    }
+}
+
+/// A built area whose merged PR is gone during the run: the looks no longer notice, and its own
+/// pass still does, before any session.
+#[test]
+fn a_built_area_that_lost_its_merged_pr_is_found_by_its_own_pass() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    let built = issue(&w.cfg, "07", &[&w.cfg.labels.built]);
+    issues(&mut gh, &w.cfg, vec![vec![built]]);
+    // Merged for the start's look, gone from then on.
+    built_on_github(&mut gh, &w.cfg, "07");
+    let closed = pulls_path(&w.cfg, "07", "closed");
+    gh.on(Method::Get, &closed, Ok(json!([])));
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::LabelWithoutMerge);
+    assert_eq!(merged_pr_reads(&gh, &w.cfg, "07"), 2);
+    assert!(starter.calls().is_empty());
+}
+
+/// The look's list serves its pass: one read for each look (at the start, in each pass, just
+/// before a session and after it), whatever the number of areas, and none more.
+#[test]
+fn the_issue_list_is_read_once_per_pass() {
+    let mut w = world(&["07", "08"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    let list = vec![
+        issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+        issue(&w.cfg, "08", &[]),
+    ];
+    issues(&mut gh, &w.cfg, vec![list]);
+    built_on_github(&mut gh, &w.cfg, "07");
+    no_pr(&mut gh, &w.cfg, "08");
+    let starter = finishing(1);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 1);
+    // The start; area 07's pass; area 08's two passes; the looks just before and just after its
+    // session.
+    assert_eq!(issue_list_reads(&gh), 6);
+}
+
+/// The issue list is the look's read (0.4.0, #128): tried three times, a minute apart, before the
+/// owner is needed; one failure is read again and the run goes on.
+#[test]
+fn the_looks_issue_list_is_tried_three_times() {
+    let bad = || GhError {
+        status: Some(502),
+        message: "Bad Gateway".into(),
+        kind: factoryctl::github::GhErrorKind::Other,
+    };
+    for failures in [1, 3] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        // Scripted before the list itself, so answered first.
+        for _ in 0..failures {
+            let first = format!("{}#0", issues_path(&w.cfg));
+            gh.on(Method::Get, &first, Err(bad()));
+        }
+        let built = issue(&w.cfg, "07", &[&w.cfg.labels.built]);
+        issues(&mut gh, &w.cfg, vec![vec![built]]);
+        built_on_github(&mut gh, &w.cfg, "07");
+        let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+        if failures == 1 {
+            assert_eq!(got, end(0, RunEndReason::Built));
+            assert_eq!(w.clock.sleeps(), [MINUTE]);
+        } else {
+            assert_eq!(got, end(3, RunEndReason::Owner));
+            assert_eq!(w.clock.sleeps(), [MINUTE; 2]);
+            assert_eq!(issue_list_reads(&gh), 3);
+            let (reason, detail) = owner_event(&w);
+            assert_eq!(reason, OwnerReason::GithubError);
+            assert_eq!(
+                detail,
+                "finding the areas' issues: GitHub: Bad Gateway (HTTP 502)"
+            );
+        }
+    }
+}
+
+// ---- 0.4.0, #114: a stop naming an area ----
+
+fn stop_cleared(w: &World) -> Vec<(String, String)> {
+    events(w)
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::StopCleared { stop, detail } => Some((stop.clone(), detail.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `stop area --after 08` given while 07 runs: 07 is merged, 08 runs and is merged, and the
+/// driver stops before 09, exit 0, `run_ended` naming 08, the file gone.
+#[test]
+fn area_stop_after_a_named_area() {
+    let w = world(&["07", "08", "09"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![
+            vec![],
+            vec![issue(&w.cfg, "07", &[])],
+            vec![
+                issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+                issue(&w.cfg, "08", &[]),
+                issue(&w.cfg, "09", &[]),
+            ],
+        ],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    gate_passes(&mut gh, &w.cfg, "08", vec![merged_ok()]);
+    built_on_github(&mut gh, &w.cfg, "07");
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| std::fs::write(p.stop(), "area after 08\n").unwrap())];
+    starter.inner.push_session(exited(0), &[]);
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopArea));
+    assert_eq!(
+        starter.inner.calls(),
+        [
+            ("m39".to_string(), "07".to_string()),
+            ("m39".to_string(), "08".to_string())
+        ]
+    );
+    assert!(!w.paths.stop().exists());
+    assert_eq!(
+        names(&w),
+        [
+            "run_started",
+            "session_started",
+            "session_ended",
+            "area_built",
+            "session_started",
+            "session_ended",
+            "area_built",
+            "run_ended"
+        ]
+    );
+    assert_eq!(
+        last_event(&w),
+        Event::RunEnded {
+            exit_code: 0,
+            reason: RunEndReason::StopArea,
+            detail: String::new(),
+            totals: unknown(2),
+            after: Some("08".into()),
+        }
+    );
+}
+
+/// Choice 9: `stop session --after 08` given while 07 runs lets 07's session end and 07 be
+/// merged, then stops when 08's first session ends, before its gate pass.
+#[test]
+fn session_stop_after_a_named_area() {
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![
+            vec![],
+            vec![issue(&w.cfg, "07", &[])],
+            vec![
+                issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+                issue(&w.cfg, "08", &[]),
+            ],
+        ],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    built_on_github(&mut gh, &w.cfg, "07");
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| {
+        std::fs::write(p.stop(), "session after 08\n").unwrap()
+    })];
+    starter.inner.push_session(exited(0), &[]);
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert_eq!(starter.calls.get(), 2);
+    assert!(!w.paths.stop().exists());
+    assert_eq!(
+        names(&w),
+        [
+            "run_started",
+            "session_started",
+            "session_ended",
+            "area_built",
+            "session_started",
+            "session_ended",
+            "run_ended"
+        ]
+    );
+    assert_eq!(
+        last_event(&w),
+        Event::RunEnded {
+            exit_code: 0,
+            reason: RunEndReason::StopSession,
+            detail: String::new(),
+            totals: unknown(2),
+            after: Some("08".into()),
+        }
+    );
+}
+
+/// Choice 9: a session already running when the stop naming its area is given counts: the run
+/// stops when it ends.
+#[test]
+fn session_stop_after_the_running_area() {
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| {
+        std::fs::write(p.stop(), "session after 07\n").unwrap()
+    })];
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert_eq!(starter.calls.get(), 1);
+    assert!(!w.paths.stop().exists());
+    match last_event(&w) {
+        Event::RunEnded { after, .. } => assert_eq!(after.as_deref(), Some("07")),
+        e => panic!("{e:?}"),
+    }
+}
+
+/// A `session` stop naming an area that is pending before any of its sessions does not stop
+/// the run before one: the session runs, then the run stops.
+#[test]
+fn session_stop_named_before_the_run_waits_for_a_session() {
+    let w = world(&["07"]);
+    std::fs::write(w.paths.stop(), "session after 07\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert_eq!(starter.calls().len(), 1);
+}
+
+/// Choice 9: a wait in the named area ends the run too (a GitHub outage at the start, here).
+#[test]
+fn session_stop_after_the_area_ends_its_wait() {
+    let w = world(&["07"]);
+    std::fs::write(w.paths.stop(), "session after 07\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    let starter = FakeStarter::new();
+    let parts = Parts::good();
+    let hit: Hit = |w| w.starts_with(&format!("GET {R}/issues?labels="));
+    let (got, _) = run_down(
+        &w,
+        &gh,
+        GhErrorKind::Unreachable,
+        hit,
+        6,
+        vec![],
+        &starter,
+        &parts,
+    );
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert!(starter.calls().is_empty());
+    assert!(!w.paths.stop().exists());
+    assert!(
+        slept(&w) < Duration::from_secs(3600),
+        "the wait went on: {:?}",
+        slept(&w)
+    );
+    match last_event(&w) {
+        Event::RunEnded { after, .. } => assert_eq!(after.as_deref(), Some("07")),
+        e => panic!("{e:?}"),
+    }
+}
+
+/// Choice 8: a run started past the named area (`--from`) clears the stop, says so, and goes on.
+#[test]
+fn named_stop_started_past_is_cleared() {
+    for stop in ["area after 07", "session after 07"] {
+        let w = world(&["07", "08"]);
+        std::fs::write(w.paths.stop(), format!("{stop}\n")).unwrap();
+        let mut gh = FakeGh::new();
+        issues(
+            &mut gh,
+            &w.cfg,
+            vec![vec![issue(&w.cfg, "08", &[&w.cfg.labels.built])]],
+        );
+        built_on_github(&mut gh, &w.cfg, "08");
+        let starter = FakeStarter::new();
+        let parts = Parts::good();
+        let got = run(&w, gh, &starter, &parts, Some("08"));
+        assert_eq!(got, end(0, RunEndReason::Built), "{stop}");
+        assert!(!w.paths.stop().exists(), "{stop}");
+        assert_eq!(
+            stop_cleared(&w),
+            [(
+                stop.to_string(),
+                "the run started after area 07, so it never goes through it".to_string()
+            )],
+            "{stop}"
+        );
+        let sent = parts.notifier.sent.lock().unwrap().clone();
+        assert!(
+            sent.iter().any(|(_, m)| m.contains(&format!(
+                "stop `{stop}` cleared: it cannot act: the run started after area 07"
+            ))),
+            "{stop}: {sent:?}"
+        );
+        match last_event(&w) {
+            Event::RunEnded { after, .. } => assert_eq!(after, None, "{stop}"),
+            e => panic!("{e:?}"),
+        }
+    }
+}
+
+/// Choice 8: a stop naming the last area never acts: the run that builds it clears it.
+#[test]
+fn named_stop_on_the_last_area_is_cleared() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| std::fs::write(p.stop(), "area after 07\n").unwrap())];
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(!w.paths.stop().exists());
+    assert_eq!(
+        stop_cleared(&w),
+        [(
+            "area after 07".to_string(),
+            "the run built its last area without the stop acting".to_string()
+        )]
+    );
+    assert_eq!(
+        names(&w),
+        [
+            "run_started",
+            "session_started",
+            "session_ended",
+            "area_built",
+            "stop_cleared",
+            "run_ended"
+        ]
+    );
+}
+
+/// Fix round 1: a `session` stop whose area this run went through with no session of it ending
+/// (its session's end was missed: the last run was stopped before the step that obeys it, and
+/// this run merges the area without a session) is obeyed before the next area's first session,
+/// never cleared.
+#[test]
+fn session_stop_on_a_passed_area_is_obeyed_not_cleared() {
+    let w = world(&["07", "08"]);
+    std::fs::write(w.paths.stop(), "session after 07\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![issue(&w.cfg, "07", &[]), issue(&w.cfg, "08", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert!(starter.calls().is_empty(), "08's first session ran");
+    assert!(!w.paths.stop().exists());
+    assert!(stop_cleared(&w).is_empty());
+    assert_eq!(
+        names(&w),
+        ["run_started", "area_built", "run_ended"],
+        "07 merged, then the stop"
+    );
+    match last_event(&w) {
+        Event::RunEnded { after, .. } => assert_eq!(after.as_deref(), Some("07")),
+        e => panic!("{e:?}"),
+    }
+}
+
+/// Fix round 1: a stop naming an area no longer in the build, met mid-run, acts as the plain
+/// stop of its mode: `session` when the running session ends, `area` once the area is merged.
+/// Never cleared with `stop_cleared`.
+#[test]
+fn named_stop_on_a_gone_area_is_a_plain_stop() {
+    // `session after 99`, written during 07's session: the run stops when it ends.
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| {
+        std::fs::write(p.stop(), "session after 99\n").unwrap()
+    })];
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert_eq!(starter.calls.get(), 1);
+    assert!(stop_cleared(&w).is_empty());
+    assert!(!w.paths.stop().exists());
+
+    // `area after 99`, written during 07's session: 07 is merged, then the run stops before 08.
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![
+            vec![],
+            vec![issue(&w.cfg, "07", &[])],
+            vec![
+                issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+                issue(&w.cfg, "08", &[]),
+            ],
+        ],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    built_on_github(&mut gh, &w.cfg, "07");
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| std::fs::write(p.stop(), "area after 99\n").unwrap())];
+    starter.inner.push_session(exited(0), &[]);
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopArea));
+    assert_eq!(starter.calls.get(), 1, "07's session, none of 08");
+    assert!(names(&w).contains(&"area_built".to_string()));
+    assert!(stop_cleared(&w).is_empty());
+    assert!(!w.paths.stop().exists());
+}
+
+/// Fix round 1: a failed session's wait (a usage limit, the `pause` path) ends on `session
+/// after <its area>` written during the wait.
+#[test]
+fn session_stop_after_the_area_ends_a_limit_wait() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, None));
+    let paths = w.paths.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+        std::fs::write(paths.stop(), "session after 07\n").unwrap()
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert_eq!(starter.calls.get(), 1);
+    assert!(slept(&w) <= MINUTE, "{:?}", slept(&w));
+    assert!(names(&w).contains(&"session_wait_started".to_string()));
+    assert!(!w.paths.stop().exists());
+    match last_event(&w) {
+        Event::RunEnded { after, .. } => assert_eq!(after.as_deref(), Some("07")),
+        e => panic!("{e:?}"),
+    }
+}
+
+/// Fix round 1: a stop file made unreadable along the named-stop paths (after a session, and in
+/// a wait) still stops the run for the owner.
+#[test]
+fn corrupt_stop_on_the_named_paths_needs_owner() {
+    // After a session: the step after it ignores the read, and the top of the next step stops.
+    let w = world(&["07"]);
+    std::fs::write(w.paths.stop(), "session after 07\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| std::fs::write(p.stop(), "session after\n").unwrap())];
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("\"session after\""), "{detail}");
+
+    // In a wait.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, None));
+    let paths = w.paths.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+        std::fs::write(paths.stop(), "session after 07 08\n").unwrap()
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("\"session after 07 08\""), "{detail}");
+}
+
+/// An `area` stop naming an area still to come is kept while earlier areas run.
+#[test]
+fn area_stop_after_a_later_area_is_kept() {
+    let w = world(&["07", "08", "09"]);
+    std::fs::write(w.paths.stop(), "area after 09\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    // 08's look finds no issue for it after the merge: the session count runs out there.
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_ne!(got.reason, RunEndReason::StopArea);
+    assert!(stop_cleared(&w).is_empty());
+    assert_eq!(
+        read_stop(&w.paths).unwrap(),
+        Some(Stop {
+            mode: StopMode::Area,
+            after: Some("09".into())
+        })
+    );
+}
+
+/// Choice 9: a `session` stop given after the area's session ended (here during the step after
+/// it) waits for the next session of the area to end.
+#[test]
+fn session_stop_given_after_a_session_waits_for_the_next() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = Watching::new(&w.paths);
+    starter.on_doctor.set(Some(|p| {
+        std::fs::write(p.stop(), "session after 07\n").unwrap()
+    }));
+    starter.inner.push_session(exited(0), &[]);
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert!(starter.on_doctor.take().is_none(), "the login check ran");
+    assert_eq!(starter.calls.get(), 2);
+    assert!(!w.paths.stop().exists());
 }

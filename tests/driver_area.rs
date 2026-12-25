@@ -3,13 +3,14 @@
 
 mod common;
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::time::Duration;
 
 use factoryctl::config::{Author, BuildConfig};
 use factoryctl::driver::{Next, area_pass};
 use factoryctl::events::{OwnerReason, WaitReason};
 use factoryctl::gate::run::Clock;
+use factoryctl::github::area::{AreaIssue, area_issues};
 use factoryctl::github::fake::{FakeGh, comment, comments_answer, first_page};
 use factoryctl::github::{GhError, Method, parse_time};
 use factoryctl::protected::Protected;
@@ -30,22 +31,16 @@ const MERGED_DETAIL: &str = "repos/Consultologist/Consultologist-Blazor/pulls/22
 const MERGE_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
 const REPAIRED_HEAD: &str = "1111111111111111111111111111111111111111";
 
-/// A clock whose `sleep` advances `now` and is logged.
+/// A clock whose `sleep` advances `now`.
 struct FakeClock {
     now: Cell<OffsetDateTime>,
-    sleeps: RefCell<Vec<Duration>>,
 }
 
 impl FakeClock {
     fn new() -> FakeClock {
         FakeClock {
             now: Cell::new(parse_time("2026-11-20T12:00:00Z").unwrap()),
-            sleeps: RefCell::new(Vec::new()),
         }
-    }
-
-    fn sleeps(&self) -> Vec<Duration> {
-        self.sleeps.borrow().clone()
     }
 }
 
@@ -58,7 +53,6 @@ impl Clock for FakeClock {
     }
 
     fn sleep(&self, d: Duration) {
-        self.sleeps.borrow_mut().push(d);
         self.now
             .set(self.now.get() + time::Duration::try_from(d).unwrap());
     }
@@ -190,13 +184,20 @@ impl Script {
     }
 }
 
+/// The area's issues as the pass's look reads them.
+fn found(gh: &FakeGh, cfg: &BuildConfig) -> Vec<AreaIssue> {
+    area_issues(gh, cfg, AREA).unwrap()
+}
+
 fn pass(gh: &FakeGh, cfg: &BuildConfig, protected: &Protected) -> Next {
+    let found = found(gh, cfg);
     area_pass(
         gh,
         &FakeClock::new(),
         cfg,
         protected,
         AREA,
+        &found,
         &record(),
         &StatePaths::for_build(cfg),
     )
@@ -269,19 +270,23 @@ fn label_without_merge_needs_owner() {
 #[test]
 fn needs_decision_needs_owner() {
     let (_t, cfg, protected) = m39();
-    let mut script = Script::good(&cfg);
-    script.issues = Ok(issue(&cfg, &["needs-decision"]));
-    let gh = script.fake(&cfg);
-    let got = pass(&gh, &cfg, &protected);
-    assert_eq!(
-        got,
-        Next::NeedsOwner(
-            OwnerReason::NeedsDecision,
-            None,
-            "issue #5 is labelled needs-decision".to_string()
-        )
-    );
-    assert!(writes(&gh).is_empty());
+    // In any case: GitHub's label names are case-insensitive (final review, item 2).
+    for name in ["needs-decision", "Needs-Decision"] {
+        let mut script = Script::good(&cfg);
+        script.issues = Ok(issue(&cfg, &[name]));
+        let gh = script.fake(&cfg);
+        let got = pass(&gh, &cfg, &protected);
+        assert_eq!(
+            got,
+            Next::NeedsOwner(
+                OwnerReason::NeedsDecision,
+                None,
+                "issue #5 is labelled needs-decision".to_string()
+            ),
+            "{name}"
+        );
+        assert!(writes(&gh).is_empty(), "{name}");
+    }
 }
 
 /// The built check comes first: a built area labelled needs-decision is still built.
@@ -400,6 +405,7 @@ fn ruling_means_session() {
         &cfg,
         &protected,
         AREA,
+        &found(&gh, &cfg),
         &unread,
         &StatePaths::for_build(&cfg),
     );
@@ -412,6 +418,7 @@ fn ruling_means_session() {
         &cfg,
         &protected,
         AREA,
+        &found(&gh, &cfg),
         &read,
         &StatePaths::for_build(&cfg),
     );
@@ -777,13 +784,7 @@ fn protected_path_needs_owner() {
 fn github_error_needs_owner() {
     let (_t, cfg, protected) = m39();
     type Edit = fn(&mut Script, &BuildConfig);
-    let rows: [(&str, Edit, &str, Option<u64>); 4] = [
-        (
-            "issue lookup",
-            |s, _| s.issues = http(403, "rate limit"),
-            "finding the issue of area 03",
-            None,
-        ),
+    let rows: [(&str, Edit, &str, Option<u64>); 3] = [
         (
             "built check",
             |s, c| {
@@ -952,71 +953,6 @@ fn merge_commit_read_error_needs_owner() {
         other => panic!("want NeedsOwner(GithubError) reading PR #22, got {other:?}"),
     }
     assert!(writes(&gh).is_empty());
-}
-
-/// One failed lookup is tried again after a minute.
-#[test]
-fn area_lookup_retried_then_ok() {
-    let (_t, cfg, protected) = m39();
-    let mut script = Script::good(&cfg);
-    script.issues = http(502, "Bad Gateway");
-    let mut gh = script.fake(&cfg);
-    gh.on(Method::Get, &issues_path(&cfg), Ok(issue(&cfg, &[])));
-    let clock = FakeClock::new();
-    let got = area_pass(
-        &gh,
-        &clock,
-        &cfg,
-        &protected,
-        AREA,
-        &record(),
-        &StatePaths::for_build(&cfg),
-    );
-    assert_eq!(
-        got,
-        Next::Merged {
-            pr: 12,
-            merge_sha: "merge-commit".to_string(),
-            head_sha: HEAD.to_string(),
-            pins: vec![],
-            squashed: vec![],
-        }
-    );
-    assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
-}
-
-/// Three failures in a row: the owner is needed, after exactly two waits.
-#[test]
-fn area_lookup_three_failures_needs_owner() {
-    let (_t, cfg, protected) = m39();
-    let mut script = Script::good(&cfg);
-    script.issues = http(502, "Bad Gateway");
-    let gh = script.fake(&cfg);
-    let clock = FakeClock::new();
-    let got = area_pass(
-        &gh,
-        &clock,
-        &cfg,
-        &protected,
-        AREA,
-        &record(),
-        &StatePaths::for_build(&cfg),
-    );
-    assert_eq!(
-        got,
-        Next::NeedsOwner(
-            OwnerReason::GithubError,
-            None,
-            "finding the issue of area 03: GitHub: Bad Gateway (HTTP 502)".to_string()
-        )
-    );
-    assert_eq!(clock.sleeps(), [Duration::from_secs(60); 2]);
-    let tries = gh
-        .calls()
-        .iter()
-        .filter(|(_, p, _)| *p == issues_path(&cfg))
-        .count();
-    assert_eq!(tries, 3);
 }
 
 // ---- submodule pins (0.3.0, plan 3, Task 1: #65, #66) ----

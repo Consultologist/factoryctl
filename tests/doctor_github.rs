@@ -143,9 +143,10 @@ fn defaults(gh: &mut FakeGh) {
     );
 }
 
-/// The repository's own answer: squash merges allowed.
+/// The repository's own answer: squash merges allowed, `main` the default branch.
 fn repository(gh: &mut FakeGh, allow_squash: Value) {
-    let mut answer = json!({"full_name": "Consultologist/Consultologist-Blazor"});
+    let mut answer = json!({"full_name": "Consultologist/Consultologist-Blazor",
+                            "default_branch": "main"});
     if !allow_squash.is_null() {
         answer["allow_squash_merge"] = allow_squash;
     }
@@ -222,13 +223,14 @@ fn all_pass() {
         "interaction limits",
         "workflow permissions",
         "checks: write",
+        "workflow writes",
         "integration branch",
         "labels",
         "squash merges",
     ] {
         assert!(line(&out, "✓", name).is_some(), "no ✓ {name} in:\n{out}");
     }
-    assert_eq!(out.lines().count(), 9, "{out}");
+    assert_eq!(out.lines().count(), 10, "{out}");
 }
 
 #[test]
@@ -422,6 +424,93 @@ fn environment_policy_naming_another_branch_fails() {
         "environments",
         &["deploy", "Consultologist/consultologist-agents", "m39-*"],
     );
+}
+
+// ---- environments: secrets the driver token may not read (0.4.0, #124) ----
+
+/// Environments `names` of the build's repository, each with selected deployment rules.
+fn listed(gh: &mut FakeGh, names: &[&str]) {
+    let envs: Vec<Value> = names
+        .iter()
+        .map(|n| json!({"name": n, "deployment_branch_policy": null}))
+        .collect();
+    gh.on(
+        Method::Get,
+        &format!("{R}/environments?{PAGE}"),
+        Ok(json!({"total_count": envs.len(), "environments": envs})),
+    );
+}
+
+fn secrets_refused(gh: &mut FakeGh, env: &str, message: &str) {
+    gh.on(
+        Method::Get,
+        &format!("{R}/environments/{env}/secrets"),
+        Err(GhError {
+            message: message.to_string(),
+            ..status(403)
+        }),
+    );
+}
+
+const TOKEN_REFUSAL: &str = "Resource not accessible by personal access token";
+
+#[test]
+fn environment_secrets_token_403_warns() {
+    let mut gh = FakeGh::new();
+    listed(&mut gh, &["production"]);
+    secrets_refused(&mut gh, "production", TOKEN_REFUSAL);
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    let owner = cfg().gate.owner;
+    assert_line(
+        &out,
+        "!",
+        "environments",
+        &[
+            "environment production of Consultologist/Consultologist-Blazor's secrets",
+            "Environments: read-only (/usr/share/doc/factoryctl/docs/07-build-server.md)",
+            &format!(
+                "check production of Consultologist/Consultologist-Blazor by hand as {owner} \
+                 (Settings, Environments)"
+            ),
+        ],
+    );
+    assert!(line(&out, "✓", "environments").is_none(), "{out}");
+}
+
+#[test]
+fn environment_secrets_other_403_fails() {
+    let mut gh = FakeGh::new();
+    listed(&mut gh, &["production"]);
+    secrets_refused(&mut gh, "production", "API rate limit exceeded for user");
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(
+        &out,
+        "✗",
+        "environments",
+        &["environments/production/secrets", "HTTP 403"],
+    );
+    assert!(line(&out, "!", "environments").is_none(), "{out}");
+}
+
+#[test]
+fn environment_403_does_not_hide_the_next() {
+    let mut gh = FakeGh::new();
+    listed(&mut gh, &["production", "staging"]);
+    secrets_refused(&mut gh, "production", TOKEN_REFUSAL);
+    gh.on(
+        Method::Get,
+        &format!("{R}/environments/staging/secrets"),
+        Ok(json!({"total_count": 1, "secrets": []})),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "!", "environments", &["production"]);
+    assert_line(&out, "✗", "environments", &["staging", "any branch"]);
 }
 
 // ---- environments: deployments from a tag or the integration branch (0.3.0, #68) ----
@@ -1169,6 +1258,397 @@ fn workflow_unreadable_content_fails() {
     let (out, failed) = report(&gh);
     assert!(failed);
     assert_line(&out, "✗", "checks: write", &["ci.yml"]);
+}
+
+// ---- workflow writes (0.4.0, #131) ----
+
+/// The report when the base branch's only workflow, `ci.yml`, is `text`.
+fn writes(text: &str) -> (String, bool) {
+    let mut gh = FakeGh::new();
+    workflow(&mut gh, "ci.yml", text);
+    defaults(&mut gh);
+    report(&gh)
+}
+
+/// `branch` has one workflow of its own, `name`, holding `text`.
+fn branch_workflow(gh: &mut FakeGh, branch: &str, name: &str, text: &str) {
+    let path = format!(".github/workflows/{name}");
+    gh.on(
+        Method::Get,
+        &format!("{R}/contents/.github/workflows?ref={branch}"),
+        Ok(json!([{"type": "file", "name": name, "path": path}])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/contents/{path}?ref={branch}"),
+        Ok(json!({"type": "file", "encoding": "base64", "content": b64(text.as_bytes())})),
+    );
+}
+
+#[test]
+fn workflow_writes_fails_naming_file_branch_and_grant() {
+    let pr = "pull-requests: write";
+    let contents = "contents: write";
+    let all = "write-all";
+    let job = "jobs:\n  build:\n    runs-on: ubuntu-latest\n    permissions:\n      \
+               pull-requests: write\n    steps:\n      - run: true\n";
+    let cases: Vec<(String, &str)> =
+        vec![
+        (format!("on: pull_request\npermissions:\n  contents: read\n{job}"), pr),
+        ("on:\n  push:\n    branches: [main]\npermissions:\n  contents: write\n".into(), contents),
+        ("on: [release, push]\npermissions: write-all\n".into(), all),
+        ("on:\n- push\npermissions: { contents: write }\n".into(), contents),
+        (
+            "\"on\":\n  'pull_request':\n'permissions' :  \n    \"contents\":   'write'  # why\n"
+                .into(),
+            contents,
+        ),
+        (
+            "---\non: [\n  workflow_dispatch,\n  issue_comment\n  ]\npermissions: {\n  \
+             pull-requests: \"write\",\n  }\n"
+                .into(),
+            pr,
+        ),
+        (
+            "on: push\npermissions: {}\njobs:\n  a:\n    permissions: write-all\n".into(),
+            all,
+        ),
+    ];
+    for event in [
+        "pull_request_review",
+        "pull_request_review_comment",
+        "workflow_run",
+        "check_run",
+        "check_suite",
+    ] {
+        let text = format!("on:\n  {event}:\npermissions:\n  contents: write\n");
+        let (out, failed) = writes(&text);
+        assert!(failed, "{event}\n{out}");
+        assert_line(&out, "✗", "workflow writes", &["ci.yml", "main", contents]);
+    }
+    for (text, grant) in cases {
+        let (out, failed) = writes(&text);
+        assert!(failed, "{text}\n{out}");
+        assert_line(
+            &out,
+            "✗",
+            "workflow writes",
+            &["ci.yml", "main", grant, "Remove"],
+        );
+    }
+}
+
+#[test]
+fn workflow_writes_pull_request_target_alone_fails() {
+    let (out, failed) = writes("on: pull_request_target\npermissions:\n  contents: read\n");
+    assert!(failed, "{out}");
+    assert_line(
+        &out,
+        "✗",
+        "workflow writes",
+        &["ci.yml", "main", "pull_request_target"],
+    );
+}
+
+#[test]
+fn workflow_writes_passes() {
+    for text in [
+        "on:\n  release:\n    types: [published]\npermissions:\n  contents: write\n",
+        "on: workflow_dispatch\npermissions: write-all\n",
+        "on: release\n",
+        "on: push\npermissions:\n  id-token: write\n  checks: write\n",
+        "on: pull_request\npermissions:\n  contents: read\n",
+        "on: push\npermissions: read-all\n",
+        "on: push\njobs:\n  a:\n    permissions: {}\n  b:\n    permissions:\n      contents: none\n",
+        // A comment and a step's script are not grants.
+        "on: push\n# contents: write\npermissions:\n  contents: read\njobs:\n  a:\n    steps:\n      \
+         - run: |\n          permissions: write-all\n",
+    ] {
+        let (out, failed) = writes(text);
+        assert!(!failed, "{text}\n{out}");
+        assert_line(&out, "✓", "workflow writes", &[]);
+    }
+}
+
+#[test]
+fn workflow_writes_unreadable_fails() {
+    for text in [
+        // The triggers.
+        "on: *events\n",
+        "on: {push: {}}\n",
+        "on:\npermissions: {}\n",
+        "on: [push\n",
+        "{on: release}\n",
+        "on: release\non: push\n",
+        "on: release\n---\non: push\n",
+        "permissions:\n  contents: write\n",
+        // The permissions.
+        "on: push\npermissions: *p\n",
+        "on: push\npermissions:\n  contents: *w\n",
+        "on: push\npermissions:\n  <<: *p\n",
+        "on: push\npermissions:\n  contents: >-\n    write\n",
+        "on: push\npermissions:\n",
+        "on: push\njobs: {a: {permissions: write-all}}\n",
+        "on: push\npermissions: {}\njobs:\n  a: {permissions: write-all}\n",
+    ] {
+        let (out, failed) = writes(text);
+        assert!(failed, "{text}\n{out}");
+        assert_line(&out, "✗", "workflow writes", &["ci.yml", "main", "cannot"]);
+    }
+}
+
+/// A job with no `permissions:` key, under none at the top, has the repository's default.
+#[test]
+fn workflow_writes_default_permissions() {
+    let text = "on: pull_request\njobs:\n  a:\n    permissions: {}\n  b:\n    runs-on: x\n";
+    let path = format!("{R}/actions/permissions/workflow");
+    let answered = |answer: Result<Value, GhError>| {
+        let mut gh = FakeGh::new();
+        workflow(&mut gh, "ci.yml", text);
+        gh.on(Method::Get, &path, answer);
+        defaults(&mut gh);
+        report(&gh)
+    };
+
+    let refused = GhError {
+        status: Some(403),
+        message: "Resource not accessible by personal access token".to_string(),
+        kind: factoryctl::github::GhErrorKind::Other,
+    };
+    let (out, failed) = answered(Err(refused));
+    assert!(!failed, "{out}");
+    assert_line(
+        &out,
+        "!",
+        "workflow writes",
+        &["ci.yml", "main", "permissions:", &cfg().gate.owner],
+    );
+
+    let (out, failed) = answered(Ok(json!({"default_workflow_permissions": "read"})));
+    assert!(!failed, "{out}");
+    assert_line(&out, "✓", "workflow writes", &[]);
+
+    let (out, failed) = answered(Ok(json!({"default_workflow_permissions": "write"})));
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "workflow writes", &["ci.yml", "main", "write"]);
+
+    for answer in [Err(status(500)), Ok(json!({}))] {
+        let (out, failed) = answered(answer);
+        assert!(failed, "{out}");
+        assert_line(&out, "✗", "workflow writes", &[&path]);
+    }
+}
+
+#[test]
+fn workflow_writes_without_an_integration_branch_reads_the_base_alone() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/branches/m39-build"),
+        Err(status(404)),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(&out, "✓", "workflow writes", &[]);
+}
+
+#[test]
+fn workflow_writes_reads_the_integration_branch() {
+    let mut gh = FakeGh::new();
+    branch_workflow(
+        &mut gh,
+        "m39-build",
+        "ci.yml",
+        "on: push\npermissions:\n  contents: write\n",
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(
+        &out,
+        "✗",
+        "workflow writes",
+        &["ci.yml", "m39-build", "contents: write"],
+    );
+    assert_eq!(out.matches("✗ workflow writes").count(), 1, "{out}");
+}
+
+/// An integration branch that cannot be read is not one that is absent.
+#[test]
+fn workflow_writes_unreadable_integration_branch_fails() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/branches/m39-build"),
+        Err(status(500)),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "workflow writes", &["m39-build", "HTTP 500"]);
+}
+
+/// A workflow passes only when every event it runs on is one the owner or the clock starts: any
+/// other, known here or not, with a grant fails.
+#[test]
+fn workflow_writes_triggers_are_an_allow_list() {
+    for (on, grant) in [
+        ("repository_dispatch", "pull-requests: write"),
+        ("create", "contents: write"),
+        ("delete", "contents: write"),
+        ("issues", "actions: write"),
+        ("push", "actions: write"),
+        ("label", "write-all"),
+        ("status", "contents: write"),
+        ("merge_group", "contents: write"),
+        ("discussion_comment", "contents: write"),
+        ("an_event_added_later", "contents: write"),
+        ("[release, push]", "contents: write"),
+    ] {
+        let permissions = match grant {
+            "write-all" => "permissions: write-all\n".to_string(),
+            grant => format!("permissions:\n  {grant}\n"),
+        };
+        let (out, failed) = writes(&format!("on: {on}\n{permissions}"));
+        let trigger = if on.starts_with('[') { "push" } else { on };
+        assert!(failed, "{on}\n{out}");
+        assert_line(
+            &out,
+            "✗",
+            "workflow writes",
+            &["ci.yml", "main", grant, &format!("runs on {trigger},")],
+        );
+    }
+    for text in [
+        "on: schedule\npermissions:\n  contents: write\n",
+        "on: workflow_call\npermissions: write-all\n",
+        "on: [release, workflow_dispatch]\npermissions:\n  contents: write\n",
+        "on:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_call:\npermissions:\n  actions: write\n",
+        "on: repository_dispatch\npermissions:\n  actions: read\n  contents: read\n",
+    ] {
+        let (out, failed) = writes(text);
+        assert!(!failed, "{text}\n{out}");
+        assert_line(&out, "✓", "workflow writes", &[]);
+    }
+}
+
+#[test]
+fn workflow_writes_reads_quotes_and_comments() {
+    for text in [
+        "on: push\npermissions:\n  contents: write # it's\n",
+        "on: push\npermissions:\n  contents: read # \"\n  pull-requests: write\n",
+        "on: push\npermissions:\n  \"pull-requests\": \"write\"\n",
+    ] {
+        let (out, failed) = writes(text);
+        assert!(failed, "{text}\n{out}");
+        assert_line(&out, "✗", "workflow writes", &["ci.yml", ": write,"]);
+    }
+}
+
+/// A parser may end a line at any of these; the reader does not guess.
+#[test]
+fn workflow_writes_other_line_breaks_are_unreadable() {
+    for c in ['\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+        let (out, failed) = writes(&format!("on: push\n# note{c}permissions: write-all\n"));
+        assert!(failed, "{c:?}\n{out}");
+        assert_line(&out, "✗", "workflow writes", &["ci.yml", "cannot be read"]);
+    }
+}
+
+#[test]
+fn workflow_writes_an_entry_that_is_not_a_file_fails() {
+    for kind in ["symlink", "dir", "submodule"] {
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &format!("{R}/contents/.github/workflows?ref=main"),
+            Ok(json!([{"type": kind, "name": "x.yaml", "path": ".github/workflows/x.yaml"}])),
+        );
+        defaults(&mut gh);
+        let (out, failed) = report(&gh);
+        assert!(failed, "{out}");
+        assert_line(&out, "✗", "workflow writes", &["x.yaml", "main", kind]);
+        assert_line(&out, "✓", "checks: write", &[]);
+    }
+}
+
+#[test]
+fn workflow_writes_reads_a_yaml_file_on_the_integration_branch() {
+    let mut gh = FakeGh::new();
+    branch_workflow(
+        &mut gh,
+        "m39-build",
+        "x.yaml",
+        "on: push\npermissions: write-all\n",
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(
+        &out,
+        "✗",
+        "workflow writes",
+        &["x.yaml on m39-build", "write-all"],
+    );
+}
+
+fn default_branch(gh: &mut FakeGh, name: Value) {
+    gh.on(
+        Method::Get,
+        R,
+        Ok(json!({"allow_squash_merge": true, "default_branch": name})),
+    );
+}
+
+/// GitHub runs some events from the default branch's files.
+#[test]
+fn workflow_writes_reads_the_default_branch() {
+    let mut gh = FakeGh::new();
+    default_branch(&mut gh, json!("trunk"));
+    branch_workflow(
+        &mut gh,
+        "trunk",
+        "triage.yml",
+        "on: issue_comment\npermissions:\n  contents: write\n",
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(
+        &out,
+        "✗",
+        "workflow writes",
+        &["triage.yml on trunk", "contents: write"],
+    );
+
+    // The base branch as the default branch is read once.
+    let gh = good();
+    report(&gh);
+    let listing = format!("{R}/contents/.github/workflows?ref=main");
+    assert_eq!(gh.calls().iter().filter(|c| c.1 == listing).count(), 1);
+}
+
+#[test]
+fn workflow_writes_unknown_default_branch_fails() {
+    for answer in [
+        Err(status(502)),
+        Ok(json!({"allow_squash_merge": true})),
+        Ok(json!({"allow_squash_merge": true, "default_branch": ""})),
+    ] {
+        let mut gh = FakeGh::new();
+        gh.on(Method::Get, R, answer);
+        defaults(&mut gh);
+        let (out, failed) = report(&gh);
+        assert!(failed, "{out}");
+        assert_line(&out, "✗", "workflow writes", &["default_branch"]);
+    }
+    let mut gh = FakeGh::new();
+    default_branch(&mut gh, json!("trunk"));
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "workflow writes", &["trunk", "default branch"]);
 }
 
 // ---- integration branch ----

@@ -2,9 +2,10 @@ These are reference copies of the systemd unit templates that `factoryctl init u
 renders. `init units` does not read these files: it renders from templates compiled into
 the binary. They are here to read, and to compare with what `init units` wrote.
 
-Not an example: the package installs the drop-in
-/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf itself, so that
-only root can write to the sockets of the journal namespace factoryctl, which holds the root
-step's decisions. `factoryctl init tool` writes that namespace's limits,
+Not an example: the package installs the drop-ins
+/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf and
+/usr/lib/systemd/system/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf itself,
+so that only root can use the sockets of the journal namespace factoryctl, which holds the
+root step's decisions. `factoryctl init tool` writes that namespace's limits,
 /etc/systemd/journald@factoryctl.conf, with factoryctl's own settings,
 /etc/factoryctl/factoryctl.toml.

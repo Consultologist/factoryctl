@@ -16,7 +16,7 @@ use crate::gate::commits::Squashed;
 use crate::gate::pins::{Pin, merged_pins};
 use crate::gate::run::{Clock, GateOutcome, run_gate};
 use crate::github::area::{
-    AreaIssue, area_branch, area_head, area_issues, area_pr, creator, merged_area_pr,
+    AreaIssue, area_branch, area_head, area_pr, creator, has_label, merged_area_pr,
     numbers_and_creators, repo, str_of,
 };
 use crate::github::comments::is_owner;
@@ -186,36 +186,36 @@ fn marking_failed(
     }
 }
 
-/// One pass over `area`. `record` is what the driver knows of the owner's comments on the
-/// area's issue (the look just before this pass saved it): the gate merges only when every owner
-/// comment is the same as one marked read there. `paths` is the driver's state, which says whether a
+/// One pass over `area`. `found` is the area's issues, by number, as this pass's look read them
+/// (0.4.0, #128); the gate reads them again before it merges. `record` is what the driver knows of
+/// the owner's comments on the area's issue (the look just before this pass saved it): the gate
+/// merges only when every owner comment is the same as one marked read there. `paths` is the driver's state, which says whether a
 /// session read the area's approved plan.
+#[allow(clippy::too_many_arguments)]
 pub fn area_pass(
     gh: &dyn Gh,
     clock: &dyn Clock,
     cfg: &BuildConfig,
     protected: &Protected,
     area: &str,
+    found: &[AreaIssue],
     record: &AreaRecord,
     paths: &StatePaths,
 ) -> Next {
     // 1. no issue yet: the runbook's first session creates it, as in M39, unless the owner files
     // the issues (0.3.0, #64). More than one is the owner's to settle (decision 17).
-    let issue = match tried(clock, || area_issues(gh, cfg, area)) {
-        Ok(found) if found.len() > 1 => {
-            return Next::NeedsOwner(OwnerReason::IssueAmbiguous, None, ambiguous(area, &found));
-        }
-        Ok(found) => match found.into_iter().next() {
-            Some(issue) => issue,
-            None if cfg.areas.issues_by == Author::Owner => return no_issue(cfg, area),
-            None => return Next::Session(None),
-        },
-        Err(e) => return read_failed(&e, None, format!("finding the issue of area {area}: {e}")),
+    if found.len() > 1 {
+        return Next::NeedsOwner(OwnerReason::IssueAmbiguous, None, ambiguous(area, found));
+    }
+    let issue = match found.first() {
+        Some(issue) => issue,
+        None if cfg.areas.issues_by == Author::Owner => return no_issue(cfg, area),
+        None => return Next::Session(None),
     };
     let n = issue.number;
 
     // 2. built is checked, not trusted.
-    match tried(clock, || is_built(gh, cfg, area, &issue)) {
+    match tried(clock, || is_built(gh, cfg, area, issue)) {
         Ok(Built::Yes { pr }) => return Next::Built { pr },
         Ok(Built::LabelWithoutMerge) => {
             return Next::NeedsOwner(
@@ -241,12 +241,12 @@ pub fn area_pass(
 
     // An unbuilt area starts, and merges, only with an issue the owner created (0.3.0, #64). Asked
     // after the built check: who created its issue never decides whether an area is built.
-    if cfg.areas.issues_by == Author::Owner && !owners(cfg, &issue) {
-        return someone_elses(gh, clock, cfg, area, &issue);
+    if cfg.areas.issues_by == Author::Owner && !owners(cfg, issue) {
+        return someone_elses(gh, clock, cfg, area, issue);
     }
 
     // 3. the owner's decision is asked for on the issue.
-    if let Some(stop) = needs_decision(cfg, &issue) {
+    if let Some(stop) = needs_decision(cfg, issue) {
         return stop;
     }
 
@@ -311,7 +311,7 @@ pub fn area_pass(
 /// The stop for an issue labelled needs-decision; `None` without the label.
 fn needs_decision(cfg: &BuildConfig, issue: &AreaIssue) -> Option<Next> {
     let label = &cfg.labels.needs_decision;
-    issue.labels.contains(label).then(|| {
+    has_label(&issue.labels, label).then(|| {
         Next::NeedsOwner(
             OwnerReason::NeedsDecision,
             None,

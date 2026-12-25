@@ -180,6 +180,7 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | an open pull request from the area's branch into the integration branch exists | another session |
 | it is not a draft | another session |
 | it is not labelled `needs-decision` | stop: the owner is needed |
+| the area's one issue is not labelled `needs-decision`, as read with its comments (**0.4.0**: the owner may add it while the gate waits) | stop: the owner is needed |
 | the list of its files is complete: as many files as the PR's `changed_files` (**new, A7b**) | stop: the owner is needed |
 | none of its files, **including the old name of a renamed file**, matches a protected path | stop: the owner is needed |
 | every check run on its head (GitHub's latest runs, `filter=latest`), all of them listed once, has completed, within `check_minutes` | another session |
@@ -200,7 +201,8 @@ factoryctl merges an area's pull request only when **all** of these hold:
   the gate reads the PR before and after them and uses what it read only if the head SHA, the base
   and the head branch are the same both times; otherwise it reads again, within `check_minutes`.
   Just before merging it reads the PR once more and re-applies the draft and `needs-decision`
-  rules. A head forced away and back between two reads is not seen: the guard refuses force pushes
+  rules. The area's issue is not read again then: a label added to it after the last reading is
+  not seen. A head forced away and back between two reads is not seen: the guard refuses force pushes
   (layer 4). An owner comment posted in the seconds between the last reading and the merge is not
   seen either; since 0.2.0 the driver looks at the comments once more when it marks the area built
   and reports any owner comment not marked read in a notified `rulings_after_merge` event (R3-7). A PR retargeted to another base is not found by the lookup, which filters on base
@@ -328,6 +330,31 @@ factoryctl merges an area's pull request only when **all** of these hold:
   retargeted to `main` in that window; what does is that nothing but a person or such a workflow
   can retarget it, and the stop above tells the owner at once. Undoing such a merge is the
   owner's.
+- **Workflows that could retarget or merge (0.4.0, #131; **Decided**, the owner, 2026-12-22):**
+  keep the `merged_elsewhere` stop (detection), and have `doctor` look for the one unattended way
+  to retarget an area's pull request. Its `workflow writes` row is advisory: `doctor` only, not
+  `run`. It reads the workflows of the build's repository on the base branch, the integration
+  branch when it exists, and the repository's default branch, since GitHub runs events such as
+  `issue_comment`, `workflow_run`, `issues` and `create` from that branch's files. A default branch
+  that cannot be read is a `✗`.
+
+  The triggers are an **allow list** (**Decided**, the owner, 2026-12-24, tightening the trigger
+  list of 2026-12-22): a workflow passes only when every event it runs on is `release`,
+  `workflow_dispatch`, `schedule` or `workflow_call`. With any other event, known today or not, it
+  is a `✗` when it grants `pull-requests: write`, `contents: write`, `actions: write` (it can then
+  start a `workflow_dispatch` workflow that has `contents: write`) or `write-all`, and any
+  `pull_request_target` is a `✗`. A job with no `permissions:` key, under none at the top, gets the
+  repository's default: a `✗` when that is write, a `!` when the driver token may not read it. The
+  row reads the files as text, not as YAML. A form of `on:` or `permissions:` it does not read is a
+  `✗`, and so is an entry named `.yml` or `.yaml` that is not a plain file.
+
+  **Rejected:** a ruleset on the base branch restricting updates, with an owner bypass (it reopens
+  #117's no-bypass rule, and whether a user's bypass lets a write deploy key through is untested);
+  a required approving review on the base branch (GitHub refuses an author's own approval, so the
+  owner's own pull requests would need a second account); a required check that the owner wrote the
+  pull request (checks belong to commits, not to base branches); the driver pushing the merge itself
+  (it needs a bypass of the integration branch's pull request rule). If GitHub's merge call ever
+  takes the base, the gate uses it.
 - **Rulings:** the owner posts rulings as comments on the area issue; a session reads them only when
   it starts ([m39-run-lessons](../reference/m39-run-lessons.md#rulings-and-timing)). The gate holds the
   merge until every owner comment is the same as one a finished session read, so the next session
@@ -912,8 +939,8 @@ under every build user's home.
       with the session's token (limit 12). The bound is the token's permissions (it cannot merge;
       no Contents write, no Actions, no Secrets), the rulesets (layer 2) and the gate;
 - commands that set a branch's upstream (`git branch -u`, `--track`, `git push -u`). They are
-  allowed because sessions rely on them: the runbook's `git worktree add -b` tracks the integration
-  branch. Git's default push mode will not push to a differently named upstream, and a push to the
+  allowed because sessions have relied on them: until 0.4.0 the runbook's `git worktree add -b`
+  tracked the integration branch (since 0.4.0 the update makes the worktree, with `--no-track`). Git's default push mode will not push to a differently named upstream, and a push to the
   base or integration branch by any route is refused by its ruleset (layer 2);
 - a repository the session creates elsewhere (bare or not), with its own configuration, and pushes
   from. No text rule can follow that. The rulesets (layer 2) hold on the base and integration
@@ -1307,7 +1334,8 @@ Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorit
 - **Worktrees lie outside the checkout:** one inside it would be walked as part of the checkout, and
   its protected files would fail the check.
 - **When it runs (0.3.0, #72):** before every session, in this order: no process of the build user
-  (layer 1); **the update**, the session service's `update <build>` request; no process of the build
+  (layer 1); **the update**, the session service's `update <build> <area>` request (the area since
+  0.4.0); no process of the build
   user again (an update with no answer may have left one); the check of the checkout; and, when the
   checkout is current, the check of the area's worktree. The walk resolves each folder by path, so
   it relies on no process of the build user running while it reads. The approved plan is read right
@@ -1319,16 +1347,51 @@ Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorit
   its credentials (the deploy key; git gets no token) and the system-only `PATH`: `git worktree
   prune`, `git fetch --prune origin`, `git branch --show-current`, `git status --porcelain`, `git
   rev-parse` of `HEAD`, and `git merge --ff-only refs/remotes/origin/<base>`, each from an argv with a
-  time limit. systemd runs the root step before it, as before every session, so the checkout's git
+  time limit; then, since 0.4.0 (#121), only after a fetch that worked, the area's worktree made or
+  refreshed: `git show-ref --verify --quiet` of the area branch's full refs, `git worktree add` (with
+  `--no-track -b <area branch>` from `refs/remotes/origin/<area branch>` or
+  `refs/remotes/origin/<integration>`, or on the local branch), and in a worktree already there `git
+  branch --show-current`, `git status --porcelain`, `git rev-list --count`, `git rev-parse` and `git
+  merge --ff-only refs/remotes/origin/<integration>`, all of it within 180 s. Before any git runs on
+  a worktree already there, its shape is checked without following a link or resolving a path:
+  the folder a real folder, its `.git` a regular file holding exactly `gitdir:
+  <checkout>/.git/worktrees/<area branch>` (the fingerprint's rule), the admin folder a real folder
+  whose `commondir` is `../..` and whose `gitdir` names the worktree's `.git`; anything else is
+  `worktree-failed`. git then runs on it with `--git-dir=<admin folder>`, `--work-tree=<worktree>`,
+  `-c core.fsmonitor=false` and `-c core.hooksPath=/dev/null`, so the session-writable `.git` file
+  is never read and no hook or monitor runs; a new worktree is checked the same way after `git
+  worktree add` (git names the admin folder `<branch>1` on a clash, which fails closed). `git worktree add` runs
+  the checkout's `post-checkout` hook, as the update's merge runs hooks today, and the root step
+  fingerprints the hooks before the update: no new exposure. The new worktree is of the standard
+  shape ([below](#the-template-and-its-checks)), so the next root step does not count it as a change;
+  an `[areas] branch` holding `/` is refused when the config is read, since git names a worktree's
+  administrative folder after the last part of its path. systemd runs the root step before it, as before every session, so the checkout's git
   configuration and hooks, and those of every worktree and repository in the persistent folders, are
   compared with the baseline before any git command runs: a hook or a program git runs from its
   configuration is one the owner accepted. Which hooks these commands run (`reference-transaction`,
   `post-merge`) is git's to say, *to verify* on git 2.47.3. Nothing the update answers is trusted:
   it decides only what the driver logs and whether it tries again, and the tamper check decides. The
-  driver gives the whole request 10 minutes (its git limits add up to 330 s, and the root step comes
-  first); an update with no answer whose root step outlasted those 10 minutes would not be seen by
+  driver gives the whole request 10 minutes (its git limits add up to 330 s, 510 s with the worktree
+  since 0.4.0, and the root step comes first); an update with no answer whose root step outlasted those 10 minutes would not be seen by
   the second process check, but systemd's start timeout ends a unit's `ExecStartPre=` first (the
   default `DefaultTimeoutStartSec=`, 90 s unless the server changes it; the session unit sets none).
+  The 600 s against the 510 s of git limits leaves 90 s for the root step: to watch in the server
+  test.
+- **Where the session starts (0.4.0, #121; the owner's choices, 2026-12-24).** In the area's
+  worktree, which the update made or refreshed, after a fetch that worked (`updated`, `update
+  current` or `not-moved`), never after `fetch-failed`. An update that could not make or refresh it
+  (`worktree-failed`) stops the run for the owner (`worktree`) before the session is counted, and
+  so does no worktree at the tamper check after a fetch that worked; after a failed fetch or no
+  answer, with no worktree, the driver tries again as for a failed update, then waits it out as an
+  outage. The session service starts `claude` only in a real folder (not a link) holding a `.git`
+  file, and never falls back to the checkout. The prompt names the worktree and the runbook's path
+  in the checkout (`<checkout>/<runbook>`), so the runbook read is always the checkout's, which the
+  tamper check compared with the base branch. Still *to verify* in the server test, on Claude Code
+  2.1.330 with the worktree as the working folder: that the `LSP` tool finds the project, that the
+  guard's hook runs as before, that the worktree's `CLAUDE.md` is read, whether `claude -p` needs a
+  trusted folder at all, and whether trusting `<worktrees>` in the template's `.claude.json` trusts
+  every folder under it (what that exposes is a folder of the build user's own worktrees, all
+  compared with the integration branch before each session).
 
 **The build user's configuration: a root step in the session service.** The files that change what
 a session does, listed in layer 5, were written in 3b by Claude Code itself with modes that shut the
@@ -1885,8 +1948,9 @@ home, shares no group with the driver user, and neither lingers nor has a user m
   2026-11-24; `run`'s check 5 too, plan 4a build): it would spend the request unlogged, so
   `doctor` prints a `✗` and does not connect ([04](04-commands.md#factoryctl-doctor-build)).
 - **Reasons name the build** by its real name, so the owner can run the command as printed.
-- **A new or removed worktree of the standard shape is not a change.** Each area's first session
-  runs `git worktree add` ([03](03-build-model.md#one-area-start-to-finish)), so without this every
+- **A new or removed worktree of the standard shape is not a change.** The update before each
+  area's first session runs `git worktree add` (until 0.4.0, the session itself did,
+  [03](03-build-model.md#one-area-start-to-finish)), so without this every
   area would stop for the owner. A worktree added or removed since the baseline counts as no change
   when its entries are exactly what `git worktree add` writes: the worktree's `.git` file (its
   line, above), its git dir's `commondir` holding `../..` and its `gitdir` pointing back to
@@ -1916,17 +1980,13 @@ home, shares no group with the driver user, and neither lingers nor has a user m
   file content. Each entry is read back before it counts as written, and `stop_on_write_failure`
   decides what a missing one does. It is read with `sudo journalctl --namespace=factoryctl`; a
   plain `journalctl` does not show it. How it is sent, read back and limited is in
-  [07](07-build-server.md#the-root-steps-record). *To verify on the server:* what the build user
-  and the driver user can do through the namespace's varlink socket `io.systemd.journal`, which
-  the drop-in does not cover (root `0666` in the container on systemd 259.9; journald answers their
-  `Rotate` with `PermissionDenied`; its other methods were not tried; ruling R33). Judged from
-  systemd's design (final review M1, ruling R37; each point *to verify* on 259): journald's varlink
-  methods (`Synchronize`, `Rotate`, `FlushToVar`, `RelinquishVar`) neither write nor read an entry
-  nor change a limit, and entries go only through the three sockets above; so the worst a session
-  can do there is make journald sync again and again, slowing the root step's 5-second read-back,
-  which with `stop_on_write_failure = true` ends as a refusal (failing closed), and with `false` as
-  an entry not found and the run going on. No drop-in for the varlink socket ships until its unit's
-  name on 259 is checked on the server.
+  [07](07-build-server.md#the-root-steps-record). The namespace's varlink socket
+  `io.systemd.journal` is a unit of its own (`systemd-journald-varlink@.socket`, `0666` there), so
+  the package has a second drop-in that makes it `0600` too (0.4.0, #130; seen in the container on
+  systemd 259.9, also after a restart and `daemon-reload`; *to verify on the server*). The build
+  user and the driver user cannot connect to it, so they cannot ask journald to sync or rotate.
+  `doctor`'s `journal socket` row fails when others have any permission on it. The socket is made
+  when the namespace's journald first starts, so the row passes while it is not there.
 - **The baseline's folder and file.** `/var/lib/factoryctl/` must be a root-owned folder, not a
   link, mode `0700` (created so if missing, as the `.deb` creates it, [08](08-distribution.md));
   `/var/lib/factoryctl/<build>/` a root-owned folder, not a link, mode
@@ -2087,8 +2147,9 @@ starts. A comment is a way in for prompt injection. So:
   repository, and only as far as the rulesets allow.
 - **Two GitHub tokens,** both fine-grained, limited to the build's repositories: the driver's can
   merge; the sessions' cannot. **Decided (question 21):** neither has **write** on Administration,
-  Workflows, Secrets or Actions; the driver's has **read** on Administration, Secrets and Actions,
-  for `doctor`'s checks of interaction limits, secrets and environments. GitHub offers no way for a
+  Workflows, Secrets, Actions or Environments; the driver's has **read** on Administration, Secrets,
+  Actions and Environments (0.4.0, #124), for `doctor`'s checks of interaction limits, secrets and
+  environments. GitHub offers no way for a
   token to report its own permissions (*confirmed*), so `doctor` checks what it can by what a token
   can and cannot read; that neither token can write these is a setup step `setup` prints, not
   something `doctor` can prove.

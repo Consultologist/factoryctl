@@ -1,8 +1,8 @@
 //! The driver half's GitHub rows beyond `run`'s checks: approving reviews, repository and
-//! environment secrets, interaction limits, workflow permissions, `checks: write`, the
-//! integration branch, the labels and squash merges; after the rows of [`areas`](super::areas),
-//! the area branches' ruleset (0.3.0, #96). Every call is a `GET`; a call that fails is a `✗` naming
-//! the call and its status, never a pass.
+//! environment secrets, interaction limits, workflow permissions, `checks: write`, workflows
+//! that could retarget or merge (0.4.0, #131), the integration branch, the labels and squash
+//! merges; after the rows of [`areas`](super::areas), the area branches' ruleset (0.3.0, #96).
+//! Every call is a `GET`; a call that fails is a `✗` naming the call and its status, never a pass.
 
 use std::collections::BTreeMap;
 
@@ -48,11 +48,25 @@ pub fn driver_rows(gh: &dyn Gh, cfg: &BuildConfig, now: OffsetDateTime, r: &mut 
     secrets(gh, cfg, &all, r);
     environments(gh, cfg, &all, r);
     interaction_limits(gh, cfg, &main, now, r);
-    workflow_permissions(gh, cfg, &main, r);
-    checks_write(gh, cfg, &main, r);
-    integration_branch(gh, cfg, &main, r);
+    let permissions = format!("{main}/actions/permissions/workflow");
+    let default = gh.call(Method::Get, &permissions, &[]);
+    workflow_permissions(cfg, &permissions, &default, r);
+    let base = workflow_files(gh, &main, &cfg.base_branch, "base");
+    checks_write(cfg, &base, r);
+    let path = format!("{main}/branches/{}", enc(&cfg.integration_branch));
+    let integration = gh.call(Method::Get, &path, &[]);
+    let default = (permissions.as_str(), &default);
+    let repository = get(gh, &main);
+    let read = Read {
+        base: &base,
+        integration: &integration,
+        repository: &repository,
+        default,
+    };
+    workflow_writes(gh, cfg, &main, &read, r);
+    integration_branch(cfg, &path, integration, r);
     labels(gh, cfg, &main, r);
-    squash_merges(gh, cfg, &main, r);
+    squash_merges(gh, cfg, &main, &repository, r);
 }
 
 /// What a row found: failures (`✗`) and warnings (`!`); neither is a pass.
@@ -213,7 +227,27 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
                 continue;
             };
             let spath = format!("{repo}/environments/{}/secrets", enc(e));
-            let n = match get(gh, &spath).and_then(|v| total(&v, &spath)) {
+            // Not `get`: it drops the status.
+            let answer = match gh.call(Method::Get, &spath, &[]) {
+                Ok(v) => v,
+                // Listing an environment's secrets needs Environments: read; a token without
+                // it gets this 403 (#124). Any other 403 is a failed read.
+                Err(err) if err.status == Some(403) && is_token_refusal(&err.message) => {
+                    found.warns.push(format!(
+                        "GitHub does not let the driver token read environment {e} of {name}'s \
+                         secrets, so doctor cannot judge its deployment rules. Give the driver \
+                         token Environments: read-only \
+                         (/usr/share/doc/factoryctl/docs/07-build-server.md), or check {e} of \
+                         {name} by hand as {owner} (Settings, Environments)."
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    found.fails.push(read_failed(&spath, &err));
+                    continue;
+                }
+            };
+            let n = match total(&answer, &spath) {
                 Ok(n) => n,
                 Err(err) => {
                     found.fails.push(err);
@@ -548,10 +582,14 @@ fn is_private_answer(message: &str) -> bool {
         .contains("interaction limits are not available for private repositories")
 }
 
-fn workflow_permissions(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
+fn workflow_permissions(
+    cfg: &BuildConfig,
+    path: &str,
+    answer: &Result<Value, GhError>,
+    r: &mut Report,
+) {
     let name = "workflow permissions";
-    let path = format!("{repo}/actions/permissions/workflow");
-    let v = match gh.call(Method::Get, &path, &[]) {
+    let v = match answer {
         Ok(v) => v,
         // The driver token of an account with the Write role gets this 403 although
         // Administration: read is granted (2026-12-14), as for the interaction limits.
@@ -566,7 +604,7 @@ fn workflow_permissions(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Repo
                 ),
             );
         }
-        Err(e) => return r.fail(name, &read_failed(&path, &e)),
+        Err(e) => return r.fail(name, &read_failed(path, e)),
     };
     match v
         .get("default_workflow_permissions")
@@ -581,76 +619,121 @@ fn workflow_permissions(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Repo
                  permissions)."
             ),
         ),
-        None => r.fail(name, &misread(&path, "default_workflow_permissions")),
+        None => r.fail(name, &misread(path, "default_workflow_permissions")),
     }
 }
 
-fn checks_write(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
-    let name = "checks: write";
-    let base = enc(&cfg.base_branch);
-    let path = format!("{repo}/contents/.github/workflows?ref={base}");
+/// One `.yml` or `.yaml` file of a branch's `.github/workflows`, with its text when read.
+struct WorkflowFile {
+    name: String,
+    text: Result<String, Unread>,
+}
+
+/// Why a workflow's text was not read.
+enum Unread {
+    /// A call that failed or answered nonsense, in full.
+    Failed(String),
+    /// The call, named here, gave no readable base64 content.
+    NoContent(String),
+    /// Not a plain file but this: a symbolic link, say.
+    NotAFile(String),
+}
+
+/// The workflows of `git_ref`, for both rows that read them; `None` when the branch has no
+/// `.github/workflows` folder. `Err` when whether it has any cannot be told, a branch that is not there included;
+/// `which` is what the config calls the branch.
+fn workflow_files(gh: &dyn Gh, repo: &str, git_ref: &str, which: &str) -> Listed {
+    let at = enc(git_ref);
+    let path = format!("{repo}/contents/.github/workflows?ref={at}");
     let entries = match gh.call(Method::Get, &path, &[]) {
         Ok(v) => v,
-        // A 404 is both "no such folder" and "no such ref" (or a repository it cannot see): a
-        // pass only when the base branch is there, so the folder is what is missing.
+        // A 404 is both "no such folder" and "no such ref" (or a repository it cannot see): no
+        // workflows only when the branch is there, so the folder is what is missing.
         Err(e) if e.status == Some(404) => {
-            let bpath = format!("{repo}/branches/{base}");
+            let bpath = format!("{repo}/branches/{at}");
             return match gh.call(Method::Get, &bpath, &[]) {
-                Ok(_) => r.pass(name, &format!("no workflows on {}", cfg.base_branch)),
-                Err(be) => r.fail(
-                    name,
-                    &format!(
-                        "GET {path} answered 404, and GET {bpath} failed too ({be}), so whether \
-                         {} has workflows cannot be told. Check the base branch exists and the \
-                         driver user's gh login can read it (gh auth status), then run doctor \
-                         again.",
-                        cfg.base_branch
-                    ),
-                ),
+                Ok(_) => Ok(None),
+                Err(be) => Err(format!(
+                    "GET {path} answered 404, and GET {bpath} failed too ({be}), so whether \
+                     {git_ref} has workflows cannot be told. Check the {which} branch exists and \
+                     the driver user's gh login can read it (gh auth status), then run doctor \
+                     again."
+                )),
             };
         }
-        Err(e) => return r.fail(name, &read_failed(&path, &e)),
+        Err(e) => return Err(read_failed(&path, &e)),
     };
     let Some(entries) = entries.as_array() else {
-        return r.fail(name, &misread(&path, "a list of the folder's files"));
+        return Err(misread(&path, "a list of the folder's files"));
     };
-    let mut found = Found::default();
-    let mut granting = Vec::new();
+    let mut files = Vec::new();
     for entry in entries {
         let (Some(file), Some(fpath)) = (
             entry.get("name").and_then(Value::as_str),
             entry.get("path").and_then(Value::as_str),
         ) else {
-            found.fails.push(misread(&path, "a file's name and path"));
+            files.push(WorkflowFile {
+                name: String::new(),
+                text: Err(Unread::Failed(misread(&path, "a file's name and path"))),
+            });
             continue;
         };
-        if entry.get("type").and_then(Value::as_str) != Some("file")
-            || !(file.ends_with(".yml") || file.ends_with(".yaml"))
-        {
+        if !(file.ends_with(".yml") || file.ends_with(".yaml")) {
+            continue;
+        }
+        let kind = entry.get("type").and_then(Value::as_str);
+        if kind != Some("file") {
+            files.push(WorkflowFile {
+                name: file.to_string(),
+                text: Err(Unread::NotAFile(kind.unwrap_or("untyped").to_string())),
+            });
             continue;
         }
         let encoded: Vec<String> = fpath.split('/').map(enc).collect();
-        let cpath = format!("{repo}/contents/{}?ref={base}", encoded.join("/"));
-        let v = match get(gh, &cpath) {
-            Ok(v) => v,
-            Err(e) => {
-                found.fails.push(e);
-                continue;
+        let cpath = format!("{repo}/contents/{}?ref={at}", encoded.join("/"));
+        let text = match get(gh, &cpath) {
+            Ok(v) => (v.get("encoding").and_then(Value::as_str) == Some("base64"))
+                .then(|| v.get("content").and_then(Value::as_str))
+                .flatten()
+                .and_then(base64_decode)
+                .map(|text| String::from_utf8_lossy(&text).into_owned())
+                .ok_or(Unread::NoContent(cpath)),
+            Err(e) => Err(Unread::Failed(e)),
+        };
+        files.push(WorkflowFile {
+            name: file.to_string(),
+            text,
+        });
+    }
+    Ok(Some(files))
+}
+
+type Listed = Result<Option<Vec<WorkflowFile>>, String>;
+
+fn checks_write(cfg: &BuildConfig, base: &Listed, r: &mut Report) {
+    let name = "checks: write";
+    let files = match base {
+        Ok(Some(files)) => files,
+        Ok(None) => return r.pass(name, &format!("no workflows on {}", cfg.base_branch)),
+        Err(e) => return r.fail(name, e),
+    };
+    let mut found = Found::default();
+    let mut granting = Vec::new();
+    for file in files {
+        match &file.text {
+            Ok(text) => {
+                if grants_checks_write(text) {
+                    granting.push(file.name.clone());
+                }
             }
-        };
-        let text = (v.get("encoding").and_then(Value::as_str) == Some("base64"))
-            .then(|| v.get("content").and_then(Value::as_str))
-            .flatten()
-            .and_then(base64_decode);
-        let Some(text) = text else {
-            found.fails.push(format!(
-                "GET {cpath} gave no readable base64 content for {file}; cannot tell whether \
-                 it grants checks: write. Check the file by hand."
-            ));
-            continue;
-        };
-        if grants_checks_write(&String::from_utf8_lossy(&text)) {
-            granting.push(file.to_string());
+            Err(Unread::Failed(e)) => found.fails.push(e.clone()),
+            Err(Unread::NoContent(cpath)) => found.fails.push(format!(
+                "GET {cpath} gave no readable base64 content for {}; cannot tell whether it \
+                 grants checks: write. Check the file by hand.",
+                file.name
+            )),
+            // Only `workflow writes` fails on these.
+            Err(Unread::NotAFile(_)) => {}
         }
     }
     if !granting.is_empty() {
@@ -674,11 +757,491 @@ fn grants_checks_write(text: &str) -> bool {
     compact.contains("checks:write") || compact.contains("write-all")
 }
 
-fn integration_branch(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
+/// What `driver_rows` has read for [`workflow_writes`].
+struct Read<'a> {
+    base: &'a Listed,
+    /// The integration branch's own read.
+    integration: &'a Result<Value, GhError>,
+    /// The repository's own answer.
+    repository: &'a Result<Value, String>,
+    /// The call for its default workflow permissions, and the answer.
+    default: (&'a str, &'a Result<Value, GhError>),
+}
+
+/// Whether a workflow on the base, the integration or the default branch could retarget or merge
+/// an area's pull request behind the gate (0.4.0, #131). Advisory: `run` does not check it.
+fn workflow_writes(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, read: &Read<'_>, r: &mut Report) {
+    let name = "workflow writes";
+    let mut found = Found::default();
+    // The integration branch may not be there yet: run creates it from the base.
+    let integration = match read.integration {
+        Ok(_) => Some(workflow_files(
+            gh,
+            repo,
+            &cfg.integration_branch,
+            "integration",
+        )),
+        Err(e) if e.status == Some(404) => None,
+        Err(e) => Some(Err(format!(
+            "whether {} is there cannot be told ({e}), so its workflows were not checked.",
+            cfg.integration_branch
+        ))),
+    };
+    let mut branches = vec![(cfg.base_branch.as_str(), read.base)];
+    if let Some(listed) = &integration {
+        branches.push((&cfg.integration_branch, listed));
+    }
+    // GitHub runs some events (issue_comment, workflow_run, issues, create) from the default
+    // branch's files.
+    let default_branch = match read.repository {
+        Ok(v) => v
+            .get("default_branch")
+            .and_then(Value::as_str)
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| misread(repo, "default_branch")),
+        Err(e) => Err(format!(
+            "{e} So its default_branch is not known, and that branch's workflows were not checked."
+        )),
+    };
+    let elsewhere = match default_branch {
+        Ok(b) if b != cfg.base_branch && b != cfg.integration_branch => {
+            Some((b, workflow_files(gh, repo, b, "default")))
+        }
+        Ok(_) => None,
+        Err(e) => {
+            found.fails.push(e);
+            None
+        }
+    };
+    if let Some((branch, listed)) = &elsewhere {
+        branches.push((branch, listed));
+    }
+    // The files with a job that runs with the repository's default permissions.
+    let mut defaulted = Vec::new();
+    for (branch, listed) in branches {
+        let files = match listed {
+            Ok(files) => files.as_deref().unwrap_or_default(),
+            Err(e) => {
+                found.fails.push(e.clone());
+                continue;
+            }
+        };
+        for file in files {
+            let text = match &file.text {
+                Ok(text) => text,
+                Err(Unread::Failed(e)) => {
+                    found.fails.push(e.clone());
+                    continue;
+                }
+                Err(Unread::NoContent(cpath)) => {
+                    found.fails.push(format!(
+                        "GET {cpath} gave no readable base64 content for {}; cannot tell whether \
+                         it could retarget or merge. Check the file by hand.",
+                        file.name
+                    ));
+                    continue;
+                }
+                Err(Unread::NotAFile(kind)) => {
+                    found.fails.push(format!(
+                        "{} on {branch} is a {kind}, not a plain file, so doctor cannot tell \
+                         whether it could retarget or merge. Make it a plain file or remove it.",
+                        file.name
+                    ));
+                    continue;
+                }
+            };
+            let file = format!("{} on {branch}", file.name);
+            let reading = match merge_grants(text) {
+                Ok(reading) => reading,
+                Err(why) => {
+                    found.fails.push(format!(
+                        "{file}: {why}, so doctor cannot tell whether it could retarget or merge \
+                         an area's pull request. Write its on: and permissions: plainly."
+                    ));
+                    continue;
+                }
+            };
+            if reading.default_token {
+                defaulted.push(file.clone());
+            }
+            if !reading.grants.is_empty() {
+                found.fails.push(format!(
+                    "{file} has {}, and it runs on {}, so it could retarget or merge an area's \
+                     pull request behind the gate. Remove it, or move it to a workflow that runs \
+                     only on {}.",
+                    reading.grants.join(", "),
+                    reading.events.join(" and "),
+                    PASSING.join(", ")
+                ));
+            }
+        }
+    }
+    if !defaulted.is_empty() {
+        default_token(cfg, read.default, &defaulted.join(", "), &mut found);
+    }
+    found.write(name, "", r);
+}
+
+/// What the repository's default permissions make of `files`, which leave a job's to them.
+fn default_token(
+    cfg: &BuildConfig,
+    (path, answer): (&str, &Result<Value, GhError>),
+    files: &str,
+    found: &mut Found,
+) {
+    let has =
+        format!("{files}: a job has no permissions: key, so it gets the repository's default");
+    let v = match answer {
+        Ok(v) => v,
+        Err(e) if e.status == Some(403) && is_token_refusal(&e.message) => {
+            found.warns.push(format!(
+                "{has}, which GitHub does not let the driver token read. Add permissions: to \
+                 the workflow, or check as {} that the default is read (gh api {path}).",
+                cfg.gate.owner
+            ));
+            return;
+        }
+        Err(e) => {
+            found.fails.push(read_failed(path, e));
+            return;
+        }
+    };
+    match v
+        .get("default_workflow_permissions")
+        .and_then(Value::as_str)
+    {
+        Some("read") => {}
+        Some(other) => found.fails.push(format!(
+            "{has}, which is {other}: it could retarget or merge an area's pull request behind \
+             the gate. Add permissions: to the workflow, or set the default to read."
+        )),
+        None => found
+            .fails
+            .push(misread(path, "default_workflow_permissions")),
+    }
+}
+
+/// The only events a workflow may run on and hold a grant: those the owner or the clock starts.
+/// Every other one, those GitHub adds later included, a session may be able to set off.
+const PASSING: [&str; 4] = ["release", "workflow_dispatch", "schedule", "workflow_call"];
+
+/// What [`merge_grants`] found in a workflow that runs on an event not in [`PASSING`]; else empty.
+#[derive(Default)]
+struct Reading {
+    /// Those events.
+    events: Vec<String>,
+    /// What lets it retarget or merge: its grants, and `pull_request_target` whatever it grants.
+    grants: Vec<&'static str>,
+    /// A job runs with the repository's default permissions.
+    default_token: bool,
+}
+
+/// What lets a workflow retarget or merge. Not a YAML parse: the
+/// plain forms of `on:` and `permissions:` are read as text, and any other form is an `Err`
+/// saying what cannot be read, never an empty answer.
+fn merge_grants(text: &str) -> Result<Reading, String> {
+    let lines = yaml_lines(text).ok_or("its lines cannot be read")?;
+    let start = usize::from(
+        lines
+            .first()
+            .is_some_and(|l| l.indent == 0 && l.text == "---"),
+    );
+    let top = entries(lines.get(start..).unwrap_or_default())
+        .ok_or("its top-level keys cannot be read")?;
+    let find = |key: &str| top.iter().find(|e| e.key == key);
+    // A file with no `on:` cannot run; it matters only if it also grants something.
+    let events = match find("on") {
+        Some(on) => Some(events(on).ok_or("its triggers (on:) cannot be read")?),
+        None => None,
+    };
+    let events = events.map(|mut all| {
+        all.retain(|e| !PASSING.contains(&e.as_str()));
+        all
+    });
+    if events.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(Reading::default());
+    }
+    let unread = "its permissions: cannot be read";
+    let mut blocks = Vec::new();
+    let permissions = find("permissions");
+    blocks.extend(permissions);
+    let jobs = match find("jobs") {
+        Some(jobs) if jobs.inline.is_empty() => {
+            entries(jobs.children).ok_or("its jobs cannot be read")?
+        }
+        Some(_) => return Err("its jobs cannot be read".to_string()),
+        None => Vec::new(),
+    };
+    let mut keys = Vec::new();
+    for job in &jobs {
+        if !job.inline.is_empty() {
+            return Err("its jobs cannot be read".to_string());
+        }
+        keys.push(entries(job.children).ok_or("its jobs cannot be read")?);
+    }
+    let mut unset = jobs.is_empty();
+    for job in &keys {
+        match job.iter().find(|e| e.key == "permissions") {
+            Some(p) => blocks.push(p),
+            None => unset = true,
+        }
+    }
+    let mut found = Vec::new();
+    for block in blocks {
+        found.extend(grants_of(block).ok_or(unread)?);
+    }
+    let Some(events) = events else {
+        return match found.is_empty() {
+            true => Ok(Reading::default()),
+            false => Err("it has no on: key".to_string()),
+        };
+    };
+    if events.iter().any(|e| e == "pull_request_target") {
+        found.push("the trigger pull_request_target");
+    }
+    found.sort_unstable();
+    found.dedup();
+    Ok(Reading {
+        events,
+        grants: found,
+        default_token: permissions.is_none() && unset,
+    })
+}
+
+/// A line of YAML that is not blank, without its indent and comment.
+struct Line<'a> {
+    indent: usize,
+    text: &'a str,
+}
+
+fn yaml_lines(text: &str) -> Option<Vec<Line<'_>>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // A parser may read these as line breaks, and `lines` does not split there.
+    if text.contains(['\u{85}', '\u{2028}', '\u{2029}']) {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        // A carriage return alone ends a line in YAML, and `lines` does not split there.
+        if line.contains('\r') {
+            return None;
+        }
+        let rest = line.trim_start_matches(' ');
+        let kept = without_comment(rest).trim_end();
+        if !kept.is_empty() {
+            lines.push(Line {
+                indent: line.len() - rest.len(),
+                text: kept,
+            });
+        }
+    }
+    Some(lines)
+}
+
+/// `line` up to its comment: a `#` at the start or after white space, outside quotes. A quote
+/// opens only where a value can start, so an apostrophe inside a plain value opens none.
+fn without_comment(line: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    // The character before this one, and the last one that was not white space.
+    let (mut before, mut last) = (' ', None);
+    for (at, c) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q && !escaped {
+                    quote = None;
+                }
+                escaped = q == '"' && c == '\\' && !escaped;
+            }
+            None if c == '#' && before.is_whitespace() => {
+                return line.get(..at).unwrap_or(line);
+            }
+            None if (c == '"' || c == '\'')
+                && matches!(last, None | Some(':' | '-' | '[' | '{' | ',')) =>
+            {
+                quote = Some(c);
+            }
+            None => {}
+        }
+        before = c;
+        if !c.is_whitespace() {
+            last = Some(c);
+        }
+    }
+    line
+}
+
+/// One key of a block mapping: what follows it on its line, and the lines under it.
+struct Entry<'a> {
+    key: String,
+    inline: &'a str,
+    children: &'a [Line<'a>],
+}
+
+fn is_item(line: &Line<'_>) -> bool {
+    line.text == "-" || line.text.starts_with("- ")
+}
+
+/// The block mapping that `lines` are; `None` when they are not one, or a key comes twice.
+fn entries<'a>(lines: &'a [Line<'a>]) -> Option<Vec<Entry<'a>>> {
+    let mut found: Vec<Entry<'a>> = Vec::new();
+    let mut rest = lines;
+    let indent = lines.first().map_or(0, |l| l.indent);
+    while let Some((line, after)) = rest.split_first() {
+        if line.indent != indent {
+            return None;
+        }
+        let (key, inline) = key_value(line.text)?;
+        // A list may sit at its key's own indent.
+        let end = after
+            .iter()
+            .position(|l| {
+                l.indent <= indent && !(l.indent == indent && inline.is_empty() && is_item(l))
+            })
+            .unwrap_or(after.len());
+        let (children, next) = after.split_at_checked(end)?;
+        if found.iter().any(|e| e.key == key) {
+            return None;
+        }
+        found.push(Entry {
+            key,
+            inline,
+            children,
+        });
+        rest = next;
+    }
+    Some(found)
+}
+
+/// `key: value`, the key plain or quoted; `None` for anything else.
+fn key_value(text: &str) -> Option<(String, &str)> {
+    let (key, rest) = match text.chars().next()? {
+        q @ ('"' | '\'') => {
+            let (key, rest) = text.get(1..)?.split_once(q)?;
+            // An escape could spell another key.
+            if key.contains('\\') {
+                return None;
+            }
+            (key, rest.trim_start().strip_prefix(':')?)
+        }
+        _ => {
+            let (at, _) = text.match_indices(':').find(|(at, _)| {
+                text.get(at + 1..)
+                    .is_some_and(|r| r.is_empty() || r.starts_with(' '))
+            })?;
+            let key = text.get(..at)?.trim_end();
+            let plain = |c: char| c.is_ascii_alphanumeric() || "_-. ".contains(c);
+            if key.is_empty() || key.starts_with('-') || !key.chars().all(plain) {
+                return None;
+            }
+            (key, text.get(at + 1..)?)
+        }
+    };
+    (rest.is_empty() || rest.starts_with(' ')).then(|| (key.to_string(), rest.trim()))
+}
+
+fn unquoted(value: &str) -> &str {
+    ['"', '\'']
+        .into_iter()
+        .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(value)
+}
+
+/// The items of the flow collection that starts on `entry`'s line and may go on below it.
+fn flow(entry: &Entry<'_>, open: char, close: char) -> Option<Vec<String>> {
+    let mut all = entry.inline.to_string();
+    for line in entry.children {
+        all.push(' ');
+        all.push_str(line.text);
+    }
+    let inner = all.strip_prefix(open)?.strip_suffix(close)?;
+    // Nothing nested is read.
+    if inner.contains(['[', ']', '{', '}']) {
+        return None;
+    }
+    Some(
+        inner
+            .split(',')
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// The events `on:` names, as a word, a list or a mapping.
+fn events(on: &Entry<'_>) -> Option<Vec<String>> {
+    let names: Vec<String> = if on.inline.starts_with('[') {
+        flow(on, '[', ']')?
+    } else if !on.inline.is_empty() {
+        if !on.children.is_empty() {
+            return None;
+        }
+        vec![on.inline.to_string()]
+    } else if on.children.first().is_some_and(is_item) {
+        let indent = on.children.first()?.indent;
+        on.children
+            .iter()
+            .map(|l| {
+                let item = l.text.strip_prefix("- ").filter(|_| l.indent == indent)?;
+                Some(item.trim().to_string())
+            })
+            .collect::<Option<_>>()?
+    } else {
+        entries(on.children)?.into_iter().map(|e| e.key).collect()
+    };
+    let word = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+    let names: Vec<String> = names.iter().map(|n| unquoted(n).to_string()).collect();
+    (!names.is_empty() && names.iter().all(|n| word(n))).then_some(names)
+}
+
+/// The grants of a `permissions:` key that could retarget or merge; `None` when it is not
+/// `read-all`, `write-all` or a map of `read`, `write` and `none`.
+fn grants_of(permissions: &Entry<'_>) -> Option<Vec<&'static str>> {
+    let pairs: Vec<(String, String)> = if permissions.inline.starts_with('{') {
+        flow(permissions, '{', '}')?
+            .iter()
+            .map(|p| key_value(p).map(|(k, v)| (k, v.to_string())))
+            .collect::<Option<_>>()?
+    } else if !permissions.inline.is_empty() {
+        return match unquoted(permissions.inline) {
+            _ if !permissions.children.is_empty() => None,
+            "read-all" => Some(Vec::new()),
+            "write-all" => Some(vec!["write-all"]),
+            _ => None,
+        };
+    } else {
+        if permissions.children.is_empty() {
+            return None;
+        }
+        entries(permissions.children)?
+            .into_iter()
+            .map(|e| e.children.is_empty().then(|| (e.key, e.inline.to_string())))
+            .collect::<Option<_>>()?
+    };
+    let mut grants = Vec::new();
+    for (key, value) in pairs {
+        match (key.as_str(), unquoted(&value)) {
+            ("pull-requests", "write") => grants.push("pull-requests: write"),
+            ("contents", "write") => grants.push("contents: write"),
+            // With it a workflow can start a `workflow_dispatch` one that writes contents.
+            ("actions", "write") => grants.push("actions: write"),
+            (_, "read" | "write" | "none") => {}
+            _ => return None,
+        }
+    }
+    Some(grants)
+}
+
+fn integration_branch(
+    cfg: &BuildConfig,
+    path: &str,
+    answer: Result<Value, GhError>,
+    r: &mut Report,
+) {
     let name = "integration branch";
     let branch = &cfg.integration_branch;
-    let path = format!("{repo}/branches/{}", enc(branch));
-    match gh.call(Method::Get, &path, &[]) {
+    match answer {
         Ok(_) => r.pass(name, branch),
         Err(e) if e.status == Some(404) => r.warn(
             name,
@@ -687,7 +1250,7 @@ fn integration_branch(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report
                 cfg.base_branch
             ),
         ),
-        Err(e) => r.fail(name, &read_failed(&path, &e)),
+        Err(e) => r.fail(name, &read_failed(path, &e)),
     }
 }
 
@@ -727,13 +1290,19 @@ fn labels(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
 /// project, whatever `merge_method` says, and stops the run when GitHub refuses. A warning when the
 /// repository does not allow it, does not say, or a ruleset on the integration branch leaves it out
 /// of its allowed merge methods.
-fn squash_merges(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
+fn squash_merges(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    repo: &str,
+    repository: &Result<Value, String>,
+    r: &mut Report,
+) {
     let name = "squash merges";
     let why = "the gate merges with a squash a pull request whose own commits change and put back a \
                protected path or a link that leads outside the project, and stops the run when \
                GitHub refuses";
     let mut found = Found::default();
-    match get(gh, repo) {
+    match repository {
         Ok(v) => match v.get("allow_squash_merge").and_then(Value::as_bool) {
             Some(true) => {}
             Some(false) => found.warns.push(format!(
@@ -747,7 +1316,7 @@ fn squash_merges(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
                  settings."
             )),
         },
-        Err(e) => found.fails.push(e),
+        Err(e) => found.fails.push(e.clone()),
     }
     let branch = &cfg.integration_branch;
     let path = format!("{repo}/rules/branches/{}", enc(branch));

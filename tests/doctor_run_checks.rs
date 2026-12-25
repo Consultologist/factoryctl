@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use factoryctl::commands::{ColorChoice, Style};
-use factoryctl::config::BuildConfig;
+use factoryctl::config::{BuildConfig, Effort};
 use factoryctl::doctor::report::Report;
 use factoryctl::doctor::run_rows;
 use factoryctl::driver::{
@@ -319,7 +319,7 @@ fn all_pass_gives_every_name() {
     let gh = good_gh(&w.cfg);
     let found = w.checks(&gh, &no_env, &GOOD_META);
     assert!(
-        found.is_empty(),
+        found.iter().all(|n| n.pass),
         "problems on a passing setup: {:#?}",
         found.iter().map(|n| &n.problem).collect::<Vec<_>>()
     );
@@ -330,7 +330,10 @@ fn all_pass_gives_every_name() {
     assert!(!r.failed());
     let want: String = READ_ONLY_CHECKS
         .iter()
-        .map(|n| format!("✓ {n}\n"))
+        .map(|n| match *n {
+            "config" => "✓ config: effort high (the server's settings)\n".to_string(),
+            n => format!("✓ {n}\n"),
+        })
         .collect();
     assert_eq!(String::from_utf8(buf).unwrap(), want);
     assert_eq!(READ_ONLY_CHECKS.len(), 18);
@@ -378,6 +381,7 @@ fn tamper_behind_is_a_warning() {
                 "! tamper: behind {}: the next session's update brings it up to date\n",
                 w.cfg.base_branch
             ),
+            "config" => "✓ config: effort high (the server's settings)\n".to_string(),
             n => format!("✓ {n}\n"),
         })
         .collect();
@@ -397,7 +401,7 @@ fn user_manager_rows() {
         p.probe = &probe;
         let found = read_only_checks(&p, &no_env, &GOOD_META);
         assert!(
-            found.iter().all(|n| n.check == "user manager"),
+            found.iter().all(|n| n.pass || n.check == "user manager"),
             "row {row}: {found:#?}"
         );
         assert!(
@@ -418,7 +422,7 @@ fn user_manager_rows() {
         let mut p = w.preflight(&gh);
         p.probe = &probe;
         let found = read_only_checks(&p, &no_env, &GOOD_META);
-        assert!(found.is_empty(), "row {row}: {found:#?}");
+        assert!(found.iter().all(|n| n.pass), "row {row}: {found:#?}");
     }
 }
 
@@ -467,6 +471,55 @@ fn stop_file_named() {
     );
 }
 
+/// 0.4.0, #114: a pending stop naming an area is `!` naming the area and the mode, and doctor
+/// passes (`run` would start).
+#[test]
+fn stop_file_named_area_is_a_warning() {
+    for (text, words) in [
+        ("area after 07\n", "once area 07 is built"),
+        ("session after 07\n", "after the next session of area 07"),
+    ] {
+        let w = World::new();
+        w.paths.ensure().unwrap();
+        std::fs::write(w.paths.stop(), text).unwrap();
+        let gh = good_gh(&w.cfg);
+        let p = w.preflight(&gh);
+        let mut buf = Vec::new();
+        let mut r = Report::new(&mut buf, plain());
+        run_rows(&p, &no_env, &GOOD_META, &mut r);
+        assert!(!r.failed(), "{text}");
+        let out = String::from_utf8(buf).unwrap();
+        let row: Vec<&str> = out.lines().filter(|l| l.contains("stop file")).collect();
+        assert_eq!(row.len(), 1, "{out}");
+        assert!(row[0].starts_with("! stop file: "), "{out}");
+        assert!(row[0].contains(&format!("({}, in ", text.trim())), "{out}");
+        assert!(row[0].contains(words), "{out}");
+        assert!(row[0].contains("factoryctl stop clear m39"), "{out}");
+    }
+}
+
+/// Fix round 1: a pending stop naming an area no longer in the build is `✗`, and doctor fails.
+#[test]
+fn stop_file_gone_area_fails() {
+    let w = World::new();
+    w.paths.ensure().unwrap();
+    std::fs::write(w.paths.stop(), "area after 99\n").unwrap();
+    let gh = good_gh(&w.cfg);
+    let p = w.preflight(&gh);
+    let mut buf = Vec::new();
+    let mut r = Report::new(&mut buf, plain());
+    run_rows(&p, &no_env, &GOOD_META, &mut r);
+    assert!(r.failed());
+    let out = String::from_utf8(buf).unwrap();
+    let row: Vec<&str> = out.lines().filter(|l| l.contains("stop file")).collect();
+    assert_eq!(row.len(), 1, "{out}");
+    assert!(row[0].starts_with("✗ stop file: "), "{out}");
+    assert!(
+        row[0].contains("area 99 is not one of the build's areas"),
+        "{out}"
+    );
+}
+
 #[test]
 fn wrong_user_named() {
     let w = World::new();
@@ -505,7 +558,7 @@ fn no_lock_taken() {
     let gh = good_gh(&w.cfg);
     let found = w.checks(&gh, &no_env, &GOOD_META);
     assert!(
-        found.is_empty(),
+        found.iter().all(|n| n.pass),
         "{:#?}",
         found
             .iter()
@@ -514,4 +567,44 @@ fn no_lock_taken() {
     );
     assert!(RunLock::is_held_in(&w.lock_dir, "m39").unwrap());
     drop(held);
+}
+
+/// #123: with no effort level in the build's config or the server's, the `config` row fails
+/// naming both keys; with one, its pass names the level and where it came from.
+#[test]
+fn config_row_and_the_effort_level() {
+    let w = World::new();
+    let gh = good_gh(&w.cfg);
+    let rows = |w: &World, cfg: &BuildConfig| {
+        let mut buf = Vec::new();
+        let mut r = Report::new(&mut buf, plain());
+        let mut p = w.preflight(&gh);
+        p.cfg = cfg;
+        run_rows(&p, &no_env, &GOOD_META, &mut r);
+        let failed = r.failed();
+        (failed, String::from_utf8(buf).unwrap())
+    };
+    let mut cfg = w.cfg.clone();
+    cfg.sessions.effort = Some(Effort::Xhigh);
+    let (failed, out) = rows(&w, &cfg);
+    assert!(!failed, "{out}");
+    assert!(
+        out.contains("✓ config: effort xhigh (the build's config)\n"),
+        "{out}"
+    );
+
+    let tool = common::TOOL_TOML.split("\n[sessions]").next().unwrap();
+    std::fs::write(&w.tool_config, tool).unwrap();
+    let (failed, out) = rows(&w, &w.cfg);
+    assert!(failed, "{out}");
+    let row = out.lines().find(|l| l.starts_with("✗ config:")).unwrap();
+    assert!(
+        row.contains("[sessions] effort in the build's config"),
+        "{out}"
+    );
+    assert!(
+        row.contains("[sessions] effort in /etc/factoryctl/factoryctl.toml"),
+        "{out}"
+    );
+    assert!(!out.contains("✓ config"), "{out}");
 }

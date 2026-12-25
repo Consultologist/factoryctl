@@ -5,7 +5,7 @@ mod common;
 use factoryctl::config::BuildConfig;
 use factoryctl::events::{OwnerReason as O, WaitReason as W};
 use factoryctl::gate::{GateFacts, GateStep, PlanRead, Rulings, decide};
-use factoryctl::github::area::{CheckRun, PrDetail, PrFile};
+use factoryctl::github::area::{AreaIssue, CheckRun, PrDetail, PrFile};
 use factoryctl::protected::Protected;
 
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -19,6 +19,16 @@ fn pr() -> PrDetail {
         changed_files: 2,
         base: "m39-integration".to_string(),
         head_ref: "m39/area-03".to_string(),
+    }
+}
+
+/// The area's issue, #5.
+fn issue() -> AreaIssue {
+    AreaIssue {
+        number: 5,
+        labels: vec!["m39-area".to_string()],
+        open: true,
+        author: None,
     }
 }
 
@@ -57,6 +67,7 @@ fn good() -> GateFacts {
         runs: vec![done(1, "test", "success"), done(2, "lint", "success")],
         runs_total: 2,
         rulings: Rulings::Read,
+        issue: Some(issue()),
         plan: PlanRead::Yes,
         expected_base: "m39-integration".to_string(),
         expected_head: "m39/area-03".to_string(),
@@ -139,6 +150,14 @@ fn rows() -> Vec<Row> {
             Want::Owner(O::NeedsDecision),
             "PR #12 is labelled needs-decision",
             with_pr(|p| p.labels.push("needs-decision".to_string())),
+        ),
+        // GitHub's label names are case-insensitive: a hand-made `Needs-Decision` still holds
+        // the merge (final review, item 2).
+        row(
+            "needs_decision_label_any_case",
+            Want::Owner(O::NeedsDecision),
+            "PR #12 is labelled needs-decision",
+            with_pr(|p| p.labels.push("Needs-Decision".to_string())),
         ),
         row(
             "short_file_list",
@@ -417,6 +436,51 @@ fn rows() -> Vec<Row> {
                 p.draft = true;
                 p.labels.push("needs-decision".to_string());
             }),
+        ),
+        row(
+            "needs_decision_issue_label",
+            Want::Owner(O::NeedsDecision),
+            "issue #5 is labelled needs-decision",
+            |f| {
+                f.issue
+                    .iter_mut()
+                    .for_each(|i| i.labels.push("needs-decision".to_string()))
+            },
+        ),
+        row(
+            "needs_decision_issue_label_any_case",
+            Want::Owner(O::NeedsDecision),
+            "issue #5 is labelled needs-decision",
+            |f| {
+                f.issue
+                    .iter_mut()
+                    .for_each(|i| i.labels.push("NEEDS-DECISION".to_string()))
+            },
+        ),
+        row("no_issue_merges", Want::Merge, HEAD, |f| f.issue = None),
+        row(
+            "order_draft_before_issue_label",
+            Want::NotYet(W::Draft),
+            "draft",
+            |f| {
+                f.issue
+                    .iter_mut()
+                    .for_each(|i| i.labels.push("needs-decision".to_string()));
+                if let Some(p) = f.pr.as_mut() {
+                    p.draft = true;
+                }
+            },
+        ),
+        row(
+            "order_issue_label_before_protected",
+            Want::Owner(O::NeedsDecision),
+            "issue #5",
+            |f| {
+                f.files[1] = file(".github/x");
+                f.issue
+                    .iter_mut()
+                    .for_each(|i| i.labels.push("needs-decision".to_string()));
+            },
         ),
         row(
             "order_label_before_protected",

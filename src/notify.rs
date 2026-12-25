@@ -99,6 +99,8 @@ pub fn notifies(e: &Event) -> bool {
             | Event::CommentsUpdated { .. }
             | Event::CommentsAccepted { .. }
             | Event::RulingsAfterMerge { .. }
+            // The owner's stop will not act (0.4.0, #114).
+            | Event::StopCleared { .. }
             // Once per session: the driver says when (0.3.0, #94).
             | Event::JournalMissed { .. }
     )

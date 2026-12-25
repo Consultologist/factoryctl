@@ -61,6 +61,10 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
             i = v.integration
         )));
         lines.push(text(&format!(
+            "No workflow on {}, {} or the default branch that runs on any event but release, workflow_dispatch, schedule or workflow_call may grant pull-requests: write, contents: write, actions: write or write-all, nor run on pull_request_target: such a workflow could retarget or merge an area's pull request behind the gate (doctor's workflow writes row).",
+            v.base, v.integration
+        )));
+        lines.push(text(&format!(
             "The gate merges with a squash a pull request whose own commits change and put back a protected path or a link that leads outside the project, whatever merge_method says, and stops the run when GitHub refuses. So allow squash merging, and keep squash among the allowed merge methods of any ruleset on {}:",
             v.integration
         )));
@@ -94,6 +98,14 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
         "labels",
     ];
     if i == 0 {
+        // The build's repository alone (0.4.0, #131), after `checks: write` as doctor prints it.
+        // Placed by name, not by a counted index; were `checks: write` ever gone, the row is
+        // still printed, last.
+        let at = rows
+            .iter()
+            .position(|r| *r == "checks: write")
+            .map_or(rows.len(), |p| p + 1);
+        rows.insert(at, "workflow writes");
         rows.push("squash merges");
         rows.push("area branches");
     }
@@ -190,6 +202,25 @@ mod tests {
         s.lines.iter().any(|l| match l {
             Line::Text(t) | Line::Command(t) => t.contains(needle),
         })
+    }
+
+    /// The build's repository's rows name `workflow writes` right after `checks: write`, as
+    /// doctor prints them (0.4.0, #131); the other repositories' rows do not name it.
+    #[test]
+    fn workflow_writes_follows_checks_write() {
+        let all = steps(&fixture_values());
+        let rows = |i: usize| match &all[i].check {
+            Check::Rows(r) => r.clone(),
+            other => panic!("{other:?}"),
+        };
+        let first = rows(0);
+        let at = first.iter().position(|r| *r == "checks: write");
+        assert_eq!(
+            at.map(|i| first.get(i + 1)),
+            Some(Some(&"workflow writes")),
+            "{first:?}"
+        );
+        assert!(!rows(1).contains(&"workflow writes"));
     }
 
     #[test]
@@ -324,6 +355,27 @@ mod tests {
         for s in &all[1..4] {
             assert!(!has(s, "allow_squash_merge"));
             assert!(!matches!(&s.check, Check::Rows(r) if r.contains(&"squash merges")));
+        }
+    }
+
+    /// #131: the build's repository's step names doctor's `workflow writes` row, after `checks:
+    /// write` as doctor prints it, and says what it checks; the content repositories' do not.
+    #[test]
+    fn the_build_repository_names_workflow_writes() {
+        let v = fixture_values();
+        let all = steps(&v);
+        let Check::Rows(rows) = &all[0].check else {
+            panic!("the build repository's step checks rows");
+        };
+        let at = |name: &str| rows.iter().position(|r| *r == name);
+        assert_eq!(at("workflow writes"), at("checks: write").map(|i| i + 1));
+        assert!(has(
+            &all[0],
+            "runs on any event but release, workflow_dispatch, schedule or workflow_call"
+        ));
+        for s in &all[1..4] {
+            assert!(!has(s, "workflow_dispatch"));
+            assert!(!matches!(&s.check, Check::Rows(r) if r.contains(&"workflow writes")));
         }
     }
 

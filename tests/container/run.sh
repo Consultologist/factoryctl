@@ -317,6 +317,8 @@ RUNBOOK
 }
 seed m39
 seed Repo.x
+# 0.4.0 (#121): the integration branch on the server, so area 00's worktree can be made from it below.
+runuser -u git -- git -C /home/git/example/m39.git branch m39-build main
 
 # The template: root's, folders 0755, files 0644; no secret. Its .ssh/config names each deploy
 # key by its host alias; its known_hosts holds the ssh server's key.
@@ -374,7 +376,10 @@ for _ in $(seq 1 30); do ss -ltn | grep -q ':22 ' && break; sleep 0.5; done
 # starts one, and the root step and run then refuse every session).
 setpriv --reuid builder --regid "$(id -g builder)" --init-groups env HOME=/home/builder USER=builder LOGNAME=builder \
     sh -c 'set -e; cd ~/Projects; export GIT_SSH_COMMAND="ssh -F /tmp/clone-ssh-config";
-    git clone -q git@github-m39:example/m39.git m39; git clone -q git@github-Repo.x:example/Repo.x.git Repo.x'
+    git clone -q git@github-m39:example/m39.git m39; git clone -q git@github-Repo.x:example/Repo.x.git Repo.x
+    # 0.4.0 (#121): the worktree of area 00, as the update before its first session makes it; the
+    # sessions sent here start in it, and are refused without it.
+    cd m39; git worktree add -q --no-track -b m39-area-00 ../worktrees/m39-area-00 refs/remotes/origin/m39-build'
 rm -f /tmp/clone-key-* /tmp/clone-ssh-config /tmp/clone-known-hosts
 
 # What the root step's context sees, for row 9: view.sh <home> hashes the template's files as
@@ -409,17 +414,20 @@ systemctl daemon-reload
 factoryctl init settings m39 </dev/null
 SETUP
 
-# The journal namespace factoryctl (0.3.0, #94), as on a server: the package's drop-in for its
-# socket (only root may write, the sockets kept open), the server's own journald limits (here
+# The journal namespace factoryctl (0.3.0, #94), as on a server: the package's drop-ins for its
+# sockets (only root may write, the sockets kept open; #130: the varlink socket too), the server's own journald limits (here
 # tighter than the tool's, so that the stricter of each pair shows), `init tool` at a terminal
 # answered with the Dockerfile's values, and the commands it prints. Without it the root step's
 # reply starts with an `unjournaled` line. The J rows check it.
 JD=/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d
 docker exec -i "$NAME" sh -c "install -d -m 0755 $JD && cat > $JD/factoryctl.conf && chmod 0644 $JD/factoryctl.conf" \
     <"$REPO/packaging/systemd/systemd-journald@factoryctl.socket.d/factoryctl.conf"
+JVD=/usr/lib/systemd/system/systemd-journald-varlink@factoryctl.socket.d
+docker exec -i "$NAME" sh -c "install -d -m 0755 $JVD && cat > $JVD/factoryctl.conf && chmod 0644 $JVD/factoryctl.conf" \
+    <"$REPO/packaging/systemd/systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf"
 as_root 'install -d -m 0755 /etc/systemd/journald.conf.d && printf "[Journal]\nSystemMaxUse=32M\nMaxRetentionSec=30day\n" > /etc/systemd/journald.conf.d/50-server.conf'
 INIT_TOOL_RC=0
-docker exec -i -w / "$NAME" script -qec 'factoryctl init tool' /dev/null <<<$'90\n1024\n365\n64\nno\ny\ny' >"$WORK/init-tool.out" 2>&1 || INIT_TOOL_RC=$?
+docker exec -i -w / "$NAME" script -qec 'factoryctl init tool' /dev/null <<<$'90\n1024\n365\n64\nno\nhigh\ny\ny' >"$WORK/init-tool.out" 2>&1 || INIT_TOOL_RC=$?
 say "   init tool (exit $INIT_TOOL_RC):"
 tr -d '\r' <"$WORK/init-tool.out" | sed 's/^/   | /'
 J_ENABLE_RC=0
@@ -712,6 +720,9 @@ sh /usr/local/libexec/view.sh "$H" > "$H/Projects/.session-view" 2>&1
 say "known-hosts-first-line $(head -n1 "$H/.ssh/known_hosts" | sha256sum | cut -c1-64)"
 say "id uid=$(id -u) user=$(id -un) HOME=$HOME PATH=$PATH"
 say "home $(stat -f -c %T "$H") $(stat -c '%U:%G %a' "$H")"
+# #123: the two words after --verbose in claude's own argv (this script's parent is the stub
+# claude): the level goes with factoryctl's own flags, before claude_args.
+say "argv-after-verbose $(tr '\0' '\n' < /proc/$PPID/cmdline | awk 'f && n < 2 { printf "%s ", $0; n++ } $0 == "--verbose" { f = 1 }')"
 say "home-entries $(ls -A "$H" | tr '\n' ' ')"
 for t in Projects ms-playwright; do
     say "mount-$t $(awk -v m="$H/$t" '$5 == m { print $6 }' /proc/self/mountinfo)"
@@ -774,11 +785,13 @@ git_marks() { as_builder 'cd ~/Projects/m39/.git && for f in FETCH_HEAD logs/HEA
 marks0=$(git_marks)
 session a
 check "12. nothing changed: first line ready" [ "$(first a)" = "factoryctl: ready" ]
-check "12. nothing changed: the stub's two lines, as builder in the checkout" \
-    sh -c "grep -q '\"subtype\":\"init\",\"uid\":1001,\"user\":\"builder\",\"cwd\":\"/home/builder/Projects/m39\"' '$WORK/a.out' && grep -qF '\"result\":\"stub\"' '$WORK/a.out'"
+check "12. nothing changed: the stub's two lines, as builder in the area's worktree (0.4.0, #121)" \
+    sh -c "grep -q '\"subtype\":\"init\",\"uid\":1001,\"user\":\"builder\",\"cwd\":\"/home/builder/Projects/worktrees/m39-area-00\"' '$WORK/a.out' && grep -qF '\"result\":\"stub\"' '$WORK/a.out'"
 check "12. a session runs no git of its own before claude (0.3.0: the update is a request of its own): the checkout's FETCH_HEAD and HEAD's reflog unchanged, no housekeeping or update line" \
     sh -c '[ -n "$1" ] && [ "$1" = "$2" ] && ! grep -q -e "^housekeeping" -e "^update" -e "^factoryctl: update" "$3"' _ "$marks0" "$(git_marks)" "$WORK/a.out"
 check "12. nothing changed: the session ran once" [ "$(runs)" = "$((r0 + 1))" ]
+check "12. (0.4.0, #123) claude's argv has --effort high, the tool's level, right after its own flags (before claude_args), and the reply names it and where it came from" \
+    sh -c '[ "$1" = "--effort high " ] && grep -qxF "effort high (the server'"'"'s settings)" "$2"' _ "$(act a argv-after-verbose)" "$WORK/a.out"
 check "12. nothing changed: last line factoryctl: exit 0, the only exit line" \
     sh -c "[ \"\$(tail -n1 '$WORK/a.out')\" = 'factoryctl: exit 0' ] && [ \"\$(grep -c '^factoryctl: exit' '$WORK/a.out')\" = 1 ]"
 env_ready=$(stoppost_env)
@@ -839,11 +852,11 @@ fi
 # The update (0.3.0, #72): its own request, after session A planted a ProxyCommand in its home's
 # ~/.ssh/config. Its home is a fresh one too: the fetch goes over ssh through the template's alias
 # and the placed key, so the server answers and nothing moved.
-connect driver 'update m39' update-a
-check "12/C1. an update's fetch over ssh through the template's alias and the placed key: ready, update current, exit 0" \
-    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$(sed -n 2p "$1")" = "factoryctl: update current" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ] && [ "$(wc -l < "$1")" = 3 ]' _ "$WORK/update-a.out"
+connect driver 'update m39 00' update-a
+check "12/C1. an update's fetch over ssh through the template's alias and the placed key: ready, the worktree's line, update current, exit 0" \
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && sed -n 2p "$1" | grep -q "^update: worktree /home/builder/Projects/worktrees/m39-area-00: " && [ "$(sed -n 3p "$1")" = "factoryctl: update current" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ] && [ "$(wc -l < "$1")" = 4 ]' _ "$WORK/update-a.out"
 check "1. the update after session A did not go through its planted ProxyCommand (the fetch worked, no mark)" \
-    sh -c "[ \"\$(sed -n 2p '$WORK/update-a.out')\" = 'factoryctl: update current' ] && ! docker exec '$NAME' test -e /home/builder/Projects/planted-ran-ssh-config"
+    sh -c "[ \"\$(sed -n 3p '$WORK/update-a.out')\" = 'factoryctl: update current' ] && ! docker exec '$NAME' test -e /home/builder/Projects/planted-ran-ssh-config"
 check "12. after the update: no process of builder" no_builder_processes
 
 # ---------------------------------------------------------------------------------------------
@@ -906,24 +919,42 @@ k_refused() {
         [ "$(as_builder 'git -C ~/Projects/m39 rev-parse HEAD')" = "$k_head" ] && [ -z "$(k_marks)" ]
 }
 as_builder 'h=~/Projects/m39/.git/hooks/reference-transaction; printf "#!/bin/sh\ntouch /home/builder/Projects/planted-ran-update-hook\n" > $h; chmod 0755 $h'
-connect driver 'update m39' k2-hook
+connect driver 'update m39 00' k2-hook
 check "K2. a hook planted in the checkout's .git (reference-transaction): the update refused naming it, nothing ran, the checkout unchanged" \
     k_refused k2-hook hooks/reference-transaction
 as_builder 'rm ~/Projects/m39/.git/hooks/reference-transaction'
 as_builder 'git -C ~/Projects/m39 config core.sshCommand "touch /home/builder/Projects/planted-ran-update-ssh; false"'
-connect driver 'update m39' k2-setting
+connect driver 'update m39 00' k2-setting
 check "K2. a git setting planted in the checkout's .git/config (core.sshCommand): the update refused naming it, nothing ran, the checkout unchanged" \
     k_refused k2-setting config
 as_builder 'cat /tmp/k2-config > ~/Projects/m39/.git/config && rm /tmp/k2-config'
 # K1: the update brings the owner's change in: its answer names both commits, and the checkout is at
 # the server's new one.
-connect driver 'update m39' k1
+connect driver 'update m39 00' k1
 check "K1. the update fast-forwards the checkout to the owner's new commit: ready, updated <before> <after>, exit 0" \
-    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$(sed -n 2p "$1")" = "factoryctl: updated $2 $3" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ]' _ "$WORK/k1.out" "$k_head" "$k_main"
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$(sed -n 3p "$1")" = "factoryctl: updated $2 $3" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ]' _ "$WORK/k1.out" "$k_head" "$k_main"
 check "K1. the checkout is at the server's new commit" \
     [ "$(as_builder 'git -C ~/Projects/m39 log -1 --format="%H %s"')" = "$k_main Second commit" ]
-connect driver 'update m39' k1-again
-check "K1. the next update: update current" [ "$(sed -n 2p "$WORK/k1-again.out")" = "factoryctl: update current" ]
+connect driver 'update m39 00' k1-again
+check "K1. the next update: update current" [ "$(sed -n 3p "$WORK/k1-again.out")" = "factoryctl: update current" ]
+# WT (0.4.0, #121): the update makes the area's worktree. The setup's, made by git as the update
+# makes it, passed the update's shape check above (update current, not worktree-failed): git writes
+# the worktree's .git as one absolute gitdir line. With the worktree and its branch removed, the
+# update makes them again, from the integration branch on the server, of the same shape.
+WT_GIT=/home/builder/Projects/worktrees/m39-area-00/.git
+check "WT. the setup's worktree of area 00: its .git is the one line gitdir: <checkout>/.git/worktrees/m39-area-00" \
+    [ "$(as_builder "cat $WT_GIT")" = "gitdir: /home/builder/Projects/m39/.git/worktrees/m39-area-00" ]
+as_builder 'cd ~/Projects/m39 && git worktree remove --force ../worktrees/m39-area-00 && git branch -q -D m39-area-00'
+connect driver 'update m39 00' wt-made
+wt_made() {
+    [ "$(sed -n 2p "$WORK/wt-made.out")" = "update: worktree /home/builder/Projects/worktrees/m39-area-00: made, on a new local branch" ] &&
+        [ "$(sed -n 3p "$WORK/wt-made.out")" = "factoryctl: update current" ] && [ "$(tail -n1 "$WORK/wt-made.out")" = "factoryctl: exit 0" ] &&
+        [ "$(as_builder "cat $WT_GIT")" = "gitdir: /home/builder/Projects/m39/.git/worktrees/m39-area-00" ] &&
+        [ "$(as_builder 'git -C ~/Projects/worktrees/m39-area-00 branch --show-current')" = m39-area-00 ] &&
+        [ "$(as_builder 'git -C ~/Projects/worktrees/m39-area-00 rev-parse HEAD')" = "$(as_builder 'git -C ~/Projects/m39 rev-parse refs/remotes/origin/m39-build')" ] &&
+        [ -z "$(as_builder 'git -C ~/Projects/m39 config --get branch.m39-area-00.remote || true')" ]
+}
+check "WT. with no worktree and no branch, the update makes both and says so (made, on a new local branch): update current, exit 0, the .git line absolute, on m39-area-00 at the server's m39-build, with no upstream" wt_made
 planted=$(as_builder 'ls -A ~/Projects | grep "^planted-ran" || true')
 check "8. no planted git, claude, ssh, gh, ssh config or hook ever ran (no mark in ~/Projects)" [ -z "$planted" ]
 
@@ -2682,8 +2713,9 @@ r_reset() {
 r_record() {
     as_driver "printf '{\"format\":1,\"areas\":{\"00\":{\"issue\":50,\"comments\":[{\"id\":101,\"body\":\"Use the second design.\",\"last_edited_at\":null,\"edits\":[],\"read\":$1}],\"accepted_deletions\":[]}}}\n' > $STATE/comments.json && chmod 0600 $STATE/comments.json"
 }
-# r_run <name> [stop-area|stop-abort]: run foreground (the stop written once a session starts,
-# when asked: `stop area`, or `stop abort` once the session's actions have begun); its output in
+# r_run <name> [stop-area|stop-area-after|stop-abort]: run foreground (the stop written once a
+# session starts, when asked: `stop area`, `stop area --after 00` (0.4.0, #114), or `stop abort`
+# once the session's actions have begun); its output in
 # $WORK/<name>-run.out, its events in $WORK/<name>-log.out, exit R_RC
 r_run() {
     local name=$1 stop=${2:-} lines
@@ -2700,6 +2732,8 @@ r_run() {
             if [ '$stop' = stop-abort ]; then
                 for _ in \$(seq 1 300); do [ -e /home/builder/Projects/.r-long ] && break; sleep 0.1; done
                 factoryctl stop abort m39 > /dev/null
+            elif [ '$stop' = stop-area-after ]; then
+                factoryctl stop area m39 --after 00 > /tmp/r-stop.out 2>&1
             else
                 factoryctl stop area m39 > /dev/null
             fi
@@ -2745,6 +2779,22 @@ r_run r2 stop-area
 check "R2. a session with a valid receipt: the ruling read, PR #12 merged, area_built, exit 0" \
     sh -c '[ "$1" = 0 ] && grep -q "\"event\":\"area_built\"" "$2"' _ "$R_RC" "$WORK/r2-log.out"
 check "R2. exactly the merge call was made" r_merged
+
+# NS (0.4.0, #114): the same, with `stop area --after 00` given while area 00's session runs: the
+# stop names the running area, the area merges, and the run stops before area 01 starts, saying
+# which area the stop named.
+r_reset 7
+r_comments 0 "[$RULING]" '[]'
+r_comments 1 "[$RULING,$RECEIPT]" '[]'
+r_run ns stop-area-after
+in_c cat /tmp/r-stop.out >"$WORK/ns-stop.out" 2>&1 || true
+say "   ns: stop area m39 --after 00: $(tr '\n' ' ' <"$WORK/ns-stop.out")"
+check "NS. stop area --after 00, given during area 00's session, is set: \"Stop area after 00 set\"" \
+    grep -qF "Stop area after 00 set for build m39" "$WORK/ns-stop.out"
+check "NS. the named stop acts: area 00 merged (area_built), then run_ended stop_area naming area 00, exit 0, and no session of area 01" \
+    sh -c '[ "$1" = 0 ] && grep -q "\"event\":\"area_built\"" "$2" && grep "\"event\":\"run_ended\"" "$2" | grep "\"reason\":\"stop_area\"" | grep -q "\"after\":\"00\"" && ! grep "\"event\":\"session_started\"" "$2" | grep -q "\"area\":\"01\""' \
+    _ "$R_RC" "$WORK/ns-log.out"
+check "NS. the stop file was removed" as_driver "! test -e $STATE/stop"
 
 # R3: the owner's own edit of a read ruling does not stop the run: comments_updated, then the
 # gate holds it (no session left: exit 4).
@@ -3293,7 +3343,7 @@ as_root 'set -e; loginctl enable-linger driver
     install -d -m 0755 $F/rulings $F/git; touch $F/rulings/on $F/git/on; rm -f /tmp/fake-gh.log
     setfacl -m u:driver:x /home/git /home/git/example
     for r in m39 Repo.x; do setfacl -R -m u:driver:rX /home/git/example/$r.git; setfacl -R -d -m u:driver:rX /home/git/example/$r.git; done
-    runuser -u git -- git -C /home/git/example/m39.git branch m39-build main
+    runuser -u git -- git -C /home/git/example/m39.git branch -f m39-build main
     runuser -u git -- git -C /home/git/example/Repo.x.git branch m39-build main
     install -d -m 0755 /home/git/git-shell-commands'
 # The ssh server greets a deploy key as GitHub does, as in the R rows: the check of the sessions'
@@ -3304,9 +3354,10 @@ echo "Hi example/m39! You've successfully authenticated, but GitHub does not pro
 exit 1
 EOF
 as_root "sed -i -e 's/^plans_by = .*/plans_by = \"owner\"\nstop_on_plan_change = false\n\n[areas.plans]/' $P_CFG"
-# The session's head and the tip of its work: what it saw of the checkout.
+# The session's head and the tip of its work: what it saw of the checkout (since 0.4.0, #121, the
+# session starts in the area's worktree, so the checkout is named).
 set_actions <<'EOF'
-printf 'act: head %s\n' "$(git rev-parse HEAD)"
+printf 'act: head %s\n' "$(git -C "$HOME/Projects/m39" rev-parse HEAD)"
 EOF
 
 # p_push <message> <path> <text> [<branch>]: the owner's commit on the server, the file holding the
@@ -3450,7 +3501,7 @@ printf 'changed by the session\n' >> "$HOME/Projects/m39/docs/BUILD-RUNBOOK.md"
 EOF
 r_run k3-update
 set_actions <<'EOF'
-printf 'act: head %s\n' "$(git rev-parse HEAD)"
+printf 'act: head %s\n' "$(git -C "$HOME/Projects/m39" rev-parse HEAD)"
 EOF
 k3_update() {
     [ "$R_RC" = 3 ] && [ "$(p_started k3-update)" = 1 ] &&
@@ -3551,7 +3602,7 @@ check "PL. no GitHub read went unanswered in the P rows' last run" p_no_miss
 # at main's commit): the run stops before the session, naming it. No issue yet (rulings off), so the
 # area goes straight to its session.
 as_root 'rm -f /usr/local/lib/fake-gh/rulings/on'
-as_builder 'cd ~/Projects/m39 && git worktree add -q ../worktrees/m39-area-00 -b m39-area-00 && printf "planted\n" > ../worktrees/m39-area-00/CLAUDE.md'
+as_builder 'rm -rf ~/Projects/worktrees/m39-area-00 && cd ~/Projects/m39 && git worktree prune && { git branch -q -D m39-area-00 2>/dev/null || true; } && git worktree add -q ../worktrees/m39-area-00 -b m39-area-00 && printf "planted\n" > ../worktrees/m39-area-00/CLAUDE.md'
 in_c runuser -u git -- git -C /home/git/example/m39.git branch m39-area-00 main
 p_reset
 r_run k4
@@ -3698,7 +3749,8 @@ r_run k5-first stop-area
 check "K5. before the area's first session the driver records m39-build's newest commit (integration_at_start), and the session starts" \
     sh -c '[ "$1" -ge 1 ] && printf "%s\n" "$2" | grep -qxF "integration_at_start = \"$3\""' \
     _ "$(p_started k5-first)" "$(as_driver "cat $STATE/sessions.toml")" "$k5_new"
-as_builder "cd ~/Projects/m39 && git worktree add -q --no-track -b m39-area-00 ../worktrees/m39-area-00 $k5_old"
+# The update before k5-first made the worktree (0.4.0, #121): it is replaced.
+as_builder "rm -rf ~/Projects/worktrees/m39-area-00 && cd ~/Projects/m39 && git worktree prune && git branch -q -D m39-area-00 && git worktree add -q --no-track -b m39-area-00 ../worktrees/m39-area-00 $k5_old"
 in_c runuser -u git -- git -C /home/git/example/m39.git branch m39-area-00 "$k5_old"
 # The area's branch is read from the repository itself (the R rows' fixed answer for it is off);
 # sessions.toml is kept, record included.
@@ -3711,6 +3763,10 @@ check "K5. the area's branch made from an older commit than the one recorded: st
 check "K5. every GitHub read answered (the stop is the bound's, not a failed read)" p_no_miss
 as_builder 'rm -rf ~/Projects/worktrees/m39-area-00 && cd ~/Projects/m39 && git worktree prune && git branch -q -D m39-area-00'
 in_c runuser -u git -- sh -c "git -C /home/git/example/m39.git branch -q -D m39-area-00 && git -C /home/git/example/m39.git update-ref refs/heads/m39-build $k5_old $k5_new"
+# The sessions sent below start in area 00's worktree (0.4.0, #121). It is made at the checkout's
+# commit, whose tree is the one GitHub's stand-in gives for m39-build from here on, so the worktree
+# check before the US row's session passes.
+as_builder "cd ~/Projects/m39 && git worktree add -q --no-track -b m39-area-00 ../worktrees/m39-area-00 HEAD"
 
 as_root 'cp -p /root/m39.toml.before-p /etc/factoryctl/builds/m39.toml && rm -f /root/m39.toml.before-p
     rm -rf /usr/local/lib/fake-gh/rulings /usr/local/lib/fake-gh/git /home/git/git-shell-commands /etc/stub-claude-receipt /tmp/fake-gh.log
@@ -3905,10 +3961,9 @@ check "J3. the build user's writes to the namespace's three sockets are refused 
 check "J3. and the driver user's" j3_refused "$j3_driver"
 check "J3. and a session's (the build user under the unit)" \
     sh -c 'grep -E "^act: (socket|dev-log) rc=[1-9]" "$1" | grep -c "Permission denied" | grep -qx 2' _ "$WORK/j3.out"
-# The namespace's varlink socket, io.systemd.journal, is 0666 (its own unit's, not the package's
-# drop-in): a Rotate call there from the build user or the driver user is refused with
-# org.varlink.service.PermissionDenied (an empty reply does not pass: final review M-42), and
-# root's Synchronize is answered.
+# The namespace's varlink socket, io.systemd.journal, is its own unit's, made 0600 by its own
+# drop-in (#130): the build user and the driver user cannot connect to it (an empty reply does not
+# pass: final review M-42), and root's Synchronize is answered.
 j_varlink() { # j_varlink <user> <method>: the reply to a call on the namespace's varlink socket
     docker exec -u "$1" "$NAME" sh -c "printf '{\"method\":\"io.systemd.Journal.$2\",\"parameters\":{}}\\000' |
         timeout 5 socat -t 2 - UNIX-CONNECT:$J_DIR/io.systemd.journal 2>&1 | tr '\\000' ' '; echo \" rc=\$?\"" 2>&1 || true
@@ -3917,8 +3972,8 @@ j3_vl_builder=$(j_varlink builder Rotate)
 j3_vl_driver=$(j_varlink driver Rotate)
 j3_vl_root=$(j_varlink root Synchronize)
 say "   J3, varlink: builder's Rotate: $j3_vl_builder; driver's Rotate: $j3_vl_driver; root's Synchronize: $j3_vl_root"
-j3_vl_refused() { grep -qE '"error" *: *"org\.varlink\.service\.PermissionDenied"' <<<"$1"; }
-check "J3. the namespace's varlink socket (0666) answers root, and refuses a Rotate from the build user and from the driver user" \
+j3_vl_refused() { grep -qF "Permission denied" <<<"$1"; }
+check "J3. the namespace's varlink socket answers root, and the build user and the driver user cannot connect to it" \
     sh -c 'printf "%s" "$1" | grep -qF "{" && ! printf "%s" "$1" | grep -qF "\"error\"" && exit "$2"' _ "$j3_vl_root" \
     "$(if j3_vl_refused "$j3_vl_builder" && j3_vl_refused "$j3_vl_driver"; then echo 0; else echo 1; fi)"
 check "J3. none of them is in the journal" \
@@ -3989,6 +4044,32 @@ J6_CAT=$(as_root 'mv /etc/systemd/journald.conf /root/journald.conf.before-j6
     systemd-analyze --no-pager cat-config systemd/journald.conf; echo "exit $?"
     mv /root/journald.conf.before-j6 /etc/systemd/journald.conf' 2>&1 || true)
 say "   J6: cat-config with no /etc/systemd/journald.conf: $(grep -E '^# /|^exit ' <<<"$J6_CAT" | tr '\n' '|')"
+# J7 (#130): the varlink socket's mode as the rows left it, and after journald of the namespace is
+# restarted and reloaded; then the upgrade from 0.3.0 (docs/08): the socket made 0666 as 0.3.0
+# left it, then daemon-reload and a restart of the varlink socket's own unit, as the upgrade says.
+# Every step's exit status is kept, so a step that did not act fails the row. reset-failed: the J
+# rows' restarts count towards systemd's start limit.
+j_vl_mode() { in_c stat -c '%F %a' "$J_DIR/io.systemd.journal" 2>&1 || true; }
+j7_reset() { as_root 'systemctl reset-failed systemd-journald@factoryctl.service systemd-journald-varlink@factoryctl.socket 2>/dev/null || true'; }
+J7_BEFORE=$(j_vl_mode)
+j7_reset
+J7_RC1=0; as_root 'systemctl restart systemd-journald@factoryctl.service && sleep 1' || J7_RC1=$?
+J7_AFTER=$(j_vl_mode)
+j7_reset
+J7_RC2=0; as_root 'systemctl daemon-reload && systemctl restart systemd-journald@factoryctl.service && sleep 1' || J7_RC2=$?
+J7_RELOADED=$(j_vl_mode)
+J7_RC3=0; in_c chmod 0666 "$J_DIR/io.systemd.journal" || J7_RC3=$?
+J7_OPENED=$(j_vl_mode)
+j7_reset
+J7_RC4=0; as_root 'systemctl daemon-reload' || J7_RC4=$?
+J7_RC5=0; as_root 'systemctl restart systemd-journald-varlink@factoryctl.socket && sleep 1' || J7_RC5=$?
+J7_UPGRADED=$(j_vl_mode)
+say "   J7: io.systemd.journal before: $J7_BEFORE; after a restart (exit $J7_RC1): $J7_AFTER; after daemon-reload and a restart (exit $J7_RC2): $J7_RELOADED"
+say "   J7: made 0666 (exit $J7_RC3): $J7_OPENED; after daemon-reload (exit $J7_RC4) and a restart of systemd-journald-varlink@factoryctl.socket (exit $J7_RC5): $J7_UPGRADED"
+j7() { [ "$J7_BEFORE" = "socket 600" ] && [ "$J7_RC1" = 0 ] && [ "$J7_AFTER" = "socket 600" ] && [ "$J7_RC2" = 0 ] && [ "$J7_RELOADED" = "socket 600" ]; }
+check "J7. the varlink socket is 0600, also after a restart of the namespace's journald, and after daemon-reload and another (each exit 0)" j7
+j7_upgrade() { [ "$J7_RC3" = 0 ] && [ "$J7_OPENED" = "socket 666" ] && [ "$J7_RC4" = 0 ] && [ "$J7_RC5" = 0 ] && [ "$J7_UPGRADED" = "socket 600" ]; }
+check "J7. the upgrade from 0.3.0: a varlink socket at 0666, then daemon-reload and a restart of systemd-journald-varlink@factoryctl.socket (each exit 0): 0600" j7_upgrade
 in_c factoryctl doctor m39 >"$WORK/j6-doctor.out" 2>&1 || true
 check "J6. after the J rows, doctor m39 as root: ✓ journal socket and ✓ journal settings again" \
     sh -c 'grep -q "^✓ journal socket" "$1" && grep -q "^✓ journal settings" "$1"' _ "$WORK/j6-doctor.out"

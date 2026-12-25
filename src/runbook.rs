@@ -61,6 +61,14 @@ pub fn render(cfg: &BuildConfig) -> String {
     p("");
     p("## Your session");
     p("");
+    // The update before every session makes the worktree, and the session starts in it (0.4.0,
+    // #121): no step makes it.
+    p(&format!(
+        "You start in the area's worktree, `{}/{}`; work only inside it.",
+        cfg.worktrees.display(),
+        a.branch
+    ));
+    p("");
     p(
         "Work through these steps in order. On a resumed session, start at the first step that does not hold yet.",
     );
@@ -76,12 +84,6 @@ pub fn render(cfg: &BuildConfig) -> String {
             l.area, l.parent, l.built, l.needs_decision, l.parent, l.area
         ));
     }
-    steps.push(format!(
-        "**Make the worktree** under `{wt}`, on the area branch `{branch}`, based on the latest `origin/{int}`, with no upstream: `git worktree add --no-track -b {branch} {wt}/{branch} origin/{int}`. Work only inside it from here on.",
-        wt = cfg.worktrees.display(),
-        branch = a.branch,
-        int = cfg.integration_branch
-    ));
     match a.plans {
         Plans::BySession => {
             steps.push("**Plan** the area, and save the plan in the area's worktree as the branch's first commit. Push.".to_string());

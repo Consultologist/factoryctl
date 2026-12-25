@@ -345,7 +345,9 @@ the whole root step about 1.1 s)
 **Where it lives, and its limits (0.3.0, #94).** The namespace is set up once per server: the
 package installs the socket's drop-in
 (`/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf`: `SocketMode=0600`,
-so only root writes to it, and `StopWhenUnneeded=no`, so it stays open), and `sudo factoryctl init
+so only root writes to it, and `StopWhenUnneeded=no`, so it stays open) and one for the varlink
+socket (`systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf`: `SocketMode=0600`, 0.4.0,
+#130), and `sudo factoryctl init
 tool` ([04](04-commands.md#factoryctl-init-tool)) writes `/etc/systemd/journald@factoryctl.conf`,
 then prints `sudo systemctl daemon-reload` and `sudo systemctl enable --now
 systemd-journald@factoryctl.socket` (and `sudo systemctl restart systemd-journald@factoryctl.service`
@@ -376,7 +378,8 @@ follow the server's `journald.conf`, so `init tool` works its limits out:
 `init tool` shows each pair and its result before it writes. `doctor`'s `journal settings` row fails
 when the file is missing or a drop-in for the namespace exists, and warns when the file differs from
 what the server's limits and `factoryctl.toml` give now (the server's changed since): run `init tool`
-again. Its `journal socket` row checks the sockets are root's `0600`, and `journal entry` warns when a
+again. Its `journal socket` row checks the sockets are root's `0600` (since 0.4.0 the varlink
+socket too, when it is there), and `journal entry` warns when a
 `doctor` request's entry was not written ([04](04-commands.md#factoryctl-doctor-build)). The facts still
 to verify on the server's systemd are in
 [`reference/systemd-notes.md`](../reference/systemd-notes.md#the-journal-namespace-factoryctl-facts-to-verify-on-the-server-030-94-ruling-r19).
@@ -687,9 +690,9 @@ To show running areas as herdr agents, a herdr adapter reads `factoryctl events`
 | **Git over SSH, one deploy key per repository** | since plan 3c, `/etc/factoryctl/credentials/<build>/ssh/<alias>` (root `0600`), placed at `~/.ssh/<alias>` in each session; registered on that repository with write access; an SSH host alias `<alias>` per key, in the template's `.ssh/config`. **Decided (the owner, 2026-11-26; moved in 0.3.0, Decided (owner, 2026-12-17, 0.3.0)):** the alias is the one the repository's own `deploy_key` names: `[build] deploy_key` for the build's repository, and `deploy_key` in each `[content_repositories]` table for the others ([05](05-configuration.md#build)); `[home] deploy_keys` is gone from format 3. `github-<repo>` is only an example, and `doctor`'s `deploy key <repo>` row connects through the configured alias | a leaked key reaches one repository |
 | **URL rewriting** | `url."git@<alias>:<org>/<repo>".insteadOf` for the `https://`, `git@` and `ssh://` forms, in the template's `.gitconfig` | submodules (whose `.gitmodules` use https) fetch and push through the right key |
 | **GitHub's host keys** | taken from `https://api.github.com/meta` into the template's `.ssh/known_hosts` (ssh may add more keys to a session's copy, which vanishes) | not trusted on first use |
-| **The session token** (`<builder>`'s `gh`; since plan 3c the credential `gh-token`, given to `claude` as `GH_TOKEN`) | fine-grained, the build's repositories only; Issues and Pull requests: read and write; Contents and Metadata: read. **Cannot merge** (merging needs Contents write: *confirmed*). No Administration, Secrets or Actions at all. [The full list](#the-two-tokens-permissions) | issues, comments, labels, opening PRs, reading checks |
-| **The driver token** (`<driver>`'s `gh`) | fine-grained, the build's repositories only; Contents, Issues and Pull requests: read and write; Metadata: read (it covers the branch rules and rulesets: *confirmed*); **read-only** Administration, Secrets and Actions (**Decided**, question 21). [The full list](#the-two-tokens-permissions) | merges, the `built` label and comment, creating the integration branch; `doctor`'s checks of interaction limits (Administration), secrets (Secrets, names only) and environments (Actions) |
-| **Neither token** | **write** on Administration, Workflows, Secrets or Actions, or any organisation permission | a token that can change rulesets or secrets would undo the rest. A token cannot report its own permissions (*confirmed*), so this is a setup step to follow, not something `doctor` can prove |
+| **The session token** (`<builder>`'s `gh`; since plan 3c the credential `gh-token`, given to `claude` as `GH_TOKEN`) | fine-grained, the build's repositories only; Issues and Pull requests: read and write; Contents and Metadata: read. **Cannot merge** (merging needs Contents write: *confirmed*). No Administration, Secrets, Actions or Environments at all. [The full list](#the-two-tokens-permissions) | issues, comments, labels, opening PRs, reading checks |
+| **The driver token** (`<driver>`'s `gh`) | fine-grained, the build's repositories only; Contents, Issues and Pull requests: read and write; Metadata: read (it covers the branch rules and rulesets: *confirmed*); **read-only** Administration, Secrets, Actions and Environments (**Decided**, question 21; Environments since 0.4.0, #124). [The full list](#the-two-tokens-permissions) | merges, the `built` label and comment, creating the integration branch; `doctor`'s checks of interaction limits (Administration), secrets (Secrets, names only) and environments (Actions; their secrets, names only, Environments) |
+| **Neither token** | **write** on Administration, Workflows, Secrets, Actions or Environments, or any organisation permission | a token that can change rulesets or secrets would undo the rest. A token cannot report its own permissions (*confirmed*), so this is a setup step to follow, not something `doctor` can prove |
 | **Organisation approval** | an organisation can require its owners to approve a fine-grained token, by default (*confirmed*); until then the token reads public resources only | approve both tokens before the first run |
 | **`gh` uses SSH for git** | `git_protocol: ssh` in the template's gh configuration | git operations go through the deploy keys, never the token |
 | **Secrets in environments only** | in every repository the build pushes to, secrets live in environments whose selected deployment rules are each one of: the base branch (`main`); a tag pattern, when that repository has the active tag ruleset on all tags; the integration branch, when the environment's only required reviewer is `[gate] owner` (**Decided (owner, 2026-12-17, 0.3.0)**, issue #68). No repository-level secrets. `doctor`'s `environments` row checks it, naming the environment, the rule found and the rule wanted | a workflow file pushed to an area branch runs without reaching them ([06](06-safety.md#8-secrets-stay-out-of-the-sessions-reach)) |
@@ -764,12 +767,19 @@ only the build's repositories (its content repositories too), and there is an ex
 | **Administration** | none | read-only | `doctor` reads the workflow permissions; the interaction limits need it too, but see below |
 | **Secrets** | none | read-only | `doctor` lists secrets (names only) |
 | **Actions** | none | read-only | `doctor` lists environments |
+| **Environments** | none | read-only | `doctor` lists each environment's secrets (names only) |
 | **Workflows** | none | none | neither token may change a workflow |
 | **Checks** | not offered | not offered | see below |
 | **Any other repository permission** | none | none | this includes Commit statuses, which is not a substitute for Checks |
 | **Any organisation permission** | none | none | |
 
 **Decided (owner, 2026-12-15, 0.2.1):** Administration: read no longer lets a driver token whose account has only the Write role read the workflow permissions or the interaction limits (GitHub answers 403, 2026-12-14), so the owner checks both by hand; `doctor` shows each as a `!`, not a `✗`.
+
+**Environments** (**Decided (the owner, 2026-12-22, 0.4.0)**, issue #124): listing an environment's
+secrets needs it. With it, the driver token of an account with the Write role got `200 OK`
+(checked by the owner on the test repository, 2026-12-22). Without it, GitHub answers 403
+("Resource not accessible by personal access token"), and `doctor`'s `environments` row is a `!`
+for that environment, naming the permission and the check by hand. Every other error stays a `✗`.
 
 **Checks:** GitHub's form for a fine-grained token has no such permission (seen on 2026-11-29:
 searching "Checks" under **Add permissions** gives "No items available"). The gate reads check
@@ -892,9 +902,13 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   superpowers). An update is a deliberate step between runs: `factoryctl stage config <build>`, the
   update made in the staged copy, then `factoryctl accept config <build>`
   ([06](06-safety.md#6-the-tamper-check-before-every-session)).
-- **Trust:** accepted once in the checkout. Since plan 3c a session's `~/.claude.json` is the
-  template's, so the trust must be recorded there; whether a `-p` session needs it is *to verify*
-  with a real `claude` (the container test's row 13).
+- **Trust:** accepted once in the checkout and, since 0.4.0 (#121), in the worktrees folder:
+  sessions start in the area's worktree, `<worktrees>/<area branch>`, which the update before each
+  session makes or refreshes. Since plan 3c a session's `~/.claude.json` is the template's, so the
+  trust must be recorded there (`projects.<checkout>.hasTrustDialogAccepted` and
+  `projects.<worktrees>.hasTrustDialogAccepted`, setup's template step); whether a `-p` session
+  needs it is *to verify* with a real `claude` (the container test's row 13), and whether trusting
+  `<worktrees>` covers each worktree under it is *to verify* in the server test.
 - **Usage limits:** a session that hits a limit ends (it does not wait, unlike interactive mode:
   factoryctl does not set `CLAUDE_CODE_RETRY_WATCHDOG`, [06](06-safety.md#failed-sessions-and-the-cap-on-waiting)).
   **Decided (0.2.0, Task 11):** factoryctl waits until 2 minutes after the reset Claude Code gives

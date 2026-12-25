@@ -1,3 +1,4 @@
+use factoryctl::config::{Effort, EffortFrom};
 use factoryctl::events::*;
 use factoryctl::state::{StatePaths, Totals, Usage};
 use std::os::unix::fs::PermissionsExt;
@@ -54,9 +55,28 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 handed: Handed::Rulings,
                 request_bytes: None,
                 send_buffer: None,
+                effort: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl"}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl)",
+        ),
+        (
+            "session_started_effort",
+            Event::SessionStarted {
+                area: "07".into(),
+                session: 3,
+                log: "logs/area-07-x.jsonl".into(),
+                folder_links: vec![],
+                handed: Handed::Rulings,
+                request_bytes: None,
+                send_buffer: None,
+                effort: Some(SessionEffort {
+                    level: Effort::High,
+                    from: EffortFrom::Build,
+                }),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","effort":{"level":"high","from":"build"}}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), effort high (the build's config)",
         ),
         (
             "session_started_rulings",
@@ -68,6 +88,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 handed: Handed::Rulings,
                 request_bytes: Some(4210),
                 send_buffer: Some(393216),
+                effort: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","request_bytes":4210,"send_buffer":393216}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the owner's unread rulings (a 4210-byte request, send buffer 393216)",
@@ -82,6 +103,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 handed: Handed::Plan,
                 request_bytes: Some(4210),
                 send_buffer: Some(393216),
+                effort: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","handed":"plan","request_bytes":4210,"send_buffer":393216}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the approved plan (a 4210-byte request, send buffer 393216)",
@@ -96,6 +118,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 handed: Handed::PlanAndRulings,
                 request_bytes: Some(4210),
                 send_buffer: None,
+                effort: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","handed":"plan_and_rulings","request_bytes":4210}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the approved plan and the owner's unread rulings (a 4210-byte request, send buffer unknown)",
@@ -110,6 +133,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 handed: Handed::Rulings,
                 request_bytes: None,
                 send_buffer: None,
+                effort: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","folder_links":[".venv/lib64","web/dist"]}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), folder links accepted: .venv/lib64, web/dist",
@@ -214,9 +238,31 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 reason: RunEndReason::SessionsUsedUp,
                 detail: String::new(),
                 totals: None,
+                after: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":3,"reason":"sessions_used_up"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 3, sessions_used_up",
+        ),
+        (
+            "run_ended_after",
+            Event::RunEnded {
+                exit_code: 0,
+                reason: RunEndReason::StopArea,
+                detail: String::new(),
+                totals: None,
+                after: Some("14".into()),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"stop_area","after":"14"}"#,
+            "2026-11-23 10:15:00Z  run ended, exit 0, stop_area (after area 14)",
+        ),
+        (
+            "stop_cleared",
+            Event::StopCleared {
+                stop: "area after 14".into(),
+                detail: "the run built its last area without the stop acting".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"stop_cleared","stop":"area after 14","detail":"the run built its last area without the stop acting"}"#,
+            "2026-11-23 10:15:00Z  stop `area after 14` cleared: it cannot act: the run built its last area without the stop acting",
         ),
         (
             "run_ended_totals",
@@ -232,6 +278,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                         ..used(0, 0.0)
                     },
                 }),
+                after: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":1,"unknown":0,"usage":{"input":0,"output":0,"cache_read":0,"cache_written":0,"cost_usd":0.0,"models":[]}}}"#,
             "2026-11-23 10:15:00Z  run ended, exit 0, built; the run's 1 session: 0 input, 0 output, 0 cache read and 0 cache written tokens, $0.00",
@@ -247,6 +294,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                     unknown: 2,
                     usage: Usage::default(),
                 }),
+                after: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":2,"unknown":2,"usage":null}}"#,
             "2026-11-23 10:15:00Z  run ended, exit 0, built; the run's 2 sessions, all unknown",
@@ -258,6 +306,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 reason: RunEndReason::Built,
                 detail: String::new(),
                 totals: Some(Totals::default()),
+                after: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":0,"reason":"built","totals":{"sessions":0,"unknown":0,"usage":{"input":0,"output":0,"cache_read":0,"cache_written":0,"cost_usd":0.0,"models":[]}}}"#,
             "2026-11-23 10:15:00Z  run ended, exit 0, built; no session in the run",
@@ -269,6 +318,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 reason: RunEndReason::Setup,
                 detail: "the session socket did not answer; a stop is pending".into(),
                 totals: None,
+                after: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":5,"reason":"setup","detail":"the session socket did not answer; a stop is pending"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 5, setup: the session socket did not answer; a stop is pending",
@@ -364,6 +414,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 reason: RunEndReason::WaitUsedUp,
                 detail: "area 07: used up".into(),
                 totals: None,
+                after: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":4,"reason":"wait_used_up","detail":"area 07: used up"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 4, wait_used_up: area 07: used up",
@@ -706,6 +757,7 @@ fn log_appends_lines_mode_0600_and_tracks_last_time() {
         reason: RunEndReason::Built,
         detail: String::new(),
         totals: None,
+        after: None,
     };
     log.write_at(t("2026-11-23T10:15:00Z"), run_end.clone())
         .unwrap();
@@ -726,6 +778,7 @@ fn log_appends_lines_mode_0600_and_tracks_last_time() {
         reason: RunEndReason::Built,
         detail: String::new(),
         totals: None,
+        after: None,
     })
     .unwrap();
     let (events, skipped) = read_events(&p.driver_log()).unwrap();

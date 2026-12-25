@@ -266,6 +266,7 @@ or no network at all, and `"loggedIn": false`, exit 1, with no token (`tests/cla
 | A settings file's `env` value wins over the process environment (so a template's `env.CLAUDE_CODE_OAUTH_TOKEN` would replace the build's token) | as the plan states it (review R3-5); *to verify* against the settings docs | [settings](https://code.claude.com/docs/en/settings) |
 | `--bare` does not read `CLAUDE_CODE_OAUTH_TOKEN` | as the plan states it; *to verify* | [cli-reference](https://code.claude.com/docs/en/cli-reference) |
 | The template's `.claude.json` trust is `projects.<path>.hasTrustDialogAccepted` | *to verify* (Task 13) | |
+| Sessions start in the area's worktree since 0.4.0 (#121), so the template trusts `<worktrees>` as well as the checkout (the owner, 2026-12-24). Whether `claude -p` on 2.1.330 needs its folder trusted at all, and whether trusting `<worktrees>` covers each worktree under it (or the trust is per exact path), is not checked | *to verify* in the fctest server test, before the 0.4.0 tag | |
 | Claude Code may read the legacy `~/.claude/.config.json` in place of `~/.claude.json` (so it could start an MCP server), and may read `~/.claude/settings.local.json` from the home; the root step refuses both, and any other JSON file directly in `~/.claude/` but `settings.json` | *to verify* on 2.1.330 (Task 12 review, I1) | |
 | A plugin install at user scope writes `enabledPlugins` into `~/.claude/settings.json` | *to verify*; `setup` says to remove it (the managed settings enable the plugins) | |
 
@@ -492,3 +493,14 @@ run, and nothing was downloaded).
 - **To verify, not built on:** 2.1.352's text holds a per-skill switch ("is switched off for this
   session", `skill_invoke_override_disabled`). What turns it on, and whether 2.1.330 has it, is not
   known; factoryctl does not use it.
+
+## The `--effort` flag, 2026-12-24 (0.4.0 plan 2, Task 4, #123)
+
+- **Checked on 2.1.330** (the owner, on the server, as the build user): `claude --help` shows
+  `--effort <level>   Effort level for the current session (low, medium, high, xhigh, max)`.
+  factoryctl passes one of those five as `--effort <level>` to every session.
+- **The flag is the only source of the level that factoryctl sets:** a build's managed settings
+  are factoryctl's own and never hold `effortLevel`, and the settings template may hold only
+  `model`. Whether a user or managed `effortLevel`, a `CLAUDE_CODE_EFFORT_LEVEL` variable in the
+  session's environment, or a skill's or subagent's own `effort` would outrank the flag is **to
+  verify**.

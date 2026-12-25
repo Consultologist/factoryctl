@@ -3,7 +3,7 @@
 
 use super::{Read, Style, not_readable};
 use crate::config::{BuildConfig, load_all};
-use crate::state::{DriverStatus, Mode, RunLock, StatePaths, read_stop};
+use crate::state::{DriverStatus, Mode, RunLock, StatePaths, Stop, read_stop};
 use serde_json::{Map, Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ struct Row {
     last_exit: Option<Option<i32>>,
     /// Why the driver is waiting out a failed session, and until when (`driver.json`).
     waiting: Option<Option<(String, Option<String>)>>,
-    stop: Option<Option<String>>,
+    stop: Option<Option<Stop>>,
     unreadable: Vec<(&'static str, String)>,
 }
 
@@ -73,8 +73,7 @@ fn row(cfg: &BuildConfig, lock_dir: Result<PathBuf, String>, user: &str) -> Row 
         "stop",
         user,
         &mut unreadable,
-    )
-    .map(|s| s.map(|m| m.as_str().to_string()));
+    );
     Row {
         build: cfg.name.clone(),
         repository: cfg.repository.clone(),
@@ -94,7 +93,7 @@ impl Row {
             .iter()
             .map(|(k, v)| ((*k).to_string(), json!(v)))
             .collect();
-        json!({
+        let mut row = json!({
             "build": self.build,
             "repository": self.repository,
             "driver_running": self.running,
@@ -102,9 +101,16 @@ impl Row {
             "last_exit": self.last_exit.flatten(),
             "waiting": self.waiting.clone().flatten().map(|w| w.0),
             "wait_until": self.waiting.clone().flatten().and_then(|w| w.1),
-            "stop": self.stop.clone().flatten(),
+            "stop": self.stop.clone().flatten().map(|s| s.mode.as_str()),
             "unreadable": unreadable,
-        })
+        });
+        // The area a pending stop names (0.4.0, #114): omitted when it names none.
+        if let Some(a) = self.stop.clone().flatten().and_then(|s| s.after)
+            && let Some(map) = row.as_object_mut()
+        {
+            map.insert("stop_after".into(), json!(a));
+        }
+        row
     }
 
     fn why(&self, field: &str) -> Option<&str> {
@@ -166,8 +172,8 @@ pub fn run(
             r,
             "stop",
             r.stop.clone().map(|s| {
-                s.map_or("none pending".to_string(), |m| {
-                    style.yellow(&format!("{m} pending"))
+                s.map_or("none pending".to_string(), |s| {
+                    style.yellow(&format!("{} pending", super::plain(&s.text())))
                 })
             }),
         );

@@ -58,6 +58,7 @@ fn m39() -> BTreeMap<String, String> {
         ("sessions.limit_wait_hours", "192"),
         ("sessions.claude_args", "\n"),
         ("sessions.stop_on_skill_choice", "no"),
+        ("sessions.effort", ""),
         ("home.binds", "/home/builder/Projects\n\n"),
         ("home.read_only_binds", "\n"),
         ("home.uses_playwright", "no"),
@@ -1179,4 +1180,29 @@ fn a_check_fix_with_a_control_character_is_asked_again() {
     let table: toml::Table = text.parse().unwrap();
     assert_eq!(table["doctor"]["checks"][0]["fix"].as_str(), Some("fix it"));
     assert!(parse_build("m39", &text, Path::new("x")).is_ok());
+}
+
+/// #123: the build's effort level is optional: an empty answer leaves the key out (the server's
+/// settings give it then), a level is written, any other word is asked again.
+#[test]
+fn the_effort_level_is_optional() {
+    let effort = |answer: &str| {
+        let mut a = m39();
+        a.insert("sessions.effort".into(), answer.into());
+        let (r, out) = run_ask("m39", &script("m39", &a));
+        let text = render("m39", &r.unwrap());
+        parse_build("m39", &text, Path::new("x")).unwrap();
+        let table: toml::Table = text.parse().unwrap();
+        let level = table["sessions"]
+            .get("effort")
+            .map(|v| v.as_str().unwrap().to_string());
+        (level, out)
+    };
+    assert_eq!(effort("").0, None);
+    for word in ["low", "medium", "high", "xhigh", "max"] {
+        assert_eq!(effort(word).0.as_deref(), Some(word));
+    }
+    let (level, out) = effort("higher\nmax");
+    assert_eq!(level.as_deref(), Some("max"));
+    assert!(out.contains("Answer low or medium"), "{out}");
 }
