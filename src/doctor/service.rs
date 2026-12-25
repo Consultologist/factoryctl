@@ -31,6 +31,7 @@ fn reinstall(build: &str) -> String {
 
 pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     one_build(sys, cfg, r);
+    builds_apart(sys, cfg, r);
     units(sys, cfg, r);
     socket(sys, cfg, r);
     template(sys, cfg, r);
@@ -53,6 +54,22 @@ fn one_build(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     match crate::config::only_this_build(&dir, &cfg.name) {
         Ok(()) => r.pass(NAME, ""),
         Err(e) => r.fail(NAME, &logical(sys, &e.to_string())),
+    }
+}
+
+/// `builds apart` (choice 8, #85): this build's config against every other one in the builds'
+/// folder, the accounts looked up, in the words `run`, the root step and `init accounts` use
+/// ([`check_builds_apart`](crate::config::check_builds_apart)); a config that cannot be read
+/// fails it, naming the file.
+fn builds_apart(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    const NAME: &str = "builds apart";
+    let dir = sys.at(crate::guard::CONFIG_DIR);
+    match crate::config::load_others(&dir, &cfg.name) {
+        Err(e) => r.fail(NAME, &logical(sys, &e.to_string())),
+        Ok(others) => match crate::config::check_builds_apart(cfg, &others, Some(sys.users)) {
+            Ok(()) => r.pass(NAME, ""),
+            Err(e) => r.fail(NAME, &e),
+        },
     }
 }
 

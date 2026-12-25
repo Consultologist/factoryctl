@@ -75,7 +75,7 @@ fn run_section(
             return;
         }
     };
-    with_real_preflight(cfg, paths, gh, &protected, |p| {
+    with_real_preflight(cfg, &[], paths, gh, &protected, |p| {
         run_rows(p, &real_env, &SystemMeta, r)
     });
 }

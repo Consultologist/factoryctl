@@ -125,18 +125,20 @@ pub fn init_accounts_installed(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let cfg = install::load_installed_build(t, build)?;
-    // Every other config, for the account rule across configs (E3). None while one build per
+    // Every other config, for the builds kept apart (choice 8, #85). None while one build per
     // server holds (`load_installed_build` refused them), but read, so the rule keeps holding
     // when several builds return.
     let dir = t.base.join("etc/factoryctl/builds");
-    let others = config::other_configs(&dir, build)
-        .map_err(|e| e.to_string())?
-        .iter()
-        .filter_map(|f| f.file_stem().and_then(|s| s.to_str()).map(str::to_string))
-        .map(|name| config::load_build(&dir, &name))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("{e}. Nothing was changed."))?;
-    accounts::init_accounts(&accounts::SystemAccounts, &cfg, &others, confirm, out)
+    let others =
+        config::load_others(&dir, build).map_err(|e| format!("{e}. Nothing was changed."))?;
+    accounts::init_accounts(
+        &accounts::SystemAccounts,
+        &cfg,
+        &others,
+        Some(&crate::doctor::sys::SystemUsers),
+        confirm,
+        out,
+    )
 }
 
 /// What the subcommand writes, named in the refusal for anyone but root (R1).

@@ -620,3 +620,167 @@ pub fn user_manager_cases() -> (
     ];
     (fail, pass)
 }
+
+// ---- two builds kept apart (0.4.0, choice 8, #85) ----
+
+/// A second build's config, `par`, apart from [`fixture_build`]`(tmp)`'s in every way choice 8
+/// checks: its own accounts (`builder2`, `driver2`) and homes, folders and repositories.
+pub fn par_text(tmp: &Path) -> String {
+    par_text_beside(&with_homes_under(FIXTURE, tmp), &tmp.join("home"))
+}
+
+/// [`par_text`] beside `m39`, the fixture's text whose homes are `<home>/builder` and
+/// `<home>/driver`.
+pub fn par_text_beside(m39: &str, home: &Path) -> String {
+    let (b, d) = (home.join("builder"), home.join("driver"));
+    m39.replace(
+        &b.display().to_string(),
+        &home.join("builder2").display().to_string(),
+    )
+    .replace(
+        &d.display().to_string(),
+        &home.join("driver2").display().to_string(),
+    )
+    .replace("user = \"builder\"", "user = \"builder2\"")
+    .replace("user = \"driver\"", "user = \"driver2\"")
+    .replace("Consultologist/Consultologist-Blazor", "Consultologist/par")
+    .replace("Consultologist/consultologist-", "Consultologist/par-")
+}
+
+/// `text` loaded as the build `par`.
+pub fn par_from(text: &str) -> BuildConfig {
+    factoryctl::config::parse_build("par", text, Path::new("par.toml")).unwrap()
+}
+
+/// `par`'s accounts added to `users`: `builder2` (1003) and `driver2` (1004, in
+/// `factoryctl-drivers`), each with a group of its own.
+pub fn add_par_users(users: &mut FakeUsers) {
+    for (name, id) in [("builder2", 1003), ("driver2", 1004)] {
+        users.users.push(factoryctl::doctor::sys::UserInfo {
+            name: name.into(),
+            uid: id,
+            gid: id,
+            home: PathBuf::from("/home").join(name),
+        });
+        users.groups.push((name.into(), id, vec![]));
+    }
+    if let Some(g) = users
+        .groups
+        .iter_mut()
+        .find(|g| g.0 == "factoryctl-drivers")
+    {
+        g.2.push("driver2".into());
+    }
+}
+
+/// One clash of choice 8: its name, `par`'s config text, what it does to the accounts (after
+/// [`add_par_users`]), and words the refusal must hold besides both configs' names.
+pub type Clash = (
+    &'static str,
+    String,
+    fn(&mut FakeUsers),
+    &'static [&'static str],
+);
+
+/// Every clash of choice 8 between [`fixture_build`]`(tmp)` (`m39`) and a `par` config, each
+/// alone (as far as a valid config allows: a folder shared means a home's bind shared).
+pub fn clashes(tmp: &Path) -> Vec<Clash> {
+    clashes_beside(&with_homes_under(FIXTURE, tmp), &tmp.join("home"))
+}
+
+/// [`clashes`] beside `m39`, as [`par_text_beside`].
+pub fn clashes_beside(m39: &str, home: &Path) -> Vec<Clash> {
+    let apart = par_text_beside(m39, home);
+    let a_home = home.join("builder").display().to_string();
+    let b_home = home.join("builder2").display().to_string();
+    fn none(_: &mut FakeUsers) {}
+    fn same_uid(u: &mut FakeUsers) {
+        // builder2 has the driver's user id.
+        if let Some(x) = u.users.iter_mut().find(|x| x.name == "builder2") {
+            x.uid = 1001;
+        }
+    }
+    fn shared_group(u: &mut FakeUsers) {
+        u.groups.push((
+            "shared".into(),
+            950,
+            vec!["builder".into(), "driver2".into()],
+        ));
+    }
+    vec![
+        (
+            "a shared build user",
+            apart.replace("user = \"builder2\"", "user = \"builder\""),
+            none,
+            &["accounts.build.user of m39 is accounts.build.user of par"],
+        ),
+        (
+            "a shared driver user",
+            apart.replace("user = \"driver2\"", "user = \"driver\""),
+            none,
+            &["accounts.driver.user of m39 is accounts.driver.user of par"],
+        ),
+        (
+            "this driver user is par's build user",
+            apart.replace(
+                "build = { user = \"builder2\"",
+                "build = { user = \"driver\"",
+            ),
+            none,
+            &["accounts.driver.user of m39 is accounts.build.user of par"],
+        ),
+        (
+            "this build user is par's driver user",
+            apart.replace(
+                "driver = { user = \"driver2\"",
+                "driver = { user = \"builder\"",
+            ),
+            none,
+            &["accounts.build.user of m39 is accounts.driver.user of par"],
+        ),
+        (
+            "this driver user is par's build user by user id",
+            apart.clone(),
+            same_uid,
+            &["accounts.driver.user of m39 and accounts.build.user of par are one account"],
+        ),
+        (
+            "this build user shares a group with par's driver user",
+            apart.clone(),
+            shared_group,
+            &["accounts.build.user of m39 and accounts.driver.user of par share the group shared"],
+        ),
+        (
+            "overlapping folders",
+            // par's folders in m39's build home.
+            apart.replace(&b_home, &a_home),
+            none,
+            &[
+                "build.checkout of m39 overlaps build.checkout of par",
+                "build.worktrees of m39 overlaps",
+                "home.binds entry 1 of m39 overlaps",
+            ],
+        ),
+        (
+            "the same repository",
+            apart.replace(
+                "Consultologist/par\"",
+                "Consultologist/Consultologist-Blazor\"",
+            ),
+            none,
+            &["build.repository of m39 is build.repository of par"],
+        ),
+        (
+            "a content repository shared",
+            apart.replace(
+                "Consultologist/par-agents",
+                "Consultologist/consultologist-agents",
+            ),
+            none,
+            &[
+                "content_repositories.\"Consultologist/consultologist-agents\" of m39 is \
+                 content_repositories.\"Consultologist/consultologist-agents\" of par",
+            ],
+        ),
+    ]
+}

@@ -772,34 +772,169 @@ pub fn other_configs(dir: &Path, build: &str) -> Result<Vec<PathBuf>, ConfigErro
         .collect())
 }
 
-/// The accounts of `cfg` against every other config's (E3): an account that is the driver user
-/// of one and the build user of another, or a build user shared by two, is refused, since a
-/// session of one build would then hold the other's driver groups or reach its files. A shared
-/// driver user is not refused here. `Err` names the account, the other build and the roles.
-pub fn check_roles_across(cfg: &BuildConfig, others: &[BuildConfig]) -> Result<(), String> {
+/// The configs in `dir` other than `build`'s, each loaded: what `run`, the root step, `doctor`
+/// and `init accounts` check `build`'s against ([`check_builds_apart`]). A config that cannot be
+/// read or is not valid fails the whole read, naming its file. A missing folder holds none.
+pub fn load_others(dir: &Path, build: &str) -> Result<Vec<BuildConfig>, ConfigError> {
+    other_configs(dir, build)?
+        .iter()
+        .filter_map(|f| f.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+        .map(|name| load_build(dir, &name))
+        .collect()
+}
+
+/// The folders of a build another build must not overlap, each with the key that names it.
+fn build_folders(c: &BuildConfig) -> Vec<(String, PathBuf)> {
+    let mut all = vec![
+        ("build.checkout".to_string(), c.checkout.clone()),
+        ("build.worktrees".to_string(), c.worktrees.clone()),
+    ];
+    all.extend(
+        c.content_repositories
+            .iter()
+            .map(|(r, p)| (content_key(r, "checkout"), p.clone())),
+    );
+    all.push(("the template".to_string(), c.template_dir()));
+    all.extend(
+        c.home
+            .binds
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (entry("home.binds", i), b.clone())),
+    );
+    all
+}
+
+/// The repositories of a build, each with the key that names it: its own, then its content
+/// repositories'.
+fn build_repositories(c: &BuildConfig) -> Vec<(String, &str)> {
+    std::iter::once(("build.repository".to_string(), c.repository.as_str()))
+        .chain(
+            c.content_repositories
+                .iter()
+                .map(|(r, _)| (format!("content_repositories.\"{r}\""), r.as_str())),
+        )
+        .collect()
+}
+
+/// What `a` and `b` share that two builds must not (choice 8, #85), each a phrase naming the
+/// keys of both: the accounts by name, and by user id and group when `users` is given; the
+/// folders; the repositories. Empty when they are apart.
+fn builds_shared(
+    a: &BuildConfig,
+    b: &BuildConfig,
+    users: Option<&dyn crate::doctor::sys::Users>,
+) -> Vec<String> {
+    let (an, bn) = (&a.name, &b.name);
+    let mut shared = Vec::new();
+    let roles = |c: &BuildConfig| {
+        [
+            ("accounts.build.user", c.build_user.clone()),
+            ("accounts.driver.user", c.driver_user.clone()),
+        ]
+    };
     // The keys and the builds, never the user names (final review I1).
-    for o in others.iter().filter(|o| o.name != cfg.name) {
-        let (b, d) = (&cfg.name, &o.name);
-        if o.build_user == cfg.driver_user {
-            return Err(format!(
-                "accounts.driver.user of {b} is accounts.build.user of {d}: an account is the \
-                 driver user or a build user, never both"
-            ));
-        }
-        if o.driver_user == cfg.build_user {
-            return Err(format!(
-                "accounts.build.user of {b} is accounts.driver.user of {d}: an account is the \
-                 driver user or a build user, never both"
-            ));
-        }
-        if o.build_user == cfg.build_user {
-            return Err(format!(
-                "accounts.build.user of {b} is accounts.build.user of {d}: a build user belongs \
-                 to one build only"
-            ));
+    for (ka, ua) in roles(a) {
+        for (kb, ub) in roles(b) {
+            if ua == ub {
+                shared.push(format!("{ka} of {an} is {kb} of {bn}"));
+            } else if let Some(u) = users
+                && let (Some(x), Some(y)) = (u.user(&ua), u.user(&ub))
+                && x.uid == y.uid
+            {
+                shared.push(format!(
+                    "{ka} of {an} and {kb} of {bn} are one account (user id {})",
+                    x.uid
+                ));
+            }
         }
     }
-    Ok(())
+    if let Some(u) = users {
+        let drivers_gid = u.group_gid(DRIVERS_GROUP);
+        // A build user and the other build's driver user, either way round.
+        for (ka, ua, kb, ub) in [
+            (
+                "accounts.build.user",
+                &a.build_user,
+                "accounts.driver.user",
+                &b.driver_user,
+            ),
+            (
+                "accounts.driver.user",
+                &a.driver_user,
+                "accounts.build.user",
+                &b.build_user,
+            ),
+        ] {
+            if ua == ub {
+                continue;
+            }
+            let (Some(x), Some(y)) = (u.user(ua), u.user(ub)) else {
+                continue;
+            };
+            if x.uid == y.uid {
+                continue;
+            }
+            let theirs = u.groups_of(&y);
+            for gid in u.groups_of(&x) {
+                if theirs.contains(&gid) && Some(gid) != drivers_gid {
+                    let g = u.group_name(gid).unwrap_or_else(|| gid.to_string());
+                    shared.push(format!("{ka} of {an} and {kb} of {bn} share the group {g}"));
+                }
+            }
+        }
+    }
+    let theirs = build_folders(b);
+    for (ka, pa) in build_folders(a) {
+        if let Some((kb, _)) = theirs.iter().find(|(_, pb)| overlaps(&pa, pb)) {
+            shared.push(format!("{ka} of {an} overlaps {kb} of {bn}"));
+        }
+    }
+    let theirs = build_repositories(b);
+    for (ka, ra) in build_repositories(a) {
+        if let Some((kb, _)) = theirs.iter().find(|(_, rb)| rb.eq_ignore_ascii_case(ra)) {
+            shared.push(format!("{ka} of {an} is {kb} of {bn}"));
+        }
+    }
+    shared
+}
+
+/// The builds kept apart (0.4.0, choice 8, #85): `cfg` against every other installed config.
+/// Refused: a build user or driver user shared by two builds, one build's driver user as
+/// another's build user (by name, and by user id when `users` is given), a build user sharing a
+/// group with another build's driver user (when `users` is given; `factoryctl-drivers` aside,
+/// which every driver user is in), overlapping folders (the checkout, the worktrees folder, the
+/// content checkouts, the template, the home's binds), the same repository, and a content
+/// repository shared by two builds (GitHub's names ignore letter case). `run`, the root step,
+/// `doctor`'s `builds apart` row and `init accounts` all show this text unchanged. `Err` names
+/// both configs, each key and what they share, never a user name (final review I1).
+pub fn check_builds_apart(
+    cfg: &BuildConfig,
+    others: &[BuildConfig],
+    users: Option<&dyn crate::doctor::sys::Users>,
+) -> Result<(), String> {
+    let clashes: Vec<String> = others
+        .iter()
+        .filter(|o| o.name != cfg.name)
+        .filter_map(|o| {
+            let shared = builds_shared(cfg, o, users);
+            (!shared.is_empty()).then(|| {
+                format!(
+                    "the configs {}.toml and {}.toml clash: {}. Two builds share no account, no \
+                     group between one's build user and the other's driver user, no folder and \
+                     no repository: change one of the two configs",
+                    cfg.name,
+                    o.name,
+                    shared.join("; ")
+                )
+            })
+        })
+        .collect();
+    if clashes.is_empty() {
+        Ok(())
+    } else {
+        Err(clashes.join("\n"))
+    }
 }
 
 /// `[build] build_user` and `driver_user` were replaced by `[accounts]`: say so, rather than

@@ -2996,7 +2996,7 @@ fn an_account_refusal_names_the_keys() {
     let mut other = cfg.clone();
     other.name = "other".into();
     other.build_user = cfg.driver_user.clone();
-    let e = factoryctl::config::check_roles_across(&cfg, &[other]).unwrap_err();
+    let e = factoryctl::config::check_builds_apart(&cfg, &[other], None).unwrap_err();
     assert!(
         e.contains("accounts.driver.user") && e.contains("accounts.build.user") && !e.contains(low),
         "{e}"

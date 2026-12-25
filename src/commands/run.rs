@@ -188,8 +188,12 @@ fn systemctl(action: &str, build: &str) -> Result<(), String> {
 /// check, the lock folder and config path of the current user and build) and hands it to `f`.
 /// `run`'s preflight and `doctor`'s read-only checks both build it here, so they check the same
 /// things.
+///
+/// `others` are the other builds' configs, which `preflight` checks this build's apart from
+/// (`doctor`'s read-only checks do not use them: its `builds apart` row reads them itself).
 pub(crate) fn with_real_preflight<T>(
     cfg: &BuildConfig,
+    others: &[BuildConfig],
     paths: &StatePaths,
     gh: &dyn Gh,
     protected: &Protected,
@@ -216,6 +220,7 @@ pub(crate) fn with_real_preflight<T>(
         users: &crate::doctor::sys::SystemUsers,
         tool_config: Path::new(crate::config::tool::TOOL_CONFIG),
         tool_config_owner: 0,
+        others,
     };
     f(&p)
 }
@@ -228,7 +233,15 @@ fn real_preflight(
     protected: &Protected,
     unchanged: Unchanged,
 ) -> Result<RunLock, Refusal> {
-    with_real_preflight(cfg, paths, gh, protected, |p| {
+    // The other builds' configs, for the builds kept apart (choice 8, #85): one that cannot be
+    // read refuses, naming it.
+    let others =
+        crate::config::load_others(Path::new(CONFIG_DIR), &cfg.name).map_err(|e| Refusal {
+            problems: vec![e.to_string()],
+            lock: None,
+            transient: false,
+        })?;
+    with_real_preflight(cfg, &others, paths, gh, protected, |p| {
         preflight(p, &real_env, &SystemMeta as &dyn ConfigMeta, unchanged)
     })
 }

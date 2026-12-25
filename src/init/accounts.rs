@@ -10,6 +10,7 @@
 
 use super::install::Confirm;
 use crate::config::{BuildConfig, DRIVERS_GROUP};
+use crate::doctor::sys::Users;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -66,16 +67,18 @@ fn werr(e: std::io::Error) -> String {
     format!("Cannot write to the terminal: {e}.")
 }
 
-/// The checks both before and after the accounts are made: no account in two roles across the
-/// configs (E3), each home is the declared one, no group is shared, and the build user is not in
-/// the drivers group. `Err` is the reason alone.
+/// The checks both before and after the accounts are made: the builds kept apart across the
+/// configs (choice 8, #85; by user id and group too when `users` is given), each home is the
+/// declared one, no group is shared, and the build user is not in the drivers group. `Err` is
+/// the reason alone.
 fn check_pair(
     cfg: &BuildConfig,
     others: &[BuildConfig],
+    users: Option<&dyn Users>,
     builder: &Option<Account>,
     driver: &Option<Account>,
 ) -> Result<(), String> {
-    crate::config::check_roles_across(cfg, others)?;
+    crate::config::check_builds_apart(cfg, others, users)?;
     let (bu, du) = (cfg.build_user.as_str(), cfg.driver_user.as_str());
     for (role, user, declared, found) in [
         ("build", bu, &cfg.build_home, builder),
@@ -113,11 +116,13 @@ fn check_pair(
 }
 
 /// `init accounts <build>` on the loaded config, with every other build's config (`others`,
-/// empty while one build per server holds) for the account rule across configs.
+/// empty while one build per server holds) and the account database (`users`, for the user ids
+/// and groups) for the builds kept apart ([`crate::config::check_builds_apart`]).
 pub fn init_accounts(
     sys: &dyn AccountSystem,
     cfg: &BuildConfig,
     others: &[BuildConfig],
+    users: Option<&dyn Users>,
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<(), String> {
@@ -125,7 +130,8 @@ pub fn init_accounts(
     let group_exists = sys.group_exists(DRIVERS_GROUP)?;
     let builder = sys.user(bu)?;
     let driver = sys.user(du)?;
-    check_pair(cfg, others, &builder, &driver).map_err(|e| format!("{e}. Nothing was changed."))?;
+    check_pair(cfg, others, users, &builder, &driver)
+        .map_err(|e| format!("{e}. Nothing was changed."))?;
     for (tool, file) in [("cron", CRON_ALLOW), ("at", AT_ALLOW)] {
         if sys.denied(Path::new(file), bu)? == Some(true) {
             return Err(format!(
@@ -310,7 +316,7 @@ pub fn init_accounts(
                 b2.map_err(|e| fail(&done, e))?,
                 d2.map_err(|e| fail(&done, e))?,
             );
-            check_pair(cfg, others, &b2, &d2)
+            check_pair(cfg, others, users, &b2, &d2)
                 .map_err(|e| fail(&done, format!("After making the accounts: {e}.")))?;
         }
     }

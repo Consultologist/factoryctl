@@ -1091,6 +1091,19 @@ pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
     (format!("{note}{}", render(&d)), exit_code(&d))
 }
 
+/// The root step's check of the builds kept apart (choice 8, #85): `cfg` against every other
+/// installed config, the accounts looked up in `users`. `Err` is the refusal, worded for the
+/// driver (`several_builds`, an owner's stop), around the text
+/// [`check_builds_apart`](crate::config::check_builds_apart) gives every caller.
+pub fn builds_apart(
+    cfg: &BuildConfig,
+    others: &[BuildConfig],
+    users: &dyn crate::doctor::sys::Users,
+) -> Result<(), String> {
+    crate::config::check_builds_apart(cfg, others, Some(users))
+        .map_err(|e| worded_refusal("several_builds", &e))
+}
+
 fn gather_and_decide(env: &RootEnv, found: &mut Found) -> RootDecision {
     use RootDecision::Refuse;
     if env.euid != 0 {
@@ -1154,6 +1167,15 @@ fn gather_and_decide(env: &RootEnv, found: &mut Found) -> RootDecision {
     let groups = crate::doctor::sys::groups_apart(env.users, &cfg.driver_user, &cfg.build_user);
     if !groups.is_empty() {
         return Refuse(worded_refusal("groups", &groups.join("; ")));
+    }
+    // The builds kept apart (choice 8, #85), every other config read: one that cannot be read
+    // refuses, naming it.
+    let others = match crate::config::load_others(env.config_dir, &build) {
+        Ok(o) => o,
+        Err(e) => return Refuse(worded_refusal("several_builds", &e.to_string())),
+    };
+    if let Err(e) = builds_apart(&cfg, &others, env.users) {
+        return Refuse(e);
     }
     // No user manager of the build user (0.2.0, Task 17), before anything is acted on.
     let manager =

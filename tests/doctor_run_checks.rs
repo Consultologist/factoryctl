@@ -301,6 +301,7 @@ impl World {
             users: &self.users,
             tool_config: &self.tool_config,
             tool_config_owner: nix::unistd::getuid().as_raw(),
+            others: &[],
         }
     }
 }

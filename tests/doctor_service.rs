@@ -248,8 +248,9 @@ fn dirs(root: &Path, p: &str) {
     }
 }
 
-const ROWS: [&str; 11] = [
+const ROWS: [&str; 12] = [
     "one build",
+    "builds apart",
     "units",
     "socket",
     "template",
@@ -1558,6 +1559,43 @@ fn one_build_row() {
     fs::rename(w.at(CONFIG), w.at("/etc/factoryctl/builds/par.toml")).unwrap();
     let (out, _) = w.rows();
     assert_fail(&out, "one build", &["par.toml", "not m39's"]);
+}
+
+/// Choice 8 (#85): `builds apart` reads every other config in the builds' folder and fails on
+/// each clash with the words `config::check_builds_apart` gives every caller, and on a config
+/// that cannot be read, naming it; a build apart from this one passes.
+#[test]
+fn builds_apart_row() {
+    let par_file = "/etc/factoryctl/builds/par.toml";
+    let mut w = World::new();
+    common::add_par_users(&mut w.users);
+    w.file(par_file, &common::par_text(w._cfg_dir.path()), 0o644);
+    let (out, _) = w.rows();
+    assert_pass(&out, "builds apart");
+    let n = common::clashes(w._cfg_dir.path()).len();
+    for i in 0..n {
+        let mut w = World::new();
+        let (name, text, edit, _) = common::clashes(w._cfg_dir.path()).swap_remove(i);
+        common::add_par_users(&mut w.users);
+        edit(&mut w.users);
+        w.file(par_file, &text, 0o644);
+        let want = factoryctl::config::check_builds_apart(
+            &w.cfg,
+            &[common::par_from(&text)],
+            Some(&w.users),
+        )
+        .unwrap_err();
+        let (out, failed) = w.rows();
+        assert!(failed, "{name}: {out}");
+        assert!(
+            out.lines().any(|l| l == format!("✗ builds apart: {want}")),
+            "{name}: no ✗ builds apart: {want}\nin:\n{out}"
+        );
+    }
+    let w = World::new();
+    w.file(par_file, "[x", 0o644);
+    let (out, _) = w.rows();
+    assert_fail(&out, "builds apart", &["/etc/factoryctl/builds/par.toml"]);
 }
 
 #[test]

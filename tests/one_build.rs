@@ -6,7 +6,8 @@ mod common;
 
 use common::FIXTURE;
 use factoryctl::config::{
-    ConfigError, check_roles_across, config_files, load_all, load_only, load_own, other_configs,
+    BuildConfig, ConfigError, check_builds_apart, config_files, load_all, load_only, load_own,
+    other_configs,
 };
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -158,58 +159,117 @@ fn other_configs_names_every_config_but_the_build_s() {
     );
 }
 
-/// The accounts across configs (E3): a driver of one that is the build user of another, and a
-/// build user shared by two, are refused; accounts that are each in one role are allowed, as is
-/// a shared driver user (E7 is a note for the later release, not a refusal).
+/// The builds kept apart (0.4.0, choice 8, #85): each clash refused, naming both configs and
+/// what they share by its keys, never a user name; builds apart in every way accepted; the user
+/// id and group clashes only seen with the accounts to look them up.
 #[test]
-fn roles_across_configs() {
+fn builds_apart_across_configs() {
     let tmp = tempfile::tempdir().unwrap();
-    let m39 = common::fixture_build_declared(tmp.path());
-    let other = |name: &str, build: &str, driver: &str| {
-        let mut c = m39.clone();
-        c.name = name.to_string();
-        c.build_user = build.to_string();
-        c.driver_user = driver.to_string();
-        c
+    let m39 = common::fixture_build(tmp.path());
+    let users = || {
+        let mut u = common::healthy_users();
+        common::add_par_users(&mut u);
+        u
     };
-    let rows: [(&str, Vec<_>, Option<&[&str]>); 6] = [
-        ("no other config", vec![], None),
-        (
-            "distinct accounts",
-            vec![other("par", "builder2", "driver2")],
-            None,
-        ),
-        (
-            "a shared driver user",
-            vec![other("par", "builder2", "driver")],
-            None,
-        ),
-        (
-            "this driver is another's build user",
-            vec![other("par", "driver", "driver2")],
-            Some(&["accounts.driver.user of m39", "par", "build user"]),
-        ),
-        (
-            "this build user is another's driver",
-            vec![other("par", "builder2", "builder")],
-            Some(&["accounts.build.user of m39", "par", "driver"]),
-        ),
-        (
-            "a shared build user",
-            vec![other("par", "builder", "driver2")],
-            Some(&["accounts.build.user of m39", "par", "build user"]),
-        ),
-    ];
+    let apart = common::par_from(&common::par_text(tmp.path()));
+    assert_eq!(check_builds_apart(&m39, &[], Some(&users())), Ok(()));
+    assert_eq!(
+        check_builds_apart(&m39, std::slice::from_ref(&apart), Some(&users())),
+        Ok(())
+    );
+    assert_eq!(
+        check_builds_apart(&m39, std::slice::from_ref(&apart), None),
+        Ok(())
+    );
+    // Its own config among the others is not another build.
+    assert_eq!(
+        check_builds_apart(&m39, &[m39.clone(), apart], None),
+        Ok(())
+    );
     let mut failures = Vec::new();
-    for (name, others, want) in rows {
-        let got = check_roles_across(&m39, &others);
-        match (&got, want) {
-            (Ok(()), None) => {}
-            (Err(e), Some(needles)) if needles.iter().all(|n| e.contains(n)) => {}
-            _ => failures.push(format!("{name}: got {got:?}")),
+    for (name, text, edit, words) in common::clashes(tmp.path()) {
+        let par = common::par_from(&text);
+        let mut u = users();
+        edit(&mut u);
+        match check_builds_apart(&m39, std::slice::from_ref(&par), Some(&u)) {
+            Ok(()) => failures.push(format!("{name}: accepted")),
+            Err(e) => {
+                let named = e.contains("m39.toml") && e.contains("par.toml");
+                let quiet = !e.contains("builder") && !e.contains("driver2");
+                if !(named && quiet && words.iter().all(|w| e.contains(w))) {
+                    failures.push(format!("{name}: {e}"));
+                }
+            }
+        }
+        // Without the accounts, only what the names show.
+        let by_lookup = name.contains("user id") || name.contains("group");
+        if check_builds_apart(&m39, &[par], None).is_ok() != by_lookup {
+            failures.push(format!(
+                "{name}: without the accounts, refused = {}",
+                !by_lookup
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Each folder alone: the checkout, the worktrees folder, a content checkout and a bind, each
+/// inside the other build's; and a repository named in other letters is the same one.
+#[test]
+fn builds_apart_each_folder_and_letter_case() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m39 = common::fixture_build(tmp.path());
+    let apart = common::par_from(&common::par_text(tmp.path()));
+    let inside = |p: &Path| p.join("inner");
+    let rows: Vec<(&str, BuildConfig, &str)> = vec![
+        (
+            "the checkout",
+            BuildConfig {
+                checkout: inside(&m39.checkout),
+                ..apart.clone()
+            },
+            "build.checkout of m39 overlaps build.checkout of par",
+        ),
+        (
+            "the worktrees folder",
+            BuildConfig {
+                worktrees: inside(&m39.worktrees),
+                ..apart.clone()
+            },
+            "build.worktrees of m39 overlaps build.worktrees of par",
+        ),
+        (
+            "a content checkout",
+            {
+                let mut c = apart.clone();
+                c.content_repositories[0].1 = m39.content_repositories[0].1.clone();
+                c
+            },
+            "content_repositories.\"Consultologist/consultologist-agents\".checkout of m39 \
+             overlaps content_repositories.\"Consultologist/par-agents\".checkout of par",
+        ),
+        (
+            "a bind",
+            {
+                let mut c = apart.clone();
+                c.home.binds.push(m39.home.binds[0].clone());
+                c
+            },
+            "home.binds entry 1 of m39 overlaps home.binds entry 2 of par",
+        ),
+        (
+            "the repository in other letters",
+            BuildConfig {
+                repository: m39.repository.to_uppercase(),
+                ..apart.clone()
+            },
+            "build.repository of m39 is build.repository of par",
+        ),
+    ];
+    for (name, par, want) in rows {
+        let e = check_builds_apart(&m39, &[par], None).unwrap_err();
+        assert!(e.contains(want), "{name}: {e}");
+    }
 }
 
 // ---- init: refused beside another build's config (R4-4) ----

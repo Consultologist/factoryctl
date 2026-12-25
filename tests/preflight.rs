@@ -331,6 +331,8 @@ struct World {
     users: common::FakeUsers,
     /// The tool's own config (0.3.0, #94).
     tool_config: PathBuf,
+    /// The other builds' configs (choice 8, #85).
+    others: Vec<BuildConfig>,
 }
 
 impl World {
@@ -364,6 +366,7 @@ impl World {
             tool_root,
             users: common::healthy_users(),
             tool_config: common::tool_config_in(&tmp.path().join("tool")),
+            others: Vec::new(),
             _tmp: tmp,
         }
     }
@@ -402,6 +405,7 @@ impl World {
             users: &self.users,
             tool_config: &self.tool_config,
             tool_config_owner: nix::unistd::getuid().as_raw(),
+            others: &self.others,
         };
         preflight(&p, env, meta, unchanged)
     }
@@ -622,6 +626,7 @@ fn tool_config_not_roots_refused() {
         users: &w.users,
         tool_config: &w.tool_config,
         tool_config_owner: nix::unistd::getuid().as_raw() + 1,
+        others: &[],
     };
     let refusal = preflight(&p, &no_env, &FakeMeta::good(), &|| Ok(()))
         .err()
@@ -949,6 +954,7 @@ fn gh_row() {
             users: &other.users,
             tool_config: &other.tool_config,
             tool_config_owner: nix::unistd::getuid().as_raw(),
+            others: &[],
         };
         preflight(&p, &no_env, &FakeMeta::good(), &|| Ok(()))
             .err()
@@ -1786,6 +1792,49 @@ fn group_overlap_rows() {
                 let all = r.problems.join("\n");
                 if r.lock.is_some() || !needles.iter().all(|n| all.contains(n)) {
                     failures.push(format!("{name}: {all} (lock {})", r.lock.is_some()));
+                }
+                assert_no_writes(&gh);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Choice 8 (#85): another build's config clashing with this one stops `run` before the lock,
+/// in the words `config::check_builds_apart` gives every caller; a build apart from it does not.
+#[test]
+fn builds_apart_rows() {
+    let mut w = World::new();
+    common::add_par_users(&mut w.users);
+    w.others = vec![common::par_from(&common::par_text(w._tmp.path()))];
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    if let Err(e) = w.run(&gh, &no_env, &FakeMeta::good()) {
+        panic!("refused beside a build apart: {e:#?}");
+    }
+    let mut failures = Vec::new();
+    for i in 0..common::clashes(w._tmp.path()).len() {
+        let mut w = World::new();
+        let (name, text, edit, _) = common::clashes(w._tmp.path()).swap_remove(i);
+        common::add_par_users(&mut w.users);
+        edit(&mut w.users);
+        let par = common::par_from(&text);
+        let want = factoryctl::config::check_builds_apart(
+            &w.cfg,
+            std::slice::from_ref(&par),
+            Some(&w.users),
+        )
+        .unwrap_err();
+        w.others = vec![par];
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        match w.run(&gh, &no_env, &FakeMeta::good()) {
+            Ok(_) => failures.push(format!("{name}: passed")),
+            Err(r) => {
+                if r.lock.is_some() || r.problems != vec![want.clone()] {
+                    failures.push(format!(
+                        "{name}: {:?} (lock {})",
+                        r.problems,
+                        r.lock.is_some()
+                    ));
                 }
                 assert_no_writes(&gh);
             }

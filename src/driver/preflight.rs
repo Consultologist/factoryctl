@@ -175,6 +175,9 @@ pub struct Preflight<'a> {
     pub tool_config: &'a Path,
     /// Who the tool's config and its folders must belong to: 0 in production.
     pub tool_config_owner: u32,
+    /// Every other installed build's config, which this build's must be apart from (choice 8,
+    /// #85; [`check_builds_apart`](crate::config::check_builds_apart)).
+    pub others: &'a [BuildConfig],
 }
 
 /// Why the checks refused the run.
@@ -545,6 +548,11 @@ pub fn preflight(
     let groups = crate::doctor::sys::groups_apart(p.users, &cfg.driver_user, &cfg.build_user);
     if !groups.is_empty() {
         return Err(Refusal::before_lock(groups));
+    }
+    // The builds kept apart (choice 8, #85), in the words the root step, `doctor` and `init
+    // accounts` use: before the lock, as the groups.
+    if let Err(e) = crate::config::check_builds_apart(cfg, p.others, Some(p.users)) {
+        return Err(Refusal::before_lock(vec![e]));
     }
     // 2. Held elsewhere (or not to be taken): one message, nothing else read or changed.
     let lock = RunLock::acquire_in(p.lock_dir, &cfg.name).map_err(|e| {

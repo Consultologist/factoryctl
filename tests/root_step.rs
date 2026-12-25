@@ -5059,3 +5059,34 @@ fn accept_not_journaled_with_false() {
         .unwrap();
     assert_eq!(b.nonce, NONCE);
 }
+
+/// Choice 8 (#85): the root step's check of the builds apart, as `gather_and_decide` makes it
+/// after the build's own config loads (another build's config, while one build per server holds,
+/// is refused before it): each clash refused with the driver's word and the words
+/// `config::check_builds_apart` gives every caller; a build apart accepted.
+#[test]
+fn builds_apart_refuses_each_clash() {
+    use factoryctl::service::root_step::builds_apart;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build(tmp.path());
+    let users = || {
+        let mut u = common::healthy_users();
+        common::add_par_users(&mut u);
+        u
+    };
+    let apart = common::par_from(&common::par_text(tmp.path()));
+    assert_eq!(builds_apart(&cfg, &[apart], &users()), Ok(()));
+    for (name, text, edit, _) in common::clashes(tmp.path()) {
+        let par = common::par_from(&text);
+        let mut u = users();
+        edit(&mut u);
+        let want =
+            factoryctl::config::check_builds_apart(&cfg, std::slice::from_ref(&par), Some(&u))
+                .unwrap_err();
+        assert_eq!(
+            builds_apart(&cfg, &[par], &u),
+            Err(factoryctl::session::worded_refusal("several_builds", &want)),
+            "{name}"
+        );
+    }
+}
