@@ -782,14 +782,14 @@ as_root "echo m39 > $SERVER_LOCK"
 r0=$(runs)
 SERVER_LOCK_HOLDER=sl-other session sl-other
 check "SL3. another user holds the server lock (its file saying m39): the session is refused, naming the holder's uid ($SL_OTHER_UID)" \
-    first_has sl-other "factoryctl: refused several_builds: another build is running on this server: user id $SL_OTHER_UID, not build m39's driver user"
+    first_has sl-other "factoryctl: refused builds_clash: another build is running on this server: user id $SL_OTHER_UID, not build m39's driver user"
 check "SL3. no session ran" [ "$(runs)" = "$r0" ]
 SERVER_LOCK_HOLDER=sl-other connect driver 'doctor m39' sl-other-doctor
 check "SL3. a doctor request is not refused for it" sh -c '! grep -qF "server lock" "$1"' _ "$WORK/sl-other-doctor.out"
 as_root 'loginctl terminate-user sl-other 2>/dev/null; userdel -r sl-other 2>/dev/null' || true
 SERVER_LOCK_HOLDER=none session sl-none
 check "SL4. nobody holds the server lock: the session is refused (the driver does not hold it)" \
-    first_has sl-none "factoryctl: refused several_builds: build m39's driver does not hold the server lock"
+    first_has sl-none "factoryctl: refused builds_clash: build m39's driver does not hold the server lock"
 check "SL4. no session ran" [ "$(runs)" = "$r0" ]
 as_root "truncate -s 0 $SERVER_LOCK"
 as_root 'loginctl terminate-user other-driver 2>/dev/null; userdel -r other-driver 2>/dev/null'
@@ -2291,26 +2291,24 @@ as_root 'rm -rf /etc/claude-code'
 set_actions <<<"$DEFAULT_ACTIONS"
 
 # ---------------------------------------------------------------------------------------------
-# O1 (0.2.0 plan, Task 8): one build per server in this release. A second config, par.toml (a
-# copy of m39's), beside m39's: the root step refuses the session and the stub never runs; doctor
-# m39 fails `one build`. Removed, a session runs. Then, during a session, m39.toml is swapped for
+# O1 (0.2.0 plan, Task 8; 0.4.0, #80): a second config, par.toml (a copy of m39's, so clashing
+# with it), beside m39's: the root step refuses the session (builds_clash) and the stub never
+# runs; doctor m39 fails `builds apart`. Removed, a session runs. Then, during a session, m39.toml is swapped for
 # par.toml: the guard (run as Claude Code runs it, from the session, FACTORYCTL_BUILD inherited
 # from the unit) refuses the session's next Write, to a protected path and to any other.
-say "== one build (O1)"
+say "== a clashing second build (O1)"
 B=/etc/factoryctl/builds
 as_root "cp -p $B/m39.toml $B/par.toml"
 r0=$(runs)
 session o1-two
-check "O1. with par.toml beside m39.toml: the root step refuses the session, naming both files" \
-    sh -c 'f=$(head -n1 "$1"); case $f in "factoryctl: refused several_builds: several build configs"*) ;; *) exit 1 ;; esac
-        printf "%s" "$f" | grep -qF "$2/m39.toml" && printf "%s" "$f" | grep -qF "$2/par.toml" &&
-        printf "%s" "$f" | grep -qF "one build per server in this release: move the others out of $2"' \
-    _ "$WORK/o1-two.out" "$B"
+check "O1. with par.toml (a copy, clashing) beside m39.toml: the root step refuses the session (builds_clash), naming both files" \
+    sh -c 'f=$(head -n1 "$1"); case $f in "factoryctl: refused builds_clash: the configs m39.toml and par.toml clash"*) ;; *) exit 1 ;; esac' \
+    _ "$WORK/o1-two.out"
 check "O1. and the stub never ran" [ "$(runs)" = "$r0" ]
 as_root 'factoryctl doctor m39 2>&1' >"$WORK/o1-doctor.out" || true
-say "   doctor m39: $(grep -E '^. one build' "$WORK/o1-doctor.out" || echo 'no one build line')"
-check "O1. doctor m39: ✗ one build, naming par.toml" \
-    sh -c 'grep -E "^✗ one build: several build configs" "$1" | grep -qF "$2/par.toml"' _ "$WORK/o1-doctor.out" "$B"
+say "   doctor m39: $(grep -E '^. builds apart' "$WORK/o1-doctor.out" || echo 'no builds apart line')"
+check "O1. doctor m39: ✗ builds apart, naming par.toml" \
+    sh -c 'grep -qE "^✗ builds apart: the configs m39.toml and par.toml clash" "$1"' _ "$WORK/o1-doctor.out"
 as_root "rm $B/par.toml"
 r0=$(runs)
 session o1-one
@@ -4217,12 +4215,12 @@ doctor_row() { # doctor_row <row> <build>: root's doctor line for the row (witho
 }
 as_root 'sed -e "s/^title = .*/title = \"Container test, second build\"/" -e "s/^plugins = \[\]/plugins = [\"fixture@market\"]/" /etc/factoryctl/builds/m39.toml > /tmp/m40.toml; chmod 0644 /tmp/m40.toml'
 M40_SUM=$(in_c sha256sum /tmp/m40.toml | cut -d' ' -f1)
-# One build per server in this release: init config file m40 beside m39's config is refused
-# (R4-4), naming both, with nothing installed; m39's config is then moved aside for the section
-# and put back at its end.
+# Several builds installed (0.4.0, #80): init config file m40 (a copy of m39's, so clashing with
+# it) beside m39's config is refused, naming both, with nothing installed; m39's config is then
+# moved aside for the section and put back at its end.
 init_run init-config-beside root config file m40 /tmp/m40.toml
-check "I0. init config file m40 beside m39.toml: exit 1, naming m39.toml and one build per server, nothing installed" \
-    sh -c '[ "$1" = 1 ] && grep -qF /etc/factoryctl/builds/m39.toml "$2" && grep -qF "one build per server in this release" "$2" && ! docker exec "$3" test -e /etc/factoryctl/builds/m40.toml' \
+check "I0. init config file m40 (clashing) beside m39.toml: exit 1, naming both configs, nothing installed" \
+    sh -c '[ "$1" = 1 ] && grep -qF "the configs m40.toml and m39.toml clash" "$2" && ! docker exec "$3" test -e /etc/factoryctl/builds/m40.toml' \
     _ "$INIT_RC" "$WORK/init-config-beside.out" "$NAME"
 as_root 'mv /etc/factoryctl/builds/m39.toml /root/m39.toml.aside'
 
