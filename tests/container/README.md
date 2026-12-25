@@ -26,7 +26,11 @@ and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10, plan 2
 to PL4, IM and BC, and plan 3's, J1 to J6, PN1 to PN4, E11 to E13, SK, US, LG and TC), and every
 connection prints the raw lines it received (indented, after `|`).
 
-**Last run: 2026-12-23, on `build-0.4.0-plan-1` at `0d4ce03` (0.4.0 plan 1: no row changes, since
+**Last run: 2026-12-24, on `build-0.4.0-plan-2` (0.4.0 plan 2, Task 5, #121: sessions start in the
+area's worktree; the setup makes `m39-build` on the server and area 00's worktree, the update
+requests name area 00, and rows 12, K1, K3, K4 and K5 follow the worktree), 524 rows pass and 1
+skipped (X5's Node; row 13 not run), in about 50 minutes, on Ubuntu 26.04.1 with systemd 259.9.
+Before it: 2026-12-23, on `build-0.4.0-plan-1` at `0d4ce03` (0.4.0 plan 1: no row changes, since
 every `stop` that sets a stop is given while a driver runs), 523 rows pass and 1 skipped (X5's
 Node; row 13 not run), in about 47 minutes, on Ubuntu 26.04.1 with systemd 259.9. Before it:
 2026-12-22, on `main` at `2ad83d0` (0.3.0 released, with the fixes #115, #116 and #117:

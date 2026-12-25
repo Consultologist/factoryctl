@@ -256,10 +256,11 @@ impl SessionStarter for Watching<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -419,10 +420,11 @@ impl SessionStarter for CountSessions<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -1188,10 +1190,11 @@ impl SessionStarter for CopyingConfig<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -2627,10 +2630,11 @@ impl SessionStarter for AfterReaderGone<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -3168,10 +3172,11 @@ impl SessionStarter for Marking<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -3622,6 +3627,7 @@ fn saved_before_use() {
         fn update(
             &self,
             _: &str,
+            _area: &str,
             _: &dyn Fn() -> Option<Interrupt>,
             _now: &dyn Fn() -> String,
         ) -> Result<UpdateRun, StartError> {
@@ -4796,10 +4802,11 @@ impl SessionStarter for Timed<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -5490,10 +5497,11 @@ impl SessionStarter for PendingAtDoctor<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -7654,10 +7662,11 @@ fn killed_in_the_step_checks_first() {
             fn update(
                 &self,
                 build: &str,
+                area: &str,
                 watch: &dyn Fn() -> Option<Interrupt>,
                 now: &dyn Fn() -> String,
             ) -> Result<UpdateRun, StartError> {
-                self.inner.update(build, watch, now)
+                self.inner.update(build, area, watch, now)
             }
             fn session(
                 &self,
@@ -7865,10 +7874,11 @@ impl SessionStarter for StampsAccepted<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -7990,11 +8000,12 @@ impl SessionStarter for AtUpdate<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
         (self.on)(self.inner.update_count() + 1);
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,
@@ -8946,32 +8957,96 @@ fn worktree_behind_is_logged_once() {
     );
 }
 
-/// No worktree: nothing is said before the area's first session, its retry included, and one line
-/// once it has had one. The run goes on.
+/// The session starts in the area's worktree, which the update makes (0.4.0, #121): none there
+/// after an update that made it (moved, current or not moved: the fetch worked) stops the run for
+/// the owner as `worktree`, before anything is counted, never a session in the checkout.
 #[test]
-fn absent_worktree_is_logged_after_the_first_session() {
-    for (sessions, want) in [(1, 0), (3, 1)] {
-        let mut w = world(&["07"]);
-        w.cfg.sessions.max_sessions = sessions;
-        let mut gh = FakeGh::new();
-        issues(&mut gh, &w.cfg, vec![vec![]]);
+fn absent_worktree_after_the_update_stops() {
+    let rows: Vec<(&str, Result<Updated, String>)> = vec![
+        ("current", Ok(Updated::Current)),
+        ("moved", Ok(moved())),
+        ("not moved", Ok(Updated::NotMoved("dirty".into()))),
+    ];
+    for (name, answer) in rows {
+        let (w, gh) = one_session();
         let starter = FakeStarter::new();
-        starter.push_session_err("cannot connect: refused");
-        for _ in 0..sessions {
-            starter.push_session(exited(0), &[]);
-        }
+        starter.push_update(answer);
         let parts = parts_with_worktree(vec![], vec![Ok(Worktree::Absent)]);
         let got = run(&w, gh, &starter, &parts, None);
-        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{sessions}");
-        assert_eq!(used(&w, "07"), sessions);
-        let logs = session_logs(&w);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::Worktree, "{name}");
+        let path = w.cfg.worktrees.join("m39-area-07");
         assert_eq!(
-            logs.matches("there is no worktree at").count(),
-            want,
-            "{logs}"
+            detail,
+            format!(
+                "there is no worktree at {} after an update that said it made it",
+                path.display()
+            ),
+            "{name}"
         );
-        assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+        assert_no_session(&w, &starter, name);
     }
+    assert!(!OwnerReason::Worktree.advice().is_empty());
+}
+
+/// After a failed fetch, or no answer, the update made no worktree: none there is tried again a
+/// minute later, as a failed update is, and the session starts once the next update made it.
+#[test]
+fn absent_worktree_after_a_failed_update_is_tried_again() {
+    for failure in [Ok(Updated::FetchFailed("down".into())), Err("down".into())] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(failure.clone());
+        starter.push_session(exited(0), &[]);
+        let parts = parts_with_worktree(vec![], vec![Ok(Worktree::Absent), Ok(Worktree::Current)]);
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{failure:?}");
+        assert_eq!(starter.update_count(), 2, "{failure:?}");
+        assert_eq!(w.clock.sleeps()[..1], [MINUTE], "{failure:?}");
+        assert_eq!(starter.calls().len(), 1, "{failure:?}");
+        assert_eq!(count_of(&w, "stopped_for_owner"), 0, "{failure:?}");
+    }
+}
+
+/// The update could not make the worktree (`worktree-failed`): the run stops for the owner as
+/// `worktree` at once, naming the folder and git's words, marked as the service's own and
+/// cleaned (#103); no tamper check, no session.
+#[test]
+fn worktree_failed_stops_for_the_owner() {
+    const SECRET: &str = "ghp_MADEUPTOKEN0000000000000000000000";
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update(Ok(Updated::WorktreeFailed(format!(
+        "git worktree add --no-track -b m39-area-07 x failed (exit 128): fatal: \
+         https://bot:{SECRET}@example.com/x is in the way"
+    ))));
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Worktree);
+    let path = w.cfg.worktrees.join("m39-area-07");
+    let head = format!(
+        "the update could not make or refresh the worktree {}; the service said: git worktree \
+         add --no-track -b m39-area-07 x failed (exit 128)",
+        path.display()
+    );
+    assert!(detail.starts_with(&head), "{detail}");
+    assert!(detail.ends_with("(unverified)"), "{detail}");
+    assert!(!detail.contains(SECRET), "{detail}");
+    assert_eq!(parts.tamper.0.calls(), 0);
+    assert_no_session(&w, &starter, "worktree-failed");
+}
+
+/// The update request names the area whose worktree it makes: the area of the session after it.
+#[test]
+fn update_names_the_area() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(starter.update_areas(), ["07"]);
 }
 
 // ---- the commit an area started from (final review, I1) ----
@@ -9197,11 +9272,12 @@ impl SessionStarter for MergeAtUpdate<'_> {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
         self.moved.set(true);
-        self.inner.update(build, watch, now)
+        self.inner.update(build, area, watch, now)
     }
     fn session(
         &self,

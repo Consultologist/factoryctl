@@ -1737,8 +1737,8 @@ const TO: &str = "2222222222222222222222222222222222222222";
 fn update_with(reply: &[u8]) -> Result<UpdateRun, StartError> {
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(t.path(), reply);
-    let run = SocketStarter { path }.update("m39", &no_watch, &fixed_now);
-    assert_eq!(handle.join().unwrap(), "update m39\n");
+    let run = SocketStarter { path }.update("m39", "03", &no_watch, &fixed_now);
+    assert_eq!(handle.join().unwrap(), "update m39 03\n");
     run
 }
 
@@ -1761,6 +1761,14 @@ fn update_answers_read_back() {
         (
             Updated::NotMoved("main is not clean".into()),
             "factoryctl: update not-moved main is not clean\n".to_string(),
+        ),
+        (
+            Updated::WorktreeFailed(
+                "git worktree add failed (exit 128): fatal: '/w/m39-area-03' already exists".into(),
+            ),
+            "factoryctl: update worktree-failed git worktree add failed (exit 128): fatal: \
+             '/w/m39-area-03' already exists\n"
+                .to_string(),
         ),
     ];
     for (answer, line) in rows {
@@ -1972,7 +1980,13 @@ fn update_ends_at_its_limit_and_on_the_watch() {
         let w = move || watch;
         let started = std::time::Instant::now();
         let run = SocketStarter { path }
-            .update_within("m39", &w, &fixed_now, std::time::Duration::from_millis(300))
+            .update_within(
+                "m39",
+                "03",
+                &w,
+                &fixed_now,
+                std::time::Duration::from_millis(300),
+            )
             .unwrap();
         tx.send(()).unwrap();
         handle.join().unwrap();
@@ -1988,11 +2002,17 @@ fn update_ends_at_its_limit_and_on_the_watch() {
     let starter = SocketStarter {
         path: t.path().join("absent.sock"),
     };
-    for build in ["m39", "m39 03", ""] {
-        let got = starter.update(build, &no_watch, &fixed_now);
+    for (build, area) in [
+        ("m39", "03"),
+        ("m39 03", "03"),
+        ("", "03"),
+        ("m39", "0 3"),
+        ("m39", ""),
+    ] {
+        let got = starter.update(build, area, &no_watch, &fixed_now);
         assert!(
             matches!(got, Err(StartError::NotConnected(_))),
-            "{build:?}: {got:?}"
+            "{build:?} {area:?}: {got:?}"
         );
     }
 }
@@ -2044,6 +2064,7 @@ fn update_first_line_read_after_a_failed_write() {
         .update_on(
             ours,
             "m39",
+            "03",
             &no_watch,
             &fixed_now,
             std::time::Duration::from_secs(5),

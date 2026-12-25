@@ -23,7 +23,7 @@ main ─────────────────────────
 | **Area issues** | one per area, titled by a fixed pattern | the first session; the owner with `issues_by = "owner"` (0.3.0) |
 | **Approved plans** | with `plans_by = "owner"` (0.3.0): one file per area on the base branch, approved by its SHA-256 in the config (`[areas.plans]`) and handed to every session of the area ([below](#approved-plans-and-the-owners-issues)) | the owner, with `add plan`, before the area's first session |
 | **Area branches** | one per area, from the integration branch | each area's first session |
-| **Worktrees** | one per area, at `<worktrees>/<area branch>`, so sessions never share a working tree | each area's first session |
+| **Worktrees** | one per area, at `<worktrees>/<area branch>`, so sessions never share a working tree; the area's sessions start there (0.4.0, #121) | the update before each area's first session (since 0.4.0, #121; until then the session) |
 | **Area pull requests** | one per area, into the integration branch, ready (not draft) | the area's last session |
 
 ## Names
@@ -243,8 +243,10 @@ factoryctl relies on the runbook to make sessions do these things; they are what
   `issues_by = "owner"` the owner files them, and the step goes);
 - with `plans_by = "owner"`, carry out the plan the prompt hands over, never change its file, and
   write no plan of its own;
-- make the area's worktree at `<worktrees>/<area branch>`, from the latest `origin/<integration>`,
-  with no upstream, and work only there, on the area's branch: the driver compares that folder's
+- work only in the area's worktree at `<worktrees>/<area branch>`, on the area's branch (since
+  0.4.0, #121, the update before every session makes or refreshes it, from the latest
+  `refs/remotes/origin/<integration>` with no upstream, and the session starts there; until then the
+  runbook made it): the driver compares that folder's
   protected files with the integration branch before every session (0.3.0), so a worktree elsewhere
   is not checked, and a merge into it that is not pushed can stop the run
   ([below](#if-an-area-is-in-progress));
@@ -343,8 +345,8 @@ reads.
 - **Between runs:** safe, by the steps below.
 - **During a run:** the merge itself stops nothing, but the clean moment is one where no area is in
   progress: no area pull request open, and no area branch with work not yet merged. The next area's
-  session then makes its worktree from the latest `origin/<integration>` (the runbook's step that
-  makes the worktree) and starts on the merged code. The driver goes from one area's merge straight
+  session then has its worktree made from the latest `origin/<integration>` (by the update before
+  it, since 0.4.0; until then the runbook's step that made the worktree) and starts on the merged code. The driver goes from one area's merge straight
   to the next area's session, so to have that moment, `factoryctl stop area <build>` first
   ([04](04-commands.md#factoryctl-stop-mode-build) names this use), merge, then `run` again. This is
   what the owner did on the test build on 2026-12-15 (fctest-sandbox #22, between areas, no area pull

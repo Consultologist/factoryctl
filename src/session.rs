@@ -271,7 +271,8 @@ impl Interrupt {
 pub const DOCTOR_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long a whole `update` request may take (0.3.0, #72): more than the limits of the service's
-/// own git calls together (330 s), and the root step before them.
+/// own git calls together (330 s for the checkout, and 180 s for the area's worktree since 0.4.0,
+/// #121), and the root step before them.
 pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const CONTROL: &[u8] = b"factoryctl: ";
@@ -500,13 +501,15 @@ pub trait SessionStarter {
         }
     }
     /// Brings the build's checkout up to its base branch, before the tamper check (0.3.0, #72):
-    /// prune, fetch, and a fast-forward when the checkout is on the base branch and clean. It
+    /// prune, fetch, and a fast-forward when the checkout is on the base branch and clean; then
+    /// makes or refreshes `area`'s worktree, where its session starts (0.4.0, #121). It
     /// carries a pending accept request as a session does, and `watch` is looked at while it
     /// runs. The whole request takes at most [`UPDATE_TIMEOUT`]. By default nothing is sent and
     /// the call fails.
     fn update(
         &self,
         _build: &str,
+        _area: &str,
         _watch: &dyn Fn() -> Option<Interrupt>,
         _now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
@@ -530,6 +533,9 @@ pub enum Updated {
     FetchFailed(String),
     /// The fetch worked, but the checkout was not fast-forwarded: why.
     NotMoved(String),
+    /// The fetch worked, but the area's worktree could not be made or refreshed (0.4.0, #121):
+    /// git's words. Whether the checkout moved is not said.
+    WorktreeFailed(String),
 }
 
 impl Updated {
@@ -542,6 +548,7 @@ impl Updated {
             Updated::Current => control_line("update current", b""),
             Updated::FetchFailed(why) => control_line("update fetch-failed ", why.as_bytes()),
             Updated::NotMoved(why) => control_line("update not-moved ", why.as_bytes()),
+            Updated::WorktreeFailed(why) => control_line("update worktree-failed ", why.as_bytes()),
         }
     }
 
@@ -567,6 +574,7 @@ impl Updated {
         match word {
             "fetch-failed" => Some(Updated::FetchFailed(why.to_string())),
             "not-moved" => Some(Updated::NotMoved(why.to_string())),
+            "worktree-failed" => Some(Updated::WorktreeFailed(why.to_string())),
             _ => None,
         }
     }
@@ -1061,27 +1069,30 @@ impl SocketStarter {
     pub fn update_within(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
         limit: Duration,
     ) -> Result<UpdateRun, StartError> {
         check_word("build", build).map_err(StartError::NotConnected)?;
-        self.update_on(self.open()?, build, watch, now, limit)
+        check_word("area", area).map_err(StartError::NotConnected)?;
+        self.update_on(self.open()?, build, area, watch, now, limit)
     }
 
-    /// [`SocketStarter::update_within`] on a connection already open, `build` already checked to
-    /// be one word (a seam for tests).
+    /// [`SocketStarter::update_within`] on a connection already open, `build` and `area` already
+    /// checked to be one word each (a seam for tests).
     pub fn update_on(
         &self,
         stream: UnixStream,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
         limit: Duration,
     ) -> Result<UpdateRun, StartError> {
         let mut last = Vec::new();
         let mut keep = |line: Vec<u8>| last = line;
-        let request = format!("update {build}\n");
+        let request = format!("update {build} {area}\n");
         let (run, ended) = self.watched_request(stream, &request, watch, now, limit, &mut keep)?;
         last.push(b'\n');
         let shown = self.path.display();
@@ -1216,10 +1227,11 @@ impl SessionStarter for SocketStarter {
     fn update(
         &self,
         build: &str,
+        area: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
-        self.update_within(build, watch, now, UPDATE_TIMEOUT)
+        self.update_within(build, area, watch, now, UPDATE_TIMEOUT)
     }
 }
 

@@ -142,6 +142,7 @@ pub struct FakeStarter {
     updates: std::sync::Mutex<std::collections::VecDeque<UpdateAnswer>>,
     /// How many times `update` was called.
     update_calls: std::sync::atomic::AtomicUsize,
+    update_areas: std::sync::Mutex<Vec<String>>,
     /// Run once, as the next `session` call starts.
     at_session: std::sync::Mutex<Option<AtSession>>,
 }
@@ -159,6 +160,7 @@ impl FakeStarter {
             unreachable: Default::default(),
             updates: Default::default(),
             update_calls: Default::default(),
+            update_areas: Default::default(),
             at_session: Default::default(),
         }
     }
@@ -181,6 +183,12 @@ impl FakeStarter {
     /// The next `update` call returns `run`.
     pub fn push_update_run(&self, run: UpdateAnswer) {
         self.updates.lock().unwrap().push_back(run);
+    }
+
+    /// The area of every `update` call so far, in order.
+    #[allow(dead_code)]
+    pub fn update_areas(&self) -> Vec<String> {
+        self.update_areas.lock().unwrap().clone()
     }
 
     /// How many times `update` was called.
@@ -299,11 +307,13 @@ impl SessionStarter for FakeStarter {
     fn update(
         &self,
         _build: &str,
+        area: &str,
         _watch: &dyn Fn() -> Option<Interrupt>,
         _now: &dyn Fn() -> String,
     ) -> Result<UpdateRun, StartError> {
         self.update_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.update_areas.lock().unwrap().push(area.to_string());
         self.updates
             .lock()
             .unwrap()

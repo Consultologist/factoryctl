@@ -116,6 +116,7 @@ reason_enum!(OwnerReason {
     CommitListShort => "commit_list_short",
     Journal => "journal",
     MergedElsewhere => "merged_elsewhere",
+    Worktree => "worktree",
 });
 
 impl OwnerReason {
@@ -292,6 +293,13 @@ impl OwnerReason {
                  merge on that branch if it is not wanted (the base branch's ruleset should have \
                  required your review), and set the pull request's base back, or open a new one \
                  into the integration branch. The area is not marked built; run the build again."
+            }
+            OwnerReason::Worktree => {
+                "The update before the session could not make or refresh the area's worktree, or \
+                 it is not there after the update said it made it (the detail names the folder, \
+                 and git's words): as the build user, look at `git worktree list` in the checkout \
+                 and at the folder, put right what the detail names (a folder in the way, a branch \
+                 checked out elsewhere), then run the build again."
             }
             OwnerReason::Unknown(_) => "",
         }

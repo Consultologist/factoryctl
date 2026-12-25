@@ -317,6 +317,8 @@ RUNBOOK
 }
 seed m39
 seed Repo.x
+# 0.4.0 (#121): the integration branch on the server, so area 00's worktree can be made from it below.
+runuser -u git -- git -C /home/git/example/m39.git branch m39-build main
 
 # The template: root's, folders 0755, files 0644; no secret. Its .ssh/config names each deploy
 # key by its host alias; its known_hosts holds the ssh server's key.
@@ -374,7 +376,10 @@ for _ in $(seq 1 30); do ss -ltn | grep -q ':22 ' && break; sleep 0.5; done
 # starts one, and the root step and run then refuse every session).
 setpriv --reuid builder --regid "$(id -g builder)" --init-groups env HOME=/home/builder USER=builder LOGNAME=builder \
     sh -c 'set -e; cd ~/Projects; export GIT_SSH_COMMAND="ssh -F /tmp/clone-ssh-config";
-    git clone -q git@github-m39:example/m39.git m39; git clone -q git@github-Repo.x:example/Repo.x.git Repo.x'
+    git clone -q git@github-m39:example/m39.git m39; git clone -q git@github-Repo.x:example/Repo.x.git Repo.x
+    # 0.4.0 (#121): the worktree of area 00, as the update before its first session makes it; the
+    # sessions sent here start in it, and are refused without it.
+    cd m39; git worktree add -q --no-track -b m39-area-00 ../worktrees/m39-area-00 refs/remotes/origin/m39-build'
 rm -f /tmp/clone-key-* /tmp/clone-ssh-config /tmp/clone-known-hosts
 
 # What the root step's context sees, for row 9: view.sh <home> hashes the template's files as
@@ -777,8 +782,8 @@ git_marks() { as_builder 'cd ~/Projects/m39/.git && for f in FETCH_HEAD logs/HEA
 marks0=$(git_marks)
 session a
 check "12. nothing changed: first line ready" [ "$(first a)" = "factoryctl: ready" ]
-check "12. nothing changed: the stub's two lines, as builder in the checkout" \
-    sh -c "grep -q '\"subtype\":\"init\",\"uid\":1001,\"user\":\"builder\",\"cwd\":\"/home/builder/Projects/m39\"' '$WORK/a.out' && grep -qF '\"result\":\"stub\"' '$WORK/a.out'"
+check "12. nothing changed: the stub's two lines, as builder in the area's worktree (0.4.0, #121)" \
+    sh -c "grep -q '\"subtype\":\"init\",\"uid\":1001,\"user\":\"builder\",\"cwd\":\"/home/builder/Projects/worktrees/m39-area-00\"' '$WORK/a.out' && grep -qF '\"result\":\"stub\"' '$WORK/a.out'"
 check "12. a session runs no git of its own before claude (0.3.0: the update is a request of its own): the checkout's FETCH_HEAD and HEAD's reflog unchanged, no housekeeping or update line" \
     sh -c '[ -n "$1" ] && [ "$1" = "$2" ] && ! grep -q -e "^housekeeping" -e "^update" -e "^factoryctl: update" "$3"' _ "$marks0" "$(git_marks)" "$WORK/a.out"
 check "12. nothing changed: the session ran once" [ "$(runs)" = "$((r0 + 1))" ]
@@ -842,7 +847,7 @@ fi
 # The update (0.3.0, #72): its own request, after session A planted a ProxyCommand in its home's
 # ~/.ssh/config. Its home is a fresh one too: the fetch goes over ssh through the template's alias
 # and the placed key, so the server answers and nothing moved.
-connect driver 'update m39' update-a
+connect driver 'update m39 00' update-a
 check "12/C1. an update's fetch over ssh through the template's alias and the placed key: ready, update current, exit 0" \
     sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$(sed -n 2p "$1")" = "factoryctl: update current" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ] && [ "$(wc -l < "$1")" = 3 ]' _ "$WORK/update-a.out"
 check "1. the update after session A did not go through its planted ProxyCommand (the fetch worked, no mark)" \
@@ -909,23 +914,23 @@ k_refused() {
         [ "$(as_builder 'git -C ~/Projects/m39 rev-parse HEAD')" = "$k_head" ] && [ -z "$(k_marks)" ]
 }
 as_builder 'h=~/Projects/m39/.git/hooks/reference-transaction; printf "#!/bin/sh\ntouch /home/builder/Projects/planted-ran-update-hook\n" > $h; chmod 0755 $h'
-connect driver 'update m39' k2-hook
+connect driver 'update m39 00' k2-hook
 check "K2. a hook planted in the checkout's .git (reference-transaction): the update refused naming it, nothing ran, the checkout unchanged" \
     k_refused k2-hook hooks/reference-transaction
 as_builder 'rm ~/Projects/m39/.git/hooks/reference-transaction'
 as_builder 'git -C ~/Projects/m39 config core.sshCommand "touch /home/builder/Projects/planted-ran-update-ssh; false"'
-connect driver 'update m39' k2-setting
+connect driver 'update m39 00' k2-setting
 check "K2. a git setting planted in the checkout's .git/config (core.sshCommand): the update refused naming it, nothing ran, the checkout unchanged" \
     k_refused k2-setting config
 as_builder 'cat /tmp/k2-config > ~/Projects/m39/.git/config && rm /tmp/k2-config'
 # K1: the update brings the owner's change in: its answer names both commits, and the checkout is at
 # the server's new one.
-connect driver 'update m39' k1
+connect driver 'update m39 00' k1
 check "K1. the update fast-forwards the checkout to the owner's new commit: ready, updated <before> <after>, exit 0" \
     sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$(sed -n 2p "$1")" = "factoryctl: updated $2 $3" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ]' _ "$WORK/k1.out" "$k_head" "$k_main"
 check "K1. the checkout is at the server's new commit" \
     [ "$(as_builder 'git -C ~/Projects/m39 log -1 --format="%H %s"')" = "$k_main Second commit" ]
-connect driver 'update m39' k1-again
+connect driver 'update m39 00' k1-again
 check "K1. the next update: update current" [ "$(sed -n 2p "$WORK/k1-again.out")" = "factoryctl: update current" ]
 planted=$(as_builder 'ls -A ~/Projects | grep "^planted-ran" || true')
 check "8. no planted git, claude, ssh, gh, ssh config or hook ever ran (no mark in ~/Projects)" [ -z "$planted" ]
@@ -3296,7 +3301,7 @@ as_root 'set -e; loginctl enable-linger driver
     install -d -m 0755 $F/rulings $F/git; touch $F/rulings/on $F/git/on; rm -f /tmp/fake-gh.log
     setfacl -m u:driver:x /home/git /home/git/example
     for r in m39 Repo.x; do setfacl -R -m u:driver:rX /home/git/example/$r.git; setfacl -R -d -m u:driver:rX /home/git/example/$r.git; done
-    runuser -u git -- git -C /home/git/example/m39.git branch m39-build main
+    runuser -u git -- git -C /home/git/example/m39.git branch -f m39-build main
     runuser -u git -- git -C /home/git/example/Repo.x.git branch m39-build main
     install -d -m 0755 /home/git/git-shell-commands'
 # The ssh server greets a deploy key as GitHub does, as in the R rows: the check of the sessions'
@@ -3307,9 +3312,10 @@ echo "Hi example/m39! You've successfully authenticated, but GitHub does not pro
 exit 1
 EOF
 as_root "sed -i -e 's/^plans_by = .*/plans_by = \"owner\"\nstop_on_plan_change = false\n\n[areas.plans]/' $P_CFG"
-# The session's head and the tip of its work: what it saw of the checkout.
+# The session's head and the tip of its work: what it saw of the checkout (since 0.4.0, #121, the
+# session starts in the area's worktree, so the checkout is named).
 set_actions <<'EOF'
-printf 'act: head %s\n' "$(git rev-parse HEAD)"
+printf 'act: head %s\n' "$(git -C "$HOME/Projects/m39" rev-parse HEAD)"
 EOF
 
 # p_push <message> <path> <text> [<branch>]: the owner's commit on the server, the file holding the
@@ -3453,7 +3459,7 @@ printf 'changed by the session\n' >> "$HOME/Projects/m39/docs/BUILD-RUNBOOK.md"
 EOF
 r_run k3-update
 set_actions <<'EOF'
-printf 'act: head %s\n' "$(git rev-parse HEAD)"
+printf 'act: head %s\n' "$(git -C "$HOME/Projects/m39" rev-parse HEAD)"
 EOF
 k3_update() {
     [ "$R_RC" = 3 ] && [ "$(p_started k3-update)" = 1 ] &&
@@ -3554,7 +3560,7 @@ check "PL. no GitHub read went unanswered in the P rows' last run" p_no_miss
 # at main's commit): the run stops before the session, naming it. No issue yet (rulings off), so the
 # area goes straight to its session.
 as_root 'rm -f /usr/local/lib/fake-gh/rulings/on'
-as_builder 'cd ~/Projects/m39 && git worktree add -q ../worktrees/m39-area-00 -b m39-area-00 && printf "planted\n" > ../worktrees/m39-area-00/CLAUDE.md'
+as_builder 'rm -rf ~/Projects/worktrees/m39-area-00 && cd ~/Projects/m39 && git worktree prune && { git branch -q -D m39-area-00 2>/dev/null || true; } && git worktree add -q ../worktrees/m39-area-00 -b m39-area-00 && printf "planted\n" > ../worktrees/m39-area-00/CLAUDE.md'
 in_c runuser -u git -- git -C /home/git/example/m39.git branch m39-area-00 main
 p_reset
 r_run k4
@@ -3701,7 +3707,8 @@ r_run k5-first stop-area
 check "K5. before the area's first session the driver records m39-build's newest commit (integration_at_start), and the session starts" \
     sh -c '[ "$1" -ge 1 ] && printf "%s\n" "$2" | grep -qxF "integration_at_start = \"$3\""' \
     _ "$(p_started k5-first)" "$(as_driver "cat $STATE/sessions.toml")" "$k5_new"
-as_builder "cd ~/Projects/m39 && git worktree add -q --no-track -b m39-area-00 ../worktrees/m39-area-00 $k5_old"
+# The update before k5-first made the worktree (0.4.0, #121): it is replaced.
+as_builder "rm -rf ~/Projects/worktrees/m39-area-00 && cd ~/Projects/m39 && git worktree prune && git branch -q -D m39-area-00 && git worktree add -q --no-track -b m39-area-00 ../worktrees/m39-area-00 $k5_old"
 in_c runuser -u git -- git -C /home/git/example/m39.git branch m39-area-00 "$k5_old"
 # The area's branch is read from the repository itself (the R rows' fixed answer for it is off);
 # sessions.toml is kept, record included.
@@ -3714,6 +3721,10 @@ check "K5. the area's branch made from an older commit than the one recorded: st
 check "K5. every GitHub read answered (the stop is the bound's, not a failed read)" p_no_miss
 as_builder 'rm -rf ~/Projects/worktrees/m39-area-00 && cd ~/Projects/m39 && git worktree prune && git branch -q -D m39-area-00'
 in_c runuser -u git -- sh -c "git -C /home/git/example/m39.git branch -q -D m39-area-00 && git -C /home/git/example/m39.git update-ref refs/heads/m39-build $k5_old $k5_new"
+# The sessions sent below start in area 00's worktree (0.4.0, #121). It is made at the checkout's
+# commit, whose tree is the one GitHub's stand-in gives for m39-build from here on, so the worktree
+# check before the US row's session passes.
+as_builder "cd ~/Projects/m39 && git worktree add -q --no-track -b m39-area-00 ../worktrees/m39-area-00 HEAD"
 
 as_root 'cp -p /root/m39.toml.before-p /etc/factoryctl/builds/m39.toml && rm -f /root/m39.toml.before-p
     rm -rf /usr/local/lib/fake-gh/rulings /usr/local/lib/fake-gh/git /home/git/git-shell-commands /etc/stub-claude-receipt /tmp/fake-gh.log

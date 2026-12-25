@@ -434,8 +434,12 @@ pub fn template(v: &Values) -> Step {
         "Playwright's browsers, if the build needs them: never in the template's env. A root-owned folder outside the home (for example /opt/ms-playwright, nothing in it writable by group or others), named by home.playwright_browsers_path in the build's config; the session's unit sets it as PLAYWRIGHT_BROWSERS_PATH, and doctor's playwright browsers row checks it. If the server can't download them, see {} (\"Playwright's browsers when the server cannot download them\").",
         doc("07-build-server.md")
     )));
+    // Sessions start in the area's worktree under <worktrees> since 0.4.0 (#121): the owner chose
+    // to trust that folder as well. Whether `claude -p` on 2.1.330 needs a trusted folder at all,
+    // and whether trusting <worktrees> covers the worktrees under it, is to verify in the server
+    // test (reference/claude-code-notes.md).
     lines.push(text(
-        ".claude.json: with the checkout trusted (whether -p needs it is to verify), and nothing but hasCompletedOnboarding and projects.<checkout>.hasTrustDialogAccepted (the root step refuses any other key).",
+        ".claude.json: with the checkout and the worktrees folder trusted (whether -p needs it, and whether trusting <worktrees> covers each area's worktree under it, is to verify), and nothing but hasCompletedOnboarding, projects.<checkout>.hasTrustDialogAccepted and projects.<worktrees>.hasTrustDialogAccepted (the root step refuses any other key).",
     ));
     lines.push(text("Then, still as the driver user:"));
     lines.push(cmd(format!("factoryctl accept config {n}")));

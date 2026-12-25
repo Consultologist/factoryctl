@@ -1363,7 +1363,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     if let Some(why) = not_updated {
         note(&log, &why);
     }
-    note_worktree(d, area, n, &log, rows, worktree);
+    note_worktree(d, area, &log, rows, worktree);
     if let Some(at) = recorded_now {
         note(&log, &area_start::recorded_line(d, area, &at));
     }
@@ -1621,7 +1621,7 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
             if let Some(why) = ready.not_updated {
                 note(run.log, &why);
             }
-            note_worktree(d, &area, run.n, run.log, run.rows, ready.worktree);
+            note_worktree(d, &area, run.log, run.rows, ready.worktree);
         }
         Err(Before::Owner(reason, why)) => return Ok(Retry::Owner((area, reason, why))),
         Err(Before::Stop(reason)) => return Ok(Retry::Stop(reason)),
@@ -2358,7 +2358,7 @@ fn before_session(
             return Ok(Err(stop));
         }
         let watch = || d.clock.interrupted();
-        let sent = d.starter.update(&d.cfg.name, &watch, &|| now_text(d));
+        let sent = d.starter.update(&d.cfg.name, area, &watch, &|| now_text(d));
         // Any accept request is spent by the call that just returned, as after a session.
         let accepted = sent.as_ref().ok().and_then(|r| r.accepted.clone());
         let refused = match &sent {
@@ -2416,6 +2416,23 @@ fn before_session(
         if let Some(stop) = stop_before(d, None) {
             return Ok(Err(stop));
         }
+        // The area's worktree, where the session starts, could not be made (0.4.0, #121).
+        if let Ok(Updated::WorktreeFailed(why)) = &answer {
+            let path = worktree_path(d, area);
+            eprintln!(
+                "factoryctl: the update could not make or refresh the worktree {}; {}",
+                path.display(),
+                words::said_in_full(why)
+            );
+            return Ok(Err(Before::Owner(
+                OwnerReason::Worktree,
+                format!(
+                    "the update could not make or refresh the worktree {}; {}",
+                    path.display(),
+                    words::said(why)
+                ),
+            )));
+        }
         // Whatever the answer says (a session's leftover process could have written it): an
         // update that ended leaves no process, and one still running could change the checkout
         // during the check.
@@ -2436,7 +2453,34 @@ fn before_session(
             eprintln!("factoryctl: {}", f.in_full());
         }
         let not_updated = failed.as_ref().map(NotUpdated::shown);
+        // Whether the update made or refreshed the worktree: only after a fetch that worked.
+        let made = matches!(
+            answer,
+            Ok(Updated::Moved { .. } | Updated::Current | Updated::NotMoved(_))
+        );
         let (why, waits) = match checked {
+            // The session starts in the worktree (0.4.0, #121): none there is never a session.
+            Ok(Passed::Both {
+                worktree: Worktree::Absent,
+                ..
+            }) => {
+                let path = worktree_path(d, area);
+                match not_updated {
+                    Some(why) if !made => (
+                        format!("there is no worktree at {}, and {why}", path.display()),
+                        true,
+                    ),
+                    _ => {
+                        return Ok(Err(Before::Owner(
+                            OwnerReason::Worktree,
+                            format!(
+                                "there is no worktree at {} after an update that said it made it",
+                                path.display()
+                            ),
+                        )));
+                    }
+                }
+            }
             Ok(Passed::Both { links, worktree }) => {
                 return Ok(Ok(Ready {
                     folder_links: links,
@@ -2553,6 +2597,7 @@ fn not_updated(answer: &Result<Updated, String>) -> Option<NotUpdated> {
         Ok(Updated::Moved { .. } | Updated::Current) => return None,
         Ok(Updated::FetchFailed(why)) => ("the update's fetch failed", why),
         Ok(Updated::NotMoved(why)) => ("the update did not move it", why),
+        Ok(Updated::WorktreeFailed(why)) => ("the update could not make the worktree", why),
         Err(why) => ("the update gave no answer", why),
     };
     Some(NotUpdated {
@@ -2597,18 +2642,12 @@ fn worktree_path(d: &Driver, area: &str) -> PathBuf {
     d.cfg.worktrees.join(area_branch(d.cfg, area))
 }
 
-/// Notes in the log of session `n` of `area` a worktree that is behind, or not there although the
-/// area has had a session before this one: each once for the area and run, and never an event.
-fn note_worktree(d: &Driver, area: &str, n: u32, log: &Path, rows: &mut Rows, worktree: Worktree) {
+/// Notes in the log of a session of `area` a worktree that is behind: once for the area and run,
+/// and never an event. A worktree that is not there never gets a session (0.4.0, #121).
+fn note_worktree(d: &Driver, area: &str, log: &Path, rows: &mut Rows, worktree: Worktree) {
     let path = worktree_path(d, area);
     let line = match worktree {
-        Worktree::Current => return,
-        Worktree::Absent if n <= 1 => return,
-        Worktree::Absent => format!(
-            "there is no worktree at {}, although the area has had a session: nothing there was \
-             checked",
-            path.display()
-        ),
+        Worktree::Current | Worktree::Absent => return,
         Worktree::Behind => format!(
             "the worktree {} is behind {branch}: its protected files are those of the commit \
              where the area's branch left {branch}, so a session there reads those, not the \

@@ -77,15 +77,16 @@ The driver finds your work by these names, so they are exact.
 
 ## Your session
 
+You start in the area's worktree, `/home/builder/Projects/worktrees/m39-area-{area}`; work only inside it.
+
 Work through these steps in order. On a resumed session, start at the first step that does not hold yet.
 
 1. **Orient.** Read the area issue and its comments, the area branch's log, and the pull request with its checks, whichever of them exist. Name the next unfinished step.
 2. **File the issues** (the first session of the build only). Create the labels `m39-area`, `m39-build-parent`, `m39-built` and `needs-decision` if they are missing. File the parent issue (label `m39-build-parent`) and one area issue per area (title `M39 build, area <area>: <subject>`, label `m39-area`), with the exact titles and labels.
-3. **Make the worktree** under `/home/builder/Projects/worktrees`, on the area branch `m39-area-{area}`, based on the latest `origin/m39-build`, with no upstream: `git worktree add --no-track -b m39-area-{area} /home/builder/Projects/worktrees/m39-area-{area} origin/m39-build`. Work only inside it from here on.
-4. **Plan** the area, and save the plan in the area's worktree as the branch's first commit. Push.
-5. **Build** the plan. Push after each task, so a lost session loses at most one task.
-6. **Verify** with the project's own commands, from the worktree, and read their output.
-7. **Open the pull request** into `m39-build`, ready for review (not a draft), with the body below. Write the body with the Write tool to a file outside the repository and pass it with `gh pr create --body-file <file>` (and `gh issue comment --body-file` for a long comment): the guard reads a command as text, so a body that names a protected path beside something that looks like a write is refused. Wait for its checks; when one goes red, fix it, push, and wait again. Then stop: the driver merges.
+3. **Plan** the area, and save the plan in the area's worktree as the branch's first commit. Push.
+4. **Build** the plan. Push after each task, so a lost session loses at most one task.
+5. **Verify** with the project's own commands, from the worktree, and read their output.
+6. **Open the pull request** into `m39-build`, ready for review (not a draft), with the body below. Write the body with the Write tool to a file outside the repository and pass it with `gh pr create --body-file <file>` (and `gh issue comment --body-file` for a long comment): the guard reads a command as text, so a body that names a protected path beside something that looks like a write is refused. Wait for its checks; when one goes red, fix it, push, and wait again. Then stop: the driver merges.
 
 ### The pull request body
 

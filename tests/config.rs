@@ -385,6 +385,15 @@ fn invalid_configs() {
             "areas.ids",
         ),
         (edit("[areas]\n", "[areas]\nbranch = \"x\"\n"), "{area}"),
+        // The worktree is one folder down (0.4.0, #121).
+        (
+            edit("[areas]\n", "[areas]\nbranch = \"build/area-{area}\"\n"),
+            "must not hold /",
+        ),
+        (
+            edit("[areas]\n", "[areas]\nbranch = \"{build}/{area}\"\n"),
+            "must not hold /",
+        ),
         (
             edit(
                 "issue_title_prefix = \"M39 build, area {area}:\"",

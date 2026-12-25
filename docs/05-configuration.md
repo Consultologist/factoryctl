@@ -182,7 +182,7 @@ and the message says `[accounts]` replaces it.
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
 | `ids` | the areas, in order | required | `["00", "01", …, "13"]` |
-| `branch` | an area's branch | `"{build}-area-{area}"` | `"m39-area-{area}"` |
+| `branch` | an area's branch; it must hold `{area}`, and since 0.4.0 (#121) no `/`: it names the area's worktree folder, one level under `[build] worktrees`, where its sessions start, and git names a worktree's admin folder after the last part of its path | `"{build}-area-{area}"` | `"m39-area-{area}"` |
 | `issue_title_prefix` | an area issue's title starts with this; the character after `{area}` must be there and not a letter, digit, `_` or `-`, and no area's prefix may begin another's (0.2.0, decision 17: one issue per area) | required | `"M39 build, area {area}:"` |
 | `issues_by` | **0.3.0.** Who files the areas' issues: `"owner"` (an unbuilt area starts, and merges, only when `[gate] owner` created its issue: without one the run stops before a session is counted, `issue_missing`) or `"session"` (as in 0.2.2). The words name who acts, so they are not a boolean | required | `"session"` |
 | `plans_by` | **0.3.0.** Who writes the areas' plans: `"owner"` (each session of an area is handed the plan the owner approved for it, in `[areas.plans]`, leaves a receipt naming its hash, and the gate merges only once a session read it, [06](06-safety.md#approved-plans)) or `"session"` (each session writes its own, as in 0.2.2) | required | `"session"` |

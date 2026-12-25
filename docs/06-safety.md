@@ -1346,14 +1346,24 @@ Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorit
   its credentials (the deploy key; git gets no token) and the system-only `PATH`: `git worktree
   prune`, `git fetch --prune origin`, `git branch --show-current`, `git status --porcelain`, `git
   rev-parse` of `HEAD`, and `git merge --ff-only refs/remotes/origin/<base>`, each from an argv with a
-  time limit. systemd runs the root step before it, as before every session, so the checkout's git
+  time limit; then, since 0.4.0 (#121), only after a fetch that worked, the area's worktree made or
+  refreshed: `git show-ref --verify --quiet` of the area branch's full refs, `git worktree add` (with
+  `--no-track -b <area branch>` from `refs/remotes/origin/<area branch>` or
+  `refs/remotes/origin/<integration>`, or on the local branch), and in a worktree already there `git
+  branch --show-current`, `git status --porcelain`, `git rev-list --count`, `git rev-parse` and `git
+  merge --ff-only refs/remotes/origin/<integration>`, all of it within 180 s. `git worktree add` runs
+  the checkout's `post-checkout` hook, as the update's merge runs hooks today, and the root step
+  fingerprints the hooks before the update: no new exposure. The new worktree is of the standard
+  shape ([below](#the-template-and-its-checks)), so the next root step does not count it as a change;
+  an `[areas] branch` holding `/` is refused when the config is read, since git names a worktree's
+  administrative folder after the last part of its path. systemd runs the root step before it, as before every session, so the checkout's git
   configuration and hooks, and those of every worktree and repository in the persistent folders, are
   compared with the baseline before any git command runs: a hook or a program git runs from its
   configuration is one the owner accepted. Which hooks these commands run (`reference-transaction`,
   `post-merge`) is git's to say, *to verify* on git 2.47.3. Nothing the update answers is trusted:
   it decides only what the driver logs and whether it tries again, and the tamper check decides. The
-  driver gives the whole request 10 minutes (its git limits add up to 330 s, and the root step comes
-  first); an update with no answer whose root step outlasted those 10 minutes would not be seen by
+  driver gives the whole request 10 minutes (its git limits add up to 330 s, 510 s with the worktree
+  since 0.4.0, and the root step comes first); an update with no answer whose root step outlasted those 10 minutes would not be seen by
   the second process check, but systemd's start timeout ends a unit's `ExecStartPre=` first (the
   default `DefaultTimeoutStartSec=`, 90 s unless the server changes it; the session unit sets none).
 
@@ -1912,8 +1922,9 @@ home, shares no group with the driver user, and neither lingers nor has a user m
   2026-11-24; `run`'s check 5 too, plan 4a build): it would spend the request unlogged, so
   `doctor` prints a `✗` and does not connect ([04](04-commands.md#factoryctl-doctor-build)).
 - **Reasons name the build** by its real name, so the owner can run the command as printed.
-- **A new or removed worktree of the standard shape is not a change.** Each area's first session
-  runs `git worktree add` ([03](03-build-model.md#one-area-start-to-finish)), so without this every
+- **A new or removed worktree of the standard shape is not a change.** The update before each
+  area's first session runs `git worktree add` (until 0.4.0, the session itself did,
+  [03](03-build-model.md#one-area-start-to-finish)), so without this every
   area would stop for the owner. A worktree added or removed since the baseline counts as no change
   when its entries are exactly what `git worktree add` writes: the worktree's `.git` file (its
   line, above), its git dir's `commondir` holding `../..` and its `gitdir` pointing back to

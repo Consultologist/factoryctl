@@ -488,6 +488,14 @@ fn area_placeholders(raw: &Raw, area_branch: &str) -> Result<(), String> {
     if !area_branch.contains("{area}") {
         return Err("areas.branch must contain {area}".to_string());
     }
+    // The area's worktree is `<worktrees>/<area branch>`, and git names its admin folder after the
+    // last part of the path: the root step expects the whole branch there (0.4.0, #121).
+    if area_branch.contains('/') {
+        return Err(format!(
+            "areas.branch must not hold /: it names the area's worktree folder under \
+             build.worktrees, one level down (it is {area_branch:?})"
+        ));
+    }
     if !raw.areas.issue_title_prefix.contains("{area}") {
         return Err("areas.issue_title_prefix must contain {area}".to_string());
     }
