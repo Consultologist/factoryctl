@@ -1207,6 +1207,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     let spent_in = d.paths.session_log(area, d.clock.now());
     let Ready {
         folder_links,
+        update_said,
         not_updated,
         worktree,
     } = match before_session(d, area, &spent_in, bound.as_deref())? {
@@ -1360,6 +1361,11 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // leaves `driver.json` showing no session.
     status.session = Some(n);
     status.session_started = Some(rfc3339(started));
+    // The update wrote its line in the log named at its own time: the session's log gets it too,
+    // unless the two fell in one second and are one file.
+    if let Some(said) = update_said.filter(|_| log != spent_in) {
+        note(&log, &said);
+    }
     if let Some(why) = not_updated {
         note(&log, &why);
     }
@@ -1617,6 +1623,7 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
         Err(why) => return Ok(Retry::Owner((area, OwnerReason::Config, why))),
     };
     match before_session(d, &area, run.log, since.as_deref())? {
+        // `update_said` is in the session's log already: this update was given that log.
         Ok(ready) => {
             if let Some(why) = ready.not_updated {
                 note(run.log, &why);
@@ -2370,8 +2377,13 @@ fn before_session(
         journal_missed(d, area, "update", unjournaled, log)?;
         // What the update said it did to the worktree, the build user's side's word (final
         // review, item 4).
-        if let Some(said) = sent.as_ref().ok().and_then(|r| r.worktree.as_ref()) {
-            note(log, &format!("factoryctl-driver: the update said: {said}"));
+        let update_said = sent
+            .as_ref()
+            .ok()
+            .and_then(|r| r.worktree.as_ref())
+            .map(|said| format!("factoryctl-driver: the update said: {said}"));
+        if let Some(line) = &update_said {
+            note(log, line);
         }
         // Logged whatever stops the run next.
         if let Ok(UpdateRun {
@@ -2490,6 +2502,7 @@ fn before_session(
                 return Ok(Ok(Ready {
                     folder_links: links,
                     worktree,
+                    update_said,
                     not_updated: failed.map(|f| {
                         format!(
                             "factoryctl-driver: {}; the tamper check passed, so the session \
@@ -2673,6 +2686,9 @@ struct Ready {
     folder_links: Vec<String>,
     /// What the area's worktree is.
     worktree: Worktree,
+    /// The line saying what the last update did to the worktree, already in the log
+    /// [`before_session`] was given.
+    update_said: Option<String>,
     /// The line for the session's log when the update did not work.
     not_updated: Option<String>,
 }

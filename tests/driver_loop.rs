@@ -7957,7 +7957,8 @@ fn parts_with(tamper: Vec<Result<Checked, TamperFailure>>) -> Parts {
 
 /// What the update said it did to the area's worktree goes into the session's log, before the
 /// session's own output, as the build user's side's word (final review, item 4); an update that
-/// says nothing of it adds no line.
+/// says nothing of it adds no line. Here the clock does not move, so the update's log and the
+/// session's are one file, which holds the line once.
 #[test]
 fn the_update_s_worktree_line_is_in_the_session_log() {
     const SAID: &str = "update: worktree /w/m39-area-07: found and left as it is";
@@ -7978,11 +7979,92 @@ fn the_update_s_worktree_line_is_in_the_session_log() {
         match said {
             Some(_) => {
                 assert!(text.starts_with(&line), "{text}");
+                assert_eq!(text.matches(&line).count(), 1, "{text}");
                 assert!(text.contains("result"), "{text}");
             }
             None => assert!(!text.contains("the update said"), "{text}"),
         }
     }
+}
+
+/// An update whose answer is `Current`, saying `said` of the worktree.
+fn said_update(said: Option<&str>) -> Result<UpdateRun, StartError> {
+    Ok(UpdateRun {
+        accepted: None,
+        answer: Ok(Updated::Current),
+        unjournaled: None,
+        worktree: said.map(str::to_string),
+    })
+}
+
+/// The text of each session log of area 07, oldest first.
+fn logs_in_order(w: &World) -> Vec<String> {
+    let logs = w.paths.session_logs(Some("07")).unwrap();
+    logs.iter()
+        .map(|(_, path)| std::fs::read_to_string(path).unwrap())
+        .collect()
+}
+
+/// The clock moves during the update, as on a server (the server test's area 20), so the update's
+/// log and the session's are two files: each has the line, and the session's starts with it.
+#[test]
+fn the_update_s_worktree_line_is_copied_to_the_session_s_own_log() {
+    const SAID: &str = "update: worktree /w/m39-area-07: found and left as it is";
+    for said in [Some(SAID), None] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update_run(said_update(said));
+        starter.push_session(exited(0), &["{\"type\":\"result\"}"]);
+        let on = |_| w.clock.advance(MINUTE);
+        let at = AtUpdate {
+            inner: &starter,
+            on: &on,
+        };
+        run(&w, gh, &at, &Parts::good(), None);
+        let logs = logs_in_order(&w);
+        let session = logs.last().unwrap();
+        assert!(session.contains("result"), "{session}");
+        let line = format!("factoryctl-driver: the update said: {SAID}\n");
+        match said {
+            Some(_) => {
+                assert_eq!(logs.len(), 2, "{logs:?}");
+                assert_eq!(logs[0], line);
+                assert!(session.starts_with(&line), "{session}");
+                assert_eq!(session.matches(&line).count(), 1, "{session}");
+            }
+            None => assert!(!logs.concat().contains("the update said"), "{logs:?}"),
+        }
+    }
+}
+
+/// The retry of a session that did not reach the service updates again, into the session's log:
+/// that log has the line of each update, each once, the first before the session.
+#[test]
+fn the_retry_s_update_line_is_in_the_session_log_once() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update_run(said_update(Some("update: worktree /w: made")));
+    starter.push_update_run(said_update(Some("update: worktree /w: left")));
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(0), &[]);
+    let on = |_| w.clock.advance(MINUTE);
+    let at = AtUpdate {
+        inner: &starter,
+        on: &on,
+    };
+    run(&w, gh, &at, &Parts::good(), None);
+    assert_eq!(starter.update_count(), 2);
+    let logs = logs_in_order(&w);
+    let session = logs.last().unwrap();
+    assert!(
+        session.starts_with("factoryctl-driver: the update said: update: worktree /w: made\n"),
+        "{session}"
+    );
+    assert!(
+        session.ends_with("factoryctl-driver: the update said: update: worktree /w: left\n"),
+        "{session}"
+    );
+    assert_eq!(session.matches("the update said").count(), 2, "{session}");
 }
 
 /// A build of one area and one session, no pull request: a run that starts its session ends on
