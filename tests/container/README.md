@@ -27,10 +27,14 @@ to PL4, IM and BC, and plan 3's, J1 to J6, PN1 to PN4, E11 to E13, SK, US, LG an
 plan 2's, J7, WT and NS), and every
 connection prints the raw lines it received (indented, after `|`).
 
-**Last run: 2026-12-25, on `build-0.4.0-plan-2` after `c3dfb78` (0.4.0 plan 2, Task 8: row 12's
-argv check for `--effort` (#123), WT (#121), NS (#114), and J7 with the upgrade from 0.3.0 (#130)),
-531 rows pass and 1 skipped (X5's Node; row 13 not run), in about 50 minutes, on Ubuntu 26.04.1
-with systemd 259.9. Before it: 2026-12-24, on `build-0.4.0-plan-2` (0.4.0 plan 2, Task 5, #121:
+**Last run: 2026-12-25, on `build-0.4.0-plan-2` at `2f6e443` (0.4.0 plan 2, the final review's
+fixes: row 12 checks `--effort` right after factoryctl's own flags, before `claude_args`; the
+update's answer is read on the third line, after the line naming what it did to the worktree, which
+C1 and WT check), 531 rows pass and 1 skipped (X5's Node; row 13 not run), in about 50 minutes, on
+Ubuntu 26.04.1 with systemd 259.9. Before it: 2026-12-25, on `build-0.4.0-plan-2` after `c3dfb78`
+(0.4.0 plan 2, Task 8: row 12's argv check for `--effort` (#123), WT (#121), NS (#114), and J7 with
+the upgrade from 0.3.0 (#130)), 531 rows pass and 1 skipped (X5's Node; row 13 not run). Before
+that: 2026-12-24, on `build-0.4.0-plan-2` (0.4.0 plan 2, Task 5, #121:
 sessions start in the area's worktree; the setup makes `m39-build` on the server and area 00's
 worktree, the update requests name area 00, and rows 12, K1, K3, K4 and K5 follow the worktree),
 524 rows pass and 1 skipped (X5's Node; row 13 not run), in about 50 minutes, on Ubuntu 26.04.1
