@@ -21,7 +21,7 @@ use super::{GateFacts, GateStep, PlanRead, Rulings, decide, plan_read, rulings_o
 use crate::config::{BuildConfig, MergeMethod};
 use crate::events::{OwnerReason, WaitReason};
 use crate::github::area::{
-    PrDetail, area_branch, area_issues, area_pr, check_runs, pr_detail, pr_files,
+    AreaIssue, PrDetail, area_branch, area_issues, area_pr, check_runs, pr_detail, pr_files,
 };
 use crate::github::comments::{IssueLook, look};
 use crate::github::{Gh, Method};
@@ -381,6 +381,7 @@ fn gather(
         runs: Vec::new(),
         runs_total: 0,
         rulings: Rulings::Read,
+        issue: None,
         plan: plan_read(cfg, paths, area),
         expected_base: cfg.integration_branch.clone(),
         expected_head: area_branch(cfg, area),
@@ -402,7 +403,7 @@ fn gather(
     })?;
     facts.runs = runs.runs;
     facts.runs_total = runs.total;
-    facts.rulings = read_rulings(gh, cfg, area, record)?;
+    (facts.rulings, facts.issue) = read_rulings(gh, cfg, area, record)?;
     let after = read_detail(gh, cfg, n)?;
     if !unchanged(&pr, &after, &pr.head_sha) {
         return Ok(Pass::Moved(n));
@@ -412,13 +413,14 @@ fn gather(
 }
 
 /// The owner's comments on the area's issue against `record`, read now: the area's issues, then
-/// the comments of the one there is (none: nothing to read).
+/// the comments of the one there is (none: nothing to read). The one issue is returned too, for
+/// its labels.
 pub fn read_rulings(
     gh: &dyn Gh,
     cfg: &BuildConfig,
     area: &str,
     record: &AreaRecord,
-) -> Result<Rulings, ReadFail> {
+) -> Result<(Rulings, Option<AreaIssue>), ReadFail> {
     let issues = area_issues(gh, cfg, area)
         .map_err(|e| ReadFail::of(format!("finding the issue of area {area}"), &e))?;
     let now = match issues.as_slice() {
@@ -427,7 +429,9 @@ pub fn read_rulings(
         })?,
         _ => IssueLook::default(),
     };
-    Ok(rulings_of(record, &issues, &now, &cfg.gate.owner))
+    let rulings = rulings_of(record, &issues, &now, &cfg.gate.owner);
+    let one = <[AreaIssue; 1]>::try_from(issues).ok().map(|[one]| one);
+    Ok((rulings, one))
 }
 
 /// Merges PR `n` at `sha`, once, with `[gate] merge_method`, or with a squash when `carried` holds

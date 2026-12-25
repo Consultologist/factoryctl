@@ -131,6 +131,8 @@ pub struct GateFacts {
     pub runs_total: u64,
     /// The owner's comments on the area's issue, against the record.
     pub rulings: Rulings,
+    /// The area's issue, as read for `rulings`; `None` with none, or more than one.
+    pub issue: Option<AreaIssue>,
     /// Whether a session read the area's approved plan.
     pub plan: PlanRead,
     /// The PR's base must be this: the build's integration branch.
@@ -199,6 +201,19 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         return GateStep::NeedsOwner(
             OwnerReason::NeedsDecision,
             format!("PR #{n} is labelled {}", labels.needs_decision),
+        );
+    }
+
+    // 3b. nor the area's issue: the owner may label it while the gate waits
+    if let Some(issue) = &facts.issue
+        && issue.labels.contains(&labels.needs_decision)
+    {
+        return GateStep::NeedsOwner(
+            OwnerReason::NeedsDecision,
+            format!(
+                "issue #{} is labelled {}",
+                issue.number, labels.needs_decision
+            ),
         );
     }
 

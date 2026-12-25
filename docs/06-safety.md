@@ -180,6 +180,7 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | an open pull request from the area's branch into the integration branch exists | another session |
 | it is not a draft | another session |
 | it is not labelled `needs-decision` | stop: the owner is needed |
+| the area's one issue is not labelled `needs-decision`, as read with its comments (**0.4.0**: the owner may add it while the gate waits) | stop: the owner is needed |
 | the list of its files is complete: as many files as the PR's `changed_files` (**new, A7b**) | stop: the owner is needed |
 | none of its files, **including the old name of a renamed file**, matches a protected path | stop: the owner is needed |
 | every check run on its head (GitHub's latest runs, `filter=latest`), all of them listed once, has completed, within `check_minutes` | another session |
@@ -200,7 +201,8 @@ factoryctl merges an area's pull request only when **all** of these hold:
   the gate reads the PR before and after them and uses what it read only if the head SHA, the base
   and the head branch are the same both times; otherwise it reads again, within `check_minutes`.
   Just before merging it reads the PR once more and re-applies the draft and `needs-decision`
-  rules. A head forced away and back between two reads is not seen: the guard refuses force pushes
+  rules. The area's issue is not read again then: a label added to it after the last reading is
+  not seen. A head forced away and back between two reads is not seen: the guard refuses force pushes
   (layer 4). An owner comment posted in the seconds between the last reading and the merge is not
   seen either; since 0.2.0 the driver looks at the comments once more when it marks the area built
   and reports any owner comment not marked read in a notified `rulings_after_merge` event (R3-7). A PR retargeted to another base is not found by the lookup, which filters on base
