@@ -1056,6 +1056,26 @@ fn pending_named_stop_runs() {
     }
 }
 
+/// Fix round 1: a stop naming an area no longer in the build fails closed: `run` refuses,
+/// saying to clear it or set it again.
+#[test]
+fn pending_stop_on_a_gone_area_refused() {
+    for text in ["area after 99\n", "session after 99\n"] {
+        let w = World::new();
+        w.paths.ensure().unwrap();
+        std::fs::write(w.paths.stop(), text).unwrap();
+        let (errs, _) = w.refused();
+        named(
+            &errs,
+            &[
+                "area 99 is not one of the build's areas",
+                "factoryctl stop clear m39",
+                "set it again",
+            ],
+        );
+    }
+}
+
 #[test]
 fn corrupt_stop_refused() {
     let w = World::new();

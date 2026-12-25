@@ -975,7 +975,7 @@ fn top_of_step(d: &Driver, area: &str, starting: bool) -> Step {
     }
     // Only the top right after the session that set it may use it.
     let due = d.named_stop.due.replace(false);
-    match read_stop(d.paths) {
+    match read_stop(d.paths).map(|s| s.map(|s| gone_is_plain(d, s))) {
         Ok(None) => Ok(()),
         Ok(Some(Stop {
             mode: StopMode::Abort,
@@ -992,10 +992,11 @@ fn top_of_step(d: &Driver, area: &str, starting: bool) -> Step {
 }
 
 /// A stop naming an area at the top of a step in `area` (0.4.0, #114). When `starting` an area:
-/// `area after <a>` is obeyed once the run has gone through `a`; a stop naming an area the run
-/// has passed (a `session` stop whose area had no session end after it), started past, or that
-/// is not one of the build's, is cleared ([`stop_cleared`]). Otherwise `session after <area>` is
-/// obeyed when `due`: it was pending when the area's last session ended.
+/// `area after <a>` is obeyed once the run has gone through `a`, and so is `session after <a>`
+/// (as a session stop: its session's end was missed, so it fails closed); a stop naming an area
+/// before the run's first (`--from`) is cleared ([`stop_cleared`], choice 8). Otherwise
+/// `session after <area>` is obeyed when `due`: it was pending when the area's last session
+/// ended. A stop naming an area no longer in the build never comes here ([`gone_is_plain`]).
 fn named_stop(d: &Driver, area: &str, starting: bool, due: bool, stop: Stop) -> Step {
     let Some(named) = stop.after.clone() else {
         return Ok(());
@@ -1021,21 +1022,41 @@ fn named_stop(d: &Driver, area: &str, starting: bool, due: bool, stop: Stop) -> 
             d.named_stop.obeyed(&named);
             return obey(d, RunEndReason::StopArea);
         }
-        Some(_) => format!(
-            "the run went past area {named} with no session of it ending after the stop was given"
-        ),
-        None if d.cfg.areas.ids.contains(&named) => {
-            format!("the run started after area {named}, so it never goes through it")
+        // A `session` stop whose area this run went through with no session of it ending after
+        // the stop was read (one ended, but the run was then stopped before the step that obeys
+        // it, say): obeyed now, before the next area's first session, never cleared (fail closed).
+        Some(_) => {
+            d.named_stop.obeyed(&named);
+            return obey(d, RunEndReason::StopSession);
         }
-        None => format!("area {named} is not one of the build's areas"),
+        None => format!("the run started after area {named}, so it never goes through it"),
     };
     stop_cleared(d, area, &stop, detail)
 }
 
+/// A stop naming an area that is no longer one of the build's (the config changed since it was
+/// written) acts as the stop of its mode naming none: it fails closed, never cleared. `run`
+/// refuses to start with one.
+pub(super) fn gone_is_plain(d: &Driver, stop: Stop) -> Stop {
+    match &stop.after {
+        Some(a) if !d.cfg.areas.ids.contains(a) => Stop {
+            mode: stop.mode,
+            after: None,
+        },
+        _ => stop,
+    }
+}
+
 /// Clears a stop naming an area that the run will not obey (0.4.0, #114, choice 8), and says so
-/// with `stop_cleared`. One that cannot be removed stops the run for the owner, since every step
-/// would meet it again.
+/// with `stop_cleared`. The file is read again first: one that changed since `stop` was read (the
+/// owner wrote another in between) is left for the next step. One that cannot be removed stops
+/// the run for the owner, since every step would meet it again.
 fn stop_cleared(d: &Driver, area: &str, stop: &Stop, detail: String) -> Step {
+    match read_stop(d.paths) {
+        Ok(Some(now)) if now == *stop => {}
+        // Gone, changed, or now unreadable: nothing is removed; the next read decides.
+        _ => return Ok(()),
+    }
     if let Err(e) = clear_stop(d.paths) {
         return owner(
             d,
@@ -1554,8 +1575,9 @@ fn stop_asked(d: &Driver) -> Result<Option<RunEndReason>, String> {
     if let Some(i) = d.clock.interrupted() {
         return Ok(Some(interrupt_reason(i)));
     }
-    // A stop naming an area acts only at the top of a step, or in a wait ([`named_stop`]).
-    match read_stop(d.paths) {
+    // A stop naming an area acts only at the top of a step, or in a wait ([`named_stop`]); one
+    // naming an area no longer in the build acts as the plain stop of its mode.
+    match read_stop(d.paths).map(|s| s.map(|s| gone_is_plain(d, s))) {
         Ok(Some(Stop {
             mode: StopMode::Abort,
             ..

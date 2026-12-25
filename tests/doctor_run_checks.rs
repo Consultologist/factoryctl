@@ -498,6 +498,28 @@ fn stop_file_named_area_is_a_warning() {
     }
 }
 
+/// Fix round 1: a pending stop naming an area no longer in the build is `✗`, and doctor fails.
+#[test]
+fn stop_file_gone_area_fails() {
+    let w = World::new();
+    w.paths.ensure().unwrap();
+    std::fs::write(w.paths.stop(), "area after 99\n").unwrap();
+    let gh = good_gh(&w.cfg);
+    let p = w.preflight(&gh);
+    let mut buf = Vec::new();
+    let mut r = Report::new(&mut buf, plain());
+    run_rows(&p, &no_env, &GOOD_META, &mut r);
+    assert!(r.failed());
+    let out = String::from_utf8(buf).unwrap();
+    let row: Vec<&str> = out.lines().filter(|l| l.contains("stop file")).collect();
+    assert_eq!(row.len(), 1, "{out}");
+    assert!(row[0].starts_with("✗ stop file: "), "{out}");
+    assert!(
+        row[0].contains("area 99 is not one of the build's areas"),
+        "{out}"
+    );
+}
+
 #[test]
 fn wrong_user_named() {
     let w = World::new();

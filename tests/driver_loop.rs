@@ -12754,41 +12754,145 @@ fn named_stop_on_the_last_area_is_cleared() {
     );
 }
 
-/// Choice 8: a `session` stop whose area the run goes past with no session of it ending (built
-/// already) is cleared when the next area starts; a stop naming no area of the build is cleared
-/// at once.
+/// Fix round 1: a `session` stop whose area this run went through with no session of it ending
+/// (its session's end was missed: the last run was stopped before the step that obeys it, and
+/// this run merges the area without a session) is obeyed before the next area's first session,
+/// never cleared.
 #[test]
-fn named_stop_passed_or_unknown_is_cleared() {
-    for (stop, detail) in [
-        (
-            "session after 07",
-            "the run went past area 07 with no session of it ending after the stop was given",
-        ),
-        ("area after 99", "area 99 is not one of the build's areas"),
-    ] {
-        let w = world(&["07", "08"]);
-        std::fs::write(w.paths.stop(), format!("{stop}\n")).unwrap();
-        let mut gh = FakeGh::new();
-        issues(
-            &mut gh,
-            &w.cfg,
-            vec![vec![
-                issue(&w.cfg, "07", &[&w.cfg.labels.built]),
-                issue(&w.cfg, "08", &[&w.cfg.labels.built]),
-            ]],
-        );
-        built_on_github(&mut gh, &w.cfg, "07");
-        built_on_github(&mut gh, &w.cfg, "08");
-        let starter = FakeStarter::new();
-        let got = run(&w, gh, &starter, &Parts::good(), None);
-        assert_eq!(got, end(0, RunEndReason::Built), "{stop}");
-        assert!(!w.paths.stop().exists(), "{stop}");
-        assert_eq!(
-            stop_cleared(&w),
-            [(stop.to_string(), detail.to_string())],
-            "{stop}"
-        );
+fn session_stop_on_a_passed_area_is_obeyed_not_cleared() {
+    let w = world(&["07", "08"]);
+    std::fs::write(w.paths.stop(), "session after 07\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![issue(&w.cfg, "07", &[]), issue(&w.cfg, "08", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert!(starter.calls().is_empty(), "08's first session ran");
+    assert!(!w.paths.stop().exists());
+    assert!(stop_cleared(&w).is_empty());
+    assert_eq!(
+        names(&w),
+        ["run_started", "area_built", "run_ended"],
+        "07 merged, then the stop"
+    );
+    match last_event(&w) {
+        Event::RunEnded { after, .. } => assert_eq!(after.as_deref(), Some("07")),
+        e => panic!("{e:?}"),
     }
+}
+
+/// Fix round 1: a stop naming an area no longer in the build, met mid-run, acts as the plain
+/// stop of its mode: `session` when the running session ends, `area` once the area is merged.
+/// Never cleared with `stop_cleared`.
+#[test]
+fn named_stop_on_a_gone_area_is_a_plain_stop() {
+    // `session after 99`, written during 07's session: the run stops when it ends.
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| {
+        std::fs::write(p.stop(), "session after 99\n").unwrap()
+    })];
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert_eq!(starter.calls.get(), 1);
+    assert!(stop_cleared(&w).is_empty());
+    assert!(!w.paths.stop().exists());
+
+    // `area after 99`, written during 07's session: 07 is merged, then the run stops before 08.
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![
+            vec![],
+            vec![issue(&w.cfg, "07", &[])],
+            vec![
+                issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+                issue(&w.cfg, "08", &[]),
+            ],
+        ],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    built_on_github(&mut gh, &w.cfg, "07");
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| std::fs::write(p.stop(), "area after 99\n").unwrap())];
+    starter.inner.push_session(exited(0), &[]);
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopArea));
+    assert_eq!(starter.calls.get(), 1, "07's session, none of 08");
+    assert!(names(&w).contains(&"area_built".to_string()));
+    assert!(stop_cleared(&w).is_empty());
+    assert!(!w.paths.stop().exists());
+}
+
+/// Fix round 1: a failed session's wait (a usage limit, the `pause` path) ends on `session
+/// after <its area>` written during the wait.
+#[test]
+fn session_stop_after_the_area_ends_a_limit_wait() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, None));
+    let paths = w.paths.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+        std::fs::write(paths.stop(), "session after 07\n").unwrap()
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert_eq!(starter.calls.get(), 1);
+    assert!(slept(&w) <= MINUTE, "{:?}", slept(&w));
+    assert!(names(&w).contains(&"session_wait_started".to_string()));
+    assert!(!w.paths.stop().exists());
+    match last_event(&w) {
+        Event::RunEnded { after, .. } => assert_eq!(after.as_deref(), Some("07")),
+        e => panic!("{e:?}"),
+    }
+}
+
+/// Fix round 1: a stop file made unreadable along the named-stop paths (after a session, and in
+/// a wait) still stops the run for the owner.
+#[test]
+fn corrupt_stop_on_the_named_paths_needs_owner() {
+    // After a session: the step after it ignores the read, and the top of the next step stops.
+    let w = world(&["07"]);
+    std::fs::write(w.paths.stop(), "session after 07\n").unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let mut starter = Watching::new(&w.paths);
+    starter.on_call = vec![(1, |p| std::fs::write(p.stop(), "session after\n").unwrap())];
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("\"session after\""), "{detail}");
+
+    // In a wait.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, None));
+    let paths = w.paths.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+        std::fs::write(paths.stop(), "session after 07 08\n").unwrap()
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("\"session after 07 08\""), "{detail}");
 }
 
 /// An `area` stop naming an area still to come is kept while earlier areas run.

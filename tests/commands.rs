@@ -4337,3 +4337,30 @@ fn status_and_list_show_the_area_a_stop_names() {
     assert_eq!(got[0]["stop"], json!("session"), "{got}");
     assert_eq!(got[0]["stop_after"], json!("05"), "{got}");
 }
+
+/// Fix round 1: with a driver running whose `driver.json` names no area yet (it is starting),
+/// a stop naming an area of the build is set; GitHub is not read.
+#[test]
+fn stop_after_with_a_driver_naming_no_area_yet_sets_it() {
+    let fx = status_fx();
+    fx.paths.ensure().unwrap();
+    let mut s = driver_status(None);
+    s.area = None;
+    s.session = None;
+    s.write(&fx.paths).unwrap();
+    let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
+    let (r, text) = stop_after_out(
+        &fx,
+        &FakeGh::new(),
+        StopCmd::Area,
+        "00",
+        accept::Confirm::NoTerminal,
+    );
+    r.unwrap();
+    assert!(!text.contains("Warning"), "{text}");
+    assert!(
+        text.starts_with("Stop area after 00 set for build m39"),
+        "{text}"
+    );
+    assert_eq!(read_stop(&fx.paths).unwrap(), named(StopMode::Area, "00"));
+}

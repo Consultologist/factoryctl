@@ -983,6 +983,19 @@ fn stop_file(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mu
         Ok(Some(Stop {
             mode,
             after: Some(area),
+        })) if !p.cfg.areas.ids.contains(&area) => problems.push(format!(
+            "A stop naming area {area} is pending ({} after {area}, in {}), but area {area} is \
+             not one of the build's areas (its areas: {}): the run would obey it as a plain \
+             `{}` stop. Clear it with `factoryctl stop clear {b}`, or set it again naming an \
+             area of the build, then run again.",
+            mode.as_str(),
+            p.paths.stop().display(),
+            p.cfg.areas.ids.join(", "),
+            mode.as_str()
+        )),
+        Ok(Some(Stop {
+            mode,
+            after: Some(area),
         })) => problems.warn(format!(
             "A stop naming area {area} is pending ({} after {area}, in {}): the run stops {}. \
              Withdraw it with `factoryctl stop clear {b}`.",

@@ -470,7 +470,7 @@ pub(super) fn pause(d: &Driver, area: &str, minutes: u64) -> Step<Option<RunEndR
         if let Some(i) = d.clock.interrupted() {
             return Ok(Some(interrupt_reason(i)));
         }
-        match read_stop(d.paths) {
+        match read_stop(d.paths).map(|s| s.map(|s| super::gone_is_plain(d, s))) {
             Ok(Some(Stop {
                 mode: StopMode::Abort,
                 ..
@@ -479,7 +479,8 @@ pub(super) fn pause(d: &Driver, area: &str, minutes: u64) -> Step<Option<RunEndR
                 mode: StopMode::Session,
                 after: None,
             })) => return Ok(Some(RunEndReason::StopSession)),
-            // A wait in the area a `session` stop names ends it (0.4.0, #114, choice 9).
+            // A wait in the area a `session` stop names ends it (0.4.0, #114, choice 9), even a
+            // wait before any session of the area: it errs toward stopping early.
             Ok(Some(Stop {
                 mode: StopMode::Session,
                 after: Some(a),
