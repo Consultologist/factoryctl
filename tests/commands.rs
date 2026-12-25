@@ -1853,6 +1853,7 @@ enum Case {
     IssueAndBranch,
     PrBranchDeleted,
     NeedsDecision,
+    NeedsDecisionMixed,
     Built,
     NoIssue,
 }
@@ -1861,6 +1862,8 @@ fn area_case_gh(fx: &Fx, case: Case) -> FakeGh {
     let mut gh = FakeGh::new();
     let labels: Vec<&str> = match case {
         Case::NeedsDecision => vec![&fx.cfg.labels.needs_decision],
+        // GitHub's label names are case-insensitive (final review, item 2).
+        Case::NeedsDecisionMixed => vec!["Needs-Decision"],
         Case::Built => vec![&fx.cfg.labels.built],
         _ => vec![],
     };
@@ -1932,6 +1935,11 @@ fn status_area_states() {
         ),
         (
             Case::NeedsDecision,
+            "blocked",
+            "01  blocked: issue #6 needs a decision",
+        ),
+        (
+            Case::NeedsDecisionMixed,
             "blocked",
             "01  blocked: issue #6 needs a decision",
         ),

@@ -21,7 +21,8 @@ use super::{GateFacts, GateStep, PlanRead, Rulings, decide, plan_read, rulings_o
 use crate::config::{BuildConfig, MergeMethod};
 use crate::events::{OwnerReason, WaitReason};
 use crate::github::area::{
-    AreaIssue, PrDetail, area_branch, area_issues, area_pr, check_runs, pr_detail, pr_files,
+    AreaIssue, PrDetail, area_branch, area_issues, area_pr, check_runs, has_label, pr_detail,
+    pr_files,
 };
 use crate::github::comments::{IssueLook, look};
 use crate::github::{Gh, Method};
@@ -494,11 +495,12 @@ fn merge_checked(
             format!("PR #{n} changed while the gate was checking it"),
         );
     }
-    // decide's draft and needs-decision rules, on what GitHub says now.
+    // decide's draft rule and its needs-decision rule for the pull request, on what GitHub says
+    // now (the issue's label is decide's alone: the issue is not read again here).
     if now.draft {
         return GateOutcome::NotYet(WaitReason::Draft, format!("PR #{n} is still a draft"));
     }
-    if now.labels.contains(&cfg.labels.needs_decision) {
+    if has_label(&now.labels, &cfg.labels.needs_decision) {
         return GateOutcome::NeedsOwner(
             OwnerReason::NeedsDecision,
             format!("PR #{n} is labelled {}", cfg.labels.needs_decision),

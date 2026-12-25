@@ -151,6 +151,14 @@ fn rows() -> Vec<Row> {
             "PR #12 is labelled needs-decision",
             with_pr(|p| p.labels.push("needs-decision".to_string())),
         ),
+        // GitHub's label names are case-insensitive: a hand-made `Needs-Decision` still holds
+        // the merge (final review, item 2).
+        row(
+            "needs_decision_label_any_case",
+            Want::Owner(O::NeedsDecision),
+            "PR #12 is labelled needs-decision",
+            with_pr(|p| p.labels.push("Needs-Decision".to_string())),
+        ),
         row(
             "short_file_list",
             Want::Owner(O::ShortFileList),
@@ -437,6 +445,16 @@ fn rows() -> Vec<Row> {
                 f.issue
                     .iter_mut()
                     .for_each(|i| i.labels.push("needs-decision".to_string()))
+            },
+        ),
+        row(
+            "needs_decision_issue_label_any_case",
+            Want::Owner(O::NeedsDecision),
+            "issue #5 is labelled needs-decision",
+            |f| {
+                f.issue
+                    .iter_mut()
+                    .for_each(|i| i.labels.push("NEEDS-DECISION".to_string()))
             },
         ),
         row("no_issue_merges", Want::Merge, HEAD, |f| f.issue = None),

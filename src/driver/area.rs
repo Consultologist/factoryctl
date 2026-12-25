@@ -16,8 +16,8 @@ use crate::gate::commits::Squashed;
 use crate::gate::pins::{Pin, merged_pins};
 use crate::gate::run::{Clock, GateOutcome, run_gate};
 use crate::github::area::{
-    AreaIssue, area_branch, area_head, area_pr, creator, merged_area_pr, numbers_and_creators,
-    repo, str_of,
+    AreaIssue, area_branch, area_head, area_pr, creator, has_label, merged_area_pr,
+    numbers_and_creators, repo, str_of,
 };
 use crate::github::comments::is_owner;
 use crate::github::writes::mark_built;
@@ -311,7 +311,7 @@ pub fn area_pass(
 /// The stop for an issue labelled needs-decision; `None` without the label.
 fn needs_decision(cfg: &BuildConfig, issue: &AreaIssue) -> Option<Next> {
     let label = &cfg.labels.needs_decision;
-    issue.labels.contains(label).then(|| {
+    has_label(&issue.labels, label).then(|| {
         Next::NeedsOwner(
             OwnerReason::NeedsDecision,
             None,

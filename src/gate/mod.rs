@@ -22,7 +22,7 @@ pub use receipt::{Receipt, parse_receipt, receipt_ok};
 
 use crate::config::{BuildConfig, Gate, Labels, Plans};
 use crate::events::{OwnerReason, WaitReason};
-use crate::github::area::{AreaIssue, CheckRun, PrDetail, PrFile, numbers_and_creators};
+use crate::github::area::{AreaIssue, CheckRun, PrDetail, PrFile, has_label, numbers_and_creators};
 use crate::github::comments::IssueLook;
 use crate::protected::Protected;
 use crate::state::comments::{AreaRecord, Change, describe};
@@ -197,7 +197,7 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
     }
 
     // 3. not labelled needs-decision
-    if pr.labels.contains(&labels.needs_decision) {
+    if has_label(&pr.labels, &labels.needs_decision) {
         return GateStep::NeedsOwner(
             OwnerReason::NeedsDecision,
             format!("PR #{n} is labelled {}", labels.needs_decision),
@@ -206,7 +206,7 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
 
     // 3b. nor the area's issue: the owner may label it while the gate waits
     if let Some(issue) = &facts.issue
-        && issue.labels.contains(&labels.needs_decision)
+        && has_label(&issue.labels, &labels.needs_decision)
     {
         return GateStep::NeedsOwner(
             OwnerReason::NeedsDecision,

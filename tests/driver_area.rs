@@ -270,19 +270,23 @@ fn label_without_merge_needs_owner() {
 #[test]
 fn needs_decision_needs_owner() {
     let (_t, cfg, protected) = m39();
-    let mut script = Script::good(&cfg);
-    script.issues = Ok(issue(&cfg, &["needs-decision"]));
-    let gh = script.fake(&cfg);
-    let got = pass(&gh, &cfg, &protected);
-    assert_eq!(
-        got,
-        Next::NeedsOwner(
-            OwnerReason::NeedsDecision,
-            None,
-            "issue #5 is labelled needs-decision".to_string()
-        )
-    );
-    assert!(writes(&gh).is_empty());
+    // In any case: GitHub's label names are case-insensitive (final review, item 2).
+    for name in ["needs-decision", "Needs-Decision"] {
+        let mut script = Script::good(&cfg);
+        script.issues = Ok(issue(&cfg, &[name]));
+        let gh = script.fake(&cfg);
+        let got = pass(&gh, &cfg, &protected);
+        assert_eq!(
+            got,
+            Next::NeedsOwner(
+                OwnerReason::NeedsDecision,
+                None,
+                "issue #5 is labelled needs-decision".to_string()
+            ),
+            "{name}"
+        );
+        assert!(writes(&gh).is_empty(), "{name}");
+    }
 }
 
 /// The built check comes first: a built area labelled needs-decision is still built.

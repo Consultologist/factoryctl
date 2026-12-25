@@ -843,18 +843,22 @@ fn draft_before_merge_not_yet() {
 #[test]
 fn needs_decision_before_merge_needs_owner() {
     let (_t, cfg, protected) = m39();
-    let mut labelled = detail(&cfg, HEAD);
-    labelled["labels"] = json!([{"name": "m39-area"}, {"name": "needs-decision"}]);
-    let gh = changed_before_merge(&cfg, labelled);
-    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
-    assert_eq!(
-        got,
-        GateOutcome::NeedsOwner(
-            OwnerReason::NeedsDecision,
-            "PR #12 is labelled needs-decision".to_string()
-        )
-    );
-    assert!(puts(&gh).is_empty());
+    // In any case: GitHub's label names are case-insensitive (final review, item 2).
+    for name in ["needs-decision", "Needs-Decision"] {
+        let mut labelled = detail(&cfg, HEAD);
+        labelled["labels"] = json!([{"name": "m39-area"}, {"name": name}]);
+        let gh = changed_before_merge(&cfg, labelled);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        assert_eq!(
+            got,
+            GateOutcome::NeedsOwner(
+                OwnerReason::NeedsDecision,
+                "PR #12 is labelled needs-decision".to_string()
+            ),
+            "{name}"
+        );
+        assert!(puts(&gh).is_empty(), "{name}");
+    }
 }
 
 /// A needs-decision label the owner adds to the area's issue while the gate waits for checks: the
@@ -865,8 +869,11 @@ fn needs_decision_on_the_issue_stops_the_gate() {
     let (_t, cfg, protected) = m39();
     let mut labelled = issue(ISSUE, true);
     labelled["labels"] = json!([{"name": "m39-area"}, {"name": "needs-decision"}]);
+    let mut other_case = issue(ISSUE, true);
+    other_case["labels"] = json!([{"name": "m39-area"}, {"name": "Needs-Decision"}]);
     let rows = [
         ("labelled during the wait", labelled, false),
+        ("labelled in another case", other_case, false),
         ("not labelled", issue(ISSUE, true), true),
     ];
     for (name, second, merges) in rows {

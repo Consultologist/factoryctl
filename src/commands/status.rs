@@ -7,7 +7,8 @@ use crate::driver::{BaseChange, base_changes};
 use crate::events::{Envelope, FORMAT, base_change_names, render_text};
 use crate::gate::built::{Built, is_built};
 use crate::github::area::{
-    CheckRuns, area_branch, area_issues, area_pr, check_runs, numbers, pr_detail, repo, str_of,
+    CheckRuns, area_branch, area_issues, area_pr, check_runs, has_label, numbers, pr_detail, repo,
+    str_of,
 };
 use crate::github::{Gh, GhError, Method, enc, parse_time};
 use crate::protected::Protected;
@@ -363,7 +364,7 @@ fn area_inner(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<AreaPart, Gh
         }
         Built::No => {}
     }
-    if issue.labels.iter().any(|l| l == &cfg.labels.needs_decision) {
+    if has_label(&issue.labels, &cfg.labels.needs_decision) {
         part.state = "blocked";
         return Ok(part);
     }
