@@ -1362,8 +1362,10 @@ pub enum WorktreeMade {
 ///   that moves it: [`WorktreeMade::Refreshed`];
 /// - any other worktree: left as it is, [`WorktreeMade::Present`].
 ///
-/// A `.git` in the folder that is not a file, or without the checkout's admin folder for it, is
-/// refused before git runs there.
+/// A worktree there that is not of the standard shape (its `.git` naming another git dir, a link,
+/// another `commondir`) is refused before any git runs on it ([`standard_worktree`]); git runs on
+/// one that is with `--git-dir` and `--work-tree` named, and `core.fsmonitor` and
+/// `core.hooksPath` off.
 ///
 /// `git worktree add` runs the checkout's `post-checkout` hook, as the update's merge runs hooks:
 /// the root step fingerprints them (docs/06). An `Err` is why, git's words (not escaped): the run
@@ -1427,18 +1429,8 @@ pub fn ensure_worktree(
     let path_text = path.to_string_lossy().into_owned();
     let on_github = format!("refs/remotes/origin/{branch}");
     let integration = format!("refs/remotes/origin/{integration}");
+    let admin = checkout.join(".git/worktrees").join(branch);
     let dot_git = fs::symlink_metadata(path.join(".git"));
-    // A worktree of the checkout: its `.git` a file, and git's admin folder for it, named as its
-    // folder is (`[areas] branch` holds no `/`). git runs in nothing else.
-    if let Ok(m) = &dot_git
-        && !(m.is_file() && checkout.join(".git/worktrees").join(branch).is_dir())
-    {
-        return Err(format!(
-            "{} has a .git but is not a worktree of the checkout {}",
-            path.display(),
-            checkout.display()
-        ));
-    }
     if dot_git.is_err() {
         if has_ref(checkout, &format!("refs/heads/{branch}"))? {
             run(
@@ -1446,6 +1438,7 @@ pub fn ensure_worktree(
                 &["worktree", "add", &path_text, branch],
                 WORKTREE_TIMEOUT,
             )?;
+            standard_worktree(checkout, &path, &admin, branch)?;
             return Ok(WorktreeMade::Added);
         }
         let from = if has_ref(checkout, &on_github)? {
@@ -1466,35 +1459,119 @@ pub fn ensure_worktree(
             ],
             WORKTREE_TIMEOUT,
         )?;
+        // git names the admin folder itself (`<branch>1` on a clash): anything but the expected
+        // one fails closed here, before a session.
+        standard_worktree(checkout, &path, &admin, branch)?;
         return Ok(WorktreeMade::Made);
     }
+    // A worktree already there: its `.git` file and admin folder exactly as `git worktree add`
+    // writes them, read without following a link, before any git runs on it. Then every git call
+    // on it names the admin folder and the folder itself, never reading the session-writable
+    // `.git` file, with `core.fsmonitor` and `core.hooksPath` turned off.
+    standard_worktree(checkout, &path, &admin, branch)?;
+    let git_dir = format!("--git-dir={}", admin.to_string_lossy());
+    let work_tree = format!("--work-tree={path_text}");
+    let inside = |args: &[&str], own: Duration| -> Result<Vec<u8>, String> {
+        let mut all: Vec<&str> = vec![
+            &git_dir,
+            &work_tree,
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ];
+        all.extend_from_slice(args);
+        run(&path, &all, own)
+    };
     let text = |out: Vec<u8>| String::from_utf8_lossy(&out).trim_end().to_string();
-    if text(run(
-        &path,
-        &["branch", "--show-current"],
-        LOCAL_GIT_TIMEOUT,
-    )?) != branch
-        || !run(&path, &["status", "--porcelain"], LOCAL_GIT_TIMEOUT)?.is_empty()
-        || has_ref(&path, &on_github)?
+    if text(inside(&["branch", "--show-current"], LOCAL_GIT_TIMEOUT)?) != branch
+        || !inside(&["status", "--porcelain"], LOCAL_GIT_TIMEOUT)?.is_empty()
+        // The refs are the checkout's: asked there.
+        || has_ref(checkout, &on_github)?
     {
         return Ok(WorktreeMade::Present);
     }
     let own = format!("{integration}..HEAD");
-    if text(run(
-        &path,
-        &["rev-list", "--count", &own],
-        LOCAL_GIT_TIMEOUT,
-    )?) != "0"
-    {
+    if text(inside(&["rev-list", "--count", &own], LOCAL_GIT_TIMEOUT)?) != "0" {
         return Ok(WorktreeMade::Present);
     }
-    let head = text(run(&path, &["rev-parse", "HEAD"], LOCAL_GIT_TIMEOUT)?);
-    let newest = text(run(&path, &["rev-parse", &integration], LOCAL_GIT_TIMEOUT)?);
+    let head = text(inside(&["rev-parse", "HEAD"], LOCAL_GIT_TIMEOUT)?);
+    let newest = text(inside(&["rev-parse", &integration], LOCAL_GIT_TIMEOUT)?);
     if head == newest {
         return Ok(WorktreeMade::Present);
     }
-    run(&path, &["merge", "--ff-only", &integration], MERGE_TIMEOUT)?;
+    inside(&["merge", "--ff-only", &integration], MERGE_TIMEOUT)?;
     Ok(WorktreeMade::Refreshed)
+}
+
+/// The area's worktree `path` is of the standard shape `git worktree add` writes, read with
+/// `symlink_metadata` and never following a link or resolving a path: `path` a real folder; its
+/// `.git` a regular file holding exactly `gitdir: <checkout>/.git/worktrees/<branch>\n` (the
+/// fingerprint's own rule, [`crate::fingerprint::worktree_git_file`], compared as text); the
+/// checkout's `.git`, its `worktrees` and the admin folder `admin` real folders; the admin
+/// folder's `commondir` `../..\n` and its `gitdir` `<path>/.git\n`. Why not, otherwise.
+fn standard_worktree(
+    checkout: &Path,
+    path: &Path,
+    admin: &Path,
+    branch: &str,
+) -> Result<(), String> {
+    let not = |why: String| {
+        Err(format!(
+            "{} is not a worktree of the checkout as git worktree add makes it: {why}",
+            path.display()
+        ))
+    };
+    let real_dir = |p: &Path| matches!(fs::symlink_metadata(p), Ok(m) if m.file_type().is_dir());
+    // A regular file's bytes, read without following a link; at most 4 KiB.
+    let small_file = |p: &Path| -> Option<Vec<u8>> {
+        let m = fs::symlink_metadata(p).ok()?;
+        if !m.file_type().is_file() || m.len() > 4096 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        open_regular(p).ok()?.read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    if !real_dir(path) {
+        return not("it is not a folder (or it is a link)".to_string());
+    }
+    let main_git = checkout.join(".git");
+    let want = crate::fingerprint::worktree_git_file(&main_git, branch);
+    match small_file(&path.join(".git")) {
+        Some(bytes) if bytes == want => {}
+        _ => {
+            return not(format!(
+                "its .git must be a file holding exactly the line `gitdir: {}`",
+                admin.display()
+            ));
+        }
+    }
+    for dir in [
+        main_git.clone(),
+        main_git.join("worktrees"),
+        admin.to_path_buf(),
+    ] {
+        if !real_dir(&dir) {
+            return not(format!(
+                "{} is not a folder (or it is a link)",
+                dir.display()
+            ));
+        }
+    }
+    if small_file(&admin.join("commondir")).as_deref() != Some(b"../..\n") {
+        return not(format!("{}/commondir must hold ../..", admin.display()));
+    }
+    let mut back = path.join(".git").into_os_string().into_encoded_bytes();
+    back.push(b'\n');
+    if small_file(&admin.join("gitdir")) != Some(back) {
+        return not(format!(
+            "{}/gitdir must name {}/.git",
+            admin.display(),
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// What a check found.

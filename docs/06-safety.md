@@ -1351,7 +1351,15 @@ Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorit
   `--no-track -b <area branch>` from `refs/remotes/origin/<area branch>` or
   `refs/remotes/origin/<integration>`, or on the local branch), and in a worktree already there `git
   branch --show-current`, `git status --porcelain`, `git rev-list --count`, `git rev-parse` and `git
-  merge --ff-only refs/remotes/origin/<integration>`, all of it within 180 s. `git worktree add` runs
+  merge --ff-only refs/remotes/origin/<integration>`, all of it within 180 s. Before any git runs on
+  a worktree already there, its shape is checked without following a link or resolving a path:
+  the folder a real folder, its `.git` a regular file holding exactly `gitdir:
+  <checkout>/.git/worktrees/<area branch>` (the fingerprint's rule), the admin folder a real folder
+  whose `commondir` is `../..` and whose `gitdir` names the worktree's `.git`; anything else is
+  `worktree-failed`. git then runs on it with `--git-dir=<admin folder>`, `--work-tree=<worktree>`,
+  `-c core.fsmonitor=false` and `-c core.hooksPath=/dev/null`, so the session-writable `.git` file
+  is never read and no hook or monitor runs; a new worktree is checked the same way after `git
+  worktree add` (git names the admin folder `<branch>1` on a clash, which fails closed). `git worktree add` runs
   the checkout's `post-checkout` hook, as the update's merge runs hooks today, and the root step
   fingerprints the hooks before the update: no new exposure. The new worktree is of the standard
   shape ([below](#the-template-and-its-checks)), so the next root step does not count it as a change;

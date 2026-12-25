@@ -3047,6 +3047,8 @@ fn update_makes_the_worktree() {
         let script = script.clone();
         let p = prefix.clone();
         let w_text = wt_text.clone();
+        let checkout = cfg.checkout.clone();
+        fs::remove_dir_all(checkout.join(".git/worktrees/m39-area-03")).unwrap();
         let fake = Fake::new(move |argv| {
             let argv = argv
                 .strip_prefix(&p)
@@ -3064,6 +3066,21 @@ fn update_makes_the_worktree() {
             if argv == HEAD {
                 asked.set(asked.get() + 1);
                 return Ans::Code(0, heads[usize::from(asked.get() > 1)]);
+            }
+            // A `git worktree add` that works leaves the standard shape, as git does: the update
+            // checks it after the add.
+            if argv.starts_with("git worktree add") {
+                let wt = Path::new(&w_text);
+                let admin = checkout.join(".git/worktrees/m39-area-03");
+                fs::create_dir_all(wt).unwrap();
+                fs::create_dir_all(&admin).unwrap();
+                fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+                fs::write(admin.join("commondir"), "../..\n").unwrap();
+                fs::write(
+                    admin.join("gitdir"),
+                    format!("{}\n", wt.join(".git").display()),
+                )
+                .unwrap();
             }
             Ans::Code(0, "")
         });
@@ -3191,11 +3208,14 @@ fn ensure_worktree_with_real_git() {
     assert_eq!(ensure("area-b"), Ok(WorktreeMade::Present));
     assert_eq!(at(&b), before);
 
-    // A local branch, no worktree: added on that branch.
+    // A local branch, no worktree: added on that branch, never on a tag of the same name on
+    // another commit.
     git(&checkout, &["branch", "area-c", "refs/remotes/origin/main"]);
+    git(&checkout, &["tag", "area-c", "refs/remotes/origin/int"]);
     let c = worktrees.join("area-c");
     assert_eq!(ensure("area-c"), Ok(WorktreeMade::Added));
-    assert_eq!(git(&c, &["branch", "--show-current"]), "area-c");
+    assert_eq!(git(&c, &["symbolic-ref", "HEAD"]), "refs/heads/area-c");
+    assert_eq!(at(&c), git(&checkout, &["rev-parse", "refs/heads/area-c"]));
     assert_eq!(
         at(&c),
         git(&checkout, &["rev-parse", "refs/remotes/origin/main"])
@@ -3233,18 +3253,86 @@ fn ensure_worktree_with_real_git() {
     fs::create_dir_all(g.join(".git")).unwrap();
     let got = ensure("area-g");
     assert!(
-        got.as_ref()
-            .is_err_and(|e| e.contains("has a .git but is not a worktree of the checkout")),
+        got.as_ref().is_err_and(
+            |e| e.contains("is not a worktree of the checkout as git worktree add makes it")
+        ),
         "{got:?}"
     );
     fs::remove_dir(g.join(".git")).unwrap();
     fs::write(g.join(".git"), "gitdir: /elsewhere\n").unwrap();
     let got = ensure("area-g");
     assert!(
-        got.as_ref()
-            .is_err_and(|e| e.contains("has a .git but is not a worktree of the checkout")),
+        got.as_ref().is_err_and(
+            |e| e.contains("is not a worktree of the checkout as git worktree add makes it")
+        ),
         "{got:?}"
     );
+    // A worktree whose `.git` the session pointed at a git dir of its own, whose config would run
+    // a program on `git status` (core.fsmonitor) or on a merge (core.hooksPath): refused before
+    // any git runs on it, and the program never ran.
+    let h = worktrees.join("area-h");
+    assert_eq!(ensure("area-h"), Ok(WorktreeMade::Made));
+    let planted = tmp.path().join("planted");
+    git(tmp.path(), &["init", "-q", planted.to_str().unwrap()]);
+    let marker = tmp.path().join("planted-ran");
+    let script = tmp.path().join("planted.sh");
+    fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &planted,
+        &["config", "core.fsmonitor", script.to_str().unwrap()],
+    );
+    git(
+        &planted,
+        &["config", "core.hooksPath", tmp.path().to_str().unwrap()],
+    );
+    fs::write(
+        h.join(".git"),
+        format!("gitdir: {}\n", planted.join(".git").display()),
+    )
+    .unwrap();
+    // The admin folder is still there: only the pointer changed.
+    assert!(checkout.join(".git/worktrees/area-h").is_dir());
+    let got = ensure("area-h");
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.contains("its .git must be a file holding exactly")),
+        "{got:?}"
+    );
+    assert!(!marker.exists(), "the planted program ran");
+    // A link as the `.git` file, to the right text elsewhere: refused too.
+    let right = format!(
+        "gitdir: {}\n",
+        checkout.join(".git/worktrees/area-h").display()
+    );
+    fs::write(tmp.path().join("dot-git"), &right).unwrap();
+    fs::remove_file(h.join(".git")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("dot-git"), h.join(".git")).unwrap();
+    assert!(ensure("area-h").is_err());
+    fs::remove_file(h.join(".git")).unwrap();
+    fs::write(h.join(".git"), &right).unwrap();
+    assert_eq!(ensure("area-h"), Ok(WorktreeMade::Present));
+    // Another commondir: refused.
+    let admin_h = checkout.join(".git/worktrees/area-h");
+    fs::write(admin_h.join("commondir"), "../../x\n").unwrap();
+    let got = ensure("area-h");
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.contains("commondir must hold ../..")),
+        "{got:?}"
+    );
+    fs::write(admin_h.join("commondir"), "../..\n").unwrap();
+    // The admin folder a link to a folder elsewhere: refused.
+    let moved = tmp.path().join("admin-elsewhere");
+    fs::rename(&admin_h, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &admin_h).unwrap();
+    let got = ensure("area-h");
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.contains("is not a folder (or it is a link)")),
+        "{got:?}"
+    );
+    assert!(!marker.exists(), "the planted program ran");
     // No integration branch on GitHub: git's words too.
     let got = ensure_worktree(
         &SystemRunner,
@@ -3291,10 +3379,19 @@ fn update_request_runs_git_alone() {
             HEAD,
             "git merge --ff-only refs/remotes/origin/main",
             HEAD,
-            // Area 03's worktree is there (`prepare`), on another branch: left as it is.
-            BRANCH,
         ]
         .map(|a| format!("{prefix}{a}"))
+        .into_iter()
+        // Area 03's worktree is there (`prepare`), on another branch: left as it is. git is
+        // told its admin folder and folder, never reading its `.git` file, with fsmonitor and
+        // hooks off.
+        .chain([format!(
+            "{prefix}git --git-dir={} --work-tree={} -c core.fsmonitor=false -c \
+             core.hooksPath=/dev/null branch --show-current",
+            cfg.checkout.join(".git/worktrees/m39-area-03").display(),
+            cfg.worktrees.join("m39-area-03").display()
+        )])
+        .collect::<Vec<_>>()
     );
     let worktree = cfg.worktrees.join("m39-area-03");
     let calls = fake.calls.borrow();

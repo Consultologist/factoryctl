@@ -329,6 +329,12 @@ pub fn prepare(tmp: &Path) {
         format!("gitdir: {}\n", admin.display()),
     )
     .unwrap();
+    fs::write(admin.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", worktree.join(".git").display()),
+    )
+    .unwrap();
     let t = tmp.join("templates/m39");
     fs::create_dir_all(t.join(".ssh")).unwrap();
     chmod(&t.join(".ssh"), 0o755);

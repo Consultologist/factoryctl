@@ -911,7 +911,13 @@ the build's session socket, with the connection as its standard input and output
     integration branch does not have and its branch not on GitHub, `git merge --ff-only
     refs/remotes/origin/<integration>` in it; any other worktree is left as it is, for the session
     and the tamper check. Which refs exist is asked with `git show-ref --verify --quiet` of the
-    full names. All of it takes at most 180 s.
+    full names. All of it takes at most 180 s. A worktree already there is first checked to be of
+    the standard shape, read without following a link (its `.git` file exactly `gitdir:
+    <checkout>/.git/worktrees/<area branch>`, the admin folder a real folder with `commondir`
+    `../..` and `gitdir` naming the worktree's `.git`), else `worktree-failed` with no git run on
+    it; git then runs on it with `--git-dir` and `--work-tree` named and `core.fsmonitor` and
+    `core.hooksPath` off ([06](06-safety.md#6-the-tamper-check-before-every-session)). A new
+    worktree is checked the same way after the add.
   - `doctor <build>`: the build user's side of `doctor`, in the same fresh home, as setup advice
     only (`claude auth status` with the token, `gh api user` with the session token, signing
     without a prompt, `ssh -T` through each deploy key, `[doctor] checks`). Nothing the driver
