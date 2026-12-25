@@ -700,6 +700,11 @@ pub fn clashes_beside(m39: &str, home: &Path) -> Vec<Clash> {
             x.uid = 1001;
         }
     }
+    fn par_builder_in_drivers(u: &mut FakeUsers) {
+        if let Some(g) = u.groups.iter_mut().find(|g| g.0 == "factoryctl-drivers") {
+            g.2.push("builder2".into());
+        }
+    }
     fn shared_group(u: &mut FakeUsers) {
         u.groups.push((
             "shared".into(),
@@ -749,6 +754,14 @@ pub fn clashes_beside(m39: &str, home: &Path) -> Vec<Clash> {
             apart.clone(),
             shared_group,
             &["accounts.build.user of m39 and accounts.driver.user of par share the group shared"],
+        ),
+        (
+            "par's build user in factoryctl-drivers",
+            apart.clone(),
+            par_builder_in_drivers,
+            &[
+                "accounts.driver.user of m39 and accounts.build.user of par share the group factoryctl-drivers",
+            ],
         ),
         (
             "overlapping folders",

@@ -202,7 +202,9 @@ fn builds_apart_across_configs() {
             }
         }
         // Without the accounts, only what the names show.
-        let by_lookup = name.contains("user id") || name.contains("group");
+        let by_lookup = name.contains("user id")
+            || name.contains("group")
+            || name.contains("factoryctl-drivers");
         if check_builds_apart(&m39, &[par], None).is_ok() != by_lookup {
             failures.push(format!(
                 "{name}: without the accounts, refused = {}",

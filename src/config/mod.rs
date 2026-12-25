@@ -850,8 +850,9 @@ fn builds_shared(
         }
     }
     if let Some(u) = users {
-        let drivers_gid = u.group_gid(DRIVERS_GROUP);
-        // A build user and the other build's driver user, either way round.
+        // A build user and the other build's driver user, either way round. Every group counts,
+        // `factoryctl-drivers` too: the driver user is always in it, so it is shared only when
+        // the build user is in it as well, and then reaches every build's socket.
         for (ka, ua, kb, ub) in [
             (
                 "accounts.build.user",
@@ -877,7 +878,7 @@ fn builds_shared(
             }
             let theirs = u.groups_of(&y);
             for gid in u.groups_of(&x) {
-                if theirs.contains(&gid) && Some(gid) != drivers_gid {
+                if theirs.contains(&gid) {
                     let g = u.group_name(gid).unwrap_or_else(|| gid.to_string());
                     shared.push(format!("{ka} of {an} and {kb} of {bn} share the group {g}"));
                 }
@@ -902,8 +903,8 @@ fn builds_shared(
 /// The builds kept apart (0.4.0, choice 8, #85): `cfg` against every other installed config.
 /// Refused: a build user or driver user shared by two builds, one build's driver user as
 /// another's build user (by name, and by user id when `users` is given), a build user sharing a
-/// group with another build's driver user (when `users` is given; `factoryctl-drivers` aside,
-/// which every driver user is in), overlapping folders (the checkout, the worktrees folder, the
+/// group with another build's driver user (when `users` is given; `factoryctl-drivers` among
+/// them: a build user in it reaches every build's socket), overlapping folders (the checkout, the worktrees folder, the
 /// content checkouts, the template, the home's binds), the same repository, and a content
 /// repository shared by two builds (GitHub's names ignore letter case). `run`, the root step,
 /// `doctor`'s `builds apart` row and `init accounts` all show this text unchanged. `Err` names
