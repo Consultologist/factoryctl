@@ -99,7 +99,13 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
     ];
     if i == 0 {
         // The build's repository alone (0.4.0, #131), after `checks: write` as doctor prints it.
-        rows.insert(8, "workflow writes");
+        // Placed by name, not by a counted index; were `checks: write` ever gone, the row is
+        // still printed, last.
+        let at = rows
+            .iter()
+            .position(|r| *r == "checks: write")
+            .map_or(rows.len(), |p| p + 1);
+        rows.insert(at, "workflow writes");
         rows.push("squash merges");
         rows.push("area branches");
     }
@@ -196,6 +202,25 @@ mod tests {
         s.lines.iter().any(|l| match l {
             Line::Text(t) | Line::Command(t) => t.contains(needle),
         })
+    }
+
+    /// The build's repository's rows name `workflow writes` right after `checks: write`, as
+    /// doctor prints them (0.4.0, #131); the other repositories' rows do not name it.
+    #[test]
+    fn workflow_writes_follows_checks_write() {
+        let all = steps(&fixture_values());
+        let rows = |i: usize| match &all[i].check {
+            Check::Rows(r) => r.clone(),
+            other => panic!("{other:?}"),
+        };
+        let first = rows(0);
+        let at = first.iter().position(|r| *r == "checks: write");
+        assert_eq!(
+            at.map(|i| first.get(i + 1)),
+            Some(Some(&"workflow writes")),
+            "{first:?}"
+        );
+        assert!(!rows(1).contains(&"workflow writes"));
     }
 
     #[test]
