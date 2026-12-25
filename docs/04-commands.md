@@ -296,10 +296,12 @@ or moves the checkout (0.3.0: the update did that before the tamper check), and 
 ```
 cd <worktrees>/<area branch> && claude -p "<prompt>" --dangerously-skip-permissions \
   --setting-sources user \
-  --output-format stream-json --verbose <claude_args…> --effort <level>
+  --output-format stream-json --verbose --effort <level> <claude_args…>
 ```
 (the area's worktree since 0.4.0, #121, the checkout until then; `--effort` since 0.4.0, #123,
-the level `[sessions] effort` gives, [05](05-configuration.md#sessions)).
+the level `[sessions] effort` gives, [05](05-configuration.md#sessions), with factoryctl's own
+flags before `claude_args`, so a `claude_args` ending in a flag that takes a value cannot swallow
+it; `claude_args` may hold neither `--effort` nor a bare `--`).
 The guard's hook comes from the managed settings, which every session reads
 ([06](06-safety.md#5-the-sessions-read-only-trusted-settings)); M39's `--settings <file>` is no longer
 needed. When a session fails, the driver reads Claude Code's own stream-json events in its log to
@@ -928,7 +930,7 @@ the build's session socket, with the connection as its standard input and output
 - It reads one request line from the socket and refuses anything but these:
   - `session <build> <area>`: the home filled from the template and the credentials placed (plan
     3c), then `claude -p` in the area's worktree (the checkout until 0.4.0) with the fixed flags,
-    the fixed prompt, `claude_args` and `--effort <level>` (0.4.0).
+    the fixed prompt, `--effort <level>` (0.4.0) and `claude_args`.
     Its output streams back over the socket. Since 0.3.0 it no longer fetches or moves the checkout:
     the `update` request does that, before the tamper check.
   - `session <build> <area> body <bytes>` (**Decided**, the owner, 2026-12-01; 0.2.0, Task 16, as
@@ -1042,7 +1044,7 @@ argument runs as the build user, after the root step has sent the first line:
    exit is 1; never the checkout instead. From this argv (no shell, no timeout), with
    `CLAUDE_CODE_OAUTH_TOKEN` and `GH_TOKEN` in its environment (the only child that gets them):
    `/usr/bin/claude -p "<prompt>" --dangerously-skip-permissions --setting-sources user
-   --output-format stream-json --verbose <claude_args…> --effort <level>`, its standard output and
+   --output-format stream-json --verbose --effort <level> <claude_args…>`, its standard output and
    error the socket. The level (0.4.0, #123) is worked out by the wrapper from the build's config
    and `/etc/factoryctl/factoryctl.toml`, never from the request: the build's `[sessions] effort`,
    else the tool's; with neither the request is refused before the home is filled. Before

@@ -750,6 +750,13 @@ fn claude_args(raw: &Raw) -> Result<(), String> {
 /// One `sessions.claude_args` item: not a flag that could override a safety flag (the wizard
 /// asks this as the list is answered).
 pub fn check_claude_arg(arg: &str) -> Result<(), String> {
+    // A bare `--` ends claude's options: what follows it, and any flag after it, would be
+    // read as the prompt's words, not as options (final review, item 1).
+    if arg == "--" {
+        return Err(
+            "sessions.claude_args must not contain --: it would end claude's options".to_string(),
+        );
+    }
     let name = arg.split_once('=').map_or(arg, |(n, _)| n);
     if name == "--effort" {
         return Err(

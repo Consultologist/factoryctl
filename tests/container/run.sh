@@ -720,8 +720,9 @@ sh /usr/local/libexec/view.sh "$H" > "$H/Projects/.session-view" 2>&1
 say "known-hosts-first-line $(head -n1 "$H/.ssh/known_hosts" | sha256sum | cut -c1-64)"
 say "id uid=$(id -u) user=$(id -un) HOME=$HOME PATH=$PATH"
 say "home $(stat -f -c %T "$H") $(stat -c '%U:%G %a' "$H")"
-# #123: the last two words of claude's own argv (this script's parent is the stub claude).
-say "argv-tail $(tr '\0' '\n' < /proc/$PPID/cmdline | tail -n 2 | tr '\n' ' ')"
+# #123: the two words after --verbose in claude's own argv (this script's parent is the stub
+# claude): the level goes with factoryctl's own flags, before claude_args.
+say "argv-after-verbose $(tr '\0' '\n' < /proc/$PPID/cmdline | awk 'f && n < 2 { printf "%s ", $0; n++ } $0 == "--verbose" { f = 1 }')"
 say "home-entries $(ls -A "$H" | tr '\n' ' ')"
 for t in Projects ms-playwright; do
     say "mount-$t $(awk -v m="$H/$t" '$5 == m { print $6 }' /proc/self/mountinfo)"
@@ -789,8 +790,8 @@ check "12. nothing changed: the stub's two lines, as builder in the area's workt
 check "12. a session runs no git of its own before claude (0.3.0: the update is a request of its own): the checkout's FETCH_HEAD and HEAD's reflog unchanged, no housekeeping or update line" \
     sh -c '[ -n "$1" ] && [ "$1" = "$2" ] && ! grep -q -e "^housekeeping" -e "^update" -e "^factoryctl: update" "$3"' _ "$marks0" "$(git_marks)" "$WORK/a.out"
 check "12. nothing changed: the session ran once" [ "$(runs)" = "$((r0 + 1))" ]
-check "12. (0.4.0, #123) claude's argv ends with --effort high, the tool's level, and the reply names it and where it came from" \
-    sh -c '[ "$1" = "--effort high " ] && grep -qxF "effort high (the server'"'"'s settings)" "$2"' _ "$(act a argv-tail)" "$WORK/a.out"
+check "12. (0.4.0, #123) claude's argv has --effort high, the tool's level, right after its own flags (before claude_args), and the reply names it and where it came from" \
+    sh -c '[ "$1" = "--effort high " ] && grep -qxF "effort high (the server'"'"'s settings)" "$2"' _ "$(act a argv-after-verbose)" "$WORK/a.out"
 check "12. nothing changed: last line factoryctl: exit 0, the only exit line" \
     sh -c "[ \"\$(tail -n1 '$WORK/a.out')\" = 'factoryctl: exit 0' ] && [ \"\$(grep -c '^factoryctl: exit' '$WORK/a.out')\" = 1 ]"
 env_ready=$(stoppost_env)

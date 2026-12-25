@@ -595,13 +595,16 @@ pub fn claude_command(
         "--output-format",
         "stream-json",
         "--verbose",
+        // `[sessions] effort` is the one source of the level: `claude_args` may not name it
+        // (#123). It goes with factoryctl's own flags, before `claude_args`, so a `claude_args`
+        // ending in a flag that takes a value cannot swallow it (final review, item 1).
+        "--effort",
+        effort.as_str(),
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
     argv.extend(cfg.sessions.claude_args.iter().cloned());
-    // `[sessions] effort` is the one source of the level: `claude_args` may not name it (#123).
-    argv.extend(["--effort".to_string(), effort.as_str().to_string()]);
     (worktree_of(cfg, area), argv)
 }
 

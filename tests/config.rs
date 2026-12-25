@@ -3105,6 +3105,17 @@ mod effort {
     }
 
     #[test]
+    fn a_bare_double_dash_in_claude_args_is_refused() {
+        let e = refused(load_text(&edit(
+            "claude_args = []",
+            r#"claude_args = ["--model", "opus", "--"]"#,
+        )));
+        assert!(e.contains("must not contain --"), "{e}");
+        assert!(factoryctl::config::check_claude_arg("--").is_err());
+        assert!(factoryctl::config::check_claude_arg("--model").is_ok());
+    }
+
+    #[test]
     fn an_unset_server_level_is_left_out_of_the_rendered_file() {
         let none = render_tool(&tool(None));
         assert!(!none.contains("[sessions]"), "{none}");

@@ -329,10 +329,15 @@ fn claude_argv_exact() {
         "high",
     ]);
     assert_eq!(argv, want);
+    // The level goes with factoryctl's own flags, before `claude_args`: a `claude_args` ending
+    // in a flag that takes a value cannot swallow it (final review, item 1).
     cfg.sessions.claude_args = s(&["--model", "opus"]);
     let (_, argv) = claude_command(&cfg, "03", "claude", &Body::default(), Effort::High);
-    want.splice(9.., s(&["--model", "opus", "--effort", "high"]));
+    want.extend(s(&["--model", "opus"]));
     assert_eq!(argv, want);
+    cfg.sessions.claude_args = s(&["--model"]);
+    let (_, argv) = claude_command(&cfg, "03", "claude", &Body::default(), Effort::Low);
+    assert_eq!(&argv[9..], &s(&["--effort", "low", "--model"])[..]);
 }
 
 // ---- the update ----
