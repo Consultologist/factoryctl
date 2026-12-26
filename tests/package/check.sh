@@ -1,7 +1,8 @@
 #!/bin/bash
 # Runs inside a fresh ubuntu:26.04 container, as root: check.sh <deb> main|rmfail, or
 # check.sh <deb> upgrade <0.1.0-deb>, or check.sh <deb> upgrade-0.2.0 <0.2.0-deb>,
-# or check.sh <deb> upgrade-0.2.1 <0.2.1-deb>, or check.sh <deb> upgrade-0.2.2 <0.2.2-deb>
+# or check.sh <deb> upgrade-0.2.1 <0.2.1-deb>, or check.sh <deb> upgrade-0.2.2 <0.2.2-deb>,
+# or check.sh <deb> upgrade-0.3.0 <0.3.0-deb>
 # Prints "PASS <row>" or "FAIL <row>: <why>"; exits 1 if any row failed.
 set -u
 deb=$(readlink -f "$1")
@@ -78,10 +79,10 @@ if [ "$mode" = rmfail ]; then
 fi
 
 if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0.2.1 ] \
-    || [ "$mode" = upgrade-0.2.2 ]; then
+    || [ "$mode" = upgrade-0.2.2 ] || [ "$mode" = upgrade-0.3.0 ]; then
     # check.sh <deb> upgrade <0.1.0-deb>, check.sh <deb> upgrade-0.2.0 <0.2.0-deb>,
-    # check.sh <deb> upgrade-0.2.1 <0.2.1-deb> and check.sh <deb> upgrade-0.2.2 <0.2.2-deb> (all
-    # four modes run this block): the new preinst
+    # check.sh <deb> upgrade-0.2.1 <0.2.1-deb>, check.sh <deb> upgrade-0.2.2 <0.2.2-deb> and
+    # check.sh <deb> upgrade-0.3.0 <0.3.0-deb> (all five modes run this block): the new preinst
     # refuses an upgrade while a factoryctl driver or session runs. The fake driver is 0.1.0's own binary, blocked reading its config
     # (a FIFO); the other fakes are a copied bash running a script named after their first
     # argument, started from a /usr/bin/factoryctl that is then put back, so their executable
@@ -160,6 +161,7 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
 
     oldlabel=0.1.0; [ "$mode" = upgrade-0.2.0 ] && oldlabel=0.2.0; [ "$mode" = upgrade-0.2.1 ] && oldlabel=0.2.1
     [ "$mode" = upgrade-0.2.2 ] && oldlabel=0.2.2
+    [ "$mode" = upgrade-0.3.0 ] && oldlabel=0.3.0
     if out=$(apt-get install -y "$old" 2>&1) && [ "$(installed)" = "$want_old" ]; then pass "installs_$oldlabel"
     else fail "installs_$oldlabel" "$out"; exit 1; fi
     if [ "$mode" = upgrade-0.2.0 ]; then
@@ -313,18 +315,133 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
                 pass doctor_names_init_tool
             else fail doctor_names_init_tool "status $drc: $dout"; fi
 
-            # units_unchanged and settings_unchanged: what the new version renders from the converted
-            # config is what 0.2.2 wrote, so the upgrade needs neither init units nor init settings
-            # (with the credentials listed in the order 0.3.0 works them out). Without a terminal,
-            # init refuses a changed file and shows it; an unchanged one it says so of, exit 0.
+            # units_rendered_again and settings_rendered_again: since 0.4.0 the unit binds the
+            # build's own Claude Code and the managed hook names the build, so what the new version
+            # renders from the converted config differs from what 0.2.2 wrote: without a terminal,
+            # init refuses the changed file (exit 1) and shows the new line, writing nothing. The
+            # upgrade from 0.3.0 (its own mode) runs both.
             uout=$(factoryctl init units m39 </dev/null 2>&1); urc=$?
-            if [ $urc -eq 0 ] && has "$uout" "$u.socket is unchanged." && has "$uout" "$u@.service is unchanged."; then
-                pass units_unchanged
-            else fail units_unchanged "status $urc: $uout"; fi
+            if [ $urc -eq 1 ] && has "$uout" "+BindReadOnlyPaths=/opt/factoryctl/claude/2.1.330/usr/bin/claude:/usr/bin/claude" \
+                && has "$uout" "$u.socket is unchanged."; then
+                pass units_rendered_again
+            else fail units_rendered_again "status $urc: $uout"; fi
             sout=$(factoryctl init settings m39 </dev/null 2>&1); src_rc=$?
-            if [ $src_rc -eq 0 ] && has "$sout" "$ms is unchanged."; then
-                pass settings_unchanged
-            else fail settings_unchanged "status $src_rc: $sout"; fi
+            if [ $src_rc -eq 1 ] && has "$sout" "/usr/bin/factoryctl guard m39"; then
+                pass settings_rendered_again
+            else fail settings_rendered_again "status $src_rc: $sout"; fi
+        fi
+        reset
+        userdel -r builder >/dev/null 2>&1; userdel -r driver >/dev/null 2>&1
+        rm -f "$u.socket" "$u@.service"
+        echo "rows failed: $fails"
+        [ "$fails" -eq 0 ]
+        exit
+    fi
+    if [ "$mode" = upgrade-0.3.0 ]; then
+        # The 0.3.0 driver (blocked reading its config) stops the upgrade to the new version.
+        upgrade_case refuses_upgrade_while_driver_runs run run t run foreground t
+        # upgrade_from_0_3_0: a 0.3.0 server's files come through unchanged (contents, owners,
+        # modes): its format-3 build config (tests/fixtures/m39.toml without claude_version, which
+        # is v0.3.0's fixture), the accounts, a credentials folder, a format-3 baseline, and the
+        # managed settings and session units 0.3.0's own init wrote. Then what the upgrade asks
+        # for (docs/08, "Upgrading from 0.3.0 to 0.4.0"), each refused until it is done.
+        # --reinstall: until the release plan sets 0.4.0 the branch's version is 0.3.0 too.
+        reset
+        u=/etc/systemd/system/factoryctl-session-m39
+        ms=/etc/factoryctl/claude-code/m39/managed-settings.json
+        cfg=/etc/factoryctl/builds/m39.toml
+        bind="BindReadOnlyPaths=/opt/factoryctl/claude/2.1.330/usr/bin/claude:/usr/bin/claude"
+        if ! out=$(apt-get install -y "$old" 2>&1) || [ "$(installed)" != "$want_old" ]; then
+            fail upgrade_from_0_3_0 "0.3.0 did not install: $out"
+        else
+            for a in builder driver; do id "$a" >/dev/null 2>&1 || useradd -m -U "$a"; done
+            usermod -aG factoryctl-drivers driver
+            mkdir -p /etc/factoryctl/credentials/m39 /var/lib/factoryctl/m39 /etc/systemd/system
+            rm -f "$u.socket" "$u@.service"
+            grep -v '^claude_version' "$src/tests/fixtures/m39.toml" >"$cfg" && chmod 0644 "$cfg"
+            chown root:factoryctl-drivers /etc/factoryctl/credentials/m39 && chmod 0710 /etc/factoryctl/credentials/m39
+            printf 'not-a-real-token\n' >/etc/factoryctl/credentials/m39/claude-token
+            chmod 0600 /etc/factoryctl/credentials/m39/claude-token
+            printf '{"format":3,"fingerprint":"x","nonce":"00"}\n' >/var/lib/factoryctl/m39/baseline.json
+            # 0.3.0's own init writes the units and the managed settings (new files, so no terminal
+            # is needed).
+            iout=$(factoryctl init settings m39 </dev/null 2>&1 && factoryctl init units m39 </dev/null 2>&1); irc=$?
+            files="$cfg /etc/factoryctl/credentials/m39/claude-token
+                /var/lib/factoryctl/m39/baseline.json $ms $u.socket $u@.service"
+            dirs="/etc/factoryctl /etc/factoryctl/builds /etc/factoryctl/credentials
+                /etc/factoryctl/credentials/m39 /var/lib/factoryctl /var/lib/factoryctl/m39
+                /etc/factoryctl/claude-code /etc/factoryctl/claude-code/m39"
+            snap() {
+                # shellcheck disable=SC2086
+                { sha256sum $files; for f in $files $dirs; do echo "$f $(mode_of "$f")"; done
+                  getent group factoryctl-drivers; } 2>&1
+            }
+            before=$(snap)
+            out=$(apt-get install -y --reinstall "$deb" 2>&1); rc=$?
+            after=$(snap)
+            if [ $irc -ne 0 ]; then
+                fail upgrade_from_0_3_0 "0.3.0's init settings or init units failed: $iout"
+            elif [ $rc -ne 0 ] || [ "$(installed)" != "$want_new" ]; then
+                fail upgrade_from_0_3_0 "the upgrade failed (status $rc, installed $(installed)): $out"
+            elif [ "${newver%%-*}" != "$newv" ] || ! has "$(factoryctl version 2>&1)" "factoryctl $newv "; then
+                fail upgrade_from_0_3_0 "version $newver, '$(factoryctl version 2>&1)'"
+            elif [ "$before" != "$after" ] || ! has "$before" ":driver"; then
+                fail upgrade_from_0_3_0 "changed: $before / $after"
+            else pass upgrade_from_0_3_0; fi
+
+            # server_lock_after_upgrade: the upgrade's postinst made the server lock (0.4.0).
+            sl=/run/factoryctl-drivers/server.lock
+            if [ "$(mode_of /run/factoryctl-drivers)" = "1770 root:factoryctl-drivers" ] && [ -f "$sl" ] \
+                && [ ! -L "$sl" ] && [ "$(mode_of "$sl")" = "660 root:factoryctl-drivers" ]; then
+                pass server_lock_after_upgrade
+            else fail server_lock_after_upgrade "$(mode_of /run/factoryctl-drivers) $(mode_of "$sl")"; fi
+
+            # claude_version_named: 0.3.0's config is refused, naming the missing key and docs/08's
+            # step, never "missing field".
+            sout=$(factoryctl setup m39 2>&1); src_rc=$?
+            if [ $src_rc -eq 1 ] && has "$sout" "[sessions] claude_version is missing" \
+                && has "$sout" "Upgrading from 0.3.0 to 0.4.0" && ! has "$sout" "missing field"; then
+                pass claude_version_named
+            else fail claude_version_named "status $src_rc: $sout"; fi
+
+            # guard_refuses_without_claude_version: until then the guard refuses every call.
+            gout=$(echo '{}' | factoryctl guard m39 2>&1); grc=$?
+            if [ $grc -eq 2 ] && has "$gout" "claude_version"; then
+                pass guard_refuses_without_claude_version
+            else fail guard_refuses_without_claude_version "status $grc: $gout"; fi
+
+            # The admin's edit (docs/08 step): the key set to a tested version.
+            sed -i '/^\[sessions\]/a claude_version = "2.1.330"' "$cfg"
+
+            # doctor_needs_init_settings_and_units: 0.3.0's managed hook names no build and its unit
+            # binds no Claude Code: doctor fails both, naming init settings and init units (the root
+            # step refuses the hook at every session, and the unit runs the package's claude).
+            dout=$(timeout 300 factoryctl doctor m39 2>&1); drc=$?
+            msl=$(grep -E '^[^ ]+ managed settings(:|$)' <<<"$dout"); ul=$(grep -E '^[^ ]+ units(:|$)' <<<"$dout")
+            if [ $drc -ne 0 ] && has "$msl" "✗" && has "$msl" "init settings m39" \
+                && has "$ul" "✗" && has "$ul" "init units m39"; then
+                pass doctor_needs_init_settings_and_units
+            else fail doctor_needs_init_settings_and_units "status $drc: $dout"; fi
+
+            # init_shows_the_new_hook_and_bind: without a terminal, init refuses each changed file,
+            # showing what it would write: the hook naming the build, the unit's bind.
+            sout=$(factoryctl init settings m39 </dev/null 2>&1); src_rc=$?
+            uout=$(factoryctl init units m39 </dev/null 2>&1); urc=$?
+            if [ $src_rc -eq 1 ] && has "$sout" "/usr/bin/factoryctl guard m39" \
+                && [ $urc -eq 1 ] && has "$uout" "+$bind"; then
+                pass init_shows_the_new_hook_and_bind
+            else fail init_shows_the_new_hook_and_bind "settings $src_rc: $sout / units $urc: $uout"; fi
+
+            # doctor_after_init: once init writes them (the old files removed, so no terminal is
+            # needed), doctor passes both rows.
+            rm -f "$ms" "$u.socket" "$u@.service"
+            iout=$(factoryctl init settings m39 </dev/null 2>&1 && factoryctl init units m39 </dev/null 2>&1); irc=$?
+            dout=$(timeout 300 factoryctl doctor m39 2>&1)
+            msl=$(grep -E '^[^ ]+ managed settings(:|$)' <<<"$dout"); ul=$(grep -E '^[^ ]+ units(:|$)' <<<"$dout")
+            if [ $irc -eq 0 ] && has "$msl" "✓" && has "$ul" "✓" && grep -qxF "$bind" "$u@.service" \
+                && grep -qF '"/usr/bin/factoryctl guard m39"' "$ms"; then
+                pass doctor_after_init
+            else fail doctor_after_init "init $irc: $iout / $msl / $ul"; fi
         fi
         reset
         userdel -r builder >/dev/null 2>&1; userdel -r driver >/dev/null 2>&1
