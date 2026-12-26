@@ -242,8 +242,8 @@ impl ServerLockAt<'_> {
         )
     }
 
-    /// The folder: a real folder (not a link), `owner`'s, sticky, nothing for others, and the
-    /// group when given.
+    /// The folder: a real folder (not a link), `owner`'s, sticky, the group's in full (a driver
+    /// reaches the file through it), nothing for others, and the group when given.
     fn check_folder(&self) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         let Some(dir) = self.path.parent() else {
@@ -276,13 +276,17 @@ impl ServerLockAt<'_> {
                 "lacks the sticky bit, so any driver could remove another's file",
             ));
         }
+        if m.mode() & 0o070 != 0o070 {
+            return Err(wrong("is not usable by its group"));
+        }
         if m.mode() & 0o007 != 0 {
             return Err(wrong("is open to others"));
         }
         Ok(())
     }
 
-    /// The file, opened: a plain file, `owner`'s, nothing for others, and the group when given.
+    /// The file, opened: a plain file, `owner`'s, readable and writable by its group (a driver
+    /// opens it so), nothing for others, and the group when given.
     fn check_file(&self, f: &File) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         let m = f
@@ -301,6 +305,9 @@ impl ServerLockAt<'_> {
                 "has the group id {}, not factoryctl-drivers",
                 m.gid()
             )));
+        }
+        if m.mode() & 0o060 != 0o060 {
+            return Err(self.unusable("is not readable and writable by its group"));
         }
         if m.mode() & 0o007 != 0 {
             return Err(self.unusable("is open to others"));

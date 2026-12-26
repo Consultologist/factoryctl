@@ -45,9 +45,11 @@ that ends it (R2-8). The driver reads the checkouts through the ACL below, never
 **Driver users of different builds are not trusted with each other** (choice 3): each is in
 `factoryctl-drivers`, which opens the session sockets (each build's root step serves only its own
 driver user) and the server lock's folder, and nothing more; no driver user can read another's
-state. **Every build's config stays readable** by every driver user and build user (installed
-`0644`): each reads them all to keep the builds apart, and one it cannot read stops it
-(`builds_clash`). **A config changes only when no build runs.**
+state. `doctor` (`server lock`) checks the group's modes too: the folder `rwx` and `server.lock`
+read and write for `factoryctl-drivers`, without which a driver's `run` cannot open it.
+**Every build's config stays readable** by every driver user and build user (installed `0644`):
+each reads them all to keep the builds apart, and one it cannot read stops it (`builds_clash`).
+**A config changes only when no build runs.**
 
 **One driver token per build.** Each build's driver user holds its own driver token, a
 fine-grained token limited to that build's repositories ([below](#the-two-tokens-permissions)).

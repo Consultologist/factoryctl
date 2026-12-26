@@ -2101,6 +2101,40 @@ fn server_lock_unusable_refuses() {
     assert!(!w.server_lock.exists());
 }
 
+/// A server lock or folder without the group's modes a driver needs: `run` refuses before
+/// GitHub is read.
+#[test]
+fn server_lock_group_modes_refuse() {
+    use std::os::unix::fs::PermissionsExt;
+    let chmod = |p: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let w = World::new();
+    chmod(&w.server_lock, 0o600);
+    let (errs, gh) = w.refused();
+    named(
+        &errs,
+        &[
+            "server lock",
+            "is not readable and writable by its group",
+            "systemd-tmpfiles --create factoryctl.conf",
+        ],
+    );
+    assert!(gh.calls().is_empty(), "GitHub was read");
+    chmod(&w.server_lock, 0o660);
+    chmod(w.server_lock.parent().unwrap(), 0o1700);
+    let (errs, gh) = w.refused();
+    named(
+        &errs,
+        &[
+            "server lock",
+            "is not usable by its group",
+            "systemd-tmpfiles --create factoryctl.conf",
+        ],
+    );
+    assert!(gh.calls().is_empty(), "GitHub was read");
+}
+
 /// Permission denied on the server lock: the driver user's group and a new login, not the
 /// tmpfiles hint. (Root opens any file, so there is nothing to see as root.)
 #[test]

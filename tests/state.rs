@@ -1546,6 +1546,43 @@ fn server_lock_unusable_refused() {
     unusable(&f, true, &["link"]);
 }
 
+/// The group's modes a driver needs: a file its group cannot read and write, or a folder its
+/// group cannot use in full, is refused by `check` and by `acquire` in the same words.
+#[test]
+fn server_lock_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let hint = "sudo systemd-tmpfiles --create factoryctl.conf";
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let dir = f.parent().unwrap().to_path_buf();
+    let at = common::server_lock_at(&f);
+    let chmod = |p: &std::path::Path, mode: u32| {
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let refused = |words: &str| {
+        let e = at.check().expect_err(words);
+        assert!(e.contains(words) && e.contains(hint), "{e}");
+        match at.acquire("b") {
+            Err(ServerLockError::Unusable(a)) => assert_eq!(a, e),
+            other => panic!("{words:?}: {other:?}"),
+        }
+    };
+    let file = format!("{} is not readable and writable by its group", f.display());
+    // Each lacks a group bit; the test user, the owner, could still open all but the last.
+    for mode in [0o600, 0o640, 0o620] {
+        chmod(&f, mode);
+        refused(&file);
+    }
+    chmod(&f, 0o660);
+    let folder = format!("its folder {} is not usable by its group", dir.display());
+    for mode in [0o1700, 0o1750, 0o1730, 0o1760] {
+        chmod(&dir, mode);
+        refused(&folder);
+    }
+    chmod(&dir, 0o1770);
+    assert!(at.check().is_ok());
+}
+
 /// The group, when it is given (doctor, as root): another group is refused.
 #[test]
 fn server_lock_group_checked_when_given() {
