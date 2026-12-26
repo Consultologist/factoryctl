@@ -612,23 +612,21 @@ Then start the build.
 
 ### Upgrading from 0.3.0 to 0.4.0
 
-**Not released yet:** this section is written as 0.4.0 is built (plans 1 to 3; the release's own
-plan sets the version and the changelog entry; the package test's `upgrade_from_0_3_0` checks the
-steps below that it can). The config's format stays 3 and the tool's 1, but a build's config now
-needs `[sessions] claude_version`, and the sessions need an effort level from the build's config or
-the tool's. Steps 3 and 4 and step 5's `init settings` are enforced, never unguarded: until they
-are done, a config without `claude_version` does not load, so `run`, `doctor`, `setup` and the
-session service refuse it and its guard refuses every call; without the effort level `run`,
-`doctor` and the session service refuse; without the unpacked program `run` and the driver stop
-(`claude_version`); and 0.3.0's managed hook names no build, so the root step refuses every
-session and `run` and `doctor` refuse it. Step 5's `init units` is not enforced: a unit left as
-0.3.0 wrote it is caught only by `doctor`'s `units` row, and by the wrapper's version check, which
-lets a session run the package's `/usr/bin/claude` when that reports the build's version. Steps
-1, 2, 6 and 7 are not refused: without step 1
-`doctor`'s `environments` row warns (`!`), without step 2 its `journal socket` row fails (`✗`),
-and steps 6 and 7 are not checked, so do them before the
-first run. With **no build running** ([stop every build](#upgrading-stop-every-build-first)), after
-`sudo apt update && sudo apt install factoryctl`, in this order, for every installed build:
+**Decided (owner, 2026-12-22, 0.4.0).** The package test's `upgrade_from_0_3_0` checks the steps
+below that it can. The config's format stays 3 and the tool's 1, but a build's config now needs
+`[sessions] claude_version`, and the sessions need an effort level from the build's config or the
+tool's. Steps 3 and 4 and step 5's `init settings` are enforced, never unguarded: until they are
+done, a config without `claude_version` does not load, so `run`, `doctor`, `setup` and the session
+service refuse it and its guard refuses every call; without the effort level `run`, `doctor` and the
+session service refuse; without the unpacked program `run` and the driver stop (`claude_version`);
+and 0.3.0's managed hook names no build, so the root step refuses every session and `run` and
+`doctor` refuse it. Step 5's `init units` is not enforced: a unit left as 0.3.0 wrote it is caught
+only by `doctor`'s `units` row, and by the wrapper's version check, which lets a session run the
+package's `/usr/bin/claude` when that reports the build's version. Steps 1, 2, 6 and 7 are not
+refused: without step 1 `doctor`'s `environments` row warns (`!`), without step 2 its `journal
+socket` row fails (`✗`), and steps 6 and 7 are not checked, so do them before the first run. With
+**no build running** ([stop every build](#upgrading-stop-every-build-first)), after `sudo apt update
+&& sudo apt install factoryctl`, in this order, for every installed build:
 
 1. **The driver token gets Environments: read** (#124), between runs, in the token's settings on
    GitHub (fine-grained, the build's repositories only; read-only, and neither token may write it,

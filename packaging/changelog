@@ -1,3 +1,62 @@
+factoryctl (0.4.0-1) unstable; urgency=medium
+
+  * Breaking release, built in three plans (milestone 0.4.0): every build's
+    config needs a Claude Code version and an effort level. The full upgrade
+    is in /usr/share/doc/factoryctl/docs/08-distribution.md, "Upgrading from
+    0.3.0 to 0.4.0"; these notes follow it.
+  * Upgrade, with no build running: apt update and apt install factoryctl,
+    then, for every installed build, in this order:
+    - 1. Give the driver token Environments: read, between runs (#124).
+    - 2. For the journal namespace's varlink drop-in: sudo systemctl
+      daemon-reload, then restart
+      systemd-journald-varlink@factoryctl.socket (#130).
+    - 3. Set [sessions] effort, in the build's config or the tool's, and
+      remove any --effort from claude_args; an [areas] branch holding / is
+      refused (#123, #121).
+    - 4. Add [sessions] claude_version, unpack that version under
+      /opt/factoryctl/claude/ (setup's step 7), and remove any
+      /usr/local/bin/claude (#86).
+    - 5. sudo factoryctl init settings <build> and init units <build>, then
+      daemon-reload, for every build (#80, #86).
+    - 6. Drop "Make the worktree" from each runbook; the session starts in
+      the area's worktree (#121).
+    - 7. Trust <worktrees> in the session template: stage config, edit,
+      accept config (#121).
+    - 8. sudo factoryctl doctor <build>: every row passes.
+  * Plan 1's fixes: secrets cleaned from quoted command text in events, a
+    stop's detail and status (#103); doctor reads an area's open pull request
+    before its merged one (#104); a failed give-back puts the plan record
+    back (#105); the missing base_changes tests (#106); guard_run times each
+    huge command alone (#126); the runbook passes pull request bodies with
+    --body-file (#127); stop session|area|abort asks when no driver is
+    running (#129).
+  * Plan 2's fixes: stop session|area --after <area> (#114); the update makes
+    or refreshes the area's worktree and the session starts in it (#121);
+    [sessions] effort, passed as --effort (#123); doctor's environments row
+    needs Environments: read (#124); the area issues read once per pass
+    (#128); the journald varlink socket is root's alone, with a journal
+    socket row (#130); doctor's workflow writes row (#131).
+  * Plan 3: several builds may be installed, and one runs at a time, under a
+    server lock; each build has its own Claude Code version and managed
+    settings (#80, #85, #86).
+  * Changes with nothing to do:
+    - stop session|area <build> --after <area> stops at a named area (#114).
+    - The gate also stops (needs_decision) when the area's issue is labelled
+      needs-decision.
+    - The look reads the area issues once per pass, and no longer reads again
+      the merged pull request of an area found built earlier in the run
+      (#128).
+    - New stop reason worktree: the area's worktree could not be made or
+      refreshed (#121).
+    - session_started and the session's log name the effort level (#123) and
+      the Claude Code version (#86).
+    - Several builds may be installed; the stop reason builds_clash replaces
+      several_builds (#80, #85).
+    - tmpfiles.d makes the server lock; list and status name the build
+      running, and info the build's Claude Code version (#80, #86).
+
+ -- Consultologist <noreply@consultologist.ai>  Sat, 26 Dec 2026 00:00:00 +0000
+
 factoryctl (0.3.0-1) unstable; urgency=medium
 
   * Breaking release, built in four plans (milestone 0.3.0): the config format
