@@ -413,7 +413,8 @@ for a in m39 Repo.x; do
 done > /tmp/clone-ssh-config
 cp "$T/.ssh/known_hosts" /tmp/clone-known-hosts
 chmod 0644 /tmp/clone-ssh-config /tmp/clone-known-hosts
-for _ in $(seq 1 30); do ss -ltn | grep -q ':22 ' && break; sleep 0.5; done
+# bash's /dev/tcp: the image has no ss.
+for _ in $(seq 1 30); do (exec 3<>/dev/tcp/127.0.0.1/22) 2>/dev/null && break; sleep 0.5; done
 # setpriv, not su: no PAM session, so no user manager for the build user (0.2.0, Task 17: a login
 # starts one, and the root step and run then refuse every session).
 setpriv --reuid builder --regid "$(id -g builder)" --init-groups env HOME=/home/builder USER=builder LOGNAME=builder \
