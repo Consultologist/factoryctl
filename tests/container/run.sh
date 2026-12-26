@@ -4483,9 +4483,9 @@ as_root "truncate -s 0 $SERVER_LOCK"
 as_driver2 "rm -f $PAR_STATE/driver.log $PAR_STATE/driver.json" || true
 
 # SL5 (0.4.0 plan 4): the real server lock's mode changed by hand, as root could. doctor's driver
-# half runs as the driver user, so at 0600 it cannot open the file at all; at 0640 it opens it for
-# reading, as doctor does, while run opens it for writing: only the group's modes, checked, fail
-# the row then. tmpfiles puts 0660 back, from the package's own lines.
+# half runs as the driver user, so at 0600 it cannot open the file at all, and the denied open
+# names the group's modes; at 0640 it opens it for reading, as doctor does (only the group's
+# modes, checked, fail the row then), while run opens it for writing and is denied. tmpfiles puts 0660 back, from the package's own lines.
 sl5() { # sl5 <mode>: doctor as root and m39's run with server.lock at <mode>; then 0660 again
     as_root "chmod $1 $SERVER_LOCK"
     as_root 'factoryctl doctor m39' >"$WORK/sl5-$1-doctor.out" 2>&1 || true
@@ -4497,19 +4497,20 @@ sl5() { # sl5 <mode>: doctor as root and m39's run with server.lock at <mode>; t
     sed 's/^/   | /' "$WORK/sl5-$1-run.out"
 }
 sl5_run_refused() { # sl5_run_refused <mode>
-    [ "$SL5_RC" != 0 ] && grep -qF "The server lock $SERVER_LOCK cannot be opened" "$WORK/sl5-$1-run.out"
+    [ "$SL5_RC" != 0 ] &&
+        grep -qF "The server lock $SERVER_LOCK is not readable and writable by its group" "$WORK/sl5-$1-run.out"
 }
 # run takes its own lock first, in the driver's runtime folder: the driver lingers for these rows.
 as_root 'loginctl enable-linger driver
     for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done'
 sl5 0600
-check "SL5. server.lock at 0600: doctor shows ✗ server lock" \
-    sh -c 'grep -q "^✗ server lock: The server lock $2 " "$1"' _ "$WORK/sl5-0600-doctor.out" "$SERVER_LOCK"
-check "SL5. server.lock at 0600: m39's run is refused naming it" sl5_run_refused 0600
+check "SL5. server.lock at 0600: doctor shows ✗ server lock, not readable and writable by its group" \
+    grep -qF "✗ server lock: The server lock $SERVER_LOCK is not readable and writable by its group" "$WORK/sl5-0600-doctor.out"
+check "SL5. server.lock at 0600: m39's run is refused naming the group's modes" sl5_run_refused 0600
 sl5 0640
 check "SL5. server.lock at 0640: doctor shows ✗ server lock, not readable and writable by its group" \
     grep -qF "✗ server lock: The server lock $SERVER_LOCK is not readable and writable by its group" "$WORK/sl5-0640-doctor.out"
-check "SL5. server.lock at 0640: m39's run is refused naming it" sl5_run_refused 0640
+check "SL5. server.lock at 0640: m39's run is refused naming the group's modes" sl5_run_refused 0640
 check "SL5. systemd-tmpfiles --create put the server lock back to 0660 root:factoryctl-drivers" \
     [ "$(in_c stat -c '%a %U:%G' "$SERVER_LOCK")" = "660 root:factoryctl-drivers" ]
 as_root 'loginctl disable-linger driver'

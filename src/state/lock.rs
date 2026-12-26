@@ -242,6 +242,19 @@ impl ServerLockAt<'_> {
         )
     }
 
+    /// What an open refused with permission denied says: the group's modes, when the file is
+    /// there without them (the user that runs as the driver never gets as far as `check_file`),
+    /// else [`Self::denied`].
+    fn refused(&self, e: &std::io::Error) -> String {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(self.path) {
+            Ok(m) if m.is_file() && m.mode() & 0o060 != 0o060 => {
+                self.unusable("is not readable and writable by its group")
+            }
+            _ => self.denied(e),
+        }
+    }
+
     /// The folder: a real folder (not a link), `owner`'s, sticky, the group's in full (a driver
     /// reaches the file through it), nothing for others, and the group when given.
     fn check_folder(&self) -> Result<(), String> {
@@ -328,7 +341,7 @@ impl ServerLockAt<'_> {
                 Some(nix::libc::ENOENT) => self.unusable("does not exist"),
                 Some(nix::libc::ELOOP) => self.unusable("is a link"),
                 Some(nix::libc::ENXIO) => self.unusable("is not a plain file"),
-                Some(nix::libc::EACCES) => self.denied(&e),
+                Some(nix::libc::EACCES) => self.refused(&e),
                 _ => self.unusable(&format!("cannot be opened: {e}")),
             })?;
         self.check_file(&f)?;

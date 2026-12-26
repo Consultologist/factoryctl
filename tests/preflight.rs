@@ -2136,7 +2136,8 @@ fn server_lock_group_modes_refuse() {
 }
 
 /// Permission denied on the server lock: the driver user's group and a new login, not the
-/// tmpfiles hint. (Root opens any file, so there is nothing to see as root.)
+/// tmpfiles hint. At `0060` the owner, as the tests run, is denied while the group's modes are
+/// whole. (Root opens any file, so there is nothing to see as root.)
 #[test]
 fn server_lock_denied_names_the_group() {
     use std::os::unix::fs::PermissionsExt;
@@ -2144,7 +2145,7 @@ fn server_lock_denied_names_the_group() {
         return;
     }
     let w = World::new();
-    std::fs::set_permissions(&w.server_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(&w.server_lock, std::fs::Permissions::from_mode(0o060)).unwrap();
     let (errs, gh) = w.refused();
     named(
         &errs,
@@ -2161,4 +2162,33 @@ fn server_lock_denied_names_the_group() {
         "{errs:#?}"
     );
     assert!(gh.calls().is_empty(), "GitHub was read");
+}
+
+/// Permission denied on a server lock that also lacks a group mode (`0600` as the driver user
+/// meets it on a server): the modes' words and the tmpfiles hint, not the group membership.
+/// (Root opens any file, so there is nothing to see as root.)
+#[test]
+fn server_lock_denied_without_the_group_modes_names_them() {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    for mode in [0o000, 0o040] {
+        let w = World::new();
+        std::fs::set_permissions(&w.server_lock, std::fs::Permissions::from_mode(mode)).unwrap();
+        let (errs, gh) = w.refused();
+        named(
+            &errs,
+            &[
+                "server lock",
+                "is not readable and writable by its group",
+                "systemd-tmpfiles",
+            ],
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("factoryctl-drivers (`")),
+            "{mode:o}: {errs:#?}"
+        );
+        assert!(gh.calls().is_empty(), "{mode:o}: GitHub was read");
+    }
 }

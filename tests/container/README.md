@@ -29,8 +29,10 @@ plan 2's, J7, WT and NS, or 0.4.0 plan 3's, SL1 to SL4, CV1 to CV5, and the two 
 to B5, or 0.4.0 plan 4's, SL5, the server lock's modes), and every
 connection prints the raw lines it received (indented, after `|`).
 
-**Last run: 2026-12-26, on `build-0.4.0-release` (0.4.0 plan 4, Task 3: SL5, the server lock at
-`0600` and `0640`), 580 rows pass and 1 skipped (X5's Node; row 13 not run), in about 50 minutes,
+**Last run: 2026-12-26, on `build-0.4.0-release` (0.4.0 plan 4's final review: SL5's refusals
+name the group's modes), 580 rows pass and 1 skipped (X5's Node; row 13 not run), on Ubuntu
+26.04.1 with systemd 259.9. Before it: 2026-12-26, on `build-0.4.0-release` (0.4.0 plan 4, Task 3:
+SL5, the server lock at `0600` and `0640`), 580 rows pass and 1 skipped (X5's Node; row 13 not run), in about 50 minutes,
 on Ubuntu 26.04.1 with systemd 259.9. Before it: 2026-12-26, on `build-0.4.0-plan-3` after `9c18c0b` (0.4.0 plan 3, Task 6: two
 builds installed for every row, `par` beside `m39` on the test version `0.0.0-test`, the binary
 built with `test-versions`; O1 rewritten as "two configs accepted", B0 to B5 added, and the m40 and
