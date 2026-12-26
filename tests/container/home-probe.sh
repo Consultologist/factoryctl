@@ -50,6 +50,7 @@ printf '[Socket]\nListenStream=/run/factoryctl/placeholder.sock\nAccept=yes\nSoc
     >"$CTX/factoryctl-session-m39.socket"
 printf '[Service]\nExecStart=/bin/false\nStandardInput=socket\n' >"$CTX/factoryctl-session-m39@.service"
 printf 'placeholder: not the stub claude\n' >"$CTX/claude-stub"
+printf 'placeholder: not the stub claude\n' >"$CTX/claude-stub-host"
 docker build --quiet -t "$IMAGE" -f "$HERE/Dockerfile" "$CTX" >/dev/null
 
 say "== starting systemd in the container"

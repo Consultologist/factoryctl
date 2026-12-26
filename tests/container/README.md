@@ -27,7 +27,10 @@ to PL4, IM and BC, and plan 3's, J1 to J6, PN1 to PN4, E11 to E13, SK, US, LG an
 plan 2's, J7, WT and NS), and every
 connection prints the raw lines it received (indented, after `|`).
 
-**Last run: 2026-12-25, on `build-0.4.0-plan-2` at `2f6e443` (0.4.0 plan 2, the final review's
+**Last run: 2026-12-26, on `build-0.4.0-plan-3` after `0c374bd` (0.4.0 plan 3, Task 5, #86: the
+build's own Claude Code bound over `/usr/bin/claude`, rows CV1 to CV5), 549 rows pass and 1 skipped
+(X5's Node; row 13 not run), in about 50 minutes, on Ubuntu 26.04.1 with systemd 259.9. Before it:
+2026-12-25, on `build-0.4.0-plan-2` at `2f6e443` (0.4.0 plan 2, the final review's
 fixes: row 12 checks `--effort` right after factoryctl's own flags, before `claude_args`; the
 update's answer is read on the third line, after the line naming what it did to the worktree, which
 C1 and WT check), 531 rows pass and 1 skipped (X5's Node; row 13 not run), in about 50 minutes, on
@@ -158,7 +161,10 @@ whole). Then `doctor`'s `claude login` and `organisation policy` must pass with 
 - what `doctor`'s root half reads, from Ubuntu: `sudo` and `sudo-rs` (the alternative
   `/usr/bin/sudo` points at `sudo-rs` by default), `cron` and `at` as their packages ship them;
 - the tools a session runs, root-owned: `git`, `ssh`, `gh`, `gpg` from Ubuntu, and the stub
-  `claude` at `/usr/bin/claude`, a compiled program (`claude-stub.rs`): it prints two
+  `claude` (0.4.0, #86: the build's own program at `/opt/factoryctl/claude/2.1.330/usr/bin/claude`,
+  where `setup` unpacks it, which the session unit binds read-only over `/usr/bin/claude`; at
+  `/usr/bin/claude` itself, the package's place, a second build of the stub whose `--version` says
+  2.1.200, so a session that sees 2.1.330 saw the bind), a compiled program (`claude-stub.rs`): it prints two
   stream-json lines (the first with its uid, user and folder; the second with the SHA-256 and
   length of its stdin, the request's body, and which of the prompt's paragraphs it has), counts its runs in
   `~builder/Projects/.stub-runs.log`, runs `/etc/stub-claude-actions` (root's, written by `run.sh`
@@ -327,6 +333,28 @@ IPC and `/dev/shm` (D8).
   so the row prints `SKIP` (to verify on the server, with real Claude Code).
 - **X6** a drop-in's `ExecStartPre=+`, after the root step, records the mounts it sees: the tmpfs
   home and `~/Projects`, and row 9's comparison of the template and `.git` content still holds.
+
+## The build's own Claude Code (0.4.0 plan 3, #86: CV1 to CV5)
+
+- **CV1** (with X5's session) outside a session `/usr/bin/claude --version` says 2.1.200 (the
+  package's place); inside, `/usr/bin/claude --version` run by the stub's actions (a nested
+  `claude`) and `claude --version` by name on the unit's `PATH` both say 2.1.330, the build's
+  `[sessions] claude_version`; `/usr/bin/claude` is a mount point there, and not writable.
+- **CV2** the installed unit names `/usr/bin/claude` on one line,
+  `BindReadOnlyPaths=/opt/factoryctl/claude/2.1.330/usr/bin/claude:/usr/bin/claude` (no `-`).
+- **CV3** the program and every folder down to it are `root:root` and `0755`; the build user
+  cannot write, replace or add to it, nor make another version's folder.
+- **CV4** with the 2.1.200 stub copied into the program's place, a session: the root step answers
+  `ready`, the wrapper's line refuses it (`/usr/bin/claude --version reports "2.1.200", not the
+  build's [sessions] claude_version "2.1.330"`), the exit line says `exit 1`, and no `claude` runs;
+  with the program put back,
+  a session runs.
+- **CV5** `doctor m39` as root shows `✓ claude version: 2.1.330 (<program>)`; with a copy at
+  `/usr/local/bin/claude` it shows `✗ tools`, naming it.
+
+Two builds on two versions are shown by the unit tests (`tests/units.rs`,
+`service_binds_the_builds_claude`, and with `--features test-versions`
+`two_builds_on_two_versions`); Task 6 adds a second build to the container.
 
 ## The managed settings rows (0.2.0, Task 7: M1 to M4, W)
 

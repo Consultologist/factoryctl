@@ -21,6 +21,8 @@ SOCK=/run/factoryctl/session-m39.sock
 STATE=/home/driver/.local/state/factoryctl/m39
 TEMPLATE=/etc/factoryctl/templates/m39
 CREDS=/etc/factoryctl/credentials/m39
+# The build's own Claude Code (0.4.0, #86): `[sessions] claude_version`'s program.
+CLAUDE_PROGRAM=/opt/factoryctl/claude/2.1.330/usr/bin/claude
 WORK=$(mktemp -d)
 FAILS=0
 PASSES=0
@@ -136,6 +138,7 @@ wait_minutes = 60
 limit_wait_hours = 192
 claude_args = []
 stop_on_skill_choice = false
+claude_version = "2.1.330"
 
 [home]
 binds = ["/home/builder/Projects"]
@@ -203,6 +206,11 @@ EOF
 cp "$HERE/claude-stub.rs" "$RENDER/src/bin/claude-stub.rs"
 CARGO_TARGET_DIR="$REPO/target/container-render" \
     cargo run --quiet --bin render-units --manifest-path "$RENDER/Cargo.toml" -- "$CTX" "$CTX"
+# Two stubs (0.4.0, #86): one that says 2.1.200, for /usr/bin/claude (the package's place, which
+# the session unit covers), then the build's own, 2.1.330, for /opt/factoryctl/claude/2.1.330.
+CLAUDE_STUB_VERSION=2.1.200 CARGO_TARGET_DIR="$REPO/target/container-render" \
+    cargo build --quiet --bin claude-stub --manifest-path "$RENDER/Cargo.toml"
+cp "$REPO/target/container-render/debug/claude-stub" "$CTX/claude-stub-host"
 CARGO_TARGET_DIR="$REPO/target/container-render" \
     cargo build --quiet --bin claude-stub --manifest-path "$RENDER/Cargo.toml"
 cp "$REPO/target/container-render/debug/claude-stub" "$CTX/claude-stub"
@@ -2059,6 +2067,9 @@ say "dev $(ls /dev | tr '\n' ' ')"
 say "shm-mount $(findmnt -n -o FSTYPE --target /dev/shm)"
 say "mqueue-ls $(ls -A /dev/mqueue 2>&1 | tr '\n' ' ')"
 say "claude-version $(/usr/bin/claude --version 2>&1)"
+say "claude-by-name $(claude --version 2>&1)"
+say "claude-bound $(findmnt -n -o TARGET --mountpoint /usr/bin/claude 2>&1)"
+say "claude-writable $(test -w /usr/bin/claude && echo yes || echo no)"
 say "sh $(/bin/sh -c 'echo ok' 2>&1)"
 say "devices $(head -c 8 /dev/urandom | wc -c) $(head -c 8 /dev/zero | wc -c) $(echo x > /dev/null && echo null-ok)"
 if command -v node >/dev/null 2>&1; then say "node $(node --version 2>&1)"; else say "node absent"; fi
@@ -2085,6 +2096,11 @@ say "   the session's /dev: $(act x4a dev)"
 say "   its /dev/shm: $(act x4a shm-mount); /dev/mqueue: $(act x4a mqueue-ls); node: $(act x4a node)"
 check "X5. claude --version and /bin/sh run under the unit" \
     [ "$(act x4a claude-version) / $(act x4a sh)" = "2.1.330 (Claude Code) / ok" ]
+# CV1 (0.4.0, #86, choice 5): the build's program is what a session and a nested claude see as
+# /usr/bin/claude, and by name on the unit's PATH; outside the unit, /usr/bin/claude is the
+# package's place, here a stub that says 2.1.200.
+check "CV1. outside a session /usr/bin/claude says 2.1.200; inside, /usr/bin/claude (a nested claude) and claude by name say the build's 2.1.330, a mount point, not writable" \
+    [ "$(in_c /usr/bin/claude --version) | $(act x4a claude-version) | $(act x4a claude-by-name) | $(act x4a claude-bound) | $(act x4a claude-writable)" = "2.1.200 (Claude Code) | 2.1.330 (Claude Code) | 2.1.330 (Claude Code) | /usr/bin/claude | no" ]
 check "X5. /dev/urandom, /dev/zero and /dev/null work under PrivateDevices=yes" [ "$(act x4a devices)" = "8 8 null-ok" ]
 if [ "$(act x4a node)" = absent ]; then
     skip "X5. node --version under the unit: the image has no Node (to verify on the server)"
@@ -2101,6 +2117,54 @@ check "X6. the root step's context still sees the session's mounts (the tmpfs ho
 check "X6. and the same template and .git content as the session (row 9's comparison)" views_equal
 as_root "rm -f $DROPINS/x6.conf /run/x6-rootmounts; systemctl daemon-reload"
 set_actions <<<"$DEFAULT_ACTIONS"
+
+# ---------------------------------------------------------------------------------------------
+# 0.4.0, #86 (choice 5): the build's own Claude Code. CV2: the unit binds the program, read-only,
+# with no "-". CV3: root's, and the build user cannot write it or its folders. CV4: with another
+# version in the program's place, the wrapper refuses before any claude runs. CV5: doctor reads
+# the build's program, and a /usr/local/bin/claude is a ✗.
+say "== the build's own Claude Code (0.4.0, #86: CV2 to CV5)"
+check "CV2. the unit binds the build's program over /usr/bin/claude, read-only, once, with no \"-\"" \
+    sh -c "[ \"\$(docker exec '$NAME' grep -c /usr/bin/claude /etc/systemd/system/factoryctl-session-m39@.service)\" = 1 ] &&
+        docker exec '$NAME' grep -qxF 'BindReadOnlyPaths=$CLAUDE_PROGRAM:/usr/bin/claude' /etc/systemd/system/factoryctl-session-m39@.service"
+cv3_owners=$(in_c stat -c '%n %U:%G %a' /opt/factoryctl /opt/factoryctl/claude /opt/factoryctl/claude/2.1.330 \
+    /opt/factoryctl/claude/2.1.330/usr /opt/factoryctl/claude/2.1.330/usr/bin "$CLAUDE_PROGRAM" | tr '\n' ' ')
+say "   $cv3_owners"
+cv3_write() {
+    ! as_builder "test -w $CLAUDE_PROGRAM" && ! as_builder "printf x >> $CLAUDE_PROGRAM" 2>/dev/null &&
+        ! as_builder "touch /opt/factoryctl/claude/2.1.330/usr/bin/x" 2>/dev/null &&
+        ! as_builder "mv $CLAUDE_PROGRAM /opt/factoryctl/claude/2.1.330/usr/bin/y" 2>/dev/null &&
+        ! as_builder "mkdir /opt/factoryctl/claude/9.9.9" 2>/dev/null &&
+        [ "$(in_c /usr/bin/sha256sum "$CLAUDE_PROGRAM" | cut -c1-64)" = "$(in_c /usr/bin/sha256sum /root/cv-program 2>/dev/null | cut -c1-64)" ]
+}
+as_root "cp -p $CLAUDE_PROGRAM /root/cv-program"
+check "CV3. the program and each folder down to it root:root, not writable by group or others" \
+    [ "$cv3_owners" = "/opt/factoryctl root:root 755 /opt/factoryctl/claude root:root 755 /opt/factoryctl/claude/2.1.330 root:root 755 /opt/factoryctl/claude/2.1.330/usr root:root 755 /opt/factoryctl/claude/2.1.330/usr/bin root:root 755 $CLAUDE_PROGRAM root:root 755 " ]
+check "CV3. the build user cannot write, replace or add to it, nor add a version" cv3_write
+# CV4: the package's stub (2.1.200) in the build's program's place.
+as_root "cp -p /usr/bin/claude $CLAUDE_PROGRAM"
+r0=$(runs)
+session cv4
+check "CV4. another version in the program's place: the root step answers ready, the wrapper's line refuses it, naming both versions, then the exit line (exit 1)" \
+    sh -c '[ "$(wc -l < "$1")" = 3 ] && head -n1 "$1" | grep -qxF "factoryctl: ready" &&
+        sed -n 2p "$1" | grep -q "^factoryctl: refused /usr/bin/claude --version reports \"2.1.200\", not the build.s \[sessions\] claude_version \"2.1.330\"" &&
+        tail -n1 "$1" | grep -qxF "factoryctl: exit 1"' _ "$WORK/cv4.out"
+check "CV4. and no claude ran" [ "$(runs)" = "$r0" ]
+as_root "cp -p /root/cv-program $CLAUDE_PROGRAM"
+r0=$(runs)
+session cv4-back
+check "CV4. the build's program back: the session runs" \
+    [ "$(first cv4-back) $(last cv4-back) $(runs)" = "factoryctl: ready factoryctl: exit 0 $((r0 + 1))" ]
+in_c factoryctl doctor m39 >"$WORK/cv5-doctor.out" 2>&1 || true
+say "   doctor m39, the claude rows: $(grep -E '^. (claude version|tools)' "$WORK/cv5-doctor.out" | tr '\n' '|')"
+check "CV5. doctor m39 as root: ✓ claude version names the build's program" \
+    grep -qxF "✓ claude version: 2.1.330 ($CLAUDE_PROGRAM)" "$WORK/cv5-doctor.out"
+as_root "cp /usr/bin/claude /usr/local/bin/claude"
+in_c factoryctl doctor m39 >"$WORK/cv5-local.out" 2>&1 || true
+as_root "rm -f /usr/local/bin/claude"
+check "CV5. a /usr/local/bin/claude: ✗ tools, naming it" \
+    grep -q "^✗ tools: /usr/local/bin/claude exists" "$WORK/cv5-local.out"
+as_root "rm -f /root/cv-program"
 
 # ---------------------------------------------------------------------------------------------
 # 0.2.0, Task 7: each build's own managed settings, mounted read-only over /etc/claude-code in its
@@ -4675,10 +4739,11 @@ if [ -n "$REAL_TOKEN" ]; then
     withdraw
     check "13. the template's model, accepted (with the stub)" first_has real-accept "factoryctl: accepted"
     main_before=$(docker exec -u git "$NAME" git -C /home/git/example/m39.git rev-parse main)
-    docker cp "$REAL_CLAUDE" "$NAME:/usr/bin/claude"
-    as_root 'chown root:root /usr/bin/claude && chmod 0755 /usr/bin/claude && rm -f /etc/stub-claude-actions /etc/stub-claude-exit'
+    # The build's own program (0.4.0, #86): the real one must be the config's 2.1.330.
+    docker cp "$REAL_CLAUDE" "$NAME:$CLAUDE_PROGRAM"
+    as_root "chown root:root $CLAUDE_PROGRAM && chmod 0755 $CLAUDE_PROGRAM && rm -f /etc/stub-claude-actions /etc/stub-claude-exit"
     docker exec -i "$NAME" sh -c "umask 077 && cat > $CREDS/claude-token" <"$REAL_TOKEN"
-    say "   claude: $(in_c /usr/bin/claude --version 2>&1 | head -n1)"
+    say "   claude: $(in_c "$CLAUDE_PROGRAM" --version 2>&1 | head -n1)"
     # Outside a session, no Claude Code is under the guard: the build's managed settings are
     # mounted at /etc/claude-code in its sessions only (0.2.0, Task 7).
     check "13. outside a session, /etc/claude-code holds no factoryctl guard hook" \
