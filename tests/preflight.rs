@@ -107,7 +107,7 @@ impl ProcessProbe for FakeProbe {
         self.calls.set(self.calls.get() + 1);
         self.answer.clone()
     }
-    fn claude_version(&self) -> Result<Option<String>, String> {
+    fn claude_version(&self, _program: &std::path::Path) -> Result<Option<String>, String> {
         self.version.borrow().clone()
     }
     fn user_manager(&self, user: &str) -> factoryctl::user_manager::Facts {
@@ -1675,9 +1675,9 @@ fn credentials_missing_folder_names_init_credentials() {
     }
 }
 
-/// Only a tested version passes `run`'s check, equal as a string; any other (newer, older, a
-/// pre-release, `2.1` for `2.1.0`) or an answer that cannot be read is refused with the install
-/// line. A record left by 0.1.0's `accept claude-version` changes nothing.
+/// Only the build's own version passes `run`'s check, equal as a string; any other (newer, older,
+/// a pre-release, `2.1` for `2.1.0`) or an answer that cannot be read is refused naming the build's
+/// program and the step that unpacks it (0.4.0, #86). A record left by 0.1.0's `accept claude-version` changes nothing.
 #[test]
 fn claude_version_row() {
     let w = World::new();
@@ -1685,7 +1685,9 @@ fn claude_version_row() {
     w.starter.push_doctor(Ok((vec![], 0)));
     let gh = good_gh(&w.cfg, &GhOpts::default());
     w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ()).unwrap();
-    let install = format!("sudo apt install claude-code={}", newest().apt);
+    // The build's own program, and the step that unpacks it (0.4.0, #86).
+    let install = "factoryctl setup m39";
+    let program = "/opt/factoryctl/claude/2.1.330/usr/bin/claude";
     // An old acceptance record for a newer version: still refused.
     std::fs::create_dir_all(&w.accepted).unwrap();
     std::fs::write(w.accepted.join("m39"), "99.0.0\n").unwrap();
@@ -1709,7 +1711,7 @@ fn claude_version_row() {
         let (errs, _) = w.refused();
         assert!(
             errs.iter()
-                .any(|e| e.contains(want) && e.contains(&install) && e.contains("apt-mark hold")),
+                .any(|e| e.contains(want) && e.contains(install) && e.contains(program)),
             "row {row}: {errs:#?}"
         );
         assert!(

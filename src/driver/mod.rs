@@ -1511,6 +1511,7 @@ fn announced(
             request_bytes,
             send_buffer,
             effort,
+            claude_version: Some(d.cfg.sessions.claude_version.clone()),
         },
     )?;
     // 7. the session.
@@ -2293,25 +2294,14 @@ pub fn record_setup_failure(
     }
 }
 
-/// The installed Claude Code is one of the tested versions (docs/04): `Err` is the sentence for
-/// the owner. A version that cannot be read fails too, with the same install line.
+/// The build's own Claude Code (0.4.0, #86: its `[sessions] claude_version`, unpacked under
+/// `/opt/factoryctl/claude`) reports that version (docs/04): `Err` is the sentence for the owner.
+/// A version that cannot be read, a program missing or unsafe, and a missing `/usr/bin/claude`
+/// fail too.
 fn claude_version_ok(d: &Driver) -> Result<(), String> {
-    let installed = match d.probe.claude_version() {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            return Err(format!(
-                "Claude Code's --version printed no version. Install a tested one: {}.",
-                crate::claude_version::install_line()
-            ));
-        }
-        Err(e) => {
-            return Err(format!(
-                "cannot tell Claude Code's version: {e}. Install a tested one: {}.",
-                crate::claude_version::install_line()
-            ));
-        }
-    };
-    crate::claude_version::allowed(&installed)
+    let version = &d.cfg.sessions.claude_version;
+    let program = crate::claude_version::claude_program(version);
+    crate::claude_version::build_program_ok(&d.cfg.name, version, d.probe.claude_version(&program))
 }
 
 /// The order before every session (0.3.0, #72): no user manager of the build user, the installed

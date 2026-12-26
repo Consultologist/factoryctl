@@ -515,6 +515,7 @@ wait_minutes = 60
 limit_wait_hours = 192
 claude_args = []
 stop_on_skill_choice = false
+claude_version = "2.1.330"
 
 [home]
 binds = ["/home/builder/Projects"]
@@ -609,6 +610,7 @@ wait_minutes = 30
 limit_wait_hours = 192
 claude_args = []
 stop_on_skill_choice = false
+claude_version = "2.1.330"
 
 [home]
 binds = ["/home/builder/Projects"]

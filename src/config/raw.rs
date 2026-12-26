@@ -162,6 +162,9 @@ pub struct RawSessions {
     /// Absent: the server's, from factoryctl's own settings.
     #[serde(default)]
     pub effort: Option<super::Effort>,
+    /// The Claude Code version the sessions run (0.4.0, #86): required, no default. Its absence
+    /// is refused by name before the parse ([`super::refuse_missing_claude_version`]).
+    pub claude_version: String,
 }
 
 #[derive(Debug, Deserialize)]

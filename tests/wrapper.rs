@@ -2914,7 +2914,11 @@ fn session_runs_no_git() {
         &Body::default(),
         Effort::High,
     );
-    assert_eq!(w.argvs, [claude.join(" ")]);
+    // The version check first (0.4.0, #86), then the session's claude.
+    assert_eq!(
+        w.argvs,
+        [format!("{prefix}claude --version"), claude.join(" ")]
+    );
     let calls = fake.calls.borrow();
     let last = calls.last().unwrap();
     // In the area's worktree (0.4.0, #121).
@@ -3712,14 +3716,15 @@ fn tokens_in_claude_env_only_after_checks() {
         .iter()
         .map(|c| c.argv.split(' ').next().unwrap())
         .collect();
-    let want: Vec<String> = ["gpg", "claude"]
+    // gpg, the version check (0.4.0, #86), then the session's claude.
+    let want: Vec<String> = ["gpg", "claude", "claude"]
         .iter()
         .map(|n| format!("{prefix}{n}"))
         .collect();
     assert_eq!(firsts, want);
     for c in calls.iter() {
         assert!(!MARKERS.iter().any(|m| c.argv.contains(m)), "{}", c.argv);
-        if c.argv.starts_with(&format!("{prefix}claude ")) {
+        if c.argv.starts_with(&format!("{prefix}claude ")) && !is_version_check(&c.argv) {
             assert_eq!(c.var("CLAUDE_CODE_OAUTH_TOKEN"), Some(CLAUDE_TOKEN));
             assert_eq!(c.var("GH_TOKEN"), Some(GH_TOKEN));
         } else {
@@ -5587,4 +5592,105 @@ fn session_effort_from_the_two_files() {
         );
         assert!(!w.argvs.iter().any(|a| a.contains("claude")), "{row}");
     }
+}
+
+// ---- the build's own Claude Code (0.4.0, #86, choice 5) ----
+
+/// Before `claude` starts, the wrapper runs `/usr/bin/claude --version` inside the unit (the
+/// build's program, bound there) and refuses any other version than the build's: another
+/// version, tested or not, a pre-release, no version, a failed run, a timeout. Nothing else runs,
+/// no token is placed in a child's environment, and the refusal names both.
+#[test]
+fn session_refused_when_claude_reports_another_version() {
+    let rows: [(&str, Ans, &[&str]); 6] = [
+        (
+            "another version",
+            Ans::Code(0, "2.1.331 (Claude Code)\n"),
+            &["\"2.1.331\"", "\"2.1.330\""],
+        ),
+        (
+            "the test stub",
+            Ans::Code(0, "0.0.0-test (Claude Code)\n"),
+            &["\"0.0.0-test\"", "\"2.1.330\""],
+        ),
+        (
+            "a pre-release",
+            Ans::Code(0, "2.1.330-beta (Claude Code)\n"),
+            &["2.1.330-beta"],
+        ),
+        ("no version", Ans::Code(0, ""), &["no version"]),
+        ("a failed run", Ans::Code(3, "boom"), &["exit 3"]),
+        ("a timeout", Ans::Hang, &["timed out"]),
+    ];
+    for (name, answer, want) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Fake::raw(move |argv| {
+            if is_version_check(argv) {
+                answer.clone()
+            } else {
+                Ans::Code(0, "")
+            }
+        });
+        let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+        assert_eq!(w.code, 1, "{name}: {:?}", w.out);
+        assert_eq!(w.argvs.len(), 1, "{name}: {:?}", w.argvs);
+        assert!(is_version_check(&w.argvs[0]), "{name}: {:?}", w.argvs);
+        let line = w.out.lines().last().unwrap_or_default();
+        assert!(
+            line.starts_with("factoryctl: refused ") && line.contains("/usr/bin/claude"),
+            "{name}: {line:?}"
+        );
+        for n in want {
+            assert!(line.contains(n), "{name}: {n:?} not in {line:?}");
+        }
+        // No token in the version check's environment.
+        let calls = fake.calls.borrow();
+        assert!(
+            calls[0]
+                .env
+                .iter()
+                .all(|(k, _)| k != "CLAUDE_CODE_OAUTH_TOKEN" && k != "GH_TOKEN"),
+            "{name}: {:?}",
+            calls[0].env
+        );
+    }
+}
+
+/// The build's version passes, and only then does `claude -p` run, after the check.
+#[test]
+fn session_runs_after_the_version_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(|_| Ans::Code(0, ""));
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+    assert_eq!(w.code, 0, "{:?}", w.out);
+    assert_eq!(w.argvs.len(), 2, "{:?}", w.argvs);
+    assert!(is_version_check(&w.argvs[0]), "{:?}", w.argvs);
+    assert!(w.argvs[1].contains("claude -p"), "{:?}", w.argvs);
+    assert!(fake.calls.borrow()[0].timeout.is_some());
+}
+
+/// A doctor request runs `claude` too (`claude doctor`, `claude auth status`): refused the same
+/// way. An update request runs no `claude`, so no version check.
+#[test]
+fn doctor_checks_the_version_update_does_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::raw(|argv| {
+        if is_version_check(argv) {
+            Ans::Code(0, "2.1.331 (Claude Code)\n")
+        } else {
+            Ans::Code(0, "")
+        }
+    });
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"doctor m39\n", &fake);
+    assert_eq!(w.code, 1, "{:?}", w.out);
+    assert_eq!(w.argvs.len(), 1, "{:?}", w.argvs);
+    assert!(w.out.contains("\"2.1.331\""), "{:?}", w.out);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::raw(|argv| {
+        assert!(!is_version_check(argv), "{argv}");
+        Ans::Code(0, "")
+    });
+    let _ = wrap(tmp.path(), Some("m39"), 1001, b"update m39 03\n", &fake);
+    assert!(!fake.argvs().iter().any(|a| is_version_check(a)));
 }

@@ -129,6 +129,7 @@ const CONVERSION: &[&str] = &[
     "[areas] stop_on_plan_change",
     "[guard] skills_refused",
     "[sessions] stop_on_skill_choice",
+    "[sessions] claude_version",
     "[areas.plans]",
     "true or false",
     "\"owner\" or \"session\"",
@@ -3129,4 +3130,87 @@ mod effort {
         );
         assert_eq!(parse_tool(&text, Path::new("t")).unwrap(), set);
     }
+}
+
+// ---- [sessions] claude_version (0.4.0, #86, choices 4 and 7) ----
+
+/// The key missing is refused by name, with docs/08's upgrade step, and no default: not even
+/// with every other key right, and before the parser's own "missing field".
+#[test]
+fn claude_version_missing_refused_by_name() {
+    let text = edit("claude_version = \"2.1.330\"\n", "");
+    let e = problem(&text);
+    for want in [
+        "[sessions] claude_version",
+        "2.1.330",
+        "/usr/share/doc/factoryctl/docs/08-distribution.md",
+        "Upgrading from 0.3.0 to 0.4.0",
+    ] {
+        assert!(e.contains(want), "{want:?} missing from {e}");
+    }
+    assert!(!e.contains("missing field"), "{e}");
+}
+
+/// A version this factoryctl was not tested with is refused, naming the tested ones; the match is
+/// on the string, so `2.1` or `2.1.330 ` is no tested version.
+#[test]
+fn claude_version_not_tested_refused() {
+    for v in [
+        "2.1.331",
+        "2.1",
+        "2.1.330 ",
+        "latest",
+        "",
+        "2.1.330-1",
+        "../2.1.330",
+    ] {
+        let text = edit(
+            "claude_version = \"2.1.330\"",
+            &format!("claude_version = {}", toml::Value::String(v.to_string())),
+        );
+        let e = problem(&text);
+        assert!(
+            e.contains("sessions.claude_version")
+                && e.contains(&factoryctl::claude_version::tested_list()),
+            "{v:?}: {e}"
+        );
+    }
+    let e = problem(&edit("claude_version = \"2.1.330\"", "claude_version = 2"));
+    assert!(e.contains("claude_version"), "{e}");
+}
+
+/// The fixture's version is the build's; with `--features test-versions`, the stub loads too.
+#[test]
+fn claude_version_loads() {
+    assert_eq!(
+        load_text(FIXTURE).unwrap().sessions.claude_version,
+        "2.1.330"
+    );
+    let stub = load_text(&edit(
+        "claude_version = \"2.1.330\"",
+        "claude_version = \"0.0.0-test\"",
+    ));
+    if cfg!(feature = "test-versions") {
+        assert_eq!(stub.unwrap().sessions.claude_version, "0.0.0-test");
+    } else {
+        assert!(stub.is_err());
+    }
+}
+
+/// Another installed config without the key is refused as Task 4's loader reports any bad other
+/// config: `builds_clash`, naming its file.
+#[test]
+fn another_config_without_claude_version_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "m39", FIXTURE);
+    let other = common::par_text(dir.path()).replace("claude_version = \"2.1.330\"\n", "");
+    assert!(!other.contains("claude_version"));
+    write(dir.path(), "par", &other);
+    let e = factoryctl::config::load_with_others(dir.path(), "m39").unwrap_err();
+    assert!(matches!(e, ConfigError::BuildsClash { .. }), "{e}");
+    let e = e.to_string();
+    assert!(
+        e.contains("par.toml") && e.contains("[sessions] claude_version"),
+        "{e}"
+    );
 }

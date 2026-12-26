@@ -28,6 +28,9 @@ const SETTINGS_DIR: &str = "/etc/factoryctl/claude-code/m39";
 const SERVER_MANAGED: &str = "/etc/claude-code/managed-settings.json";
 /// Run by the socket row; checked as every program is before it runs.
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
+/// The build's own Claude Code (0.4.0, #86): `[sessions] claude_version`'s program, which the
+/// session unit binds over `/usr/bin/claude`.
+const PROGRAM: &str = "/opt/factoryctl/claude/2.1.330/usr/bin/claude";
 const TOOLS: [&str; 6] = [
     "/usr/bin/claude",
     "/usr/bin/git",
@@ -129,7 +132,7 @@ impl World {
             0o644,
         );
         w.dir("/etc/factoryctl/credentials/m39", 0o710);
-        for t in TOOLS.iter().chain(&[SYSTEMCTL]) {
+        for t in TOOLS.iter().chain(&[SYSTEMCTL, PROGRAM]) {
             w.file(t, "\x7fELF\x02\x01\x01\0", 0o755);
         }
         w.file(MANAGED, GOOD_MANAGED, 0o644);
@@ -184,8 +187,9 @@ impl World {
     fn install_service(&self, credentials: &[String]) {
         self.file(SERVICE_UNIT, &self.rendered_service(credentials), 0o644);
     }
+    /// What the build's program answers to `--version`.
     fn claude(&mut self, out: &str) {
-        self.runner.answer("/usr/bin/claude --version", 0, out);
+        self.runner.answer(&format!("{PROGRAM} --version"), 0, out);
     }
     fn git_argv(&self) -> String {
         format!(
@@ -228,7 +232,7 @@ impl World {
             now: time::OffsetDateTime::now_utc(),
             uid: 1001,
         };
-        factoryctl::driver::claude_version_in(&sys)
+        factoryctl::driver::claude_version_in(&sys, Path::new(PROGRAM))
     }
     /// The `builds` row (0.4.0, #80) alone, with `in_progress` as the area in progress.
     fn builds(&self, in_progress: Result<Option<String>, String>) -> (String, bool) {
@@ -669,49 +673,61 @@ fn tool_group_writable_fails() {
     assert_fail(&out, "tools", &["/usr/bin/git", "writable"]);
 }
 
-/// Only a tested version passes the row, equal as a string; any other, older or newer, fails
-/// with the install line. A record left by 0.1.0's `accept claude-version` is ignored and named
-/// with a `!`.
+/// The row reads the build's own program (0.4.0, #86), not `/usr/bin/claude`: it passes only when
+/// that program reports the build's `claude_version`, equal as a string; any other, older or
+/// newer, fails naming both, the program and the step that unpacks it. A record left by 0.1.0's
+/// `accept claude-version` is ignored and named with a `!`.
 #[test]
-fn claude_old_fails() {
-    let install = format!(
-        "sudo apt install claude-code={}",
-        factoryctl::claude_version::newest().apt
-    );
+fn claude_version_row_reads_the_builds_program() {
+    let unpack = "factoryctl setup m39";
     let mut w = World::new();
     w.claude("2.1.200 (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(failed);
-    assert_fail(&out, "claude version", &["2.1.200", "2.1.330", &install]);
+    assert_fail(
+        &out,
+        "claude version",
+        &["2.1.200", "2.1.330", PROGRAM, unpack],
+    );
 
     w.claude("2.1.330 (Claude Code)\n");
     let (out, _) = w.rows();
     assert_pass(&out, "claude version");
+    assert!(
+        out.lines()
+            .any(|l| l == format!("✓ claude version: 2.1.330 ({PROGRAM})")),
+        "{out}"
+    );
     assert!(!out.contains("! claude version"), "{out}");
+    // The server's /usr/bin/claude is not asked its version: only the build's program is.
+    assert!(
+        !w.runner
+            .calls()
+            .iter()
+            .any(|c| c == "/usr/bin/claude --version"),
+        "{:?}",
+        w.runner.calls()
+    );
 
-    // Newer than the tested version: a failure, naming the install line, not acceptance.
+    // Newer than the build's version: a failure, not acceptance.
     w.claude("2.1.400 (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(failed, "{out}");
-    assert_fail(
-        &out,
-        "claude version",
-        &["2.1.400", "2.1.330", &install, "apt-mark hold claude-code"],
-    );
+    assert_fail(&out, "claude version", &["2.1.400", "2.1.330", unpack]);
     assert!(!out.contains("accept claude-version <"), "{out}");
 
     // An old acceptance record for it: still a failure, and a `!` naming the record.
     w.file("/etc/factoryctl/claude-version/m39", "2.1.400\n", 0o644);
     let (out, failed) = w.rows();
     assert!(failed, "{out}");
-    assert_fail(&out, "claude version", &["2.1.400", &install]);
+    assert_fail(&out, "claude version", &["2.1.400"]);
     assert!(
         out.lines().any(|l| l.starts_with("! claude version: ")
             && l.contains("/etc/factoryctl/claude-version/m39")
             && l.contains("ignored")),
         "{out}"
     );
-    // With the tested version the row passes, and the `!` stays until the record goes.
+    // With the build's version the row passes, and the `!` stays until the record goes.
     w.claude("2.1.330 (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(!failed, "{out}");
@@ -729,30 +745,22 @@ fn claude_old_fails() {
 }
 
 /// A pre-release goes through the real parsing to the exact match: doctor's row, and the
-/// driver's probe (`run`'s and the driver's check), name it, the tested list and the install line.
+/// driver's probe (`run`'s and the driver's check), name it.
 #[test]
 fn claude_pre_release_is_named() {
-    let list = factoryctl::claude_version::tested_list();
-    let install = factoryctl::claude_version::install_line();
     let mut w = World::new();
     w.claude("2.1.331-beta (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(failed, "{out}");
-    assert_fail(&out, "claude version", &["2.1.331-beta", &list, &install]);
+    assert_fail(&out, "claude version", &["2.1.331-beta", "2.1.330"]);
     let got = w.driver_probe();
     assert_eq!(got, Ok(Some("2.1.331-beta".to_string())));
-    let e = factoryctl::claude_version::allowed("2.1.331-beta").unwrap_err();
-    assert!(
-        e.contains("2.1.331-beta") && e.contains(&list) && e.contains(&install),
-        "{e}"
-    );
 }
 
-/// An answer that is no version, or nothing at all, still fails, naming the install line; never
-/// a pass.
+/// An answer that is no version, or nothing at all, still fails, naming the step that unpacks
+/// the build's version; never a pass.
 #[test]
 fn claude_not_a_version_fails() {
-    let install = factoryctl::claude_version::install_line();
     for answer in ["Claude Code\n", "latest\n", "\n", "   \n", ""] {
         let mut w = World::new();
         w.claude(answer);
@@ -760,29 +768,82 @@ fn claude_not_a_version_fails() {
         w.file("/etc/factoryctl/claude-version/m39", "99.0.0\n", 0o644);
         let (out, failed) = w.rows();
         assert!(failed, "{answer:?}: {out}");
-        assert_fail(&out, "claude version", &[&install]);
+        assert_fail(&out, "claude version", &["factoryctl setup m39"]);
         assert!(!out.contains("✓ claude version"), "{answer:?}: {out}");
         assert!(out.contains("! claude version: "), "{answer:?}: {out}");
         if let Ok(Some(v)) = w.driver_probe() {
-            assert!(
-                factoryctl::claude_version::allowed(&v).is_err(),
-                "{answer:?}"
-            );
+            assert_ne!(v, "2.1.330", "{answer:?}");
         }
     }
 }
 
-/// A copy of Claude Code at /usr/local/bin/claude (where 0.1.0's step put it): a `!`, since the
-/// session's `PATH` puts /usr/local/bin first (review R1-17). A link there counts too.
+/// A tested version that is not unpacked: a `✗` naming the program and the step, and the
+/// driver's probe fails (the session stops `claude_version`, tests/driver_loop.rs).
 #[test]
-fn local_bin_claude_warns() {
+fn claude_not_installed_fails() {
+    let w = World::new();
+    fs::remove_file(w.at(PROGRAM)).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(
+        &out,
+        "claude version",
+        &[PROGRAM, "was not run", "factoryctl setup m39"],
+    );
+    assert!(w.driver_probe().is_err());
+    assert!(w.runner.calls().iter().all(|c| !c.contains("--version")));
+}
+
+/// A program the build user could write (not root's, or writable by group or others, or a
+/// folder on its way so): refused, never run, by doctor and the driver's probe alike.
+#[test]
+fn claude_program_writable_refused() {
+    for (path, mode) in [
+        (PROGRAM, 0o775),
+        (PROGRAM, 0o757),
+        ("/opt/factoryctl/claude/2.1.330/usr/bin", 0o777),
+        ("/opt/factoryctl/claude/2.1.330", 0o775),
+        ("/opt/factoryctl/claude", 0o777),
+    ] {
+        let w = World::new();
+        w.chmod(path, mode);
+        let (out, failed) = w.rows();
+        assert!(failed, "{path}: {out}");
+        assert_fail(
+            &out,
+            "claude version",
+            &[PROGRAM, "writable", "factoryctl setup m39"],
+        );
+        let e = w.driver_probe().unwrap_err();
+        assert!(e.contains("writable"), "{path}: {e}");
+        assert!(w.runner.calls().iter().all(|c| !c.contains("--version")));
+    }
+}
+
+/// `/usr/bin/claude` missing (0.4.0, choice 5): a `✗`, since the unit binds the build's program
+/// over it and systemd would make it; the driver's probe fails too, naming it.
+#[test]
+fn usr_bin_claude_missing_fails() {
+    let w = World::new();
+    fs::remove_file(w.at("/usr/bin/claude")).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "tools", &["/usr/bin/claude", "binds", "claude-code"]);
+    let e = w.driver_probe().unwrap_err();
+    assert!(e.contains("/usr/bin/claude"), "{e}");
+}
+
+/// A copy of Claude Code at /usr/local/bin/claude (where 0.1.0's step put it): a `✗` since 0.4.0
+/// (choice 5), since the session's `PATH` puts /usr/local/bin first, before the build's program
+/// bound over /usr/bin/claude. A link there counts too.
+#[test]
+fn local_bin_claude_fails() {
     let w = World::new();
     w.dir("/usr/local/bin", 0o755);
     w.file("/usr/local/bin/claude", "x", 0o755);
     let (out, failed) = w.rows();
-    assert!(!failed, "{out}");
-    assert_pass(&out, "tools");
-    assert_warn(
+    assert!(failed, "{out}");
+    assert_fail(
         &out,
         "tools",
         &[
@@ -793,16 +854,17 @@ fn local_bin_claude_warns() {
     );
     std::fs::remove_file(w.at("/usr/local/bin/claude")).unwrap();
     std::os::unix::fs::symlink("/nowhere", w.at("/usr/local/bin/claude")).unwrap();
-    let (out, _) = w.rows();
-    assert_warn(&out, "tools", &["/usr/local/bin/claude"]);
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "tools", &["/usr/local/bin/claude"]);
 }
 
 #[test]
 fn claude_cannot_run_fails() {
     let mut w = World::new();
     w.runner.error(
-        "/usr/bin/claude --version",
-        "/usr/bin/claude did not finish in 15 s",
+        &format!("{PROGRAM} --version"),
+        &format!("{PROGRAM} did not finish in 15 s"),
     );
     let (out, _) = w.rows();
     assert_fail(&out, "claude version", &["did not finish in 15 s"]);
@@ -1325,7 +1387,7 @@ fn managed_mcp_list_missing_fails() {
 #[test]
 fn unverified_programs_are_not_run() {
     for (program, row) in [
-        ("/usr/bin/claude", "claude version"),
+        (PROGRAM, "claude version"),
         ("/usr/bin/git", "git system config"),
         (SYSTEMCTL, "socket"),
     ] {

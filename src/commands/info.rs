@@ -5,8 +5,8 @@
 use super::{current_user, not_readable};
 use crate::config::load_build;
 use crate::doctor::probe::{
-    MAX_SYSTEM_FILE, SYSTEMCTL, claude_version, has_build_guard_hook, read_root_file, service_unit,
-    socket_unit, tool_version, unit_enabled, verified,
+    MAX_SYSTEM_FILE, SYSTEMCTL, claude_version, claude_version_at, has_build_guard_hook,
+    read_root_file, service_unit, socket_unit, tool_version, unit_enabled, verified,
 };
 use crate::doctor::sys::Sys;
 use crate::guard::CONFIG_DIR;
@@ -142,8 +142,18 @@ fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<S
                 Err(e) => json!(format!("unknown ({e})")),
             },
         };
+        // The build's own Claude Code (0.4.0, #86), which its session unit binds over
+        // /usr/bin/claude.
+        let program = crate::claude_version::claude_program(&cfg.sessions.claude_version);
+        let program = program.to_string_lossy();
+        let claude = tool(sys, &program, || {
+            claude_version_at(sys, &program)
+                .and_then(|v| v.ok_or("no version in its output".to_string()))
+        });
         all["build"] = json!({
             "name": cfg.name,
+            "claude_version": cfg.sessions.claude_version,
+            "claude": claude,
             "checkout": cfg.checkout,
             "worktrees": cfg.worktrees,
             "base_branch": cfg.base_branch,
@@ -224,6 +234,14 @@ pub fn run(sys: &Sys, build: Option<&str>, json: bool, out: &mut dyn Write) -> R
         ] {
             writeln!(out, "  {label}: {}", text(&b[k])).map_err(io)?;
         }
+        writeln!(
+            out,
+            "  claude ([sessions] claude_version {}): {} {}",
+            text(&b["claude_version"]),
+            text(&b["claude"]["path"]),
+            text(&b["claude"]["version"])
+        )
+        .map_err(io)?;
     }
     Ok(())
 }

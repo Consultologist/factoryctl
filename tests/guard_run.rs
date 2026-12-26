@@ -358,6 +358,24 @@ fn missing_config_dir_refuses() {
     );
 }
 
+/// 0.4.0, #86: a config without `[sessions] claude_version`, or naming a version this factoryctl
+/// was not tested with, does not load, so the guard refuses every call, a Read included: it
+/// never fails open on the new key.
+#[test]
+fn config_without_claude_version_refuses() {
+    for (from, to) in [
+        ("claude_version = \"2.1.330\"\n", ""),
+        ("claude_version = \"2.1.330\"", "claude_version = \"9.9.9\""),
+    ] {
+        let t = Tree::new();
+        let text = common::fixture_text(&t.root);
+        assert!(text.contains(from));
+        fs::write(t.etc().join("m39.toml"), text.replacen(from, to, 1)).unwrap();
+        let ev = event("Read", json!({"file_path": "a"}), &t.wt());
+        assert_refused(&t.eval(&t.etc(), &ev), "claude_version");
+    }
+}
+
 /// Choice 1 (0.4.0): the guard's build is the one its managed hook names, its only argument;
 /// `FACTORYCTL_BUILD`, when set, must equal it, and unset is fine (a nested `claude` run with
 /// `env -u FACTORYCTL_BUILD` stays under its build's rules). Only that build's config is read,

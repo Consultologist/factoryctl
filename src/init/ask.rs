@@ -699,6 +699,12 @@ pub fn questions(build: &str) -> Vec<Question> {
             Kind::OptionalChoice(&config::Effort::WORDS),
         ),
         q(
+            "sessions.claude_version",
+            "The Claude Code version the sessions run, one this factoryctl was tested with, unpacked under /opt/factoryctl/claude (factoryctl setup <build> prints how)",
+            Default::None,
+            Kind::Choice(crate::commands::version::TESTED_CLAUDE_VERSIONS),
+        ),
+        q(
             "notify.method",
             "Notifications",
             Default::None,
@@ -1106,6 +1112,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "claude_args",
             "stop_on_skill_choice",
             "effort",
+            "claude_version",
         ],
     ),
     (

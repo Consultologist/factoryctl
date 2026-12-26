@@ -2327,6 +2327,11 @@ pub fn wrapper(
             &mount_points,
         )?;
         let session = place_credentials(credentials, &home, r, env.tools)?;
+        // The build's own Claude Code (0.4.0, #86, choice 5), last, before any `claude` runs:
+        // what the unit shows as `/usr/bin/claude` must report the build's version.
+        if matches!(req, Request::Session { .. } | Request::Doctor { .. }) {
+            claude_is_the_builds(r, env.tools.claude, &cfg)?;
+        }
         Ok::<_, String>((req, cfg, session, effort))
     })();
     let (req, cfg, session, effort) = match checked {
@@ -2421,6 +2426,53 @@ pub fn wrapper(
             }
             code
         }
+    }
+}
+
+/// `<claude> --version` (`/usr/bin/claude` in production, the build's program as the unit binds
+/// it) reports the build's `[sessions] claude_version`, equal as a string, as its first word
+/// (0.4.0, #86, choice 5): `Err` is the refusal, naming what it reported and both fixes (a
+/// stale unit, a program of another version). Run with a fresh `HOME` of its own, removed after,
+/// so nothing it writes reaches the session's home, and with no token.
+fn claude_is_the_builds(r: &dyn Runner, claude: &str, cfg: &BuildConfig) -> Result<(), String> {
+    let want = &cfg.sessions.claude_version;
+    let build = &cfg.name;
+    let fix = format!(
+        "The session unit binds the build's own Claude Code, {}, over /usr/bin/claude: unpack \
+         Claude Code {want} there (factoryctl setup {build} prints how), or, if the unit is \
+         stale, run sudo factoryctl init units {build}, then sudo systemctl daemon-reload",
+        crate::claude_version::claude_program(want).display()
+    );
+    let home = temp_folder()
+        .map_err(|e| format!("cannot make a folder to run {claude} --version in: {e}"))?;
+    let env = ChildEnv::system().with("HOME", home.as_os_str());
+    let got = r.capture(&home, &words(&[claude, "--version"]), &env, CLAUDE_TIMEOUT);
+    let _ = fs::remove_dir_all(&home);
+    match got {
+        Ok(Captured::Exited { code: 0, output }) => {
+            let text = String::from_utf8_lossy(&output);
+            let first = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().next());
+            match first {
+                Some(v) if v == want => Ok(()),
+                Some(v) => Err(format!(
+                    "{claude} --version reports {v:?}, not the build's [sessions] claude_version \
+                     {want:?}: only that version runs. {fix}"
+                )),
+                None => Err(format!("{claude} --version printed no version. {fix}")),
+            }
+        }
+        Ok(Captured::Exited { code, output }) => Err(format!(
+            "{claude} --version failed (exit {code}): {}. {fix}",
+            whole_message(&output)
+        )),
+        Ok(Captured::TimedOut) => Err(format!(
+            "{claude} --version timed out after {} s. {fix}",
+            CLAUDE_TIMEOUT.as_secs()
+        )),
+        Err(e) => Err(format!("cannot run {claude} --version: {e}. {fix}")),
     }
 }
 

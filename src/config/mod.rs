@@ -310,6 +310,10 @@ pub struct Sessions {
     pub stop_on_skill_choice: bool,
     /// The sessions' effort level (#123); `None`: the server's, [`effort_in_force`].
     pub effort: Option<Effort>,
+    /// The Claude Code version the sessions run (0.4.0, #86): one of the tested versions, as
+    /// `claude --version` prints it. The session unit binds its program
+    /// ([`crate::claude_version::claude_program`]) over `/usr/bin/claude`.
+    pub claude_version: String,
 }
 
 /// A session's effort level, as `claude --effort` takes it (2.1.330's `--help`,
@@ -483,6 +487,7 @@ pub fn parse_build(name: &str, text: &str, shown: &Path) -> Result<BuildConfig, 
     refuse_old_format(text)
         .and_then(|()| refuse_old_user_keys(text))
         .and_then(|()| refuse_old_home_keys(text))
+        .and_then(|()| refuse_missing_claude_version(text))
         .map_err(|problem| ConfigError::Invalid {
             path: path.clone(),
             problem,
@@ -553,6 +558,7 @@ const BUILD_KEYS: &[&str] = &[
     "limit_wait_hours",
     "claude_args",
     "effort",
+    "claude_version",
     "stop_on_skill_choice",
     "method",
     "ntfy_topic",
@@ -929,6 +935,33 @@ fn refuse_old_user_keys(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `[sessions] claude_version` missing from a config of this format (0.4.0, #86, choice 7): say
+/// so by name, with docs/08's upgrade step, rather than "missing field". No default, not even the
+/// newest tested version: the version is the owner's to choose. A config without `[sessions]` at
+/// all is left to the parser, which names the table.
+pub(crate) fn refuse_missing_claude_version(text: &str) -> Result<(), String> {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Ok(());
+    };
+    if format_of(&table) != Some(i64::from(crate::commands::version::CONFIG_FORMAT)) {
+        return Ok(());
+    }
+    let Some(sessions) = table.get("sessions").and_then(|s| s.as_table()) else {
+        return Ok(());
+    };
+    if sessions.contains_key("claude_version") {
+        return Ok(());
+    }
+    Err(format!(
+        "[sessions] claude_version is missing: since factoryctl 0.4.0 each build names the Claude \
+         Code version its sessions run, one this factoryctl was tested with ({}), and there is no \
+         default. Add it, and unpack that version as \
+         /usr/share/doc/factoryctl/docs/08-distribution.md says (\"Upgrading from 0.3.0 to \
+         0.4.0\"; factoryctl setup <build> prints the commands)",
+        crate::claude_version::tested_list()
+    ))
+}
+
 /// 0.2.x's `[home] credentials` and `deploy_keys` in a config of this format: say what replaces
 /// them, rather than "unknown field".
 fn refuse_old_home_keys(text: &str) -> Result<(), String> {
@@ -998,11 +1031,13 @@ fn refuse_old_format(text: &str) -> Result<(), String> {
          credentials are worked out). Add [build] stop_on_base_change (true or false), [areas] \
          issues_by (\"owner\" or \"session\"), [areas] plans_by (\"owner\" or \"session\"), [guard] \
          skills_refused (a list of <plugin>:<skill>, <folder>/<folder>:<skill> or <skill>, which may be empty) and \
-         [sessions] stop_on_skill_choice (true or false). With plans_by = \"owner\" only, also add \
+         [sessions] stop_on_skill_choice (true or false) and [sessions] claude_version (a \
+         Claude Code version this factoryctl was tested with: {tested}). With plans_by = \"owner\" only, also add \
          [areas] stop_on_plan_change (true or false) and the table [areas.plans] (each area's \
          path and sha256; it may be empty). Then set format = {current}. \
          /usr/share/doc/factoryctl/docs/05-configuration.md, \"Converting a format 2 config\", \
-         shows one config before and after"
+         shows one config before and after",
+        tested = crate::claude_version::tested_list()
     ))
 }
 
@@ -1120,6 +1155,7 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
             claude_args: raw.sessions.claude_args.clone(),
             stop_on_skill_choice: raw.sessions.stop_on_skill_choice,
             effort: raw.sessions.effort,
+            claude_version: raw.sessions.claude_version.clone(),
         },
         content_repositories,
         notify,

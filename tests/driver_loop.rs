@@ -145,7 +145,15 @@ impl ProcessProbe for FakeProbe {
         assert_eq!(user, "builder");
         self.0.next().unwrap_or(Ok(vec![]))
     }
-    fn claude_version(&self) -> Result<Option<String>, String> {
+    fn claude_version(&self, program: &std::path::Path) -> Result<Option<String>, String> {
+        // The build's own program (0.4.0, #86): the fixture's `claude_version`, unless a test
+        // set another one.
+        assert!(
+            program.starts_with(factoryctl::claude_version::CLAUDE_VERSIONS_ROOT)
+                && program.ends_with("usr/bin/claude"),
+            "{}",
+            program.display()
+        );
         self.1
             .next()
             .unwrap_or(Ok(Some(newest().version.to_string())))
@@ -2856,7 +2864,8 @@ fn claude_version_checked_before_every_session() {
         let (reason, detail) = owner_event(&w);
         assert_eq!(reason, OwnerReason::ClaudeVersion, "row {name}");
         assert!(
-            detail.contains(&format!("sudo apt install claude-code={}", newest().apt))
+            detail.contains("factoryctl setup m39")
+                && detail.contains("/opt/factoryctl/claude/2.1.330/usr/bin/claude")
                 && !detail.contains("accept claude-version"),
             "row {name}: {detail}"
         );
@@ -2925,6 +2934,60 @@ fn claude_version_changes_before_the_retry() {
     assert_eq!(reason, OwnerReason::ClaudeVersion);
     assert!(detail.contains("99.0.0"), "{detail}");
     assert_eq!(starter.calls().len(), 1, "no second attempt");
+}
+
+/// The build's program must report the build's own version (0.4.0, #86): another tested version
+/// is no better than an untested one. With `--features test-versions`, a build on the stub whose
+/// program reports 2.1.330 stops before its session, and the other way round.
+#[test]
+fn claude_version_must_be_the_builds() {
+    let mut rows = vec![("2.1.330", "2.1.331")];
+    if cfg!(feature = "test-versions") {
+        rows.push(("0.0.0-test", "2.1.330"));
+        rows.push(("2.1.330", "0.0.0-test"));
+    }
+    for (build, reported) in rows {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.claude_version = build.into();
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let parts = Parts {
+            probe: FakeProbe(
+                Scripted::new(vec![]),
+                Scripted::new(vec![Ok(Some(reported.to_string()))]),
+                Scripted::new(vec![]),
+            ),
+            ..Parts::good()
+        };
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{build}/{reported}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::ClaudeVersion, "{build}/{reported}");
+        assert!(
+            detail.contains(reported) && detail.contains(build),
+            "{build}/{reported}: {detail}"
+        );
+        assert!(starter.calls().is_empty(), "{build}/{reported}");
+    }
+}
+
+/// `session started` names the build's Claude Code version (0.4.0, choice 6), so the logs show
+/// when a build's version changed.
+#[test]
+fn session_started_names_the_claude_version() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    run(&w, gh, &starter, &Parts::good(), None);
+    let got = events(&w)
+        .into_iter()
+        .find_map(|e| match e.event {
+            Event::SessionStarted { claude_version, .. } => Some(claude_version),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no session_started: {:?}", names(&w)));
+    assert_eq!(got.as_deref(), Some("2.1.330"));
 }
 
 // ---- stop abort and signals (D3) ----

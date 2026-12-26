@@ -170,12 +170,44 @@ pub struct Fake {
     pub calls: RefCell<Vec<Call>>,
 }
 
+/// What the build's Claude Code prints for `--version` in the fixture (`[sessions]
+/// claude_version = "2.1.330"`), as 2.1.330 prints it.
+pub const CLAUDE_VERSION_LINE: &str = "2.1.330 (Claude Code)\n";
+
+/// Whether `argv` is the wrapper's version check: `<…>claude --version`.
+pub fn is_version_check(argv: &str) -> bool {
+    argv.strip_suffix(" --version")
+        .is_some_and(|p| p == "claude" || p.ends_with("/claude"))
+}
+
 impl Fake {
+    /// Answers each command line with `answer`, but the wrapper's version check (0.4.0, #86),
+    /// which [`CLAUDE_VERSION_LINE`] answers: the build's version. [`Fake::raw`] leaves that to
+    /// `answer` as well.
     pub fn new(answer: impl Fn(&str) -> Ans + 'static) -> Self {
+        Fake::raw(move |argv| {
+            if is_version_check(argv) {
+                Ans::Code(0, CLAUDE_VERSION_LINE)
+            } else {
+                answer(argv)
+            }
+        })
+    }
+
+    /// Answers every command line with `answer`, the version check included.
+    pub fn raw(answer: impl Fn(&str) -> Ans + 'static) -> Self {
         Fake {
             answer: Box::new(answer),
             calls: RefCell::new(Vec::new()),
         }
+    }
+
+    /// The command lines run, without the version check.
+    pub fn argvs_but_version(&self) -> Vec<String> {
+        self.argvs()
+            .into_iter()
+            .filter(|a| !is_version_check(a))
+            .collect()
     }
 
     pub fn argvs(&self) -> Vec<String> {

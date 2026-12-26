@@ -86,13 +86,14 @@ fn guard_help_refuses() {
     }
 }
 
+/// The stub of `--features test-versions` (0.4.0, choice 4) is first when built with it.
 #[test]
 fn version_line_shape() {
     let out = bin().arg("version").output().unwrap();
     assert!(out.status.success());
     let line = String::from_utf8(out.stdout).unwrap();
     let re = regex::Regex::new(
-        r"^factoryctl 0\.3\.0 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code \d+\.\d+\.\d+(, \d+\.\d+\.\d+)*\)\n$",
+        r"^factoryctl 0\.3\.0 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code (0\.0\.0-test, )?\d+\.\d+\.\d+(, \d+\.\d+\.\d+)*\)\n$",
     )
     .unwrap();
     assert!(re.is_match(&line), "got {line:?}");

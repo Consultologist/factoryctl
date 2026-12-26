@@ -59,14 +59,24 @@ fn exact_string_match() {
 fn tested_list_is_ordered_and_sound() {
     assert!(!TESTED_CLAUDE_CODE.is_empty());
     assert_eq!(newest(), &TESTED_CLAUDE_CODE[TESTED_CLAUDE_CODE.len() - 1]);
-    for pair in TESTED_CLAUDE_CODE.windows(2) {
+    // The stub of `--features test-versions` is no real version: it is first, and left out of
+    // the checks of real ones.
+    let real: Vec<_> = TESTED_CLAUDE_CODE
+        .iter()
+        .copied()
+        .filter(|t| t.version != "0.0.0-test")
+        .collect();
+    if cfg!(feature = "test-versions") {
+        assert_eq!(TESTED_CLAUDE_CODE[0].version, "0.0.0-test");
+    }
+    for pair in real.windows(2) {
         assert_eq!(
             compare_versions(pair[0].version, pair[1].version),
             Some(Ordering::Less),
             "{pair:?}"
         );
     }
-    for t in TESTED_CLAUDE_CODE {
+    for t in &real {
         assert_ne!(
             compare_versions(t.version, "2.1.295"),
             Some(Ordering::Less),
@@ -121,7 +131,10 @@ fn no_pointer_to_a_missing_check() {
     };
     let advice = OwnerReason::ClaudeVersion.advice();
     assert!(!bad(advice), "{advice}");
-    assert!(advice.contains("apt-mark hold claude-code"), "{advice}");
+    assert!(
+        advice.contains("/opt/factoryctl/claude") && advice.contains("factoryctl setup <build>"),
+        "{advice}"
+    );
     let e = allowed("99.0.0").unwrap_err();
     assert!(!bad(&e), "{e}");
     let e = factoryctl::commands::accept_version::run("m39").unwrap_err();
@@ -152,4 +165,57 @@ fn no_pointer_to_a_missing_check() {
         }
     }
     assert!(seen > 10, "the source was not found");
+}
+
+/// Every tested version takes the same effort levels (0.4.0, choice 4): a build's level does not
+/// change with its version, so each one's `--effort` takes exactly `Effort::WORDS`.
+#[test]
+fn every_tested_version_takes_the_same_effort_levels() {
+    for t in TESTED_CLAUDE_CODE {
+        assert_eq!(
+            t.efforts,
+            factoryctl::config::Effort::WORDS,
+            "{}",
+            t.version
+        );
+    }
+}
+
+/// At most two tested versions (also a compile-time check), and the wizard's words are the
+/// list's versions in its order.
+#[test]
+fn at_most_two_tested_versions() {
+    assert!(TESTED_CLAUDE_CODE.len() <= 2);
+    assert_eq!(
+        factoryctl::commands::version::TESTED_CLAUDE_VERSIONS,
+        TESTED_CLAUDE_CODE
+            .iter()
+            .map(|t| t.version)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A build's program (Step 0, 2026-12-25: the package holds one program, `usr/bin/claude`):
+/// `/opt/factoryctl/claude/<version>/usr/bin/claude`, unpacked by `dpkg-deb -x`.
+#[test]
+fn a_versions_program() {
+    use factoryctl::claude_version::{CLAUDE_VERSIONS_ROOT, claude_program};
+    assert_eq!(CLAUDE_VERSIONS_ROOT, "/opt/factoryctl/claude");
+    assert_eq!(
+        claude_program("2.1.330"),
+        std::path::Path::new("/opt/factoryctl/claude/2.1.330/usr/bin/claude")
+    );
+}
+
+/// The shipped list holds 2.1.330 alone; `--features test-versions` adds the stub `0.0.0-test`,
+/// oldest, so the newest stays the real one (0.4.0, choice 4).
+#[test]
+fn the_test_version_only_with_its_feature() {
+    let versions: Vec<&str> = TESTED_CLAUDE_CODE.iter().map(|t| t.version).collect();
+    if cfg!(feature = "test-versions") {
+        assert_eq!(versions, ["0.0.0-test", "2.1.330"]);
+    } else {
+        assert_eq!(versions, ["2.1.330"]);
+    }
+    assert_eq!(newest().version, "2.1.330");
 }

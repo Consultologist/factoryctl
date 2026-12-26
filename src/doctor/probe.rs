@@ -122,8 +122,24 @@ pub fn tool_version(sys: &Sys, tool: &str) -> Result<String, String> {
 /// tested list (`claude_version::allowed`), so a pre-release such as `2.1.331-beta` is named, not
 /// lost. None when the line holds no word.
 pub fn claude_version(sys: &Sys) -> Result<Option<String>, String> {
-    let line = tool_version(sys, CLAUDE)?;
+    claude_version_at(sys, CLAUDE)
+}
+
+/// [`claude_version`] of the program at `program` (a build's own, 0.4.0, #86).
+pub fn claude_version_at(sys: &Sys, program: &str) -> Result<Option<String>, String> {
+    let line = tool_version(sys, program)?;
     Ok(line.split_whitespace().next().map(str::to_string))
+}
+
+/// Why `/usr/bin/claude` cannot be the mount point of a build's program (`why`, from
+/// [`verified`]), and what to do: the session unit binds the build's own program over it, and
+/// systemd would make a missing one (0.4.0, choice 5).
+pub fn usr_bin_claude_missing(why: &str) -> String {
+    format!(
+        "{CLAUDE} is not right ({why}): the session unit binds the build's own Claude Code over \
+         it, so it must be there, root's: install the claude-code package as factoryctl setup \
+         prints (sudo apt install claude-code=<version>, then sudo apt-mark hold claude-code)"
+    )
 }
 
 /// The numbers of a dotted numeric version; None when it is not one.

@@ -772,27 +772,17 @@ fn api_key(_p: &Preflight, env: &dyn Fn(&str) -> Option<String>, problems: &mut 
     }
 }
 
-/// The installed Claude Code is one of the tested versions, equal as a string (0.2.0, decision
-/// 6). A version that cannot be read fails too. 0.1.0's acceptance records are not read.
+/// The build's own Claude Code reports its `[sessions] claude_version`, equal as a string (0.2.0,
+/// decision 6; 0.4.0, #86: each build its own program under `/opt/factoryctl/claude`). A version
+/// that cannot be read fails too. 0.1.0's acceptance records are not read.
 fn claude_version(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
-    let installed = match p.probe.claude_version() {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            problems.push(format!(
-                "Claude Code's --version printed no version. Install a tested one: {}.",
-                crate::claude_version::install_line()
-            ));
-            return;
-        }
-        Err(e) => {
-            problems.push(format!(
-                "Cannot tell Claude Code's version: {e}. Install a tested one: {}.",
-                crate::claude_version::install_line()
-            ));
-            return;
-        }
-    };
-    if let Err(e) = crate::claude_version::allowed(&installed) {
+    let version = &p.cfg.sessions.claude_version;
+    let program = crate::claude_version::claude_program(version);
+    if let Err(e) = crate::claude_version::build_program_ok(
+        &p.cfg.name,
+        version,
+        p.probe.claude_version(&program),
+    ) {
         problems.push(e);
     }
 }

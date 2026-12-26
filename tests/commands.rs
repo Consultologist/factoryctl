@@ -2637,7 +2637,7 @@ impl ProcessProbe for NoProc {
     fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
         Ok(vec![])
     }
-    fn claude_version(&self) -> Result<Option<String>, String> {
+    fn claude_version(&self, _program: &std::path::Path) -> Result<Option<String>, String> {
         Ok(Some(
             factoryctl::claude_version::newest().version.to_string(),
         ))

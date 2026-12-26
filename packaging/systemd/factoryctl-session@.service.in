@@ -43,4 +43,7 @@ ProtectSystem=strict
 # this build's own Claude Code managed settings, read-only over Claude Code's folder; no "-": a
 # missing source stops the session
 BindReadOnlyPaths=/etc/factoryctl/claude-code/@BUILD@:/etc/claude-code
+# this build's own Claude Code (sessions.claude_version), read-only over the package's program, so
+# a nested claude is the same; no "-": a missing program stops the session
+BindReadOnlyPaths=@CLAUDE_PROGRAM@:/usr/bin/claude
 @HOME_SETTINGS@

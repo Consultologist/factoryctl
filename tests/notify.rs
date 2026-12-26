@@ -30,6 +30,7 @@ fn notifies_table() {
                 request_bytes: None,
                 send_buffer: None,
                 effort: None,
+                claude_version: None,
             },
             false,
         ),

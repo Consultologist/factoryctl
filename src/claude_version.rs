@@ -3,13 +3,31 @@
 //! for the owner with the line that installs the newest tested one. 0.1.0's acceptance records
 //! (`accept claude-version`, now turned off) are ignored; `doctor` only warns that one is there.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::commands::version::{TESTED_CLAUDE_CODE, TestedClaude};
 
 /// The folder of 0.1.0's acceptance records, one file per build. Nothing reads them any more:
 /// `doctor` only says one is left over.
 pub const ACCEPTED_ROOT: &str = "/etc/factoryctl/claude-version";
+
+/// Where each tested version a build names is unpacked, one folder per version (0.4.0, #86):
+/// `<it>/<version>/` holds the package's tree as `dpkg-deb -x` unpacks it, root-owned.
+pub const CLAUDE_VERSIONS_ROOT: &str = "/opt/factoryctl/claude";
+
+/// The program of `version` (Step 0, the server on 2026-12-25: `claude-code=2.1.330-1` holds one
+/// program, `usr/bin/claude`, a regular file, and its copyright file; no link). The session unit
+/// binds it read-only over `/usr/bin/claude`.
+pub fn claude_program(version: &str) -> PathBuf {
+    Path::new(CLAUDE_VERSIONS_ROOT)
+        .join(version)
+        .join("usr/bin/claude")
+}
+
+/// The tested entry of `version`, equal as a string; `None` for any other.
+pub fn tested(version: &str) -> Option<&'static TestedClaude> {
+    TESTED_CLAUDE_CODE.iter().find(|t| t.version == version)
+}
 
 /// The newest tested pair: the list's last entry (the list runs oldest to newest).
 pub fn newest() -> &'static TestedClaude {
@@ -32,6 +50,40 @@ pub fn install_line() -> String {
         "sudo apt install claude-code={} then sudo apt-mark hold claude-code",
         newest().apt
     )
+}
+
+/// What to do about a build's program that is missing, unsafe or another version: unpack the
+/// build's version there, as `setup` prints (0.4.0, #86).
+pub fn unpack_hint(build: &str, version: &str) -> String {
+    format!(
+        "Unpack Claude Code {version} at {}: factoryctl setup {build} prints the commands",
+        claude_program(version).display()
+    )
+}
+
+/// The build's own Claude Code, as the driver's probe answered for its program
+/// ([`claude_program`] of `version`, `[sessions] claude_version`): `Ok` only when it reports that
+/// version, equal as a string; else the sentence for the owner, naming the program, what it
+/// reported and [`unpack_hint`]. Shared by `run`'s check and the driver's before each session.
+pub fn build_program_ok(
+    build: &str,
+    version: &str,
+    probed: Result<Option<String>, String>,
+) -> Result<(), String> {
+    let program = claude_program(version);
+    let program = program.display();
+    let hint = unpack_hint(build, version);
+    match probed {
+        Ok(Some(v)) if v == version => Ok(()),
+        Ok(Some(v)) => Err(format!(
+            "the build's Claude Code at {program} reports {v:?}, not its [sessions] \
+             claude_version {version:?}: only that version runs. {hint}."
+        )),
+        Ok(None) => Err(format!("{program} --version printed no version. {hint}.")),
+        Err(e) => Err(format!(
+            "cannot tell the version of the build's Claude Code at {program}: {e}. {hint}."
+        )),
+    }
 }
 
 /// `Ok` only when `installed` is, as a string, one of the tested versions (`2.1` is not `2.1.0`);
