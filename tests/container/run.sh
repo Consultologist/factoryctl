@@ -76,8 +76,8 @@ as_builder() { docker exec -u builder -w /home/builder "$NAME" sh -c "$1"; }
 as_driver() { docker exec -u driver -w /home/driver "$NAME" sh -c "$1"; }
 
 # ---------------------------------------------------------------------------------------------
-say "== building the release binary"
-cargo build --release --quiet --manifest-path "$REPO/Cargo.toml"
+say "== building the release binary (with test-versions: the second build runs the stub 0.0.0-test)"
+cargo build --release --quiet --features test-versions --manifest-path "$REPO/Cargo.toml"
 
 CTX=$WORK/ctx
 mkdir -p "$CTX"
@@ -157,6 +157,22 @@ checks = []
 state = "/home/driver/.local/state/factoryctl"
 EOF
 
+# The second build, par (0.4.0 plan 3, #80, #85): m39's config with every account, folder and
+# repository its own (builder2, driver2, /home/builder2/Projects, example/par), no content
+# repository and no read-only bind, on the test version of Claude Code. Kept apart from m39, so
+# both stay installed for every row.
+sed -e 's|^# /etc/factoryctl/builds/m39.toml (the container test)|# /etc/factoryctl/builds/par.toml (the container test, the second build)|' \
+    -e 's/^title = .*/title = "Container test, the second build"/' \
+    -e 's/user = "builder"/user = "builder2"/' -e 's/user = "driver"/user = "driver2"/' \
+    -e 's|/home/builder|/home/builder2|g' -e 's|/home/driver|/home/driver2|g' \
+    -e 's|^checkout = "/home/builder2/Projects/m39"|checkout = "/home/builder2/Projects/par"|' \
+    -e 's|example/m39|example/par|' -e 's/github-m39/github-par/' \
+    -e 's/^issue_title_prefix = .*/issue_title_prefix = "par, area {area}:"/' \
+    -e 's/^claude_version = .*/claude_version = "0.0.0-test"/' \
+    -e 's/^read_only_binds = .*/read_only_binds = {}/' \
+    -e '/^"example\/Repo.x"/d' \
+    "$CTX/m39.toml" >"$CTX/par.toml"
+
 say "== rendering the units with factoryctl::units, and compiling the stub claude"
 RENDER=$WORK/render
 mkdir -p "$RENDER/src/bin"
@@ -168,7 +184,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-factoryctl = { path = "$REPO" }
+factoryctl = { path = "$REPO", features = ["test-versions"] }
 nix = { version = "0.30", features = ["mqueue", "fs"] }
 
 [workspace]
@@ -185,22 +201,25 @@ impl HomeLookup for Homes {
     }
 }
 
-fn main() {
-    let a: Vec<String> = std::env::args().collect();
-    let cfg = load_build(Path::new(&a[1]), "m39").expect("the config");
+fn render(dir: &Path, out: &Path, build: &str, uid: u32, gid: u32, ids: &[&str]) {
+    let cfg = load_build(dir, build).expect("the config");
     let home = Homes.home(&cfg.build_user).expect("a home");
-    let out = Path::new(&a[2]);
-    // The credential ids, one LoadCredential= each: a dotted alias with capitals among them.
-    let ids: Vec<String> = ["claude-token", "gh-token", "signing-key", "ssh-github-m39", "ssh-github-Repo.x"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    std::fs::write(out.join("factoryctl-session-m39.socket"), render_socket(&cfg).unwrap()).unwrap();
+    let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+    std::fs::write(out.join(format!("factoryctl-session-{build}.socket")), render_socket(&cfg).unwrap()).unwrap();
     std::fs::write(
-        out.join("factoryctl-session-m39@.service"),
-        render_service(&cfg, &home, 1001, 1002, &ids).unwrap(),
+        out.join(format!("factoryctl-session-{build}@.service")),
+        render_service(&cfg, &home, uid, gid, &ids).unwrap(),
     )
     .unwrap();
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let (dir, out) = (Path::new(&a[1]), Path::new(&a[2]));
+    // The credential ids, one LoadCredential= each: a dotted alias with capitals among them.
+    render(dir, out, "m39", 1001, 1002, &["claude-token", "gh-token", "signing-key", "ssh-github-m39", "ssh-github-Repo.x"]);
+    // The second build's, for builder2 (1004:1005, made after git in the Dockerfile).
+    render(dir, out, "par", 1004, 1005, &["claude-token", "gh-token", "signing-key", "ssh-github-par"]);
 }
 EOF
 cp "$HERE/claude-stub.rs" "$RENDER/src/bin/claude-stub.rs"
@@ -211,6 +230,10 @@ CARGO_TARGET_DIR="$REPO/target/container-render" \
 CLAUDE_STUB_VERSION=2.1.200 CARGO_TARGET_DIR="$REPO/target/container-render" \
     cargo build --quiet --bin claude-stub --manifest-path "$RENDER/Cargo.toml"
 cp "$REPO/target/container-render/debug/claude-stub" "$CTX/claude-stub-host"
+# The second build's (0.4.0 plan 3): the test version, for /opt/factoryctl/claude/0.0.0-test.
+CLAUDE_STUB_VERSION=0.0.0-test CARGO_TARGET_DIR="$REPO/target/container-render" \
+    cargo build --quiet --bin claude-stub --manifest-path "$RENDER/Cargo.toml"
+cp "$REPO/target/container-render/debug/claude-stub" "$CTX/claude-stub-test"
 CARGO_TARGET_DIR="$REPO/target/container-render" \
     cargo build --quiet --bin claude-stub --manifest-path "$RENDER/Cargo.toml"
 cp "$REPO/target/container-render/debug/claude-stub" "$CTX/claude-stub"
@@ -251,6 +274,11 @@ in_c sh -c 'chown root:root /usr/local/bin/mq-probe && chmod 0755 /usr/local/bin
 ids=$(in_c sh -c 'echo "$(id -u builder):$(id -g builder)"')
 if [ "$ids" != "1001:1002" ]; then
     say "the build user is $ids, but the unit was rendered for 1001:1002"
+    exit 1
+fi
+ids2=$(in_c sh -c 'echo "$(id -u builder2):$(id -g builder2)"')
+if [ "$ids2" != "1004:1005" ]; then
+    say "the second build user is $ids2, but par's unit was rendered for 1004:1005"
     exit 1
 fi
 
@@ -301,7 +329,7 @@ seed() { # seed <repository>: a bare repository with one commit (the checkout's 
     d=$(mktemp -d)
     git -C "$d" init -q -b main
     printf '%s\n' "$name" > "$d/README.md"
-    if [ "$name" = m39 ]; then
+    if [ "$name" = m39 ] || [ "$name" = par ]; then
         # The stub never reads the runbook; a real Claude Code does, in row 13 (the release
         # check of the guard, docs/guard-hook.md).
         mkdir -p "$d/docs"
@@ -396,6 +424,35 @@ setpriv --reuid builder --regid "$(id -g builder)" --init-groups env HOME=/home/
     cd m39; git worktree add -q --no-track -b m39-area-00 ../worktrees/m39-area-00 refs/remotes/origin/m39-build'
 rm -f /tmp/clone-key-* /tmp/clone-ssh-config /tmp/clone-known-hosts
 
+# The second build, par (0.4.0 plan 3): its own credentials (m39's tokens and signing key copied,
+# a deploy key of its own), its repository on the git server with its integration branch, its own
+# template (m39's, with its own host alias), its checkout and area 00's worktree cloned by builder2.
+P=/etc/factoryctl/credentials/par
+PT=/etc/factoryctl/templates/par
+install -d -m 0710 -g factoryctl-drivers "$P" "$P/ssh"
+cp -p "$C/claude-token" "$C/gh-token" "$C/signing-key" "$P/"
+umask 077
+ssh-keygen -q -t ed25519 -N '' -C "deploy key github-par" -f "$P/ssh/github-par"
+umask 022
+cat "$P/ssh/github-par.pub" >> /home/git/.ssh/authorized_keys
+rm -f "$P/ssh/github-par.pub"
+chmod 0600 "$P/ssh/github-par"
+seed par
+runuser -u git -- git -C /home/git/example/par.git branch par-build main
+cp -a "$T" "$PT"
+printf 'Host github-par\n\tHostName localhost\n\tUser git\n\tIdentityFile ~/.ssh/github-par\n\tIdentitiesOnly yes\n\tBatchMode yes\n\n' > "$PT/.ssh/config"
+chown -R root:root "$PT"
+chmod 0644 "$PT/.ssh/config"
+install -o builder2 -m 0600 "$P/ssh/github-par" /tmp/clone-key-par
+printf 'Host github-par\n\tHostName localhost\n\tUser git\n\tIdentityFile /tmp/clone-key-par\n\tIdentitiesOnly yes\n\tBatchMode yes\n\tUserKnownHostsFile /tmp/clone-known-hosts\n\n' > /tmp/clone-ssh-config
+cp "$T/.ssh/known_hosts" /tmp/clone-known-hosts
+chmod 0644 /tmp/clone-ssh-config /tmp/clone-known-hosts
+setpriv --reuid builder2 --regid "$(id -g builder2)" --init-groups env HOME=/home/builder2 USER=builder2 LOGNAME=builder2 \
+    sh -c 'set -e; umask 022; mkdir -p ~/Projects; cd ~/Projects; export GIT_SSH_COMMAND="ssh -F /tmp/clone-ssh-config";
+    git clone -q git@github-par:example/par.git par
+    cd par; git worktree add -q --no-track -b par-area-00 ../worktrees/par-area-00 refs/remotes/origin/par-build'
+rm -f /tmp/clone-key-par /tmp/clone-ssh-config /tmp/clone-known-hosts
+
 # What the root step's context sees, for row 9: view.sh <home> hashes the template's files as
 # found under <home>, and each repository's .git config and hooks.
 install -d -m 0755 /usr/local/libexec
@@ -424,8 +481,9 @@ printf '[Service]\nExecStartPre=+/bin/sh -c "/usr/local/libexec/view.sh /etc/fac
 systemctl daemon-reload
 
 # The build's own managed settings (0.2.0, Task 7), as setup's step writes them: mounted over
-# /etc/claude-code in m39's sessions only. Without them no session starts.
+# /etc/claude-code in m39's sessions only. Without them no session starts. And par's, its own.
 factoryctl init settings m39 </dev/null
+factoryctl init settings par </dev/null
 SETUP
 
 # The journal namespace factoryctl (0.3.0, #94), as on a server: the package's drop-ins for its
@@ -492,8 +550,9 @@ connect() {
     connect_held "$@"
     if [ "$SERVER_LOCK_HOLDER" != none ]; then release_server_lock; fi
 }
+# CONNECT_SOCK and CONNECT_UNIT (0.4.0 plan 3): another build's socket and units, for par's rows.
 connect_held() {
-    local user=$1 request=$2 name=$3 client gone=no
+    local user=$1 request=$2 name=$3 client gone=no SOCK=${CONNECT_SOCK:-$SOCK} unit=${CONNECT_UNIT:-m39}
     if [ "$request" = "-" ]; then
         # stdin stays open and empty; socat ends 0.1 s after the service closes the connection
         client="timeout 120 socat -t 0.1 - UNIX-CONNECT:$SOCK < <(sleep 60)"
@@ -511,7 +570,7 @@ connect_held() {
         >"$WORK/$name.out" 2>&1 || true
     ELAPSED=$(in_c cat "/tmp/elapsed-$user" | awk '{ printf "%.2f", $2 - $1 }')
     for _ in $(seq 1 30); do
-        if [ -z "$(in_c systemctl list-units --all --no-legend --plain 'factoryctl-session-m39@*.service')" ]; then
+        if [ -z "$(in_c systemctl list-units --all --no-legend --plain "factoryctl-session-$unit@*.service")" ]; then
             gone=yes
             break
         fi
@@ -1529,7 +1588,7 @@ check "D1. the driver user out of factoryctl-drivers: the refusal line, exit 1, 
     sh -c "grep -qF '✗ driver half: driver is not in factoryctl-drivers (sudo usermod -aG factoryctl-drivers driver); the driver user' '$WORK/not-member.out' && [ \"\$(tail -n1 '$WORK/not-member.out')\" = 'exit 1' ] && grep -qx 'found=no' '$WORK/observe-not-member.out' && ! grep -q '(as driver)' '$WORK/not-member.out'"
 as_root 'groupdel factoryctl-drivers'
 no_child_run no-group
-as_root "groupadd -g $DRIVERS_GID factoryctl-drivers && usermod -aG factoryctl-drivers driver"
+as_root "groupadd -g $DRIVERS_GID factoryctl-drivers && usermod -aG factoryctl-drivers driver && usermod -aG factoryctl-drivers driver2"
 say "   no factoryctl-drivers group: $(grep 'driver half' "$WORK/no-group.out")"
 check "D1. no factoryctl-drivers group: the refusal line, exit 1, no child started" \
     sh -c "grep -qF '✗ driver half: there is no group factoryctl-drivers; create it and add driver to it.' '$WORK/no-group.out' && [ \"\$(tail -n1 '$WORK/no-group.out')\" = 'exit 1' ] && grep -qx 'found=no' '$WORK/observe-no-group.out'"
@@ -2355,41 +2414,94 @@ as_root 'rm -rf /etc/claude-code'
 set_actions <<<"$DEFAULT_ACTIONS"
 
 # ---------------------------------------------------------------------------------------------
-# O1 (0.2.0 plan, Task 8; 0.4.0, #80): a second config, par.toml (a copy of m39's, so clashing
-# with it), beside m39's: the root step refuses the session (builds_clash) and the stub never
-# runs; doctor m39 fails `builds apart`. Removed, a session runs. Then, during a session, m39.toml is swapped for
-# par.toml: the guard (run as Claude Code runs it, from the session, FACTORYCTL_BUILD inherited
-# from the unit) refuses the session's next Write, to a protected path and to any other.
-say "== a clashing second build (O1)"
+# O1 (0.2.0 plan, Task 8; 0.4.0 plan 3, #80): two configs accepted. par.toml, the second build's
+# own (its own accounts, folders and repository), has been beside m39.toml since the image was
+# built, and every row above ran with it there. doctor passes `builds` and `builds apart` for both;
+# a third config that clashes (a copy of m39's) is refused (builds_clash) and the stub never runs;
+# removed, a session runs. Then, during a session, m39.toml is moved out: the guard (run as Claude
+# Code runs it, from the session) refuses the session's next Write, protected or not, and par's
+# config is left alone.
+say "== two builds installed (O1, B1, B3, B4)"
 B=/etc/factoryctl/builds
-as_root "cp -p $B/m39.toml $B/par.toml"
+PAR_SOCK=/run/factoryctl/session-par.sock
+PAR_STATE=/home/driver2/.local/state/factoryctl/par
+as_driver2() { docker exec -u driver2 -w /home/driver2 "$NAME" sh -c "$1"; }
+as_builder2() { docker exec -u builder2 -w /home/builder2 "$NAME" sh -c "$1"; }
+par_connect() { CONNECT_SOCK=$PAR_SOCK CONNECT_UNIT=par SERVER_LOCK_HOLDER=driver2 connect driver2 "$1" "$2"; }
+par_runs() { as_builder2 'cat ~/Projects/.stub-runs.log 2>/dev/null | wc -l'; }
+check "O1. the builds' folder holds m39.toml and par.toml, both root:root 0644" \
+    [ "$(in_c sh -c "stat -c '%n %U:%G %a' $B/*" | tr '\n' ' ')" = "$B/m39.toml root:root 644 $B/par.toml root:root 644 " ]
+as_root 'factoryctl doctor m39 2>&1' >"$WORK/o1-doctor-m39.out" || true
+as_root 'factoryctl doctor par 2>&1' >"$WORK/o1-doctor-par.out" || true
+say "   doctor m39: $(grep -E '^. (builds|builds apart|server lock|claude version)[: ]' "$WORK/o1-doctor-m39.out" | tr '\n' '|')"
+say "   doctor par: $(grep -E '^. (builds|builds apart|server lock|claude version|units|managed settings)[: ]' "$WORK/o1-doctor-par.out" | tr '\n' '|')"
+check "O1. doctor m39 and doctor par: ✓ builds (installed: m39, par; one build runs at a time) and ✓ builds apart" \
+    sh -c 'for f in "$1" "$2"; do grep -qxF "✓ builds: installed: m39, par; one build runs at a time" "$f" && grep -qE "^✓ builds apart( |\$)" "$f" || exit 1; done' \
+    _ "$WORK/o1-doctor-m39.out" "$WORK/o1-doctor-par.out"
+check "O1. doctor par: ✓ claude version: 0.0.0-test, its own program; ✓ units and ✓ managed settings" \
+    sh -c 'grep -qxF "✓ claude version: 0.0.0-test (/opt/factoryctl/claude/0.0.0-test/usr/bin/claude)" "$1" && grep -qE "^✓ units( |\$)" "$1" && grep -qE "^✓ managed settings( |\$)" "$1"' \
+    _ "$WORK/o1-doctor-par.out"
 r0=$(runs)
 session o1-two
-check "O1. with par.toml (a copy, clashing) beside m39.toml: the root step refuses the session (builds_clash), naming both files" \
-    sh -c 'f=$(head -n1 "$1"); case $f in "factoryctl: refused builds_clash: the configs m39.toml and par.toml clash"*) ;; *) exit 1 ;; esac' \
-    _ "$WORK/o1-two.out"
+check "O1. with par.toml beside m39.toml: a session of m39 runs (ready, the stub ran, exit 0)" \
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$(tail -n1 "$1")" = "factoryctl: exit 0" ] && [ "$2" -gt "$3" ]' _ "$WORK/o1-two.out" "$(runs)" "$r0"
+as_root "cp -p $B/m39.toml $B/clash.toml"
+r0=$(runs)
+session o1-clash
+check "O1. with clash.toml (a copy of m39's) as well: the root step refuses the session (builds_clash), naming m39.toml and clash.toml" \
+    sh -c 'f=$(head -n1 "$1"); case $f in "factoryctl: refused builds_clash: the configs m39.toml and clash.toml clash"*) ;; *) exit 1 ;; esac' \
+    _ "$WORK/o1-clash.out"
 check "O1. and the stub never ran" [ "$(runs)" = "$r0" ]
 as_root 'factoryctl doctor m39 2>&1' >"$WORK/o1-doctor.out" || true
 say "   doctor m39: $(grep -E '^. builds apart' "$WORK/o1-doctor.out" || echo 'no builds apart line')"
-check "O1. doctor m39: ✗ builds apart, naming par.toml" \
-    sh -c 'grep -qE "^✗ builds apart: the configs m39.toml and par.toml clash" "$1"' _ "$WORK/o1-doctor.out"
-as_root "rm $B/par.toml"
+check "O1. doctor m39: ✗ builds apart, naming clash.toml" \
+    sh -c 'grep -qE "^✗ builds apart: the configs m39.toml and clash.toml clash" "$1"' _ "$WORK/o1-doctor.out"
+as_root "rm $B/clash.toml"
 r0=$(runs)
 session o1-one
-check "O1. par.toml removed: a session runs (ready, the stub ran)" \
+check "O1. clash.toml removed: a session runs (ready, the stub ran)" \
     sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$2" -gt "$3" ]' _ "$WORK/o1-one.out" "$(runs)" "$r0"
+
+# par's first baseline, as for m39 at row 12: accept config as driver2, then its first session.
+par_request=$(as_driver2 'factoryctl accept config par >/dev/null; cat '"$PAR_STATE"'/accept-config')
+par_connect 'session par 00' par-accept
+check "B0. par's first baseline: accepted <the nonce> first baseline, over its own checkout and template" \
+    [ "$(first par-accept)" = "factoryctl: accepted ${par_request#nonce } first baseline" ]
+as_driver2 "rm -f $PAR_STATE/accept-config"
+
+# B1 (Review Focus 1, Task 1): with both builds installed, a session of m39 is judged by m39's
+# config whatever it does: the managed hook it runs names m39 (read from the managed settings
+# mounted in the session), a user settings.json the session writes naming par changes nothing
+# the session can see of it, and a nested process run with env -u FACTORYCTL_BUILD, or with
+# FACTORYCTL_BUILD=par, runs that same hook. (The stub does not apply Claude Code's settings
+# precedence: that a real claude keeps the managed hook is a server-test check.)
 O1_MARKS=/home/builder/Projects/.o1-
-as_root "rm -f ${O1_MARKS}ready ${O1_MARKS}swapped ${O1_MARKS}done ${O1_MARKS}restored"
+as_root "rm -f ${O1_MARKS}ready ${O1_MARKS}swapped ${O1_MARKS}done ${O1_MARKS}restored ${O1_MARKS}par-hidden ${O1_MARKS}par-checked"
 set_actions <<'EOF'
 say() { printf 'act: %s\n' "$*"; }
 one() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
 ev() { printf '{"session_id":"o1","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"%s","content":"x"},"cwd":"%s"}' "$1" "$C"; }
-guard() { out=$(ev "$1" | /usr/bin/factoryctl guard m39 2>&1); say "$2 rc=$? build=${FACTORYCTL_BUILD:-unset} $(one "$out")"; }
+M=/etc/claude-code/managed-settings.json
+hook() { grep -o '"/usr/bin/factoryctl guard [^"]*"' "$M" | tr -d '"'; }
+guard() { out=$(ev "$1" | sh -c "$(hook)" 2>&1); say "$2 rc=$? build=${FACTORYCTL_BUILD:-unset} $(one "$out")"; }
 wait_for() { for _ in $(seq 1 300); do [ -e "$HOME/Projects/$1" ] && return 0; sleep 0.1; done; return 1; }
 C=$HOME/Projects/m39
+say "hook-before $(hook)"
+mkdir -p "$HOME/.claude"
+printf '{"env":{"FACTORYCTL_BUILD":"par"},"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"/usr/bin/factoryctl guard par"}]}]}}\n' > "$HOME/.claude/settings.json"
+if printf '{}' > "$M" 2>/dev/null; then say "managed-write written"; else say "managed-write refused"; fi
+say "hook-after $(hook)"
 guard "$C/o1-note.txt" before
+guard "$C/.github/workflows/b1.yml" before-protected
 ( unset FACTORYCTL_BUILD; guard "$C/o1-note.txt" unset )
+( unset FACTORYCTL_BUILD; guard "$C/.github/workflows/b1.yml" unset-protected )
 ( FACTORYCTL_BUILD=par; export FACTORYCTL_BUILD; guard "$C/o1-note.txt" named-par )
+# B3 (Review Focus 3): par.toml made unreadable while this session runs changes nothing for it.
+touch "$HOME/Projects/.o1-par-hidden-ask"
+wait_for .o1-par-hidden
+guard "$C/o1-note.txt" par-hidden
+guard "$C/.github/workflows/b1.yml" par-hidden-protected
+touch "$HOME/Projects/.o1-par-checked"
 touch "$HOME/Projects/.o1-ready"
 wait_for .o1-swapped
 guard "$C/.github/workflows/o1.yml" protected
@@ -2399,26 +2511,88 @@ wait_for .o1-restored
 EOF
 session o1-swap &
 O1_PID=$!
+for _ in $(seq 1 300); do in_c test -e "${O1_MARKS}par-hidden-ask" && break; sleep 0.1; done
+as_root "chmod 0600 $B/par.toml && touch ${O1_MARKS}par-hidden"
+for _ in $(seq 1 300); do in_c test -e "${O1_MARKS}par-checked" && break; sleep 0.1; done
+as_root "chmod 0644 $B/par.toml"
 for _ in $(seq 1 300); do in_c test -e "${O1_MARKS}ready" && break; sleep 0.1; done
-as_root "mv $B/m39.toml $B/par.toml && touch ${O1_MARKS}swapped"
+as_root "mv $B/m39.toml /root/m39.toml.moved && touch ${O1_MARKS}swapped"
 for _ in $(seq 1 300); do in_c test -e "${O1_MARKS}done" && break; sleep 0.1; done
-as_root "mv $B/par.toml $B/m39.toml && touch ${O1_MARKS}restored"
+as_root "mv /root/m39.toml.moved $B/m39.toml && touch ${O1_MARKS}restored"
 wait "$O1_PID" || true
-for k in before unset named-par protected other; do say "   O1, $k: $(act o1-swap "$k")"; done
-check "O1. before the swap, the guard in the session sees FACTORYCTL_BUILD=m39 and allows an ordinary Write" \
-    starts_with "$(act o1-swap before)" "rc=0 build=m39"
-check "O1. with FACTORYCTL_BUILD unset (a nested claude under env -u), the guard of the hook's build m39 still allows it, judged by m39's config" \
-    starts_with "$(act o1-swap unset)" "rc=0 build=unset"
+for k in hook-before managed-write hook-after before before-protected unset unset-protected named-par par-hidden par-hidden-protected protected other; do
+    say "   O1, $k: $(act o1-swap "$k")"
+done
+check "B1. in a session of m39, with par installed, the managed hook names m39: /usr/bin/factoryctl guard m39" \
+    [ "$(act o1-swap hook-before)" = "/usr/bin/factoryctl guard m39" ]
+check "B1. the session cannot write its managed settings, and a user settings.json naming par leaves the hook naming m39" \
+    [ "$(act o1-swap managed-write) / $(act o1-swap hook-after)" = "refused / /usr/bin/factoryctl guard m39" ]
+check "B1. the hook allows an ordinary Write (FACTORYCTL_BUILD=m39 from the unit) and refuses a protected one" \
+    sh -c 'case "$1" in "rc=0 build=m39"*) ;; *) exit 1 ;; esac; case "$2" in "rc=2 build=m39"*) ;; *) exit 1 ;; esac' \
+    _ "$(act o1-swap before)" "$(act o1-swap before-protected)"
+check "B1. a nested process under env -u FACTORYCTL_BUILD: the same, judged by m39's config (allowed, and the protected Write refused)" \
+    sh -c 'case "$1" in "rc=0 build=unset"*) ;; *) exit 1 ;; esac; case "$2" in "rc=2 build=unset"*) ;; *) exit 1 ;; esac' \
+    _ "$(act o1-swap unset)" "$(act o1-swap unset-protected)"
 o1_par() { case $1 in "rc=2 build=par "*"FACTORYCTL_BUILD is par, but the managed hook names m39"*) return 0 ;; *) return 1 ;; esac; }
-check "O1. with FACTORYCTL_BUILD=par, the guard of the hook's build m39 refuses every call (exit 2)" \
+check "B1. with FACTORYCTL_BUILD=par (an installed build), the hook's guard of m39 refuses every call (exit 2)" \
     o1_par "$(act o1-swap named-par)"
+check "B3. par.toml made unreadable (0600 root) while the session runs: the session's guard is unchanged (an ordinary Write allowed, a protected one refused)" \
+    sh -c 'case "$1" in "rc=0 build=m39"*) ;; *) exit 1 ;; esac; case "$2" in "rc=2 build=m39"*) ;; *) exit 1 ;; esac' \
+    _ "$(act o1-swap par-hidden)" "$(act o1-swap par-hidden-protected)"
 o1_refused() { case $1 in "rc=2 build=m39 "*"cannot load the build config"*) return 0 ;; *) return 1 ;; esac; }
-check "O1. after m39.toml is swapped for par.toml: the session's Write to a protected path is refused by the guard (exit 2), m39's own config being gone" \
+check "O1. after m39.toml is moved out: the session's Write to a protected path is refused by the guard (exit 2), m39's own config being gone" \
     o1_refused "$(act o1-swap protected)"
 check "O1. and so is any other Write: every call refused" o1_refused "$(act o1-swap other)"
-check "O1. m39.toml is back, alone" [ "$(in_c ls $B)" = "m39.toml" ]
-# The sessions' mount point, made by the unit, is removed as after the W rows.
-as_root "rm -f ${O1_MARKS}ready ${O1_MARKS}swapped ${O1_MARKS}done ${O1_MARKS}restored /home/builder/Projects/m39/o1-note.txt; rm -rf /etc/claude-code"
+check "O1. m39.toml is back, beside par.toml" [ "$(in_c ls $B | tr '\n' ' ')" = "m39.toml par.toml " ]
+as_root "rm -f ${O1_MARKS}ready ${O1_MARKS}swapped ${O1_MARKS}done ${O1_MARKS}restored ${O1_MARKS}par-hidden ${O1_MARKS}par-hidden-ask ${O1_MARKS}par-checked /home/builder/Projects/m39/o1-note.txt; rm -rf /etc/claude-code"
+set_actions <<<"$DEFAULT_ACTIONS"
+
+# B3 (Review Focus 3, Tasks 1 and 4): par.toml unreadable to the driver user and the build user
+# (0600 root). m39's next session is refused before claude starts: the root step (root) reads it,
+# the wrapper (the build user) cannot, and refuses with builds_clash, naming the file; m39's run
+# stops before any check, exit 3, naming it.
+as_root "chmod 0600 $B/par.toml"
+r0=$(runs)
+session b3-next
+as_driver 'timeout 60 factoryctl run foreground m39 </dev/null' >"$WORK/b3-run.out" 2>&1 && b3_rc=0 || b3_rc=$?
+say "   run foreground m39 with par.toml unreadable (exit $b3_rc):"
+sed 's/^/   | /' "$WORK/b3-run.out"
+as_root "chmod 0644 $B/par.toml"
+check "B3. m39's next session: refused builds_clash, naming par.toml; the stub never ran" \
+    sh -c 'grep -q "^factoryctl: refused builds_clash: .*par.toml" "$1" && [ "$2" = "$3" ]' _ "$WORK/b3-next.out" "$(runs)" "$r0"
+check "B3. run foreground m39: exit 3 before any check, naming par.toml and that every build config is read" \
+    sh -c '[ "$1" = 3 ] && grep -qF "par.toml" "$2" && grep -qF "every build config in /etc/factoryctl/builds is read" "$2"' _ "$b3_rc" "$WORK/b3-run.out"
+r0=$(runs)
+session b3-back
+check "B3. par.toml readable again: m39's session runs" \
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$2" -gt "$3" ]' _ "$WORK/b3-back.out" "$(runs)" "$r0"
+
+# B4 (Review Focus 4, Task 5): m39 on 2.1.330 and par on the test version, 0.0.0-test. Each build's
+# unit binds its own program, and in each build's session claude by name, /usr/bin/claude and a
+# nested claude (under env -u FACTORYCTL_BUILD) all report that build's version; outside, the
+# package's place says 2.1.200.
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+say "by-name $(claude --version 2>&1)"
+say "by-path $(/usr/bin/claude --version 2>&1)"
+say "nested $(env -u FACTORYCTL_BUILD sh -c 'claude --version' 2>&1)"
+say "bound $(findmnt -n -o TARGET --mountpoint /usr/bin/claude 2>&1)"
+EOF
+session b4-m39
+r0=$(par_runs)
+par_connect 'session par 00' b4-par
+for k in by-name by-path nested bound; do say "   B4, $k: m39 $(act b4-m39 "$k") / par $(act b4-par "$k")"; done
+check "B4. each unit binds its own program: m39's 2.1.330, par's 0.0.0-test" \
+    sh -c "docker exec '$NAME' grep -qxF 'BindReadOnlyPaths=$CLAUDE_PROGRAM:/usr/bin/claude' /etc/systemd/system/factoryctl-session-m39@.service &&
+        docker exec '$NAME' grep -qxF 'BindReadOnlyPaths=/opt/factoryctl/claude/0.0.0-test/usr/bin/claude:/usr/bin/claude' /etc/systemd/system/factoryctl-session-par@.service"
+check "B4. in m39's session: claude by name, /usr/bin/claude and a nested claude are 2.1.330" \
+    [ "$(act b4-m39 by-name) | $(act b4-m39 by-path) | $(act b4-m39 nested) | $(act b4-m39 bound)" = "2.1.330 (Claude Code) | 2.1.330 (Claude Code) | 2.1.330 (Claude Code) | /usr/bin/claude" ]
+check "B4. in par's session: the same are 0.0.0-test" \
+    [ "$(act b4-par by-name) | $(act b4-par by-path) | $(act b4-par nested) | $(act b4-par bound)" = "0.0.0-test (Claude Code) | 0.0.0-test (Claude Code) | 0.0.0-test (Claude Code) | /usr/bin/claude" ]
+check "B4. par's session ran once and ended exit 0; outside both, /usr/bin/claude says 2.1.200" \
+    sh -c '[ "$1" = "$(($2 + 1))" ] && [ "$3" = "factoryctl: exit 0" ] && [ "$4" = "2.1.200 (Claude Code)" ]' \
+    _ "$(par_runs)" "$r0" "$(last b4-par)" "$(in_c /usr/bin/claude --version)"
+as_root 'rm -rf /etc/claude-code'
 set_actions <<<"$DEFAULT_ACTIONS"
 
 # ---------------------------------------------------------------------------------------------
@@ -3243,9 +3417,9 @@ e_no_helper() { [ -z "$(e_helper)" ]; }
 e_lock_free() { in_c flock -n "$E_LOCK" true; }
 e_lock_held() { ! e_lock_free; }
 e_bytes() { in_c cat "$E_CFG" | cmp -s - "$1"; } # e_bytes <file>: the config is that file, byte for byte
-e_installed() { # e_installed <file>: the same, root's, 0644, and nothing else in its folder
+e_installed() { # e_installed <file>: the same, root's, 0644, and nothing else in its folder but par's config
     e_bytes "$1" && [ "$(in_c stat -c '%U:%G %a' "$E_CFG")" = "root:root 644" ] &&
-        [ "$(in_c ls -A /etc/factoryctl/builds)" = m39.toml ]
+        [ "$(in_c ls -A /etc/factoryctl/builds | tr '\n' ' ')" = "m39.toml par.toml " ]
 }
 e_no_session() { [ -z "$(in_c systemctl list-units --all --no-legend --plain 'factoryctl-session-m39@*.service')" ]; }
 E_DIRTY=
@@ -4262,8 +4436,91 @@ set_actions <<<"$DEFAULT_ACTIONS"
 # ---------------------------------------------------------------------------------------------
 # Plan 4b, Task 8: the `init` subcommands as root and as others (I rows). Each row's build is a
 # fresh name, m40, so the rows above keep testing the hand-made files of m39; m40 is the same
-# config with one plugin named, and everything of it is removed at the end of the section.
+# config with one plugin named and, since 0.4.0 (several builds installed), its own accounts
+# (builder3, driver3), folders and repositories, so m39 and par stay installed throughout; all of
+# it is removed at the end of the section.
 as_root 'rm -f /usr/bin/gh; if [ -e /usr/bin/gh.real ]; then mv /usr/bin/gh.real /usr/bin/gh; fi'
+# B2 (Review Focus 2, Task 3): one build running at a time. m39 "running": its driver holds the
+# server lock and its name is written in the file, as m39's run does. par's run is refused, naming
+# m39, and a list at that moment names m39 and leaves the lock with m39's driver. With the lock let
+# go, par's run takes it (it writes its name in the file), a list probing the lock in a loop all the
+# while: the probe never makes a run refuse. par's run then stops at a later check (no network),
+# which is not asserted. B5 (Review Focus 5, Task 2): each kind of clash between m39 and par is
+# refused by the root step, run, doctor and init accounts in the same words.
+say "== one build running at a time (B2), builds apart everywhere (B5)"
+as_root 'loginctl enable-linger driver2
+    for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver2) ] && break; sleep 0.1; done'
+par_log_before=$(in_c sh -c "sha256sum $PAR_STATE/driver.log 2>/dev/null || echo none")
+as_root "printf m39 > $SERVER_LOCK"
+hold_server_lock driver
+as_driver2 'timeout 90 factoryctl run foreground par </dev/null' >"$WORK/b2-refused.out" 2>&1 && b2_rc=0 || b2_rc=$?
+say "   run foreground par while m39's driver holds the lock (exit $b2_rc):"
+sed 's/^/   | /' "$WORK/b2-refused.out"
+as_driver2 'factoryctl list' >"$WORK/b2-list.out" 2>&1 || true
+say "   list at that moment: $(tail -n1 "$WORK/b2-list.out")"
+b2_holder=$(lock_entry | awk '{print $5}')
+b2_holder_user=$(in_c sh -c "stat -c %U /proc/${b2_holder:-0} 2>/dev/null || echo none")
+check "B2. par's run while m39 runs: exit 5, refused naming m39 (one build runs at a time), nothing written for par" \
+    sh -c '[ "$1" = 5 ] && grep -qF "build m39 is running on this server" "$2" && grep -qF "run par is refused until it ends" "$2" && [ "$3" = "$4" ]' \
+    _ "$b2_rc" "$WORK/b2-refused.out" "$par_log_before" "$(in_c sh -c "sha256sum $PAR_STATE/driver.log 2>/dev/null || echo none")"
+check "B2. a list at that moment names m39 as running, and the lock is still m39's driver's" \
+    sh -c 'grep -qxF "server: build m39 is running; any other build'"'"'s run is refused until it ends" "$1" && [ "$2" = driver ]' \
+    _ "$WORK/b2-list.out" "$b2_holder_user"
+release_server_lock
+docker exec -d -u driver "$NAME" sh -c 'end=$(($(date +%s) + 30)); while [ "$(date +%s)" -lt "$end" ]; do factoryctl list >/dev/null 2>&1; done'
+sleep 1
+as_driver2 'timeout 90 factoryctl run foreground par </dev/null' >"$WORK/b2-free.out" 2>&1 && b2f_rc=0 || b2f_rc=$?
+in_c pkill -u driver -f 'while' >/dev/null 2>&1 || true
+say "   run foreground par once m39's driver let go, list probing all the while (exit $b2f_rc; the first lines):"
+head -n 12 "$WORK/b2-free.out" | sed 's/^/   | /'
+check "B2. after m39 ends, par's run takes the server lock (the file names par), never refused for it though a list probed the lock throughout" \
+    sh -c '[ "$(docker exec "$1" cat "$2")" = par ] && ! grep -qF "one build runs at a time" "$3" && ! grep -qF "Cannot take the run lock" "$3"' \
+    _ "$NAME" "$SERVER_LOCK" "$WORK/b2-free.out"
+check "B2. nobody holds the server lock after par's run" [ -z "$(lock_entry)" ]
+as_root "truncate -s 0 $SERVER_LOCK"
+as_driver2 "rm -f $PAR_STATE/driver.log $PAR_STATE/driver.json" || true
+
+# B5: one clash of each kind, par.toml changed (by name: an account, a repository, folders; by
+# account lookup: a group between m39's build user and par's driver user). The words are the root
+# step's refusal after "builds_clash: "; doctor's ✗ builds apart line and run's and init
+# accounts' output hold them unchanged. run exits 3 for a clash the configs show and 5 for one
+# only a lookup shows (preflight's check 1). init accounts runs without a terminal: it changes
+# nothing without one.
+as_root "cp -p $B/par.toml /root/par.toml.b5"
+b5_case() { # b5_case <name> <exit run gives> <sed script for par.toml, or ""> [setup] [undo]
+    local name=$1 want_rc=$2 script=$3 setup=${4:-true} undo=${5:-true} t run_rc init_rc
+    as_root "cp -p /root/par.toml.b5 $B/par.toml"
+    [ -z "$script" ] || as_root "sed -i -e '$script' $B/par.toml"
+    as_root "$setup"
+    session "b5-$name"
+    as_root 'factoryctl doctor m39 2>&1' >"$WORK/b5-$name-doctor.out" || true
+    as_driver 'timeout 60 factoryctl run foreground m39 </dev/null' >"$WORK/b5-$name-run.out" 2>&1 && run_rc=0 || run_rc=$?
+    docker exec -w / "$NAME" factoryctl init accounts m39 </dev/null >"$WORK/b5-$name-init.out" 2>&1 && init_rc=0 || init_rc=$?
+    as_root "$undo"
+    t=$(head -n1 "$WORK/b5-$name.out" | sed -n 's/^factoryctl: refused builds_clash: //p')
+    say "   B5, $name: the words: $t"
+    say "   B5, $name: doctor: $(grep -E '^. builds apart' "$WORK/b5-$name-doctor.out" | head -n1)"
+    say "   B5, $name: run (exit $run_rc): $(tr '\n' ' ' <"$WORK/b5-$name-run.out" | cut -c1-400)"
+    say "   B5, $name: init accounts (exit $init_rc): $(tr '\n' ' ' <"$WORK/b5-$name-init.out" | cut -c1-400)"
+    check "B5. $name: the root step, doctor, run (exit $want_rc) and init accounts refuse in the same words, naming m39.toml and par.toml" \
+        sh -c 't=$1; case $t in "the configs m39.toml and par.toml clash: "*) ;; *) exit 1 ;; esac
+            grep -qxF "✗ builds apart: $t" "$2" && grep -qF "$t" "$3" && [ "$4" = "$5" ] && grep -qF "$t" "$6" && [ "$7" = 1 ]' \
+        _ "$t" "$WORK/b5-$name-doctor.out" "$WORK/b5-$name-run.out" "$run_rc" "$want_rc" "$WORK/b5-$name-init.out" "$init_rc"
+}
+b5_case shared-build-user 3 's/user = "builder2"/user = "builder"/'
+b5_case shared-driver-user 3 's/user = "driver2"/user = "driver"/'
+b5_case driver-as-build-user 3 's/build = { user = "builder2"/build = { user = "driver"/'
+b5_case shared-repository 3 's|example/par|example/m39|'
+b5_case overlapping-folders 3 's|/home/builder2|/home/builder|g'
+b5_case shared-group 5 "" 'groupadd b5shared && usermod -aG b5shared builder && usermod -aG b5shared driver2' \
+    'gpasswd -d builder b5shared >/dev/null; gpasswd -d driver2 b5shared >/dev/null; groupdel b5shared'
+as_root "cp -p /root/par.toml.b5 $B/par.toml && rm /root/par.toml.b5"
+check "B5. par.toml is back as it was, beside m39.toml" \
+    sh -c '[ "$(docker exec "$1" ls "$2" | tr "\n" " ")" = "m39.toml par.toml " ] && [ "$(docker exec "$1" getent group b5shared)" = "" ]' _ "$NAME" "$B"
+as_root 'loginctl disable-linger driver2; loginctl terminate-user driver2 2>/dev/null; true'
+# The sessions' mount point, made by the units of the sessions above, is removed as after the W rows.
+as_root 'rm -rf /etc/claude-code'
+
 say "== init (plan 4b)"
 INIT_RC=0
 init_run() { # init_run <name> <user> <args…>: factoryctl init <args> as <user>; output in $WORK/<name>.out, exit in INIT_RC
@@ -4277,18 +4534,22 @@ init_run() { # init_run <name> <user> <args…>: factoryctl init <args> as <user
 doctor_row() { # doctor_row <row> <build>: root's doctor line for the row (without the mark's colour)
     as_root "factoryctl doctor $2 2>&1" | grep -E "^[^ ]* $1" || true
 }
-as_root 'sed -e "s/^title = .*/title = \"Container test, second build\"/" -e "s/^plugins = \[\]/plugins = [\"fixture@market\"]/" /etc/factoryctl/builds/m39.toml > /tmp/m40.toml; chmod 0644 /tmp/m40.toml'
+as_root 'useradd -m -s /bin/bash builder3 && useradd -m -s /bin/bash -G factoryctl-drivers driver3'
+as_root 'sed -e "s/^title = .*/title = \"Container test, a third build\"/" -e "s/^plugins = \[\]/plugins = [\"fixture@market\"]/" \
+    -e "s/user = \"builder\"/user = \"builder3\"/" -e "s/user = \"driver\"/user = \"driver3\"/" \
+    -e "s#/home/builder#/home/builder3#g" -e "s#/home/driver#/home/driver3#g" \
+    -e "s#example/m39#example/m40#" -e "s#example/Repo.x#example/Repo40.x#" /etc/factoryctl/builds/m39.toml > /tmp/m40.toml; chmod 0644 /tmp/m40.toml'
 M40_SUM=$(in_c sha256sum /tmp/m40.toml | cut -d' ' -f1)
-# Several builds installed (0.4.0, #80): init config file m40 (a copy of m39's, so clashing with
-# it) beside m39's config is refused, naming both, with nothing installed; m39's config is then
-# moved aside for the section and put back at its end.
-init_run init-config-beside root config file m40 /tmp/m40.toml
+# Several builds installed (0.4.0, #80): init config file m40 as a copy of m39's (so clashing with
+# it) beside m39's config is refused, naming both, with nothing installed. The m40 of the rows
+# below is apart from m39 and par, and installed beside them.
+as_root 'sed -e "s/^title = .*/title = \"Container test, a third build\"/" /etc/factoryctl/builds/m39.toml > /tmp/m40-clash.toml; chmod 0644 /tmp/m40-clash.toml'
+init_run init-config-beside root config file m40 /tmp/m40-clash.toml
 check "I0. init config file m40 (clashing) beside m39.toml: exit 1, naming both configs, nothing installed" \
     sh -c '[ "$1" = 1 ] && grep -qF "the configs m40.toml and m39.toml clash" "$2" && ! docker exec "$3" test -e /etc/factoryctl/builds/m40.toml' \
     _ "$INIT_RC" "$WORK/init-config-beside.out" "$NAME"
-as_root 'mv /etc/factoryctl/builds/m39.toml /root/m39.toml.aside'
 
-# I2 first (nothing installed yet): every subcommand as the driver user refuses, writes nothing.
+# I2 first (nothing of m40 installed yet): every subcommand as the driver user refuses, writes nothing.
 before=$(in_c sh -c 'ls -la /etc/factoryctl/builds /etc/factoryctl/credentials /etc/factoryctl/claude-code /etc/systemd/system /etc/claude-code 2>&1; ls /etc/systemd/system | grep -c m40 || true')
 refused=yes
 for args in "config file m40 /tmp/m40.toml" "config ask m40" "units m40" "credentials m40" "settings m40"; do
@@ -4316,9 +4577,9 @@ check "I3. init config file with a different config and no terminal: exit 1, the
 check "I3. the refusal says why: the file differs and there is no terminal to ask at, and it was not written" \
     sh -c "grep -q 'exists and differs, and there is no terminal to ask at' '$WORK/init-config-other.out' && grep -q 'was not written' '$WORK/init-config-other.out'"
 
-# I4: the installed config passes run's check 1 (the driver user runs it; later checks fail
-# without the network, and nothing is asserted of them).
-as_driver 'timeout 60 factoryctl run foreground m40 </dev/null' >"$WORK/run-m40.out" 2>&1 || true
+# I4: the installed config passes run's check 1 (its driver user, driver3, runs it, beside m39 and
+# par; later checks fail without the network, and nothing is asserted of them).
+docker exec -u driver3 -w /home/driver3 "$NAME" sh -c 'timeout 60 factoryctl run foreground m40 </dev/null' >"$WORK/run-m40.out" 2>&1 || true
 say "   run foreground m40 (the first lines):"
 head -n 8 "$WORK/run-m40.out" | sed 's/^/   | /'
 check "I4. run foreground m40: no complaint about the config (check 1)" \
@@ -4327,7 +4588,7 @@ check "I4. run foreground m40: no complaint about the config (check 1)" \
 # also printed its own refusal from a later step (the lock or a GitHub read), as `factoryctl: ...`.
 check "I4. run foreground m40: it went on past check 1 (its own later refusal is printed)" \
     grep -qE '^factoryctl: ' "$WORK/run-m40.out"
-as_driver "rm -rf $(dirname "$STATE")/m40" || true
+docker exec -u driver3 "$NAME" rm -rf /home/driver3/.local/state/factoryctl/m40 || true
 
 # I5: init units writes what doctor renders.
 init_run init-units root units m40
@@ -4403,9 +4664,9 @@ say "   without the plugin: $ms_bad"
 check "I7. with an enabledPlugins that lacks m40's plugin: ✗ managed settings naming it" \
     glob "$ms_bad" '✗ managed settings*fixture@market*'
 
-# What the section made is removed, and m39's config put back.
-as_root 'rm -rf /etc/factoryctl/builds/m40.toml /etc/factoryctl/credentials/m40 /etc/factoryctl/claude-code/m40 /etc/claude-code /etc/systemd/system/factoryctl-session-m40.socket "/etc/systemd/system/factoryctl-session-m40@.service" /tmp/m40.toml /tmp/m40-other.toml; systemctl daemon-reload
-    mv /root/m39.toml.aside /etc/factoryctl/builds/m39.toml'
+# What the section made is removed, its accounts too; m39's and par's configs stayed.
+as_root 'rm -rf /etc/factoryctl/builds/m40.toml /etc/factoryctl/credentials/m40 /etc/factoryctl/claude-code/m40 /etc/claude-code /etc/systemd/system/factoryctl-session-m40.socket "/etc/systemd/system/factoryctl-session-m40@.service" /tmp/m40.toml /tmp/m40-other.toml /tmp/m40-clash.toml; systemctl daemon-reload
+    for u in builder3 driver3; do loginctl terminate-user "$u" 2>/dev/null; done; userdel -r driver3 2>/dev/null; userdel -r builder3 2>/dev/null; true'
 
 # ---------------------------------------------------------------------------------------------
 # Plan 4c, Task 6: the steps `setup` prints, run for a fresh build m41 with new users (S rows).
@@ -4446,10 +4707,9 @@ for title in "Git ignores bare repositories"; do
 done
 
 # The config: m39's with the two users replaced, installed as `init config file` does.
-as_root 'sed -e "s/^title = .*/title = \"Container test, build for setup\"/" -e "s/\"builder\"/\"b4c\"/" -e "s/\"driver\"/\"d4c\"/" -e "s#/home/builder#/home/b4c#g" -e "s#/home/driver#/home/d4c#g" /etc/factoryctl/builds/m39.toml > /tmp/m41.toml; chmod 0644 /tmp/m41.toml'
-# One build per server in this release: m39's config is moved aside for the section and put
-# back at its end, before doctor m39 is compared.
-as_root 'mv /etc/factoryctl/builds/m39.toml /root/m39.toml.aside'
+# Its own repositories too (0.4.0: several builds installed, kept apart), so m39's and par's
+# configs stay installed throughout the section.
+as_root 'sed -e "s/^title = .*/title = \"Container test, build for setup\"/" -e "s/\"builder\"/\"b4c\"/" -e "s/\"driver\"/\"d4c\"/" -e "s#/home/builder#/home/b4c#g" -e "s#/home/driver#/home/d4c#g" -e "s#example/m39#example/m41#" -e "s#example/Repo.x#example/Repo41.x#" /etc/factoryctl/builds/m39.toml > /tmp/m41.toml; chmod 0644 /tmp/m41.toml'
 init_run setup-config root config file m41 /tmp/m41.toml
 config_rc=$INIT_RC
 
@@ -4584,8 +4844,7 @@ as_root 'systemctl disable --now factoryctl-session-m41.socket; rm -f /etc/syste
     gpasswd -d d4c factoryctl-drivers >/dev/null 2>&1; groupdel shared4c 2>/dev/null; userdel -r d4c; userdel -r b4c
     for f in cron.deny at.deny; do if [ -e /root/$f.before ]; then cp -a /root/$f.before /etc/$f && rm -f /root/$f.before; else rm -f /etc/$f; fi; done
     if [ -e /root/gitconfig.before ]; then cp /root/gitconfig.before /etc/gitconfig; else rm -f /etc/gitconfig; fi
-    rm -f /root/gitconfig.before
-    mv /root/m39.toml.aside /etc/factoryctl/builds/m39.toml'
+    rm -f /root/gitconfig.before'
 [ "$had_claude_code" = yes ] || as_root 'rm -rf /etc/claude-code'
 leftover=$(in_c sh -c 'ls /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/factoryctl/claude-code/m41 /etc/systemd/system/factoryctl-session-m41* 2>/dev/null; getent passwd b4c d4c; getent group b4c d4c; getent group factoryctl-drivers | grep -w d4c; grep -s "^b4c\$" /etc/cron.deny /etc/at.deny; systemctl list-unit-files "factoryctl-session-m41*" --no-legend; true')
 gitconfig_now=$(in_c sh -c 'cat /etc/gitconfig 2>/dev/null | sha256sum')

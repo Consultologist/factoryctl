@@ -15,19 +15,25 @@ running systemd, privileged, with its own cgroup namespace and no network (as in
 tests/container/run.sh
 ```
 
-It needs Docker and the Rust toolchain. It builds the release binary, renders the two units with a
-throwaway program that calls `factoryctl::units` and compiles the stub `claude`
-(`claude-stub.rs`), both under `target/container-render/`, builds the image
+It needs Docker and the Rust toolchain. It builds the release binary with the `test-versions`
+feature (0.4.0: the second build runs the stub version `0.0.0-test`, which only that feature
+lists), renders each build's two units with a throwaway program that calls `factoryctl::units` and
+compiles the stub `claude` (`claude-stub.rs`), both under `target/container-render/`, builds the image
 `factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
 Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 1 to 12, the item it
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
 `setup` rows, S1 to S6, A1 to A5, plan 4d's, X0 to X6, the 0.2.0 plan's one-build rows, O1
 and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10, plan 2's rows, K1 to K5, PL0
 to PL4, IM and BC, and plan 3's, J1 to J6, PN1 to PN4, E11 to E13, SK, US, LG and TC, or 0.4.0
-plan 2's, J7, WT and NS), and every
+plan 2's, J7, WT and NS, or 0.4.0 plan 3's, SL1 to SL4, CV1 to CV5, and the two builds' O1 and B0
+to B5), and every
 connection prints the raw lines it received (indented, after `|`).
 
-**Last run: 2026-12-26, on `build-0.4.0-plan-3` after `0c374bd` (0.4.0 plan 3, Task 5, #86: the
+**Last run: 2026-12-26, on `build-0.4.0-plan-3` after `9c18c0b` (0.4.0 plan 3, Task 6: two
+builds installed for every row, `par` beside `m39` on the test version `0.0.0-test`, the binary
+built with `test-versions`; O1 rewritten as "two configs accepted", B0 to B5 added, and the m40 and
+m41 rows keep both configs installed), 575 rows pass and 1 skipped (X5's Node; row 13 not run), in
+about an hour, on Ubuntu 26.04.1 with systemd 259.9. Before it: 2026-12-26, on `build-0.4.0-plan-3` after `0c374bd` (0.4.0 plan 3, Task 5, #86: the
 build's own Claude Code bound over `/usr/bin/claude`, rows CV1 to CV5), 549 rows pass and 1 skipped
 (X5's Node; row 13 not run), in about 50 minutes, on Ubuntu 26.04.1 with systemd 259.9. Before it:
 2026-12-25, on `build-0.4.0-plan-2` at `2f6e443` (0.4.0 plan 2, the final review's
@@ -67,8 +73,8 @@ the `/proc/<pid>/root` route work; if they did not, the rows that rely on it wou
 passes. L2 and L7's second session replace the root step by a drop-in that says ready, since the
 root step refuses a session while a user manager runs, L5; the sandbox is unchanged); the 0.2.0
 plan's Task 3 added S6, and Task 8 O1 and I0 (one build per server: the rows that add a second
-build, m40's and m41's, move `m39.toml` aside while they run, and the driver reads the checkouts
-through setup's ACLs, never builder's group), and Task 10 N0 to N3 (the unit's
+build, m40's and m41's, moved `m39.toml` aside while they ran, which since 0.4.0 they no longer do,
+and the driver reads the checkouts through setup's ACLs, never builder's group), and Task 10 N0 to N3 (the unit's
 `RestrictNamespaces=~user`: N0 is the control, the unit with only that line removed, where `unshare
 -Urm` covers `/etc/claude-code`; if it did not, N1's cover rows would be SKIPs, never passes), and
 Task 16 P1 to P3 (only the build's own driver user, or root for `doctor`: another build's driver
@@ -140,10 +146,16 @@ whole). Then `doctor`'s `claude login` and `organisation policy` must pass with 
 ## What is in the container
 
 - users `builder` (the build user, `1001:1002`, as the units are rendered), `driver` (in the group
-  `factoryctl-drivers`) and `git` (the ssh server's account, `git-shell`);
-- `/usr/bin/factoryctl`, the release binary; `/etc/factoryctl/builds/m39.toml`, root-owned, written
-  by `run.sh` (placeholders only, `notify.method = "none"`, `binds = ["~/Projects"]`, one
-  `read_only_binds`: `~/ms-playwright` from `/opt/ms-playwright`, root's);
+  `factoryctl-drivers`) and `git` (the ssh server's account, `git-shell`); and the second build's
+  pair (0.4.0 plan 3), `builder2` (`1004:1005`) and `driver2` (in `factoryctl-drivers`), each with a
+  group of its own;
+- `/usr/bin/factoryctl`, the release binary built with `test-versions`;
+  `/etc/factoryctl/builds/m39.toml`, root-owned, written by `run.sh` (placeholders only,
+  `notify.method = "none"`, `binds = ["~/Projects"]`, one `read_only_binds`: `~/ms-playwright` from
+  `/opt/ms-playwright`, root's; `[sessions] claude_version = "2.1.330"`); and beside it, for every
+  row, `/etc/factoryctl/builds/par.toml`, the second build (0.4.0 plan 3, #80, #85), m39's config
+  with every account, folder and repository its own (`builder2`, `driver2`, `/home/builder2/Projects`,
+  `example/par`), no content repository, no read-only bind, and `claude_version = "0.0.0-test"`;
   `/etc/factoryctl/factoryctl.toml`, the tool's own config (0.3.0, #94), root-owned, written by
   the `Dockerfile` with the design's example values and `[sessions] effort = "high"` (0.4.0, #123;
   without the file the root step refuses every session);
@@ -157,14 +169,18 @@ whole). Then `doctor`'s `claude login` and `organisation policy` must pass with 
 - `/etc/systemd/system/factoryctl-session-m39.socket` and `factoryctl-session-m39@.service`, as
   `factoryctl` renders them, under the names `docs/07-build-server.md` gives, with one
   `LoadCredential=` per credential (`claude-token`, `gh-token`, `signing-key`,
-  `ssh-github-m39`, `ssh-github-Repo.x`); the socket enabled;
+  `ssh-github-m39`, `ssh-github-Repo.x`); and par's two, for `builder2` (`ssh-github-par`); both
+  sockets enabled;
 - what `doctor`'s root half reads, from Ubuntu: `sudo` and `sudo-rs` (the alternative
   `/usr/bin/sudo` points at `sudo-rs` by default), `cron` and `at` as their packages ship them;
 - the tools a session runs, root-owned: `git`, `ssh`, `gh`, `gpg` from Ubuntu, and the stub
   `claude` (0.4.0, #86: the build's own program at `/opt/factoryctl/claude/2.1.330/usr/bin/claude`,
   where `setup` unpacks it, which the session unit binds read-only over `/usr/bin/claude`; at
   `/usr/bin/claude` itself, the package's place, a second build of the stub whose `--version` says
-  2.1.200, so a session that sees 2.1.330 saw the bind), a compiled program (`claude-stub.rs`): it prints two
+  2.1.200, so a session that sees 2.1.330 saw the bind; par's at
+  `/opt/factoryctl/claude/0.0.0-test/usr/bin/claude`, a third build of the stub, saying
+  `0.0.0-test`: each one program file and no link, as the real package's layout, the real `claude`
+  never copied in), a compiled program (`claude-stub.rs`): it prints two
   stream-json lines (the first with its uid, user and folder; the second with the SHA-256 and
   length of its stdin, the request's body, and which of the prompt's paragraphs it has), counts its runs in
   `~builder/Projects/.stub-runs.log`, runs `/etc/stub-claude-actions` (root's, written by `run.sh`
@@ -186,6 +202,10 @@ whole). Then `doctor`'s `claude login` and `organisation policy` must pass with 
     (root's, not bound: read in place) as a fallback folder;
   - two bare repositories of `git`, and the checkout `~/Projects/m39` and the second repository
     `~/Projects/Repo.x`, cloned by `builder` over ssh through the host aliases;
+  - for par (0.4.0 plan 3): its credentials folder (m39's tokens and signing key, a deploy key of
+    its own), its template (m39's, with the host alias `github-par`), the bare repository
+    `example/par` with `par-build`, and `~builder2/Projects/par` with area 00's worktree, cloned by
+    `builder2`; its managed settings by `init settings par`;
 - the build user's real home, which a session must not see: its own `.gitconfig` and
   `.claude/settings.json`, and a planted `claude` and `git` in `~/.local/bin`.
 
@@ -233,14 +253,19 @@ the lines they name, never at doctor's exit code, so they hold with a network to
 ## The `init` rows (plan 4b, I1 to I7)
 
 After the `doctor` rows, the `init` subcommands run as root and as others, into a fresh build name,
-`m40` (the config of `m39` with one plugin, `fixture@market`), so the hand-made files of `m39` keep
-testing what they did; everything of `m40` is removed at the end of the section.
+`m40` (the config of `m39` with one plugin, `fixture@market`, and since 0.4.0 its own accounts,
+`builder3` and `driver3`, made for the section, folders and repositories), so the hand-made files of
+`m39` keep testing what they did, and `m39` and `par` stay installed; everything of `m40` is removed
+at the end of the section.
+
+- **I0** (0.4.0) `init config file m40` with a copy of m39's config, beside it: exit 1, naming both
+  configs, nothing installed.
 
 - **I1** `init config file` installs the config: root `0644`, identical to the file, and `doctor
   m40`'s `config` row is `✓`. **I3** a different config over it, with no terminal: exit 1, the file
   unchanged, and the refusal says the file differs and there is no terminal to ask at.
 - **I2** every `init` subcommand as the driver user: exit 1, `run it with sudo`, nothing written.
-- **I4** `run foreground m40` (as the driver user) does not complain about the config (check 1).
+- **I4** `run foreground m40` (as its driver user, `driver3`) does not complain about the config (check 1).
   The row looks for the absence of check 1's messages, and for a `factoryctl: ` line of the run's
   own (a later refusal), so a run that never started cannot pass: the run then stops at the run
   lock (the driver is not lingering here) or at GitHub (no network).
@@ -262,7 +287,9 @@ After the `init` rows, the commands `setup` prints are run for a fresh build `m4
 the build user `b4c` and the driver user `d4c` (both made by `init accounts m41`, plan 4d, after
 `m41`'s config is installed). The commands are cut out of `setup`'s own output by step title (the
 lines indented six spaces), `<builder>` and `<driver>` filled in, and run as root through `bash -e`.
-`m41` is `m39`'s config with the two users replaced, installed by `init config file`. The image
+`m41` is `m39`'s config with the two users replaced and, since 0.4.0, its repositories renamed
+(`example/m41`, `example/Repo41.x`), so it is apart from `m39` and `par`, which stay installed;
+installed by `init config file`. The image
 gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
 
 - **S1** `setup` and `setup m41` exit 0, and every step run exits 0: the placeholder git step; then,
@@ -354,7 +381,49 @@ IPC and `/dev/shm` (D8).
 
 Two builds on two versions are shown by the unit tests (`tests/units.rs`,
 `service_binds_the_builds_claude`, and with `--features test-versions`
-`two_builds_on_two_versions`); Task 6 adds a second build to the container.
+`two_builds_on_two_versions`), and in the container by B4 below.
+
+## Two builds installed (0.4.0 plan 3: O1, B0 to B5)
+
+`par.toml` is beside `m39.toml` for every row of the suite, so each of them also shows that a
+second config apart stops nothing.
+
+- **O1** both configs root `0644`; `doctor m39` and `doctor par` show `✓ builds: installed: m39,
+  par; one build runs at a time` and `✓ builds apart`; `doctor par` shows `✓ claude version:
+  0.0.0-test (<its program>)`, `✓ units` and `✓ managed settings`; a session of m39 runs. A third
+  config, `clash.toml` (a copy of m39's): the root step refuses the session (`builds_clash`, naming
+  `m39.toml` and `clash.toml`), the stub never runs, and `doctor m39` shows `✗ builds apart`;
+  removed, a session runs. During a session `m39.toml` is moved out: the guard refuses every Write
+  (`cannot load the build config`), and `par.toml` is left alone; then both are back.
+- **B0** par's first baseline: `accept config par` as `driver2`, then its first session through
+  par's socket: `accepted <nonce> first baseline`.
+- **B1** (Review Focus 1) in a session of m39 the managed hook, read from the mounted managed
+  settings, is `/usr/bin/factoryctl guard m39`; the session cannot write the managed file, and a
+  user `settings.json` it writes naming `par` (an `env` and a hook) leaves the hook as it was. The
+  hook's command, run as Claude Code runs it, allows an ordinary Write and refuses a protected one,
+  with `FACTORYCTL_BUILD` from the unit and with it unset (`env -u`, a nested `claude`'s case);
+  with `FACTORYCTL_BUILD=par` it refuses every call. The stub does not apply Claude Code's settings
+  precedence: a real nested `claude` is a server-test check.
+- **B3** (Review Focus 3) `par.toml` made `0600 root` while m39's session runs: its guard is
+  unchanged. The next session: the root step (root) reads it, the wrapper (the build user)
+  cannot, and refuses with `builds_clash`, naming `par.toml`, before `claude` starts; `run
+  foreground m39` exits 3 before any check, naming it. Readable again, a session runs. (The driver
+  stopping before its next session mid-run is a unit test, `tests/driver_loop.rs`.)
+- **B4** (Review Focus 4) each unit binds its own program (m39's 2.1.330, par's 0.0.0-test); in
+  each build's session `claude --version` by name, `/usr/bin/claude --version` and a nested `claude`
+  under `env -u FACTORYCTL_BUILD` report that build's version; outside, 2.1.200.
+- **B2** (Review Focus 2) with m39's driver holding the server lock and `m39` written in it, as
+  m39's run does: `run foreground par` (as `driver2`, lingering for the row) exits 5, naming m39,
+  nothing written for par; `list` at that moment names m39 and the lock stays with `driver`. With
+  the lock let go and `list` probing it in a loop, par's run takes it (the file then names par) and
+  is never refused for it; it stops later, at GitHub (no network), which is not asserted.
+- **B5** (Review Focus 5) one clash of each kind, `par.toml` changed for the row: a shared build
+  user, a shared driver user, m39's driver user as par's build user, the same repository,
+  overlapping folders, and (seen only by looking the accounts up) a group `b5shared` holding m39's
+  build user and par's driver user. For each, the root step's `builds_clash` words, `doctor m39`'s
+  `✗ builds apart` line, `run foreground m39`'s output (exit 3, or 5 for the group: preflight's
+  check 1) and `init accounts m39`'s (exit 1, without a terminal) are the same text, naming both
+  configs.
 
 ## The managed settings rows (0.2.0, Task 7: M1 to M4, W)
 

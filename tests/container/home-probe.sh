@@ -49,7 +49,11 @@ printf '# placeholder: the home probe uses no factoryctl config\n' >"$CTX/m39.to
 printf '[Socket]\nListenStream=/run/factoryctl/placeholder.sock\nAccept=yes\nSocketMode=0600\n\n[Install]\nWantedBy=sockets.target\n' \
     >"$CTX/factoryctl-session-m39.socket"
 printf '[Service]\nExecStart=/bin/false\nStandardInput=socket\n' >"$CTX/factoryctl-session-m39@.service"
+printf '# placeholder: the home probe uses no factoryctl config\n' >"$CTX/par.toml"
+sed 's/placeholder.sock/placeholder-par.sock/' "$CTX/factoryctl-session-m39.socket" >"$CTX/factoryctl-session-par.socket"
+cp "$CTX/factoryctl-session-m39@.service" "$CTX/factoryctl-session-par@.service"
 printf 'placeholder: not the stub claude\n' >"$CTX/claude-stub"
+printf 'placeholder: not the stub claude\n' >"$CTX/claude-stub-test"
 printf 'placeholder: not the stub claude\n' >"$CTX/claude-stub-host"
 docker build --quiet -t "$IMAGE" -f "$HERE/Dockerfile" "$CTX" >/dev/null
 
