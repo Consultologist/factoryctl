@@ -4,25 +4,26 @@ factoryctl (0.4.0-1) unstable; urgency=medium
     config needs a Claude Code version and an effort level. The full upgrade
     is in /usr/share/doc/factoryctl/docs/08-distribution.md, "Upgrading from
     0.3.0 to 0.4.0"; these notes follow it.
-  * Upgrade, with no build running: apt update and apt install factoryctl,
-    then, for every installed build, in this order:
-    - 1. Give the driver token Environments: read, between runs (#124).
-    - 2. For the journal namespace's varlink drop-in: sudo systemctl
-      daemon-reload, then restart
-      systemd-journald-varlink@factoryctl.socket (#130).
-    - 3. Set [sessions] effort, in the build's config or the tool's, and
-      remove any --effort from claude_args; an [areas] branch holding / is
-      refused (#123, #121).
-    - 4. Add [sessions] claude_version, unpack that version under
-      /opt/factoryctl/claude/ (setup's step 7), and remove any
-      /usr/local/bin/claude (#86).
-    - 5. sudo factoryctl init settings <build> and init units <build>, then
-      daemon-reload, for every build (#80, #86).
-    - 6. Drop "Make the worktree" from each runbook; the session starts in
-      the area's worktree (#121).
-    - 7. Trust <worktrees> in the session template: stage config, edit,
-      accept config (#121).
-    - 8. sudo factoryctl doctor <build>: every row passes.
+  * Upgrade, with no build running: sudo apt update && sudo apt install
+    factoryctl, then, for every installed build, in this order:
+    1. Give the driver token Environments: read, between runs (#124).
+    2. For the journal namespace's varlink drop-in: sudo systemctl
+       daemon-reload, then sudo systemctl restart
+       systemd-journald-varlink@factoryctl.socket (#130).
+    3. Set [sessions] effort, in the build's config or the tool's, and
+       remove any --effort from claude_args; an [areas] branch holding / is
+       refused (#123, #121).
+    4. Add [sessions] claude_version, unpack that version under
+       /opt/factoryctl/claude/ (setup's step 7), and remove any
+       /usr/local/bin/claude (#86).
+    5. sudo factoryctl init settings <build> and sudo factoryctl init units
+       <build>, then sudo systemctl daemon-reload, for every build
+       (#80, #86).
+    6. Drop "Make the worktree" from each runbook; the session starts in the
+       area's worktree (#121).
+    7. Trust <worktrees> in the session template: stage config, edit, accept
+       config (#121).
+    8. sudo factoryctl doctor <build>: every row passes.
   * Plan 1's fixes: secrets cleaned from quoted command text in events, a
     stop's detail and status (#103); doctor reads an area's open pull request
     before its merged one (#104); a failed give-back puts the plan record
@@ -48,8 +49,9 @@ factoryctl (0.4.0-1) unstable; urgency=medium
       (#128).
     - New stop reason worktree: the area's worktree could not be made or
       refreshed (#121).
-    - session_started and the session's log name the effort level (#123) and
-      the Claude Code version (#86).
+    - session_started names the effort level (#123) and the build's Claude
+      Code version (#86); the session's log names the effort level, and
+      starts with what the update said about the area's worktree.
     - Several builds may be installed; the stop reason builds_clash replaces
       several_builds (#80, #85).
     - tmpfiles.d makes the server lock; list and status name the build
