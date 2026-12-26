@@ -412,18 +412,28 @@ second config apart stops nothing.
 - **B4** (Review Focus 4) each unit binds its own program (m39's 2.1.330, par's 0.0.0-test); in
   each build's session `claude --version` by name, `/usr/bin/claude --version` and a nested `claude`
   under `env -u FACTORYCTL_BUILD` report that build's version; outside, 2.1.200.
-- **B2** (Review Focus 2) with m39's driver holding the server lock and `m39` written in it, as
-  m39's run does: `run foreground par` (as `driver2`, lingering for the row) exits 5, naming m39,
-  nothing written for par; `list` at that moment names m39 and the lock stays with `driver`. With
-  the lock let go and `list` probing it in a loop, par's run takes it (the file then names par) and
-  is never refused for it; it stops later, at GitHub (no network), which is not asserted.
+- **B2** (Review Focus 2, in part) a stand-in for m39's run, not a real run: m39's driver holds the
+  server lock with `flock(1)` and `m39` is written in it, as m39's run does. `run foreground par`
+  (as `driver2`, lingering for the row) exits 5, naming m39, nothing written for par; `list` at that
+  moment names m39 and the lock stays with `driver`. With the stand-in gone and `list` probing the
+  lock in a loop, par's run takes the lock (the file then names par) and is never refused for it;
+  it stops later, at GitHub (no network), which is not asserted. A real run of one build taking the
+  lock while a `list` runs is this same take; the retry past a probe is the unit test
+  `tests/state.rs` `server_lock_retries_past_a_probe`.
 - **B5** (Review Focus 5) one clash of each kind, `par.toml` changed for the row: a shared build
   user, a shared driver user, m39's driver user as par's build user, the same repository,
   overlapping folders, and (seen only by looking the accounts up) a group `b5shared` holding m39's
   build user and par's driver user. For each, the root step's `builds_clash` words, `doctor m39`'s
   `✗ builds apart` line, `run foreground m39`'s output (exit 3, or 5 for the group: preflight's
   check 1) and `init accounts m39`'s (exit 1, without a terminal) are the same text, naming both
-  configs.
+  configs. The other kinds of choice 8 (a shared content repository, two names with one user id,
+  par's build user in `factoryctl-drivers`, m39's build user as par's driver user) are not run
+  here: every kind, these included, is in `tests/common/mod.rs`'s `clashes_beside`, which the unit
+  tests run for each caller with the same words: `tests/one_build.rs` `builds_apart_across_configs`
+  (the check itself), `tests/preflight.rs` `builds_apart_rows` (`run`), `tests/root_step.rs`
+  `builds_apart_refuses_each_clash` and `builds_apart_end_to_end` (the root step),
+  `tests/doctor_service.rs` `builds_apart_row` (`doctor`) and `tests/init_accounts.rs`
+  `accounts_across_configs` (`init accounts`).
 
 ## The managed settings rows (0.2.0, Task 7: M1 to M4, W)
 

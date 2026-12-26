@@ -2525,7 +2525,7 @@ for k in hook-before managed-write hook-after before before-protected unset unse
 done
 check "B1. in a session of m39, with par installed, the managed hook names m39: /usr/bin/factoryctl guard m39" \
     [ "$(act o1-swap hook-before)" = "/usr/bin/factoryctl guard m39" ]
-check "B1. the session cannot write its managed settings, and a user settings.json naming par leaves the hook naming m39" \
+check "B1. the session cannot write its managed settings; after it writes a user settings.json naming par, the hook still names m39" \
     [ "$(act o1-swap managed-write) / $(act o1-swap hook-after)" = "refused / /usr/bin/factoryctl guard m39" ]
 check "B1. the hook allows an ordinary Write (FACTORYCTL_BUILD=m39 from the unit) and refuses a protected one" \
     sh -c 'case "$1" in "rc=0 build=m39"*) ;; *) exit 1 ;; esac; case "$2" in "rc=2 build=m39"*) ;; *) exit 1 ;; esac' \
@@ -4440,8 +4440,9 @@ set_actions <<<"$DEFAULT_ACTIONS"
 # (builder3, driver3), folders and repositories, so m39 and par stay installed throughout; all of
 # it is removed at the end of the section.
 as_root 'rm -f /usr/bin/gh; if [ -e /usr/bin/gh.real ]; then mv /usr/bin/gh.real /usr/bin/gh; fi'
-# B2 (Review Focus 2, Task 3): one build running at a time. m39 "running": its driver holds the
-# server lock and its name is written in the file, as m39's run does. par's run is refused, naming
+# B2 (Review Focus 2, Task 3): one build running at a time. A stand-in for m39's run, not a real
+# run: m39's driver holds the server lock with flock(1) and m39's name is written in the file, as
+# m39's run does. par's run is refused, naming
 # m39, and a list at that moment names m39 and leaves the lock with m39's driver. With the lock let
 # go, par's run takes it (it writes its name in the file), a list probing the lock in a loop all the
 # while: the probe never makes a run refuse. par's run then stops at a later check (no network),
@@ -4460,10 +4461,10 @@ as_driver2 'factoryctl list' >"$WORK/b2-list.out" 2>&1 || true
 say "   list at that moment: $(tail -n1 "$WORK/b2-list.out")"
 b2_holder=$(lock_entry | awk '{print $5}')
 b2_holder_user=$(in_c sh -c "stat -c %U /proc/${b2_holder:-0} 2>/dev/null || echo none")
-check "B2. par's run while m39 runs: exit 5, refused naming m39 (one build runs at a time), nothing written for par" \
+check "B2. while a stand-in for m39's run (its driver holding the server lock with flock, m39 written in it) holds the lock: par's run exits 5, refused naming m39, nothing written for par" \
     sh -c '[ "$1" = 5 ] && grep -qF "build m39 is running on this server" "$2" && grep -qF "run par is refused until it ends" "$2" && [ "$3" = "$4" ]' \
     _ "$b2_rc" "$WORK/b2-refused.out" "$par_log_before" "$(in_c sh -c "sha256sum $PAR_STATE/driver.log 2>/dev/null || echo none")"
-check "B2. a list at that moment names m39 as running, and the lock is still m39's driver's" \
+check "B2. a list at that moment names m39 as running, and the lock is still held by m39's driver (the stand-in)" \
     sh -c 'grep -qxF "server: build m39 is running; any other build'"'"'s run is refused until it ends" "$1" && [ "$2" = driver ]' \
     _ "$WORK/b2-list.out" "$b2_holder_user"
 release_server_lock
@@ -4473,15 +4474,19 @@ as_driver2 'timeout 90 factoryctl run foreground par </dev/null' >"$WORK/b2-free
 in_c pkill -u driver -f 'while' >/dev/null 2>&1 || true
 say "   run foreground par once m39's driver let go, list probing all the while (exit $b2f_rc; the first lines):"
 head -n 12 "$WORK/b2-free.out" | sed 's/^/   | /'
-check "B2. after m39 ends, par's run takes the server lock (the file names par), never refused for it though a list probed the lock throughout" \
+check "B2. the stand-in gone, par's run takes the server lock (the file names par) while a list probes the lock in a loop, never refused for it" \
     sh -c '[ "$(docker exec "$1" cat "$2")" = par ] && ! grep -qF "one build runs at a time" "$3" && ! grep -qF "Cannot take the run lock" "$3"' \
     _ "$NAME" "$SERVER_LOCK" "$WORK/b2-free.out"
 check "B2. nobody holds the server lock after par's run" [ -z "$(lock_entry)" ]
 as_root "truncate -s 0 $SERVER_LOCK"
 as_driver2 "rm -f $PAR_STATE/driver.log $PAR_STATE/driver.json" || true
 
-# B5: one clash of each kind, par.toml changed (by name: an account, a repository, folders; by
-# account lookup: a group between m39's build user and par's driver user). The words are the root
+# B5: six of choice 8's clashes, par.toml changed (by name: a shared build user, a shared driver
+# user, m39's driver user as par's build user, the same repository, overlapping folders; by
+# account lookup: a group between m39's build user and par's driver user). The kinds left out (a
+# shared content repository, two names with one user id, par's build user in factoryctl-drivers,
+# m39's build user as par's driver user) are covered for every caller by the unit tests over
+# tests/common/mod.rs's `clashes_beside` (see README.md). The words are the root
 # step's refusal after "builds_clash: "; doctor's ✗ builds apart line and run's and init
 # accounts' output hold them unchanged. run exits 3 for a clash the configs show and 5 for one
 # only a lookup shows (preflight's check 1). init accounts runs without a terminal: it changes
