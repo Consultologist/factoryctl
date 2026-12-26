@@ -19,8 +19,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --features panic-test -- -D warnings
+      # A second tested Claude Code version, the stub 0.0.0-test, only with this feature (0.4.0).
+      - run: cargo clippy --all-targets --features test-versions -- -D warnings
       - run: cargo test
       - run: cargo test --features panic-test
+      - run: cargo test --features test-versions
       # Only a release build is held to the guard's 5-second deadline.
       - run: cargo test --release --test guard_run
 
@@ -45,7 +48,7 @@ jobs:
           shellcheck packaging/debian/preinst packaging/debian/postinst packaging/debian/postrm packaging/debian/config scripts/build-deb.sh tests/package/run.sh tests/package/build-release.sh
           shellcheck -s bash tests/package/check.sh
       - run: scripts/build-deb.sh
-      # The 0.1.0, 0.2.0, 0.2.1 and 0.2.2 packages for the upgrade rows, built once per run from their tags (the
+      # The 0.1.0, 0.2.0, 0.2.1, 0.2.2 and 0.3.0 packages for the upgrade rows, built once per run from their tags (the
       # checkout is shallow and has no tags). No cache action: none is pinned in this workflow.
       - run: |
           git fetch --no-tags --depth=1 origin refs/tags/v0.1.0:refs/tags/v0.1.0
@@ -56,14 +59,17 @@ jobs:
           tests/package/build-release.sh v0.2.1 target/package-0.2.1
           git fetch --no-tags --depth=1 origin refs/tags/v0.2.2:refs/tags/v0.2.2
           tests/package/build-release.sh v0.2.2 target/package-0.2.2
-      # Six fresh containers: the rows, the one row that needs a mount point, the upgrade rows
-      # from 0.1.0, from 0.2.0, from 0.2.1 and from 0.2.2.
+          git fetch --no-tags --depth=1 origin refs/tags/v0.3.0:refs/tags/v0.3.0
+          tests/package/build-release.sh v0.3.0 target/package-0.3.0
+      # Seven fresh containers: the rows, the one row that needs a mount point, the upgrade rows
+      # from 0.1.0, from 0.2.0, from 0.2.1, from 0.2.2 and from 0.3.0.
       - run: docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb main
       - run: docker run --rm -v "$PWD":/work -w /work --mount type=tmpfs,destination=/var/lib/factoryctl/x ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb rmfail
       - run: docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb upgrade target/package-0.1.0/factoryctl_0.1.0-*.deb
       - run: docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb upgrade-0.2.0 target/package-0.2.0/factoryctl_0.2.0-*.deb
       - run: docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb upgrade-0.2.1 target/package-0.2.1/factoryctl_0.2.1-*.deb
       - run: docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb upgrade-0.2.2 target/package-0.2.2/factoryctl_0.2.2-*.deb
+      - run: docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb upgrade-0.3.0 target/package-0.3.0/factoryctl_0.3.0-*.deb
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deb
