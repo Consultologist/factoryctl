@@ -850,9 +850,10 @@ patterns apply to edits only inside that build's repositories. A Bash command is
 rules of every build, wherever it runs: base and integration branches, protected patterns
 (root-anchored and `**/`), `forbid_commands`, the Claude Code and git configuration paths and the
 session-socket folder. Shell text cannot tell reliably which repository a command touches, and the
-working folder is the session's own (it can `cd`). So one build's `forbid_commands` and
-root-anchored patterns apply to Bash commands everywhere on the server, and builds that share a
-server should agree on them.
+working folder is the session's own (it can `cd`). So the guard's `forbid_commands` and
+root-anchored patterns apply to a session's Bash commands wherever on the server they run. Since
+0.4.0 the guard reads only its own build's config, so each build's lists apply in its own sessions
+alone; builds sharing a server need not agree on them.
 
 **An edit tool's path is read in up to six ways,** and refused if any reading is protected or cannot
 be checked. The path as written and lexically cleaned (`..` applied without the file system) are each
