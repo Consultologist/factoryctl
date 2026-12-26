@@ -551,6 +551,14 @@ if [ "$(mode_of /usr/bin/factoryctl)" = "755 root:root" ] && has "$(factoryctl v
     pass binary
 else fail binary "mode $(mode_of /usr/bin/factoryctl), version '$(factoryctl version 2>&1)' vs $ver"; fi
 
+# no_test_version: the .deb is built without `test-versions`, so the stub 0.0.0-test is not
+# among the tested versions it ships
+vout="$(factoryctl version 2>&1)
+$(factoryctl version --json 2>&1)"
+if has "$vout" "tested with Claude Code " && has "$vout" '"tested_claude_codes"' && ! has "$vout" "0.0.0-test"; then
+    pass no_test_version
+else fail no_test_version "$vout"; fi
+
 # group
 gid=$(getent group factoryctl-drivers | cut -d: -f3)
 if [ -n "$gid" ] && [ "$gid" -lt 1000 ]; then pass group; else fail group "gid '${gid}'"; fi
