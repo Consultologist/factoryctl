@@ -39,7 +39,8 @@ fn whose(uid: u32) -> String {
     }
 }
 
-/// Check the build's managed settings in the folder `dir`, for this build's `[guard] plugins`.
+/// Check the build's managed settings in the folder `dir`, for this build's `[guard] plugins`
+/// and its name, `build`, which the guard's hook must name.
 /// `owner` and `stop` mean what they do in `check_tool_owned_by` (root and `/` in production).
 /// In order: [`check_folders`] (`dir` and every folder above it up to `stop` are real folders,
 /// `owner`'s, not writable by group or others, and `dir` is readable and searchable by others);
@@ -53,11 +54,12 @@ pub fn check(
     owner: u32,
     stop: &Path,
     plugins: &BTreeSet<String>,
+    build: &str,
 ) -> Result<FileId, String> {
     check_folders(dir, owner, stop)?;
     check_entries(dir)?;
     let (id, v) = read_file(dir, owner)?;
-    let problems = managed_settings_problems(&v, plugins);
+    let problems = managed_settings_problems(&v, plugins, build);
     if !problems.is_empty() {
         return Err(format!(
             "{} is not what factoryctl writes:\n{}",

@@ -1372,3 +1372,373 @@ mod prune_logs {
         assert_eq!(size_text(3 * 1024 * MIB), "3.0 GiB");
     }
 }
+
+// The server lock (choice 3, #80): one build running at a time on the server.
+
+use factoryctl::state::lock::{Held, SERVER_LOCK, ServerLock, ServerLockError};
+use std::os::unix::fs::PermissionsExt;
+
+#[test]
+fn server_lock_path() {
+    assert_eq!(SERVER_LOCK, "/run/factoryctl-drivers/server.lock");
+}
+
+/// Held by build A: B is refused naming A, and the holder is A; free after A ends, then B holds
+/// it and is named.
+#[test]
+fn server_lock_one_build_at_a_time() {
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let at = common::server_lock_at(&f);
+    assert_eq!(at.probe(), Ok(None));
+    let a = at.acquire("a").unwrap();
+    assert_eq!(at.probe(), Ok(Some("a".to_string())));
+    match at.acquire("b") {
+        Err(ServerLockError::Held(Held { build })) => assert_eq!(build.as_deref(), Some("a")),
+        other => panic!("B was not refused naming A: {other:?}"),
+    }
+    drop(a);
+    assert_eq!(at.probe(), Ok(None));
+    let _b = at.acquire("b").unwrap();
+    assert_eq!(at.probe(), Ok(Some("b".to_string())));
+    assert_eq!(fs::read_to_string(&f).unwrap(), "b");
+}
+
+/// A name left in the file by a build that ended (no lock held) is stale: the lock is free.
+#[test]
+fn server_lock_stale_name_is_free() {
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    fs::write(&f, "a-much-longer-name").unwrap();
+    let at = common::server_lock_at(&f);
+    assert_eq!(at.probe(), Ok(None));
+    assert_eq!(ServerLock::holder_at(&f), None);
+    let _b = at.acquire("b").unwrap();
+    // The old name is replaced whole, not overwritten at its start.
+    assert_eq!(fs::read_to_string(&f).unwrap(), "b");
+}
+
+/// A holder whose name in the file is not a build name is shown as `?`: never the text itself.
+#[test]
+fn server_lock_unsafe_holder_name() {
+    use nix::fcntl::{Flock, FlockArg};
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    for name in ["../a b\x1b[31m", "", "\n", "a;rm -rf /"] {
+        fs::write(&f, name).unwrap();
+        let holder = Flock::lock(fs::File::open(&f).unwrap(), FlockArg::LockExclusive).unwrap();
+        let at = common::server_lock_at(&f);
+        assert_eq!(at.probe(), Ok(Some("?".to_string())), "{name:?}");
+        match at.acquire("b") {
+            Err(ServerLockError::Held(Held { build: None })) => {}
+            other => panic!("{name:?}: {other:?}"),
+        }
+        drop(holder);
+    }
+}
+
+/// A probe (`list`, `status`, `doctor`, the root step) holding the lock for a moment during B's
+/// take: B's retry takes it. Held for longer than the retries, B is refused.
+#[test]
+fn server_lock_retries_past_a_probe() {
+    use nix::fcntl::{Flock, FlockArg};
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let at = common::server_lock_at(&f);
+    let probe = Flock::lock(fs::File::open(&f).unwrap(), FlockArg::LockExclusive).unwrap();
+    let gone = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(probe);
+    });
+    let started = std::time::Instant::now();
+    let b = at.acquire("b");
+    gone.join().unwrap();
+    assert!(b.is_ok(), "{b:?}");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(150));
+    drop(b);
+    // Three retries 100 ms apart, then refused: about 300 ms.
+    let probe = Flock::lock(fs::File::open(&f).unwrap(), FlockArg::LockExclusive).unwrap();
+    let started = std::time::Instant::now();
+    assert!(matches!(at.acquire("b"), Err(ServerLockError::Held(_))));
+    let took = started.elapsed();
+    assert!(
+        took >= std::time::Duration::from_millis(300) && took < std::time::Duration::from_secs(2),
+        "{took:?}"
+    );
+    drop(probe);
+}
+
+/// The folder or the file not as the package's tmpfiles.d makes them: refused, naming the path
+/// and the `systemd-tmpfiles --create` that makes them again; never created, never followed.
+#[test]
+fn server_lock_unusable_refused() {
+    let hint = "sudo systemd-tmpfiles --create factoryctl.conf";
+    let unusable = |f: &std::path::Path, owner_is_me: bool, words: &[&str]| {
+        let at = if owner_is_me {
+            common::server_lock_at(f)
+        } else {
+            factoryctl::state::lock::ServerLockAt {
+                path: f,
+                owner: 0,
+                group: None,
+            }
+        };
+        match at.acquire("b") {
+            Err(ServerLockError::Unusable(e)) => {
+                assert!(e.contains(hint), "{e}");
+                for w in words {
+                    assert!(e.contains(w), "no {w:?} in {e}");
+                }
+                e
+            }
+            other => panic!("{words:?}: {other:?}"),
+        }
+    };
+    // Missing: not created.
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    fs::remove_file(&f).unwrap();
+    unusable(&f, true, &[&f.display().to_string(), "does not exist"]);
+    assert!(!f.exists(), "the lock file was created");
+    assert!(common::server_lock_at(&f).probe().is_err());
+    // A link, to a file that would otherwise pass: not followed.
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let real = f.with_file_name("real.lock");
+    fs::rename(&f, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &f).unwrap();
+    unusable(&f, true, &["link"]);
+    assert!(common::server_lock_at(&f).probe().is_err());
+    // Not root's (the production owner, 0), through the public entry point too.
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    unusable(&f, false, &["root"]);
+    match ServerLock::acquire_at(&f, "b") {
+        Err(ServerLockError::Unusable(e)) => assert!(e.contains("root") && e.contains(hint)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ServerLock::holder_at(&f), None);
+    // The folder without its sticky bit (any driver could unlink another's file).
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let dir = f.parent().unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o770)).unwrap();
+    unusable(&f, true, &["sticky"]);
+    // The folder or the file open to others.
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o1777)).unwrap();
+    unusable(&f, true, &["others"]);
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o1770)).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o664)).unwrap();
+    unusable(&f, true, &["others"]);
+    // Not a plain file (a folder; a FIFO would block a plain open).
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    fs::remove_file(&f).unwrap();
+    nix::unistd::mkfifo(&f, nix::sys::stat::Mode::from_bits_truncate(0o660)).unwrap();
+    unusable(&f, true, &["not a plain file"]);
+    // The folder a link.
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let dir = f.parent().unwrap().to_path_buf();
+    let moved = t.path().join("elsewhere");
+    fs::rename(&dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &dir).unwrap();
+    unusable(&f, true, &["link"]);
+}
+
+/// The group, when it is given (doctor, as root): another group is refused.
+#[test]
+fn server_lock_group_checked_when_given() {
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let me = nix::unistd::getgid().as_raw();
+    let mut at = common::server_lock_at(&f);
+    at.group = Some(me);
+    assert!(at.check().is_ok());
+    at.group = Some(me + 1);
+    let e = at.check().unwrap_err();
+    assert!(e.contains("factoryctl-drivers"), "{e}");
+}
+
+/// The run lock carries the server lock: both are freed together when the run ends.
+#[test]
+fn run_lock_carries_the_server_lock() {
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let at = common::server_lock_at(&f);
+    let dir = t.path().join("run");
+    let run = RunLock::acquire_in(&dir, "a")
+        .unwrap()
+        .with_server(at.acquire("a").unwrap());
+    assert_eq!(at.probe(), Ok(Some("a".to_string())));
+    drop(run);
+    assert_eq!(at.probe(), Ok(None));
+    assert!(!RunLock::is_held_in(&dir, "a").unwrap());
+}
+
+// Who holds the server lock, by the kernel's word (`/proc/locks`, then the holder's status): the
+// root step's identification, never the name written in the file.
+
+use factoryctl::state::lock::{holder_uid, lock_holder_pid, uid_of_status};
+
+/// `/proc/locks` read strictly where it matters: the one holder of the lock `run` takes (an
+/// exclusive `FLOCK`, `WRITE`) on the file's device (major and minor in hex) and inode gives its
+/// pid; none, not held. Lines for other files are never refused, whatever they hold (an OFD lock's
+/// pid -1, a lock with no inode `<none>:0`, a lease); waiters (`->`) and other kinds of lock on the
+/// file are not holders. Refused: two holders, a holder with pid 0 or less, and a line too broken
+/// to tell whether it is the file's, or one that is the file's but cannot be read.
+#[test]
+fn lock_holder_pid_table() {
+    // The file: major 0x103 (259), minor 3, inode 14201909.
+    let (maj, min, ino) = (0x103, 3, 14201909);
+    let other = "1: POSIX  ADVISORY  WRITE 742626 103:03:14291023 0 EOF\n";
+    let ours = "2: FLOCK  ADVISORY  WRITE 4242 103:03:14201909 0 EOF\n";
+    type Row<'a> = (&'a str, String, Result<Option<u32>, ()>);
+    let rows: Vec<Row> = vec![
+        ("empty", String::new(), Ok(None)),
+        ("another file only", other.to_string(), Ok(None)),
+        ("ours", format!("{other}{ours}"), Ok(Some(4242))),
+        (
+            "an OFD lock elsewhere, pid -1",
+            format!("3: OFDLCK ADVISORY  READ  -1 00:06:9162 0 EOF\n{ours}"),
+            Ok(Some(4242)),
+        ),
+        (
+            "a lock with no inode",
+            "4: FLOCK  ADVISORY  WRITE 812 <none>:0 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
+            "a lease elsewhere",
+            "5: LEASE  ACTIVE    READ  901 00:2a:77 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
+            "another file, pid not a number",
+            "2: FLOCK  ADVISORY  WRITE x 103:03:14291023 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
+            "another device, same inode",
+            "3: FLOCK  ADVISORY  WRITE 9 103:04:14201909 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
+            "decimal major is another device",
+            "3: FLOCK  ADVISORY  WRITE 9 259:03:14201909 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
+            "a waiter is not a holder",
+            format!("{ours}2: -> FLOCK  ADVISORY  WRITE 77 103:03:14201909 0 EOF\n"),
+            Ok(Some(4242)),
+        ),
+        (
+            "a waiter alone: not held",
+            "2: -> FLOCK  ADVISORY  WRITE 77 103:03:14201909 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
+            "a POSIX lock on the file is not the holder",
+            format!("6: POSIX  ADVISORY  WRITE 55 103:03:14201909 0 EOF\n{ours}"),
+            Ok(Some(4242)),
+        ),
+        (
+            "a shared flock on the file is not the holder",
+            "6: FLOCK  ADVISORY  READ 55 103:03:14201909 0 EOF\n".into(),
+            Ok(None),
+        ),
+        (
+            "two holders",
+            format!("{ours}5: FLOCK  ADVISORY  WRITE 78 103:03:14201909 0 EOF\n"),
+            Err(()),
+        ),
+        ("too broken to tell", format!("{other}garbage\n"), Err(())),
+        (
+            "too few fields to tell",
+            "2: FLOCK  ADVISORY  WRITE 4242\n".into(),
+            Err(()),
+        ),
+        (
+            "device not hex",
+            "2: FLOCK  ADVISORY  WRITE 1 1g3:03:14201909 0 EOF\n".into(),
+            Err(()),
+        ),
+        (
+            "ours, pid not a number",
+            "2: FLOCK  ADVISORY  WRITE x 103:03:14201909 0 EOF\n".into(),
+            Err(()),
+        ),
+        (
+            "ours, pid 0 (not visible here)",
+            "2: FLOCK  ADVISORY  WRITE 0 103:03:14201909 0 EOF\n".into(),
+            Err(()),
+        ),
+        (
+            "ours, pid -1",
+            "2: FLOCK  ADVISORY  WRITE -1 103:03:14201909 0 EOF\n".into(),
+            Err(()),
+        ),
+    ];
+    for (row, text, want) in rows {
+        let got = lock_holder_pid(&text, maj, min, ino).map_err(|_| ());
+        assert_eq!(got, want, "{row}");
+    }
+}
+
+/// A process's status gives its user id only when its real, effective, saved and file-system ids
+/// agree.
+#[test]
+fn uid_of_status_table() {
+    let s = |uid: &str| format!("Name:\tfactoryctl\nPid:\t1\n{uid}Gid:\t5\t5\t5\t5\n");
+    assert_eq!(
+        uid_of_status(&s("Uid:\t1001\t1001\t1001\t1001\n")),
+        Ok(1001)
+    );
+    for bad in [
+        "Uid:\t1001\t0\t1001\t1001\n",
+        "Uid:\t1001\t1001\t1001\n",
+        "Uid:\tx\tx\tx\tx\n",
+        "",
+    ] {
+        assert!(uid_of_status(&s(bad)).is_err(), "{bad:?}");
+    }
+    assert!(
+        uid_of_status("Uid:\t1\t1\t1\t1\nUid:\t2\t2\t2\t2\n").is_err(),
+        "two Uid lines"
+    );
+}
+
+/// The real reader on this machine's `/proc`: a lock this process holds is its own user's; free,
+/// nobody's.
+#[test]
+fn holder_uid_reads_the_kernel() {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::os::unix::fs::MetadataExt;
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let m = fs::metadata(&f).unwrap();
+    assert_eq!(holder_uid(m.dev(), m.ino()), Ok(None));
+    let held = Flock::lock(fs::File::open(&f).unwrap(), FlockArg::LockExclusive).unwrap();
+    assert_eq!(
+        holder_uid(m.dev(), m.ino()),
+        Ok(Some(nix::unistd::getuid().as_raw()))
+    );
+    drop(held);
+    assert_eq!(holder_uid(m.dev(), m.ino()), Ok(None));
+}
+
+/// The file's device and inode, through the same checks as a take.
+#[test]
+fn server_lock_identity() {
+    use std::os::unix::fs::MetadataExt;
+    let t = tempfile::tempdir().unwrap();
+    let f = common::server_lock_in(t.path());
+    let m = fs::metadata(&f).unwrap();
+    assert_eq!(
+        common::server_lock_at(&f).identity(),
+        Ok((m.dev(), m.ino()))
+    );
+    fs::remove_file(&f).unwrap();
+    assert!(common::server_lock_at(&f).identity().is_err());
+}

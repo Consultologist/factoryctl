@@ -6,6 +6,10 @@ same time. 0.2.0 allows one build's config per server (the owner, 2026-12-01, de
 checking every build's home, two runs reading each other's tokens through `/proc`, and a refused
 `run`'s advice.
 
+**0.4.0 did the first half (plan 3, the owner's choices of 2026-12-22, #80, #85, #86):** several
+builds' configs installed, **one running at a time**; [what 0.4.0 does](#what-040-does-plan-3)
+is below. **Several builds running at once stays for later**, from this note.
+
 ## Tests moved out of 0.2.0's Task 7 (review R2-5)
 
 Task 7's tests use one config each. These two need several installed configs and belong to this
@@ -35,7 +39,8 @@ refused), and `config::load_only` / `only_this_build` refuse a second. On it:
 - `doctor` fails `one build`; `init config|accounts|units|credentials|settings` refuse beside
   another build's config (R4-4);
 - across configs, `init accounts` refuses an account that is a driver in one and a build user in
-  another, and a shared build user (E3, `config::check_roles_across`); `run` and the root step
+  another, and a shared build user (E3, `config::check_roles_across`, which 0.4.0 replaced with
+  `config::check_builds_apart`); `run` and the root step
   refuse the build user in `factoryctl-drivers` or sharing a group with the driver user (R2-8).
 
 The later release removes the one-build refusals, keeps the guard's own-build rule and the account
@@ -78,3 +83,47 @@ rules, and answers each finding below before it does.
 The container rows that add a second build (`m40`'s I rows, `m41`'s A and S1 to S5 rows) move `m39.toml` aside
 while they run and put it back; row `O1` tests the refusal. With several builds back, they can keep
 both configs installed.
+
+## What 0.4.0 does (plan 3)
+
+**Decided (the owner, 2026-12-22; built 2026-12-25 on `build-0.4.0-plan-3`).** The one-build
+refusals are gone (`load_only`, `only_this_build`, `ConfigError::SeveralBuilds`, `doctor`'s `one
+build` row); the guard's own-build rule and the account rules stay and grow:
+
+- **Installed, kept apart (choice 8, #85):** `config::check_builds_apart` (replacing
+  `check_roles_across`) refuses a shared build or driver user, one build's driver user as another's
+  build user (by name, and by user id where a lookup exists), a build user sharing a group with
+  another build's driver user (`factoryctl-drivers` included), overlapping folders, the same main
+  repository and a repository shared by two builds. `run`, the root step, `doctor` (`builds apart`)
+  and `init accounts` use it with the same words. `config::load_with_others` and `others_apart`
+  read every config: one that cannot be read refuses too (`builds_clash`), so an account clash is
+  never missed. Answers E2 (no shared build user), E3, E4 (no shared repository), E6 (one token per
+  build, documented, not checked) and E7 (no shared driver user).
+- **The guard (choices 1 and 2):** its build comes from the managed hook's command,
+  `/usr/bin/factoryctl guard <build>`; `FACTORYCTL_BUILD`, when set, must equal it. It reads only
+  its own config (`config::load_own`). **`other_builds_config_is_not_read` is decided as choice 2,**
+  tested for the guard (`tests/guard_run.rs`: another config not valid, valid, badly named,
+  unreadable or a FIFO changes nothing); `init settings` of either of two builds is not refused for the other's
+  config (`tests/one_build.rs`, `init_beside_another_build_apart_or_clashing`). The root step, the
+  wrapper and `run` deliberately read every config (choice 2: the accounts cannot be checked
+  otherwise), so for them another build's bad config refuses, naming it, before a session starts,
+  never in the middle. Answers E1 and E5, and the final review's M3 (the build no longer comes
+  from the variable). `writes_only_its_build` is not a test of its own: `init settings` writes one
+  file by construction.
+- **One at a time (choice 3, #80):** the server lock, `/run/factoryctl-drivers/server.lock`
+  (`tmpfiles.d`, `1770` folder, `0660` file); `run` takes it after its build's lock; the root step
+  allows a session only while the build's own driver uid holds it, read from `/proc/locks`, never
+  from the name in the file.
+- **A clash mid-run (choice 9):** `OwnerReason::BuildsClash`, `builds_clash`, replacing
+  `several_builds` (still shown in older logs).
+- **A Claude Code version per build (choices 4 to 7, #86):** `[sessions] claude_version`, unpacked
+  under `/opt/factoryctl/claude/<version>/`, bound over `/usr/bin/claude` in the build's unit.
+- **The container suite** keeps both configs installed: the second build `par` (`builder2`,
+  `driver2`) stays beside `m39` and runs on the stub test version.
+
+**Still for the later release (several at once):** the test rows above that run two builds' sessions
+at the same time (two sessions apart, the stray-process rule with two builds running, one ending
+while the other goes on, two drivers under one driver user, which 0.4.0 refuses), how two running
+builds share the subscription's usage limits (question 11), and the lock's replacement by something
+that lets builds run together. What 0.4.0 left besides is in
+[`2026-12-25-0.4.0-plan-3-carried.md`](2026-12-25-0.4.0-plan-3-carried.md).

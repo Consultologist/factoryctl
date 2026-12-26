@@ -175,6 +175,12 @@ pub struct Preflight<'a> {
     pub tool_config: &'a Path,
     /// Who the tool's config and its folders must belong to: 0 in production.
     pub tool_config_owner: u32,
+    /// Every other installed build's config, which this build's must be apart from (choice 8,
+    /// #85; [`check_builds_apart`](crate::config::check_builds_apart)).
+    pub others: &'a [BuildConfig],
+    /// The server lock (choice 3, #80), [`ServerLockAt::installed`](lock::ServerLockAt::installed)
+    /// in production: taken after the build's run lock, so one build runs at a time.
+    pub server_lock: lock::ServerLockAt<'a>,
 }
 
 /// Why the checks refused the run.
@@ -546,6 +552,11 @@ pub fn preflight(
     if !groups.is_empty() {
         return Err(Refusal::before_lock(groups));
     }
+    // The builds kept apart (choice 8, #85), in the words the root step, `doctor` and `init
+    // accounts` use: before the lock, as the groups.
+    if let Err(e) = crate::config::check_builds_apart(cfg, p.others, Some(p.users)) {
+        return Err(Refusal::before_lock(vec![e]));
+    }
     // 2. Held elsewhere (or not to be taken): one message, nothing else read or changed.
     let lock = RunLock::acquire_in(p.lock_dir, &cfg.name).map_err(|e| {
         let b = &cfg.name;
@@ -570,6 +581,18 @@ pub fn preflight(
             }
         }])
     })?;
+    // 2b. One build running at a time on the server (choice 3, #80): another build holding the
+    // server lock refuses, naming it, as a second driver of this build does; nothing is
+    // written, and this build's run lock is let go.
+    let lock = match p.server_lock.acquire(&cfg.name) {
+        Ok(server) => lock.with_server(server),
+        Err(e) => {
+            drop(lock);
+            return Err(Refusal::before_lock(vec![server_lock_refusal(
+                &e, &cfg.name,
+            )]));
+        }
+    };
     if let Err(problem) = unchanged() {
         return Err(Refusal {
             problems: vec![problem],
@@ -604,6 +627,30 @@ pub fn preflight(
         return Err(problems.refusal(lock));
     }
     Ok(lock)
+}
+
+/// Why `run` of `build` cannot take the server lock (choice 3, #80).
+fn server_lock_refusal(e: &lock::ServerLockError, build: &str) -> String {
+    match e {
+        lock::ServerLockError::Held(held) => {
+            // A holder that could not be named (`?`) gets no command to stop it: there is no
+            // build name to put in one.
+            let advice = match &held.build {
+                Some(b) => format!(
+                    "Wait for it to end, or stop it with `factoryctl stop session {b}` as its \
+                     driver user."
+                ),
+                None => "The holder could not be named; wait for it to end.".to_string(),
+            };
+            format!(
+                "build {} is running on this server (it holds {}), and one build runs at a \
+                 time: run {build} is refused until it ends. {advice}",
+                held.shown(),
+                lock::SERVER_LOCK
+            )
+        }
+        lock::ServerLockError::Unusable(why) => why.clone(),
+    }
 }
 
 /// A check of plan 2's: `Err` with its problems.
@@ -735,27 +782,17 @@ fn api_key(_p: &Preflight, env: &dyn Fn(&str) -> Option<String>, problems: &mut 
     }
 }
 
-/// The installed Claude Code is one of the tested versions, equal as a string (0.2.0, decision
-/// 6). A version that cannot be read fails too. 0.1.0's acceptance records are not read.
+/// The build's own Claude Code reports its `[sessions] claude_version`, equal as a string (0.2.0,
+/// decision 6; 0.4.0, #86: each build its own program under `/opt/factoryctl/claude`). A version
+/// that cannot be read fails too. 0.1.0's acceptance records are not read.
 fn claude_version(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
-    let installed = match p.probe.claude_version() {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            problems.push(format!(
-                "Claude Code's --version printed no version. Install a tested one: {}.",
-                crate::claude_version::install_line()
-            ));
-            return;
-        }
-        Err(e) => {
-            problems.push(format!(
-                "Cannot tell Claude Code's version: {e}. Install a tested one: {}.",
-                crate::claude_version::install_line()
-            ));
-            return;
-        }
-    };
-    if let Err(e) = crate::claude_version::allowed(&installed) {
+    let version = &p.cfg.sessions.claude_version;
+    let program = crate::claude_version::claude_program(version);
+    if let Err(e) = crate::claude_version::build_program_ok(
+        &p.cfg.name,
+        version,
+        p.probe.claude_version(&program),
+    ) {
         problems.push(e);
     }
 }
@@ -784,7 +821,7 @@ fn session_settings(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, proble
     let build = &p.cfg.name;
     let dir = crate::session_settings::source_dir(p.settings_root, build);
     let plugins: std::collections::BTreeSet<String> = p.cfg.plugins.iter().cloned().collect();
-    let checked = crate::session_settings::check(&dir, p.tool_owner, p.tool_root, &plugins)
+    let checked = crate::session_settings::check(&dir, p.tool_owner, p.tool_root, &plugins, build)
         .and_then(|_| crate::session_settings::searchable_by_others(&dir, p.tool_root));
     if let Err(e) = checked {
         problems.push(format!(

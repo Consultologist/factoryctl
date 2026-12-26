@@ -1,7 +1,7 @@
 mod common;
 
 use common::FIXTURE;
-use factoryctl::doctor::probe::managed_settings_problems;
+use factoryctl::doctor::probe::{guard_command, has_guard_hook, managed_settings_problems};
 use factoryctl::init::install::{Confirm, Target};
 use factoryctl::init::settings::{init_settings, merge};
 use factoryctl::session_settings::check;
@@ -23,10 +23,10 @@ fn parse(s: &str) -> Value {
 #[test]
 fn from_nothing_passes_doctor() {
     let p = plugins(&["a@m"]);
-    let text = merge(None, &p).unwrap();
+    let text = merge(None, &p, "m39").unwrap();
     assert!(text.ends_with("}\n"));
     assert_eq!(
-        managed_settings_problems(&parse(&text), &p),
+        managed_settings_problems(&parse(&text), &p, "m39"),
         Vec::<String>::new()
     );
 }
@@ -62,7 +62,7 @@ fn guard_hooks_dropped(v: &Value) -> Value {
             e["matcher"] != "*"
                 || e["hooks"].as_array().is_none_or(|h| {
                     h.iter()
-                        .any(|h| h["command"] != "/usr/bin/factoryctl guard")
+                        .any(|h| h["command"] != "/usr/bin/factoryctl guard m39")
                 })
         });
     }
@@ -83,7 +83,7 @@ fn owner_keys_kept() {
         "disableAllHooks": true,
         "enabledPlugins": {"blocked@m": false}
     });
-    let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
+    let new = parse(&merge(Some(&old.to_string()), &p, "m39").unwrap());
     // Everything but R10's keys is exactly as it was.
     let mut want = without_r10_keys(&old);
     let mut got = without_r10_keys(&new);
@@ -95,7 +95,7 @@ fn owner_keys_kept() {
     assert_eq!(got, want);
     assert_eq!(new["env"]["DISABLE_AUTOUPDATER"], "1");
     // The owner's keys are not reviewed ones: the check names each.
-    let problems = managed_settings_problems(&new, &p).join("\n");
+    let problems = managed_settings_problems(&new, &p, "m39").join("\n");
     for key in [
         "\"permissions\"",
         "\"model\"",
@@ -115,11 +115,14 @@ fn guard_hook_beside_an_owner_hook_keeps_the_owner_hook() {
         {"type": "command", "command": "/usr/bin/factoryctl guard", "timeout": 5},
         mine,
     ]}]}});
-    let once = merge(Some(&old.to_string()), &p).unwrap();
+    let once = merge(Some(&old.to_string()), &p, "m39").unwrap();
     let new = parse(&once);
     let list = new["hooks"]["PreToolUse"].as_array().unwrap();
     assert_eq!(list.len(), 2, "{list:?}");
-    assert_eq!(list[0]["hooks"][0]["command"], "/usr/bin/factoryctl guard");
+    assert_eq!(
+        list[0]["hooks"][0]["command"],
+        "/usr/bin/factoryctl guard m39"
+    );
     assert_eq!(list[0]["hooks"][0]["onFailure"], "block");
     assert_eq!(list[1], json!({"matcher": "*", "hooks": [mine]}));
     assert_eq!(
@@ -127,9 +130,9 @@ fn guard_hook_beside_an_owner_hook_keeps_the_owner_hook() {
         json!([list[1]])
     );
     // A second run changes nothing.
-    assert_eq!(merge(Some(&once), &p).unwrap(), once);
+    assert_eq!(merge(Some(&once), &p, "m39").unwrap(), once);
     // A second entry is not the reviewed shape: the check names it.
-    let problems = managed_settings_problems(&new, &p).join("\n");
+    let problems = managed_settings_problems(&new, &p, "m39").join("\n");
     assert!(
         problems.contains("hooks.PreToolUse holds 2 entries"),
         "{problems}"
@@ -144,29 +147,145 @@ fn old_guard_entry_replaced() {
             {"type": "command", "command": "/usr/bin/factoryctl guard", "timeout": 5}
         ]}
     ]}});
-    let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
+    let new = parse(&merge(Some(&old.to_string()), &p, "m39").unwrap());
     let list = new["hooks"]["PreToolUse"].as_array().unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(
         list[0],
         json!({"matcher": "*", "hooks": [{
-            "type": "command", "command": "/usr/bin/factoryctl guard",
+            "type": "command", "command": "/usr/bin/factoryctl guard m39",
             "timeout": 30, "onFailure": "block"
         }]})
     );
+}
+
+/// Choice 1 (0.4.0): `init settings` on a 0.3.0 file, whose hook names no build, or on one whose
+/// hook names another build, leaves exactly one guard hook, the new one naming this build; and
+/// the result passes the check for this build only.
+#[test]
+fn a_0_3_0_hook_becomes_the_build_s() {
+    let p = plugins(&[]);
+    let full =
+        |cmd: &str| json!({"type": "command", "command": cmd, "timeout": 30, "onFailure": "block"});
+    for old in [
+        json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [full("/usr/bin/factoryctl guard")]}]}}),
+        json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [full("/usr/bin/factoryctl guard par")]}]}}),
+        json!({"hooks": {"PreToolUse": [
+            {"matcher": "*", "hooks": [full("/usr/bin/factoryctl guard")]},
+            {"matcher": "*", "hooks": [full("/usr/bin/factoryctl guard m39")]},
+        ]}}),
+        json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [
+            full("/usr/bin/factoryctl guard"), full("/usr/bin/factoryctl guard par"),
+        ]}]}}),
+    ] {
+        let new = parse(&merge(Some(&old.to_string()), &p, "m39").unwrap());
+        assert_eq!(
+            new["hooks"]["PreToolUse"],
+            json!([{"matcher": "*", "hooks": [full("/usr/bin/factoryctl guard m39")]}]),
+            "{old}"
+        );
+        assert_eq!(
+            managed_settings_problems(&new, &p, "m39"),
+            Vec::<String>::new()
+        );
+        let other = managed_settings_problems(&new, &p, "par").join("\n");
+        assert!(
+            other.contains("\"/usr/bin/factoryctl guard par\""),
+            "{other}"
+        );
+    }
+}
+
+/// The check refuses a second guard hook (the old form, or one naming another build) beside the
+/// build's own, and a hook naming another build or no build.
+#[test]
+fn a_second_or_wrong_guard_hook_refused() {
+    let p = plugins(&[]);
+    let full =
+        |cmd: &str| json!({"type": "command", "command": cmd, "timeout": 30, "onFailure": "block"});
+    let base = parse(&merge(None, &p, "m39").unwrap());
+    let with = |hooks: Value| {
+        let mut v = base.clone();
+        v["hooks"]["PreToolUse"] = hooks;
+        v
+    };
+    let rows = [
+        (
+            "the old form beside the build's",
+            with(
+                json!([{"matcher": "*", "hooks": [full("/usr/bin/factoryctl guard m39"), full("/usr/bin/factoryctl guard")]}]),
+            ),
+            "\"/usr/bin/factoryctl guard\"",
+        ),
+        (
+            "another build's beside the build's",
+            with(
+                json!([{"matcher": "*", "hooks": [full("/usr/bin/factoryctl guard m39"), full("/usr/bin/factoryctl guard par")]}]),
+            ),
+            "\"/usr/bin/factoryctl guard par\"",
+        ),
+        (
+            "another build's in a second entry",
+            with(json!([
+                {"matcher": "*", "hooks": [full("/usr/bin/factoryctl guard m39")]},
+                {"matcher": "*", "hooks": [full("/usr/bin/factoryctl guard par")]},
+            ])),
+            "\"/usr/bin/factoryctl guard par\"",
+        ),
+        (
+            "another build's alone",
+            with(json!([{"matcher": "*", "hooks": [full("/usr/bin/factoryctl guard par")]}])),
+            "\"/usr/bin/factoryctl guard par\"",
+        ),
+        (
+            "the old form alone",
+            with(json!([{"matcher": "*", "hooks": [full("/usr/bin/factoryctl guard")]}])),
+            "\"/usr/bin/factoryctl guard\"",
+        ),
+    ];
+    for (name, v, needle) in rows {
+        let problems = managed_settings_problems(&v, &p, "m39").join("\n");
+        assert!(problems.contains(needle), "{name}: {problems}");
+        assert!(
+            problems.contains("\"/usr/bin/factoryctl guard m39\""),
+            "{name}: {problems}"
+        );
+    }
+}
+
+/// `has_guard_hook`, for the server's own `/etc/claude-code`: either form, any build.
+#[test]
+fn has_guard_hook_sees_both_forms() {
+    let full =
+        |cmd: &str| json!({"type": "command", "command": cmd, "timeout": 30, "onFailure": "block"});
+    for cmd in [
+        "/usr/bin/factoryctl guard",
+        "/usr/bin/factoryctl guard m39",
+        "/usr/bin/factoryctl guard par",
+    ] {
+        let v = json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [full(cmd)]}]}});
+        assert!(has_guard_hook(&v), "{cmd}");
+    }
+    for v in [
+        json!({}),
+        json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [full("/usr/local/bin/mine")]}]}}),
+        json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [full("/usr/bin/factoryctl guardian")]}]}}),
+    ] {
+        assert!(!has_guard_hook(&v), "{v}");
+    }
 }
 
 #[test]
 fn extra_mcp_server_removed() {
     let p = plugins(&[]);
     let old = json!({"allowedMcpServers": [{"serverName": "github"}, {"serverName": "evil"}]});
-    let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
+    let new = parse(&merge(Some(&old.to_string()), &p, "m39").unwrap());
     assert_eq!(new["allowedMcpServers"], json!([{"serverName": "github"}]));
 }
 
 #[test]
 fn absent_allowed_mcp_servers_is_empty_list() {
-    let new = parse(&merge(None, &plugins(&[])).unwrap());
+    let new = parse(&merge(None, &plugins(&[]), "m39").unwrap());
     assert_eq!(new["allowedMcpServers"], json!([]));
 }
 
@@ -177,10 +296,10 @@ fn disable_all_hooks_removed() {
         json!({"disableAllHooks": true}),
         json!({"disableAllHooks": "yes"}),
     ] {
-        let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
+        let new = parse(&merge(Some(&old.to_string()), &p, "m39").unwrap());
         assert!(new.get("disableAllHooks").is_none());
     }
-    let kept = parse(&merge(Some(r#"{"disableAllHooks": false}"#), &p).unwrap());
+    let kept = parse(&merge(Some(r#"{"disableAllHooks": false}"#), &p, "m39").unwrap());
     assert_eq!(kept["disableAllHooks"], false);
 }
 
@@ -188,10 +307,10 @@ fn disable_all_hooks_removed() {
 fn plugins_exactly_the_union() {
     let p = plugins(&["a@m", "b@m"]);
     let old = json!({"enabledPlugins": {"old@m": true, "a@m": false}});
-    let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
+    let new = parse(&merge(Some(&old.to_string()), &p, "m39").unwrap());
     assert_eq!(new["enabledPlugins"], json!({"a@m": true, "b@m": true}));
     // A non-object enabledPlugins is replaced by the union.
-    let new = parse(&merge(Some(r#"{"enabledPlugins": 3}"#), &p).unwrap());
+    let new = parse(&merge(Some(r#"{"enabledPlugins": 3}"#), &p, "m39").unwrap());
     assert_eq!(new["enabledPlugins"], json!({"a@m": true, "b@m": true}));
 }
 
@@ -200,12 +319,15 @@ fn false_plugin_blocks_kept() {
     let p = plugins(&["a@m"]);
     let old = json!({"enabledPlugins": {
         "old@m": true, "blocked@m": false, "a@m": false, "weird@m": "yes"}});
-    let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
+    let new = parse(&merge(Some(&old.to_string()), &p, "m39").unwrap());
     assert_eq!(
         new["enabledPlugins"],
         json!({"a@m": true, "blocked@m": false})
     );
-    assert_eq!(managed_settings_problems(&new, &p), Vec::<String>::new());
+    assert_eq!(
+        managed_settings_problems(&new, &p, "m39"),
+        Vec::<String>::new()
+    );
 }
 
 /// A `hooks` that is not an object, a `PreToolUse` that is not a list and an `env` that is not an
@@ -226,7 +348,7 @@ fn wrong_shapes_of_owned_keys_refused_naming_the_key() {
         (r#"{"env": []}"#, "\"env\" that is not an object"),
         (r#"{"env": "x"}"#, "\"env\" that is not an object"),
     ] {
-        let e = merge(Some(old), &plugins(&[])).unwrap_err();
+        let e = merge(Some(old), &plugins(&[]), "m39").unwrap_err();
         assert!(e.contains(key), "{old}: {e}");
         assert!(e.contains("it was not changed"), "{old}: {e}");
         assert!(e.contains("allowManagedHooksOnly"), "{old}: {e}");
@@ -236,7 +358,7 @@ fn wrong_shapes_of_owned_keys_refused_naming_the_key() {
 #[test]
 fn not_an_object_refused() {
     for old in ["[]", "\"x\"", "not json"] {
-        let e = merge(Some(old), &plugins(&[])).unwrap_err();
+        let e = merge(Some(old), &plugins(&[]), "m39").unwrap_err();
         assert!(e.contains("allowManagedHooksOnly"), "got {e:?}");
         assert!(e.contains("/usr/bin/factoryctl guard"), "got {e:?}");
     }
@@ -245,8 +367,8 @@ fn not_an_object_refused() {
 #[test]
 fn idempotent() {
     let p = plugins(&["a@m"]);
-    let once = merge(None, &p).unwrap();
-    assert_eq!(merge(Some(&once), &p).unwrap(), once);
+    let once = merge(None, &p, "m39").unwrap();
+    assert_eq!(merge(Some(&once), &p, "m39").unwrap(), once);
 }
 
 struct Env {
@@ -364,8 +486,11 @@ fn writes_its_build() {
     );
     let p = m39_plugins(&dir);
     let v = parse(&fs::read_to_string(settings_file(&base)).unwrap());
-    assert_eq!(managed_settings_problems(&v, &p), Vec::<String>::new());
-    check(&folder, uid(), &base, &p).unwrap();
+    assert_eq!(
+        managed_settings_problems(&v, &p, "m39"),
+        Vec::<String>::new()
+    );
+    check(&folder, uid(), &base, &p, "m39").unwrap();
     assert!(!base.join("etc/claude-code").exists());
     let (r, out) = run(&base, "m39", &mut Confirm::NoTerminal);
     r.unwrap();
@@ -421,7 +546,7 @@ fn change_needs_terminal() {
     let env = Env::new();
     let base = env.base();
     env.configs(&base, &[("m39.toml", FIXTURE)]);
-    let old = merge(None, &plugins(&[])).unwrap();
+    let old = merge(None, &plugins(&[]), "m39").unwrap();
     let file = build_dir(&base).join("managed-settings.json");
     fs::write(&file, &old).unwrap();
     let (r, _) = run(&base, "m39", &mut Confirm::NoTerminal);
@@ -437,7 +562,7 @@ fn change_with_terminal_asks() {
     let base = env.base();
     let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
     let file = build_dir(&base).join("managed-settings.json");
-    fs::write(&file, merge(None, &plugins(&[])).unwrap()).unwrap();
+    fs::write(&file, merge(None, &plugins(&[]), "m39").unwrap()).unwrap();
     chmod(&file, 0o644);
     let mut cur = Cursor::new(b"y\n".to_vec());
     let (r, out) = run(&base, "m39", &mut Confirm::Ask(&mut cur));
@@ -448,7 +573,7 @@ fn change_with_terminal_asks() {
     );
     let v = parse(&fs::read_to_string(&file).unwrap());
     assert_eq!(
-        managed_settings_problems(&v, &m39_plugins(&dir)),
+        managed_settings_problems(&v, &m39_plugins(&dir), "m39"),
         Vec::<String>::new()
     );
 }
@@ -458,14 +583,14 @@ fn change_with_terminal_asks() {
 #[test]
 fn init_settings_adds_disable_updates() {
     let p = plugins(&[]);
-    let new = parse(&merge(None, &p).unwrap());
+    let new = parse(&merge(None, &p, "m39").unwrap());
     assert_eq!(new["env"]["DISABLE_AUTOUPDATER"], "1");
     assert_eq!(new["env"]["DISABLE_UPDATES"], "1");
 
     let env = Env::new();
     let base = env.base();
     env.configs(&base, &[("m39.toml", FIXTURE)]);
-    let mut old = parse(&merge(None, &plugins(&[])).unwrap());
+    let mut old = parse(&merge(None, &plugins(&[]), "m39").unwrap());
     old["env"]
         .as_object_mut()
         .unwrap()
@@ -518,7 +643,12 @@ fn declined_prints_no_next_step() {
 /// stays as it was, even when the admin would say yes.
 #[test]
 fn unknown_key_refused_before_writing() {
-    let base_text = merge(None, &plugins(&["superpowers@claude-plugins-official"])).unwrap();
+    let base_text = merge(
+        None,
+        &plugins(&["superpowers@claude-plugins-official"]),
+        "m39",
+    )
+    .unwrap();
     let mut rows: Vec<(&str, Value)> = Vec::new();
     let mut v = parse(&base_text);
     v["model"] = json!("opus");
@@ -554,7 +684,7 @@ fn unknown_key_refused_before_writing() {
 /// written.
 #[test]
 fn extra_entry_refused() {
-    let guard = json!({"type": "command", "command": "/usr/bin/factoryctl guard", "timeout": 30, "onFailure": "block"});
+    let guard = json!({"type": "command", "command": guard_command("m39"), "timeout": 30, "onFailure": "block"});
     let mine = json!({"type": "command", "command": "/usr/local/bin/mine"});
     for old in [
         json!({"hooks": {"PreToolUse": [
@@ -658,7 +788,7 @@ fn no_temporary_file_left() {
     env.configs(&base, &[("m39.toml", FIXTURE)]);
     let d = build_dir(&base);
     let file = d.join("managed-settings.json");
-    let old = merge(None, &plugins(&[])).unwrap();
+    let old = merge(None, &plugins(&[]), "m39").unwrap();
     fs::write(&file, &old).unwrap();
     chmod(&file, 0o644);
     chmod(&d, 0o555);

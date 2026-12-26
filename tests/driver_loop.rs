@@ -145,7 +145,15 @@ impl ProcessProbe for FakeProbe {
         assert_eq!(user, "builder");
         self.0.next().unwrap_or(Ok(vec![]))
     }
-    fn claude_version(&self) -> Result<Option<String>, String> {
+    fn claude_version(&self, program: &std::path::Path) -> Result<Option<String>, String> {
+        // The build's own program (0.4.0, #86): the fixture's `claude_version`, unless a test
+        // set another one.
+        assert!(
+            program.starts_with(factoryctl::claude_version::CLAUDE_VERSIONS_ROOT)
+                && program.ends_with("usr/bin/claude"),
+            "{}",
+            program.display()
+        );
         self.1
             .next()
             .unwrap_or(Ok(Some(newest().version.to_string())))
@@ -1160,30 +1168,43 @@ fn failed_session_waits() {
     }
 }
 
-/// One build per server in this release: a second config at the start of the run stops it for
-/// the owner (`several_builds`, exit 3) before GitHub is read or any session is counted.
+/// Several builds installed (0.4.0, choice 9): a second config at the start of the run that
+/// clashes with this build's, or cannot be read, stops it for the owner (`builds_clash`, exit 3,
+/// naming the file) before GitHub is read or any session is counted.
 #[test]
 fn second_config_at_the_start_stops_for_the_owner() {
-    let w = world(&["07"]);
-    std::fs::copy(w.config_dir.join("m39.toml"), w.config_dir.join("par.toml")).unwrap();
-    let gh = FakeGh::new();
-    let starter = FakeStarter::new();
-    let got = run(&w, gh, &starter, &Parts::good(), None);
-    assert_eq!(got, end(3, RunEndReason::Owner));
-    assert!(starter.calls().is_empty());
-    assert_eq!(used(&w, "07"), 0);
-    let (reason, detail) = owner_event(&w);
-    assert_eq!(reason, OwnerReason::SeveralBuilds);
-    assert!(
-        detail.contains("m39.toml") && detail.contains("par.toml"),
-        "{detail}"
-    );
+    for (name, text) in [("clashing", None), ("not valid", Some("[build]\nx = 1\n"))] {
+        let w = world(&["07"]);
+        let par = w.config_dir.join("par.toml");
+        match text {
+            None => std::fs::copy(w.config_dir.join("m39.toml"), &par).map(|_| ()),
+            Some(t) => std::fs::write(&par, t),
+        }
+        .unwrap();
+        let gh = FakeGh::new();
+        let starter = FakeStarter::new();
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        assert!(starter.calls().is_empty(), "{name}");
+        assert_eq!(used(&w, "07"), 0, "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::BuildsClash, "{name}");
+        assert!(detail.contains("par.toml"), "{name}: {detail}");
+        let why = if text.is_none() {
+            "the configs m39.toml and par.toml clash"
+        } else {
+            "is read, to keep the builds apart"
+        };
+        assert!(detail.contains(why), "{name}: {detail}");
+    }
 }
 
-/// The starter of a session during which the admin copies a second config in.
+/// The starter of a session during which the admin writes a second config (`text`) in.
 struct CopyingConfig<'a> {
     inner: FakeStarter,
     dir: &'a Path,
+    /// `None`: a copy of this build's own config, which clashes with it.
+    text: Option<String>,
 }
 
 impl SessionStarter for CopyingConfig<'_> {
@@ -1205,7 +1226,12 @@ impl SessionStarter for CopyingConfig<'_> {
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        std::fs::copy(self.dir.join("m39.toml"), self.dir.join("par.toml")).unwrap();
+        let par = self.dir.join("par.toml");
+        match &self.text {
+            None => std::fs::copy(self.dir.join("m39.toml"), &par).map(|_| ()),
+            Some(t) => std::fs::write(&par, t),
+        }
+        .unwrap();
         self.inner.session(build, area, body, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
@@ -1221,7 +1247,8 @@ impl SessionStarter for CopyingConfig<'_> {
     }
 }
 
-/// E5: a config added while a run is under way stops it before the next session is counted.
+/// E5: a clashing config added while a run is under way stops it before the next session is
+/// counted (`builds_clash`, naming the file), never in the middle of one.
 #[test]
 fn second_config_during_a_run_stops_before_the_next_session() {
     let w = world(&["07"]);
@@ -1230,13 +1257,53 @@ fn second_config_during_a_run_stops_before_the_next_session() {
     let starter = CopyingConfig {
         inner: FakeStarter::new(),
         dir: &w.config_dir,
+        text: None,
     };
     starter.inner.push_session(exited(1), &[]);
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(3, RunEndReason::Owner));
     assert_eq!(starter.inner.calls().len(), 1);
     assert_eq!(used(&w, "07"), 1);
-    assert_eq!(owner_event(&w).0, OwnerReason::SeveralBuilds);
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::BuildsClash);
+    assert!(detail.contains("par.toml"), "{detail}");
+}
+
+/// A second build's config apart from this one, added at the start or while the run is under
+/// way, stops nothing: the next session starts.
+#[test]
+fn second_config_apart_stops_nothing() {
+    let w = world(&["07"]);
+    std::fs::write(
+        w.config_dir.join("par.toml"),
+        common::par_text(w._tmp.path()),
+    )
+    .unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![], vec![]]);
+    let starter = CopyingConfig {
+        inner: FakeStarter::new(),
+        dir: &w.config_dir,
+        text: Some(common::par_text(w._tmp.path())),
+    };
+    starter.inner.push_session(exited(1), &[]);
+    starter.inner.push_session(exited(1), &[]);
+    let _ = run(&w, gh, &starter, &Parts::good(), None);
+    assert!(
+        starter.inner.calls().len() >= 2,
+        "{:?}",
+        starter.inner.calls()
+    );
+    assert!(
+        !events(&w).iter().any(|e| matches!(
+            &e.event,
+            Event::StoppedForOwner {
+                reason: OwnerReason::BuildsClash,
+                ..
+            }
+        )),
+        "stopped for builds_clash"
+    );
 }
 
 /// A stop written during the wait after a failed session takes effect after the wait.
@@ -2797,7 +2864,8 @@ fn claude_version_checked_before_every_session() {
         let (reason, detail) = owner_event(&w);
         assert_eq!(reason, OwnerReason::ClaudeVersion, "row {name}");
         assert!(
-            detail.contains(&format!("sudo apt install claude-code={}", newest().apt))
+            detail.contains("factoryctl setup m39")
+                && detail.contains("/opt/factoryctl/claude/2.1.330/usr/bin/claude")
                 && !detail.contains("accept claude-version"),
             "row {name}: {detail}"
         );
@@ -2866,6 +2934,60 @@ fn claude_version_changes_before_the_retry() {
     assert_eq!(reason, OwnerReason::ClaudeVersion);
     assert!(detail.contains("99.0.0"), "{detail}");
     assert_eq!(starter.calls().len(), 1, "no second attempt");
+}
+
+/// The build's program must report the build's own version (0.4.0, #86): another tested version
+/// is no better than an untested one. With `--features test-versions`, a build on the stub whose
+/// program reports 2.1.330 stops before its session, and the other way round.
+#[test]
+fn claude_version_must_be_the_builds() {
+    let mut rows = vec![("2.1.330", "2.1.331")];
+    if cfg!(feature = "test-versions") {
+        rows.push(("0.0.0-test", "2.1.330"));
+        rows.push(("2.1.330", "0.0.0-test"));
+    }
+    for (build, reported) in rows {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.claude_version = build.into();
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let parts = Parts {
+            probe: FakeProbe(
+                Scripted::new(vec![]),
+                Scripted::new(vec![Ok(Some(reported.to_string()))]),
+                Scripted::new(vec![]),
+            ),
+            ..Parts::good()
+        };
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{build}/{reported}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::ClaudeVersion, "{build}/{reported}");
+        assert!(
+            detail.contains(reported) && detail.contains(build),
+            "{build}/{reported}: {detail}"
+        );
+        assert!(starter.calls().is_empty(), "{build}/{reported}");
+    }
+}
+
+/// `session started` names the build's Claude Code version (0.4.0, choice 6), so the logs show
+/// when a build's version changed.
+#[test]
+fn session_started_names_the_claude_version() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    run(&w, gh, &starter, &Parts::good(), None);
+    let got = events(&w)
+        .into_iter()
+        .find_map(|e| match e.event {
+            Event::SessionStarted { claude_version, .. } => Some(claude_version),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no session_started: {:?}", names(&w)));
+    assert_eq!(got.as_deref(), Some("2.1.330"));
 }
 
 // ---- stop abort and signals (D3) ----
@@ -7957,7 +8079,8 @@ fn parts_with(tamper: Vec<Result<Checked, TamperFailure>>) -> Parts {
 
 /// What the update said it did to the area's worktree goes into the session's log, before the
 /// session's own output, as the build user's side's word (final review, item 4); an update that
-/// says nothing of it adds no line.
+/// says nothing of it adds no line. Here the clock does not move, so the update's log and the
+/// session's are one file, which holds the line once.
 #[test]
 fn the_update_s_worktree_line_is_in_the_session_log() {
     const SAID: &str = "update: worktree /w/m39-area-07: found and left as it is";
@@ -7978,11 +8101,92 @@ fn the_update_s_worktree_line_is_in_the_session_log() {
         match said {
             Some(_) => {
                 assert!(text.starts_with(&line), "{text}");
+                assert_eq!(text.matches(&line).count(), 1, "{text}");
                 assert!(text.contains("result"), "{text}");
             }
             None => assert!(!text.contains("the update said"), "{text}"),
         }
     }
+}
+
+/// An update whose answer is `Current`, saying `said` of the worktree.
+fn said_update(said: Option<&str>) -> Result<UpdateRun, StartError> {
+    Ok(UpdateRun {
+        accepted: None,
+        answer: Ok(Updated::Current),
+        unjournaled: None,
+        worktree: said.map(str::to_string),
+    })
+}
+
+/// The text of each session log of area 07, oldest first.
+fn logs_in_order(w: &World) -> Vec<String> {
+    let logs = w.paths.session_logs(Some("07")).unwrap();
+    logs.iter()
+        .map(|(_, path)| std::fs::read_to_string(path).unwrap())
+        .collect()
+}
+
+/// The clock moves during the update, as on a server (the server test's area 20), so the update's
+/// log and the session's are two files: each has the line, and the session's starts with it.
+#[test]
+fn the_update_s_worktree_line_is_copied_to_the_session_s_own_log() {
+    const SAID: &str = "update: worktree /w/m39-area-07: found and left as it is";
+    for said in [Some(SAID), None] {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update_run(said_update(said));
+        starter.push_session(exited(0), &["{\"type\":\"result\"}"]);
+        let on = |_| w.clock.advance(MINUTE);
+        let at = AtUpdate {
+            inner: &starter,
+            on: &on,
+        };
+        run(&w, gh, &at, &Parts::good(), None);
+        let logs = logs_in_order(&w);
+        let session = logs.last().unwrap();
+        assert!(session.contains("result"), "{session}");
+        let line = format!("factoryctl-driver: the update said: {SAID}\n");
+        match said {
+            Some(_) => {
+                assert_eq!(logs.len(), 2, "{logs:?}");
+                assert_eq!(logs[0], line);
+                assert!(session.starts_with(&line), "{session}");
+                assert_eq!(session.matches(&line).count(), 1, "{session}");
+            }
+            None => assert!(!logs.concat().contains("the update said"), "{logs:?}"),
+        }
+    }
+}
+
+/// The retry of a session that did not reach the service updates again, into the session's log:
+/// that log has the line of each update, each once, the first before the session.
+#[test]
+fn the_retry_s_update_line_is_in_the_session_log_once() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update_run(said_update(Some("update: worktree /w: made")));
+    starter.push_update_run(said_update(Some("update: worktree /w: left")));
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(0), &[]);
+    let on = |_| w.clock.advance(MINUTE);
+    let at = AtUpdate {
+        inner: &starter,
+        on: &on,
+    };
+    run(&w, gh, &at, &Parts::good(), None);
+    assert_eq!(starter.update_count(), 2);
+    let logs = logs_in_order(&w);
+    let session = logs.last().unwrap();
+    assert!(
+        session.starts_with("factoryctl-driver: the update said: update: worktree /w: made\n"),
+        "{session}"
+    );
+    assert!(
+        session.ends_with("factoryctl-driver: the update said: update: worktree /w: left\n"),
+        "{session}"
+    );
+    assert_eq!(session.matches("the update said").count(), 2, "{session}");
 }
 
 /// A build of one area and one session, no pull request: a run that starts its session ends on
@@ -8462,7 +8666,9 @@ fn update_refused_by_the_root_step() {
             "the build user's configuration changed",
             OwnerReason::ConfigChanged,
         ),
-        ("several_builds: two configs", OwnerReason::SeveralBuilds),
+        ("builds_clash: two configs", OwnerReason::BuildsClash),
+        // The word of 0.2.0 to 0.3.0 is no longer the root step's: a changed configuration.
+        ("several_builds: two configs", OwnerReason::ConfigChanged),
         ("user_manager: builder lingers", OwnerReason::UserManager),
         ("groups: shared", OwnerReason::Config),
         // 0.3.0, #94: the tool's own config cannot be used (final review M-15).
@@ -8479,9 +8685,9 @@ fn update_refused_by_the_root_step() {
         ),
         // A refusal not written to the journal stays its own refusal.
         (
-            "several_builds: two configs (this decision was not written to factoryctl's \
+            "builds_clash: two configs (this decision was not written to factoryctl's \
              journal: no journal socket)",
-            OwnerReason::SeveralBuilds,
+            OwnerReason::BuildsClash,
         ),
     ] {
         let (w, gh) = one_session();
@@ -8720,11 +8926,11 @@ fn session_retry_updates_and_checks_again() {
     let (w, gh) = one_session();
     let starter = FakeStarter::new();
     starter.push_update(Ok(Updated::Current));
-    starter.push_update_run(Err(StartError::Refused("several_builds: two".into())));
+    starter.push_update_run(Err(StartError::Refused("builds_clash: two".into())));
     starter.push_session_err("cannot connect: refused");
     let got = run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(got, end(3, RunEndReason::Owner));
-    assert_eq!(owner_event(&w).0, OwnerReason::SeveralBuilds);
+    assert_eq!(owner_event(&w).0, OwnerReason::BuildsClash);
     assert_eq!(starter.calls().len(), 1);
 }
 

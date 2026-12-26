@@ -160,7 +160,20 @@ pub fn render_service(
     lines.push("# only the binds are writable".to_string());
     lines.extend(writable);
     let settings = lines.join("\n");
+    // The build's own Claude Code (0.4.0, #86): a tested version (the loader refuses any other),
+    // so one plain word; checked here all the same, then the program's path as every path is.
+    let version = &cfg.sessions.claude_version;
+    if version.is_empty() || version.contains('/') {
+        return Err(bad(
+            "the Claude Code version",
+            version,
+            "must be one word, a tested version",
+        ));
+    }
+    let program = crate::claude_version::claude_program(version);
+    let program = check_path("the build's Claude Code program", &program)?;
     Ok(SERVICE
+        .replace("@CLAUDE_PROGRAM@", program)
         .replace("@BUILD_USER@", &cfg.build_user)
         .replace("@BUILD@", &cfg.name)
         .replace("@HOME_SETTINGS@", &settings))

@@ -30,7 +30,8 @@ fn reinstall(build: &str) -> String {
 }
 
 pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
-    one_build(sys, cfg, r);
+    builds_apart(sys, cfg, r);
+    server_lock(sys, cfg, r);
     units(sys, cfg, r);
     socket(sys, cfg, r);
     template(sys, cfg, r);
@@ -44,15 +45,109 @@ pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     git_system_config(sys, r);
 }
 
-/// `one build`: the builds' folder holds this build's config and no other, counted as the guard,
-/// `run` and the root step count them (`config::only_this_build`): one build per server in this
-/// release.
-fn one_build(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
-    const NAME: &str = "one build";
+/// `builds` (0.4.0, #80): the builds whose configs are installed, listed as `list` and the
+/// other commands list them; one that cannot be listed fails. Several may be installed, and one
+/// runs at a time. This build's area in progress (`in_progress`, [`area_in_progress`]) is a `!`:
+/// factoryctl is upgraded between areas, since an area can last days and an upgrade is refused
+/// while a driver runs.
+pub fn builds_row(
+    sys: &Sys,
+    cfg: &BuildConfig,
+    in_progress: &dyn Fn() -> Result<Option<String>, String>,
+    r: &mut Report,
+) {
+    const NAME: &str = "builds";
     let dir = sys.at(crate::guard::CONFIG_DIR);
-    match crate::config::only_this_build(&dir, &cfg.name) {
-        Ok(()) => r.pass(NAME, ""),
-        Err(e) => r.fail(NAME, &logical(sys, &e.to_string())),
+    let names = match crate::config::config_files(&dir) {
+        Ok(files) => files.into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
+        Err(e) => {
+            r.fail(NAME, &logical(sys, &e.to_string()));
+            return;
+        }
+    };
+    let listed = format!("installed: {}; one build runs at a time", names.join(", "));
+    match in_progress() {
+        Ok(None) => r.pass(NAME, &listed),
+        Ok(Some(area)) => r.warn(
+            NAME,
+            &format!(
+                "{listed}; area {area} of build {} is in progress: upgrade factoryctl between \
+                 areas (once the area is built, or before its first session)",
+                cfg.name
+            ),
+        ),
+        Err(e) => r.warn(
+            NAME,
+            &format!(
+                "{listed}; whether an area of build {} is in progress cannot be told ({e}): \
+                 upgrade factoryctl between areas",
+                cfg.name
+            ),
+        ),
+    }
+}
+
+/// The area of the build in progress, for the `builds` row: the area `driver.json` names (the
+/// running run's, or the last run's) when it is not built (`built`, read from GitHub only then);
+/// `None` with no `driver.json`, no area in it, or the area built.
+pub fn area_in_progress(
+    paths: &crate::state::StatePaths,
+    built: &dyn Fn() -> Result<BTreeSet<String>, String>,
+) -> Result<Option<String>, String> {
+    let status = crate::state::DriverStatus::read(paths).map_err(|e| e.to_string())?;
+    let Some(area) = status.and_then(|s| s.area) else {
+        return Ok(None);
+    };
+    Ok((!built()?.contains(&area)).then_some(area))
+}
+
+/// `builds apart` (choice 8, #85): this build's config against every other one in the builds'
+/// folder, the accounts looked up, in the words `run`, the root step and `init accounts` use
+/// ([`check_builds_apart`](crate::config::check_builds_apart)); a config that cannot be read
+/// fails it, naming the file.
+fn builds_apart(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    const NAME: &str = "builds apart";
+    let dir = sys.at(crate::guard::CONFIG_DIR);
+    match crate::config::load_others(&dir, &cfg.name) {
+        Err(e) => r.fail(
+            NAME,
+            &logical(sys, &crate::config::other_unreadable(&dir, &e)),
+        ),
+        Ok(others) => match crate::config::check_builds_apart(cfg, &others, Some(sys.users)) {
+            Ok(()) => r.pass(NAME, ""),
+            Err(e) => r.fail(NAME, &e),
+        },
+    }
+}
+
+/// `server lock` (choice 3, #80): the folder and the file as the package's tmpfiles.d makes them
+/// (the owner, the sticky bit, the group `factoryctl-drivers`, nothing for others), else a fail
+/// naming how to make them again; another build holding it is a `!` (this build's run is
+/// refused until it ends); free, or held by this build's driver, passes.
+fn server_lock(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    const NAME: &str = "server lock";
+    let path = sys.at(crate::state::lock::SERVER_LOCK);
+    let at = crate::state::lock::ServerLockAt {
+        path: &path,
+        owner: sys.owner,
+        group: sys.users.group_gid(DRIVERS_GROUP),
+    };
+    let shown = |e: &str| logical(sys, e);
+    if let Err(e) = at.check() {
+        r.fail(NAME, &shown(&e));
+        return;
+    }
+    match at.probe() {
+        Err(e) => r.fail(NAME, &shown(&e)),
+        Ok(Some(holder)) if holder != cfg.name => r.warn(
+            NAME,
+            &format!(
+                "build {holder} is running; run {} is refused until it ends",
+                cfg.name
+            ),
+        ),
+        Ok(Some(_)) => r.pass(NAME, "held by this build's driver"),
+        Ok(None) => r.pass(NAME, ""),
     }
 }
 
@@ -390,8 +485,9 @@ fn tools(sys: &Sys, r: &mut Report) {
     for (tool, p) in problems {
         let hint = if tool == probe::CLAUDE {
             format!(
-                "Install Claude Code from Anthropic's package ({} puts it at {tool}; setup's \
-                 step 7), or fix the owner or mode named.",
+                "The session unit binds the build's own Claude Code over {tool}, so it must be \
+                 there, root's: install Claude Code from Anthropic's claude-code package ({} puts \
+                 it at {tool}; setup's step), or fix the owner or mode named.",
                 claude_version::install_line()
             )
         } else {
@@ -399,15 +495,16 @@ fn tools(sys: &Sys, r: &mut Report) {
         };
         r.fail("tools", &format!("{p}. {hint}"));
     }
-    // A copy where 0.1.0's step put it would run before the package's: the session's PATH puts
-    // /usr/local/bin first (review R1-17). A link counts too.
+    // A copy where 0.1.0's step put it would run before the build's own program, bound over
+    // /usr/bin/claude: the session's PATH puts /usr/local/bin first (review R1-17). A `✗` since
+    // 0.4.0 (choice 5). A link counts too.
     if std::fs::symlink_metadata(sys.at(LOCAL_CLAUDE)).is_ok() {
-        r.warn(
+        r.fail(
             "tools",
             &format!(
                 "{LOCAL_CLAUDE} exists, and a session's PATH puts /usr/local/bin before /usr/bin, \
-                 so a claude run by name is that one, not {}. Once nothing else uses it: sudo rm \
-                 {LOCAL_CLAUDE}",
+                 so a claude run by name is that one, not the build's own Claude Code bound over \
+                 {}. Once nothing else uses it: sudo rm {LOCAL_CLAUDE}",
                 probe::CLAUDE
             ),
         );
@@ -418,7 +515,7 @@ fn tools(sys: &Sys, r: &mut Report) {
 const LOCAL_CLAUDE: &str = "/usr/local/bin/claude";
 
 fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
-    claude_version_row(sys, r);
+    claude_version_row(sys, cfg, r);
     // 0.1.0's acceptance record for this build is ignored now: a warning, so the owner removes it,
     // whatever the row found.
     let records = sys.at(claude_version::ACCEPTED_ROOT);
@@ -427,40 +524,33 @@ fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     }
 }
 
-/// The `claude version` row itself: only a tested version passes, equal as a string; any other,
-/// newer, older or a pre-release, and an answer that cannot be read, fail naming the install line
-/// (docs/04).
-fn claude_version_row(sys: &Sys, r: &mut Report) {
-    if let Err(why) = probe::verified(sys, probe::CLAUDE) {
-        return r.fail("claude version", &probe::not_run(probe::CLAUDE, &why));
+/// The `claude version` row itself (0.4.0, #86): the build's own program, `[sessions]
+/// claude_version` unpacked under `/opt/factoryctl/claude`, root's and never run otherwise, must
+/// report that version, equal as a string. Anything else, a missing program, another version, a
+/// pre-release or an answer that cannot be read, fails naming the step that unpacks it (docs/04).
+fn claude_version_row(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    let version = &cfg.sessions.claude_version;
+    let program = claude_version::claude_program(version);
+    let shown = program.to_string_lossy();
+    let hint = claude_version::unpack_hint(&cfg.name, version);
+    if let Err(why) = probe::verified(sys, &shown) {
+        let e = probe::not_run(&shown, &why);
+        return r.fail("claude version", &format!("{}. {hint}.", logical(sys, &e)));
     }
-    let install = claude_version::install_line();
-    let v = match probe::claude_version(sys) {
-        Err(e) => {
-            r.fail(
-                "claude version",
-                &format!(
-                    "{e}. Install a tested Claude Code at {}: {install}.",
-                    probe::CLAUDE
-                ),
-            );
-            return;
-        }
-        Ok(None) => {
-            r.fail(
-                "claude version",
-                &format!(
-                    "{} --version did not print a version. Install a tested one: {install}.",
-                    probe::CLAUDE
-                ),
-            );
-            return;
-        }
-        Ok(Some(v)) => v,
-    };
-    match claude_version::allowed(&v) {
-        Ok(()) => r.pass("claude version", &v),
-        Err(e) => r.fail("claude version", &e),
+    match probe::claude_version_at(sys, &shown) {
+        Ok(Some(v)) if &v == version => r.pass("claude version", &format!("{v} ({shown})")),
+        Ok(Some(v)) => r.fail(
+            "claude version",
+            &format!(
+                "{shown} reports {v:?}, not the build's [sessions] claude_version {version:?}: \
+                 only that version runs. {hint}."
+            ),
+        ),
+        Ok(None) => r.fail(
+            "claude version",
+            &format!("{shown} --version did not print a version. {hint}."),
+        ),
+        Err(e) => r.fail("claude version", &format!("{e}. {hint}.")),
     }
 }
 
@@ -499,7 +589,7 @@ fn managed_settings(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         Err(e) => return r.fail(NAME, &format!("{} {fix}", logical(sys, &e))),
     };
     let plugins: BTreeSet<String> = cfg.plugins.iter().cloned().collect();
-    let problems = probe::managed_settings_problems(&v, &plugins);
+    let problems = probe::managed_settings_problems(&v, &plugins, &cfg.name);
     if problems.is_empty() {
         r.pass(NAME, "");
     }

@@ -67,6 +67,9 @@ ProtectSystem=strict
 # this build's own Claude Code managed settings, read-only over Claude Code's folder; no \"-\": a
 # missing source stops the session
 BindReadOnlyPaths=/etc/factoryctl/claude-code/m39:/etc/claude-code
+# this build's own Claude Code (sessions.claude_version), read-only over the package's program, so
+# a nested claude is the same; no \"-\": a missing program stops the session
+BindReadOnlyPaths=/opt/factoryctl/claude/2.1.330/usr/bin/claude:/usr/bin/claude
 TemporaryFileSystem=/home/builder:mode=0700,uid=1001,gid=1002
 BindPaths=/home/builder/Projects
 BindReadOnlyPaths=/opt/m39-ro:/home/builder/.cache/ro
@@ -450,4 +453,64 @@ fn playwright_browsers_path_in_the_unit() {
     }
     c.home.playwright_browsers_path = Some("/opt/ms playwright".into());
     assert!(render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).is_err());
+}
+
+/// 0.4.0, #86: each build's service binds its own version's program over `/usr/bin/claude`,
+/// exactly once, read-only, with no `-`; two builds on two versions bind two programs.
+#[test]
+fn service_binds_the_builds_claude() {
+    let versions: Vec<&str> = factoryctl::commands::version::TESTED_CLAUDE_VERSIONS.to_vec();
+    for (build, version) in [
+        ("m39", versions[0]),
+        ("fctest", versions[versions.len() - 1]),
+    ] {
+        let mut c = service_cfg();
+        c.name = build.into();
+        c.sessions.claude_version = version.into();
+        let got = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
+        let want = format!(
+            "BindReadOnlyPaths=/opt/factoryctl/claude/{version}/usr/bin/claude:/usr/bin/claude"
+        );
+        let binds: Vec<&str> = got
+            .lines()
+            .filter(|l| !l.starts_with('#') && l.contains("/usr/bin/claude"))
+            .collect();
+        assert_eq!(binds, [want.as_str()], "{build}");
+    }
+}
+
+/// With `--features test-versions`, two builds on the two tested versions: their units differ in
+/// the program bound, and only there (besides the build's name).
+#[cfg(feature = "test-versions")]
+#[test]
+fn two_builds_on_two_versions() {
+    let mut a = service_cfg();
+    a.sessions.claude_version = "2.1.330".into();
+    let mut b = service_cfg();
+    b.sessions.claude_version = "0.0.0-test".into();
+    let home = Path::new("/home/builder");
+    let ua = render_service(&a, home, 1001, 1002, &ids()).unwrap();
+    let ub = render_service(&b, home, 1001, 1002, &ids()).unwrap();
+    let differ: Vec<(&str, &str)> = ua.lines().zip(ub.lines()).filter(|(x, y)| x != y).collect();
+    assert_eq!(
+        differ,
+        [(
+            "BindReadOnlyPaths=/opt/factoryctl/claude/2.1.330/usr/bin/claude:/usr/bin/claude",
+            "BindReadOnlyPaths=/opt/factoryctl/claude/0.0.0-test/usr/bin/claude:/usr/bin/claude"
+        )]
+    );
+}
+
+/// A version that is not a plain path word never reaches a unit (the loader refuses it first;
+/// the renderer checks the path too).
+#[test]
+fn a_bad_version_is_not_put_in_a_unit() {
+    for v in ["../x", "a b", "%n", "x\ny"] {
+        let mut c = service_cfg();
+        c.sessions.claude_version = v.into();
+        assert!(
+            render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).is_err(),
+            "{v:?}"
+        );
+    }
 }

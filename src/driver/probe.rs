@@ -14,9 +14,11 @@ pub trait ProcessProbe {
     /// The pids of `user`'s processes (by real uid). An error means "cannot tell", which the
     /// driver counts as stray processes.
     fn build_user_processes(&self, user: &str) -> Result<Vec<u32>, String>;
-    /// The installed Claude Code's version (`/usr/bin/claude --version`, run only if it
-    /// is root-owned and not writable by others); `Ok(None)` when it printed no version.
-    fn claude_version(&self) -> Result<Option<String>, String>;
+    /// The version of the build's own Claude Code, `program` (0.4.0, #86: under
+    /// `/opt/factoryctl/claude`), run with `--version` only if it is root-owned and not writable
+    /// by others, and only if `/usr/bin/claude`, which the session unit binds it over, is there;
+    /// `Ok(None)` when it printed no version.
+    fn claude_version(&self, program: &Path) -> Result<Option<String>, String>;
     /// The build user's lingering and user manager.
     fn user_manager(&self, user: &str) -> crate::user_manager::Facts;
 }
@@ -34,7 +36,7 @@ impl ProcessProbe for ProcProbe {
         proc_processes(Path::new("/proc"), uid)
     }
 
-    fn claude_version(&self) -> Result<Option<String>, String> {
+    fn claude_version(&self, program: &Path) -> Result<Option<String>, String> {
         use crate::doctor::sys::{CHILD_TIMEOUT, Sys, SystemRunner, SystemUsers};
         let runner = SystemRunner {
             timeout: CHILD_TIMEOUT,
@@ -49,7 +51,7 @@ impl ProcessProbe for ProcProbe {
             now: time::OffsetDateTime::now_utc(),
             uid: nix::unistd::getuid().as_raw(),
         };
-        claude_version_in(&sys)
+        claude_version_in(&sys, program)
     }
 
     fn user_manager(&self, user: &str) -> crate::user_manager::Facts {
@@ -57,13 +59,20 @@ impl ProcessProbe for ProcProbe {
     }
 }
 
-/// What the driver's probe answers for Claude Code's version, on `sys`: the program checked
-/// root-owned first, then the first word `claude --version` prints, as printed (a pre-release
-/// such as `2.1.331-beta` included), for the exact match against the tested list to judge.
-pub fn claude_version_in(sys: &crate::doctor::sys::Sys) -> Result<Option<String>, String> {
+/// What the driver's probe answers for the build's Claude Code, `program`, on `sys`: first
+/// `/usr/bin/claude` must be there, root-owned (the session unit binds the program over it, and
+/// systemd would make a missing one: 0.4.0, choice 5); then the program checked root-owned and
+/// never run otherwise; then the first word `<program> --version` prints, as printed (a
+/// pre-release such as `2.1.331-beta` included), for the exact match against the build's version.
+pub fn claude_version_in(
+    sys: &crate::doctor::sys::Sys,
+    program: &Path,
+) -> Result<Option<String>, String> {
     use crate::doctor::probe;
-    probe::verified(sys, probe::CLAUDE).map_err(|why| probe::not_run(probe::CLAUDE, &why))?;
-    probe::claude_version(sys)
+    probe::verified(sys, probe::CLAUDE).map_err(|why| probe::usr_bin_claude_missing(&why))?;
+    let shown = program.to_string_lossy();
+    probe::verified(sys, &shown).map_err(|why| probe::not_run(&shown, &why))?;
+    probe::claude_version_at(sys, &shown)
 }
 
 /// The pids under `proc` (a `/proc`) whose `status` gives `uid` as the real uid (the first

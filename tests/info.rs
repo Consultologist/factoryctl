@@ -188,6 +188,41 @@ fn with_build_names_units() {
     assert!(out.contains("factoryctl-session-m39@.service"), "{out}");
 }
 
+/// Several builds installed (0.4.0, #80): `info` takes either build and names its own units, and
+/// lists both.
+#[test]
+fn either_of_two_builds() {
+    let root = root_with_config();
+    let dir = root.path().join("etc/factoryctl/builds");
+    fs::write(
+        dir.join("par.toml"),
+        common::par_text_beside(common::FIXTURE, Path::new("/home")),
+    )
+    .unwrap();
+    let mut runner = scripted();
+    runner.answer(
+        "/usr/bin/systemctl is-enabled factoryctl-session-par.socket",
+        0,
+        "enabled\n",
+    );
+    for build in ["m39", "par"] {
+        let (r, out) = report(root.path(), &runner, Some(build), true);
+        r.unwrap();
+        let v = as_json(&out);
+        assert_eq!(v["build"]["name"], build, "{out}");
+        assert_eq!(
+            v["build"]["socket_unit"],
+            format!("factoryctl-session-{build}.socket"),
+            "{out}"
+        );
+        assert_eq!(
+            v["where"]["builds"],
+            serde_json::json!(["m39", "par"]),
+            "{out}"
+        );
+    }
+}
+
 #[test]
 fn unknown_build_is_an_error() {
     let root = root_with_config();
@@ -346,7 +381,7 @@ fn managed_settings_one_per_build() {
         common::FIXTURE,
     )
     .unwrap();
-    let hooked = factoryctl::init::settings::merge(None, &Default::default()).unwrap();
+    let hooked = factoryctl::init::settings::merge(None, &Default::default(), "m39").unwrap();
     settings(root.path(), &hooked);
     // The server's own file, with the hook: not reported.
     dirs(root.path(), "etc/claude-code");
@@ -401,4 +436,40 @@ fn managed_settings_empty_when_the_builds_cannot_be_read() {
         "{v}"
     );
     assert_eq!(v["where"]["managed_settings"], serde_json::json!([]));
+}
+
+/// 0.4.0, #86: with a build, `info` names its Claude Code version and its own program, with what
+/// that program says (checked before it runs, as every program is); missing, it says so.
+#[test]
+fn the_builds_claude_program() {
+    const PROGRAM: &str = "/opt/factoryctl/claude/2.1.330/usr/bin/claude";
+    let root = root_with_config();
+    program(root.path(), PROGRAM, 0o755);
+    let mut r = scripted();
+    r.answer(
+        &format!("{PROGRAM} --version"),
+        0,
+        "2.1.330 (Claude Code)\n",
+    );
+    let (res, out) = report(root.path(), &r, Some("m39"), true);
+    res.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["build"]["claude_version"], "2.1.330");
+    assert_eq!(v["build"]["claude"]["path"], PROGRAM);
+    assert_eq!(v["build"]["claude"]["version"], "2.1.330");
+    let (res, out) = report(root.path(), &r, Some("m39"), false);
+    res.unwrap();
+    assert!(
+        out.contains(&format!(
+            "  claude ([sessions] claude_version 2.1.330): {PROGRAM} 2.1.330\n"
+        )),
+        "{out}"
+    );
+
+    fs::remove_file(root.path().join(PROGRAM.trim_start_matches('/'))).unwrap();
+    let (res, out) = report(root.path(), &r, Some("m39"), true);
+    res.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let got = v["build"]["claude"]["version"].as_str().unwrap();
+    assert!(got.starts_with("unknown (not run: "), "{got}");
 }

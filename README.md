@@ -24,7 +24,12 @@ in [docs/08-distribution.md](docs/08-distribution.md), "Upgrading from …", and
 (`/usr/share/doc/factoryctl/changelog.Debian.gz`). **0.3.0 changes the config's format:** a
 `format = 2` config is converted by hand, and `sudo factoryctl init tool` writes factoryctl's own
 settings before any build runs again ([Upgrading from 0.2.2 to
-0.3.0](docs/08-distribution.md#upgrading-from-022-to-030)).
+0.3.0](docs/08-distribution.md#upgrading-from-022-to-030)). **0.4.0 (not released yet) lets
+several builds be installed, one running at a time, each with its own users and its own Claude Code
+version:** every build's config gains `[sessions] claude_version`, that version is unpacked under
+`/opt/factoryctl/claude/` (`factoryctl setup <build>` prints how), and `sudo factoryctl init
+settings <build>` and `init units <build>` run again before its first session ([Upgrading from 0.3.0
+to 0.4.0](docs/08-distribution.md#upgrading-from-030-to-040)).
 
 ## Licence
 

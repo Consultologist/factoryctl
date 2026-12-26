@@ -95,7 +95,11 @@ reason_enum!(OwnerReason {
     Config => "config",
     GithubError => "github_error",
     ClaudeVersion => "claude_version",
+    // 0.2.0 to 0.3.0's one build per server: only in logs written before 0.4.0, still shown.
     SeveralBuilds => "several_builds",
+    // Another installed build's config cannot be read or clashes with this build's (0.4.0,
+    // choice 9, #80), or another build holds the server lock: `several_builds` before 0.4.0.
+    BuildsClash => "builds_clash",
     UserManager => "user_manager",
     CommentsChanged => "comments_changed",
     NoReceipt => "no_receipt",
@@ -161,15 +165,23 @@ impl OwnerReason {
                  build again."
             }
             OwnerReason::ClaudeVersion => {
-                "Only the Claude Code versions this factoryctl was tested with run (`factoryctl \
-                 version` lists them): install the newest tested one, `sudo apt install \
-                 claude-code=<version>` then `sudo apt-mark hold claude-code`, as the detail \
-                 names, then run the build again."
+                "Each build runs its own Claude Code, its [sessions] claude_version, one this \
+                 factoryctl was tested with (`factoryctl version` lists them), unpacked under \
+                 /opt/factoryctl/claude and bound over /usr/bin/claude: unpack it as `factoryctl \
+                 setup <build>` prints, or put back what the detail names (a missing \
+                 /usr/bin/claude comes from `sudo apt install claude-code=<version>` then `sudo \
+                 apt-mark hold claude-code`), then run the build again."
             }
             OwnerReason::SeveralBuilds => {
-                "Keep only this build's config: one build per server in this release, so move \
-                 the others out of /etc/factoryctl/builds (only when no build runs), then run \
-                 the build again."
+                "A release before 0.4.0 ran one build per server and stopped for a second config \
+                 in /etc/factoryctl/builds. Since 0.4.0 several builds may be installed, kept \
+                 apart, and one runs at a time: run the build again."
+            }
+            OwnerReason::BuildsClash => {
+                "Another build's config, named in the detail, cannot be read or clashes with this \
+                 build's (two builds share no account, folder or repository), or another build is \
+                 running: correct or move out that config (only when no build runs), or wait for \
+                 the other build to end, then run the build again."
             }
             OwnerReason::UserManager => {
                 "Turn the build user's lingering off (`sudo loginctl disable-linger <builder>`), \
@@ -411,6 +423,10 @@ pub enum Event {
         /// the wrapper works it out; omitted on a line from before it, or when it cannot be told.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<SessionEffort>,
+        /// The build's Claude Code version (0.4.0, choice 6), its `[sessions] claude_version`, so
+        /// the logs show when it changed; omitted on a line from before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claude_version: Option<String>,
     },
     SessionEnded {
         area: String,
@@ -881,9 +897,14 @@ pub fn render_text(e: &Envelope) -> String {
             request_bytes,
             send_buffer,
             effort,
+            claude_version,
         } => {
             let effort = effort
                 .map(|e| format!(", {}", effort_text(e.level, e.from)))
+                .unwrap_or_default();
+            let version = claude_version
+                .as_ref()
+                .map(|v| format!(", Claude Code {v}"))
                 .unwrap_or_default();
             let links = if folder_links.is_empty() {
                 String::new()
@@ -900,7 +921,7 @@ pub fn render_text(e: &Envelope) -> String {
                 }
                 _ => String::new(),
             };
-            format!("area {area}: session {session} started ({log}){links}{sent}{effort}")
+            format!("area {area}: session {session} started ({log}){links}{sent}{version}{effort}")
         }
         Event::SessionEnded {
             area,

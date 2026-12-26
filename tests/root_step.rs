@@ -692,6 +692,13 @@ struct World {
     journal: FakeJournal,
     /// The request the root step sees on the connection.
     seen: std::cell::RefCell<Seen>,
+    /// How many times the root step looked at the request.
+    peeks: std::cell::Cell<u32>,
+    /// Who holds the server lock, as the root step reads it from the kernel (`/proc/locks`):
+    /// unset, the build's driver user (as `uid_of` names it), as a running `run` does; and the
+    /// device and inode it was asked about.
+    holder: std::cell::RefCell<Option<Result<Option<u32>, String>>>,
+    holder_asked: std::cell::RefCell<Vec<(u64, u64)>>,
 }
 
 impl World {
@@ -713,7 +720,12 @@ impl World {
             seen: std::cell::RefCell::new(Seen::Session {
                 area: "07".to_string(),
             }),
+            peeks: std::cell::Cell::new(0),
+            holder: std::cell::RefCell::new(None),
+            holder_asked: std::cell::RefCell::new(Vec::new()),
         };
+        // The server lock, as the package makes it (choice 3, #80), free.
+        common::server_lock_in(&w.tmp.path().join("run"));
         // Searchable by others, as `/` is: the build user reaches the settings from here.
         fs::set_permissions(w.tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let etc = w.tmp.path().join("etc");
@@ -769,6 +781,9 @@ impl World {
     }
     fn var(&self) -> PathBuf {
         self.tmp.path().join("var/lib/factoryctl")
+    }
+    fn server_lock(&self) -> PathBuf {
+        self.tmp.path().join("run/factoryctl-drivers/server.lock")
     }
     fn baseline_dir(&self) -> PathBuf {
         self.var().join("m39")
@@ -847,7 +862,18 @@ impl World {
                 self.manager.borrow().clone()
             },
             journal: &self.journal,
-            request: &|| self.seen.borrow().clone(),
+            request: &|| {
+                self.peeks.set(self.peeks.get() + 1);
+                self.seen.borrow().clone()
+            },
+            server_lock: common::server_lock_at(&self.server_lock()),
+            lock_holder: &|dev, ino| {
+                self.holder_asked.borrow_mut().push((dev, ino));
+                self.holder
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| Ok(uid_of("driver")))
+            },
         })
     }
     fn run(&self) -> (String, ExitCode) {
@@ -887,12 +913,14 @@ fn assert_refused(got: &(String, ExitCode), part: &str) {
     assert_eq!(got.1, ExitCode::from(3), "{got:?}");
 }
 
-/// One build per server in this release: with a second config of any kind beside the build's,
-/// the root step refuses the session, naming both files, before it acts on a pending accept
-/// request (the request stays and no baseline is made). A `.bak` file and a `README` are not
-/// configs; the build's config replaced by another's is refused too.
+/// Several builds installed (0.4.0, #80, choices 2, 8 and 9): with a second config beside the
+/// build's that clashes with it or cannot be read, the root step refuses the session with the
+/// driver's word `builds_clash`, naming the file, before it acts on a pending accept request
+/// (the request stays and no baseline is made). A `.bak` file and a `README` are not configs; a
+/// second config apart from the build's passes, and the accept request is acted on. The build's
+/// own config missing is its own refusal, naming it.
 #[test]
-fn one_build_rows() {
+fn several_builds_rows() {
     type Spoil = fn(&World);
     let rows: Vec<(&str, Spoil, Option<&[&str]>)> = vec![
         ("the one config", |_| {}, None),
@@ -906,22 +934,28 @@ fn one_build_rows() {
             None,
         ),
         (
-            "a second valid config",
+            "a second config, apart",
+            |w| {
+                let etc = w.tmp.path().join("etc");
+                fs::write(etc.join("par.toml"), common::par_text(w.tmp.path())).unwrap();
+            },
+            None,
+        ),
+        (
+            "a second config, clashing",
             |w| {
                 let etc = w.tmp.path().join("etc");
                 fs::copy(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
             },
             Some(&[
-                "several build configs",
-                "m39.toml",
-                "par.toml",
-                "one build per server in this release: move the others out of",
+                "the configs m39.toml and par.toml clash",
+                "accounts.build.user of m39 is accounts.build.user of par",
             ]),
         ),
         (
             "a second, invalid config",
             |w| fs::write(w.tmp.path().join("etc/par.toml"), "[build]\nx = 1\n").unwrap(),
-            Some(&["several build configs", "m39.toml", "par.toml"]),
+            Some(&["par.toml", "is read, to keep the builds apart"]),
         ),
         (
             "a second config that cannot be read",
@@ -930,15 +964,11 @@ fn one_build_rows() {
                 fs::write(&f, "x").unwrap();
                 fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
             },
-            Some(&["several build configs", "m39.toml", "par.toml"]),
-        ),
-        (
-            "the build's config swapped for another",
-            |w| {
-                let etc = w.tmp.path().join("etc");
-                fs::rename(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
-            },
-            Some(&["par.toml", "not m39's"]),
+            Some(&[
+                "cannot read",
+                "par.toml",
+                "is read, to keep the builds apart",
+            ]),
         ),
     ];
     let mut failures = Vec::new();
@@ -948,10 +978,15 @@ fn one_build_rows() {
         spoil(&w);
         let got = w.run();
         let ok = match want {
-            None => got.1 != ExitCode::from(3) || !got.0.contains("several build configs"),
+            None => {
+                got == (
+                    format!("factoryctl: accepted {NONCE} first baseline\n"),
+                    ExitCode::SUCCESS,
+                )
+            }
             Some(needles) => {
-                // With its word for the driver (0.2.0, Task 15, review M2).
-                got.0.starts_with("factoryctl: refused several_builds: ")
+                // With its word for the driver (0.2.0, Task 15, review M2; 0.4.0, choice 9).
+                got.0.starts_with("factoryctl: refused builds_clash: ")
                     && got.1 == ExitCode::from(3)
                     && needles.iter().all(|n| got.0.contains(n))
                     // Refused before the request was acted on.
@@ -959,6 +994,57 @@ fn one_build_rows() {
                     && !w.baseline_dir().exists()
             }
         };
+        if !ok {
+            failures.push(format!("{name}: got {got:?}"));
+        }
+    }
+    // The build's own config moved away: its own refusal, no word, naming the file.
+    let w = World::new();
+    let etc = w.tmp.path().join("etc");
+    fs::rename(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
+    let got = w.run();
+    if !(got.0.starts_with("factoryctl: refused cannot read ") && got.0.contains("m39.toml")) {
+        failures.push(format!("the build's own config moved away: got {got:?}"));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The builds apart end to end (0.4.0, choice 8, #85): each clash of a second config in the
+/// builds' folder, the accounts looked up as the root step looks them up (the user ids and
+/// groups included), refuses the session with `builds_clash` and the words
+/// `config::check_builds_apart` gives every caller, naming both files; the second config apart
+/// passes.
+#[test]
+fn builds_apart_end_to_end() {
+    let mut w = World::new().accepted();
+    common::add_par_users(&mut w.users);
+    let par = w.tmp.path().join("etc/par.toml");
+    fs::write(&par, common::par_text(w.tmp.path())).unwrap();
+    assert_eq!(
+        w.run(),
+        ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
+    );
+    let n = common::clashes(w.tmp.path()).len();
+    let mut failures = Vec::new();
+    for i in 0..n {
+        let mut w = World::new().accepted();
+        let (name, text, edit, words) = common::clashes(w.tmp.path()).swap_remove(i);
+        common::add_par_users(&mut w.users);
+        edit(&mut w.users);
+        fs::write(w.tmp.path().join("etc/par.toml"), &text).unwrap();
+        let want = factoryctl::config::check_builds_apart(
+            &common::fixture_build(w.tmp.path()),
+            &[common::par_from(&text)],
+            Some(&w.users),
+        )
+        .unwrap_err();
+        let got = w.run();
+        let ok = got.0.starts_with("factoryctl: refused builds_clash: ")
+            && got.1 == ExitCode::from(3)
+            && got.0.contains("m39.toml")
+            && got.0.contains("par.toml")
+            && words.iter().all(|x| got.0.contains(x))
+            && got.0.trim_end() == format!("factoryctl: refused builds_clash: {want}");
         if !ok {
             failures.push(format!("{name}: got {got:?}"));
         }
@@ -1147,7 +1233,7 @@ fn settings_text() -> String {
     let plugins = ["superpowers@claude-plugins-official".to_string()]
         .into_iter()
         .collect();
-    factoryctl::init::settings::merge(None, &plugins).unwrap()
+    factoryctl::init::settings::merge(None, &plugins, "m39").unwrap()
 }
 
 /// Each kind of failure of the build's own managed settings is a refusal naming it, before any
@@ -1667,8 +1753,8 @@ fn bad_build_name_refused() {
         assert_refused(&w.run_as(0, Some(name), false), "not a valid build name");
     }
     assert_refused(&w.run_as(0, None, false), "FACTORYCTL_BUILD");
-    // One build per server: the only config is m39's, not the one asked for.
-    assert_refused(&w.run_as(0, Some("other"), false), "not other's");
+    // A build with no config installed: its own file named.
+    assert_refused(&w.run_as(0, Some("other"), false), "other.toml");
     assert!(!w.var().exists());
 }
 
@@ -2718,6 +2804,7 @@ fn accept_config_hash_matches_the_root_step() {
         lock_dir: &lock_dir,
         notifier: &factoryctl::notify::NoNotify,
         now: time::OffsetDateTime::UNIX_EPOCH,
+        server_lock: common::unused_server_lock(),
     };
     let template = w.template();
     stage::config(&env, &template, &mut Vec::new()).unwrap();
@@ -5058,4 +5145,173 @@ fn accept_not_journaled_with_false() {
         .unwrap()
         .unwrap();
     assert_eq!(b.nonce, NONCE);
+}
+
+/// Choice 8 (#85): the root step's check of the builds apart, as `gather_and_decide` makes it
+/// after the build's own config loads (what the configs show is refused before it, by
+/// `load_with_others`): each clash refused with the driver's word and the words
+/// `config::check_builds_apart` gives every caller; a build apart accepted.
+#[test]
+fn builds_apart_refuses_each_clash() {
+    use factoryctl::service::root_step::builds_apart;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build(tmp.path());
+    let users = || {
+        let mut u = common::healthy_users();
+        common::add_par_users(&mut u);
+        u
+    };
+    let apart = common::par_from(&common::par_text(tmp.path()));
+    assert_eq!(builds_apart(&cfg, &[apart], &users()), Ok(()));
+    for (name, text, edit, _) in common::clashes(tmp.path()) {
+        let par = common::par_from(&text);
+        let mut u = users();
+        edit(&mut u);
+        let want =
+            factoryctl::config::check_builds_apart(&cfg, std::slice::from_ref(&par), Some(&u))
+                .unwrap_err();
+        assert_eq!(
+            builds_apart(&cfg, &[par], &u),
+            Err(factoryctl::session::worded_refusal("builds_clash", &want)),
+            "{name}"
+        );
+    }
+}
+
+/// Choice 3 (#80): the root step tells who holds the server lock by the holder's user id, as the
+/// kernel reports it (`/proc/locks`, then the process's status), never by the name written in the
+/// file, which any driver user can rewrite. Another user holding it (or one that cannot be told)
+/// refuses a `session` request (and one it cannot see), naming the file's holder only for
+/// display, with the driver's word for an owner's stop, journaled; so does nobody holding it (a
+/// session request comes only from a running `run`, which holds it); an `update` or `doctor`
+/// request is not refused for either. Only the build's own driver user holding it lets the session
+/// start. The request is looked at once.
+#[test]
+fn session_refused_while_another_build_holds_the_server_lock() {
+    use std::os::unix::fs::MetadataExt;
+    let w = World::new().accepted();
+    let driver = nix::unistd::geteuid().as_raw();
+    let meta = fs::metadata(w.server_lock()).unwrap();
+    // Another process holds it, the file saying `m39` (forged): refused.
+    fs::write(w.server_lock(), "m39").unwrap();
+    *w.holder.borrow_mut() = Some(Ok(Some(driver + 1)));
+    w.peeks.set(0);
+    let got = w.run();
+    assert_refused(&got, "holds the server lock");
+    assert!(
+        got.0.starts_with("factoryctl: refused builds_clash: ") && got.0.contains("m39"),
+        "{got:?}"
+    );
+    assert_eq!(w.peeks.get(), 1, "the request was not looked at once");
+    assert_eq!(
+        w.holder_asked.borrow().last(),
+        Some(&(meta.dev(), meta.ino())),
+        "asked about another file"
+    );
+    let f = w.journal.last();
+    assert_eq!(field(&f, "FACTORYCTL_DECISION"), Some("refused"));
+    assert_eq!(field(&f, "FACTORYCTL_REQUEST"), Some("session"));
+    *w.seen.borrow_mut() = Seen::Unknown("no request line".into());
+    assert_refused(&w.run(), "holds the server lock");
+    for seen in [Seen::Update, Seen::Doctor] {
+        *w.seen.borrow_mut() = seen.clone();
+        assert_eq!(
+            w.run(),
+            ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS),
+            "{seen:?}"
+        );
+    }
+    *w.seen.borrow_mut() = Seen::Session {
+        area: "07".to_string(),
+    };
+    // The holder cannot be told: refused (never let through).
+    *w.holder.borrow_mut() = Some(Err("/proc/locks: cannot be read".into()));
+    assert_refused(&w.run(), "/proc/locks");
+    // m39's own driver user holds it, the file saying `par` (rewritten by another): ready.
+    fs::write(w.server_lock(), "par").unwrap();
+    *w.holder.borrow_mut() = Some(Ok(Some(driver)));
+    assert_eq!(
+        w.run(),
+        ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
+    );
+    // Nobody holds it: no `run` of m39 is running, so no session starts; update and doctor do.
+    *w.holder.borrow_mut() = Some(Ok(None));
+    let got = w.run();
+    assert_refused(&got, "does not hold the server lock");
+    assert!(
+        got.0.starts_with("factoryctl: refused builds_clash: "),
+        "{got:?}"
+    );
+    for seen in [Seen::Update, Seen::Doctor] {
+        *w.seen.borrow_mut() = seen.clone();
+        assert_eq!(
+            w.run(),
+            ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS),
+            "{seen:?}"
+        );
+    }
+}
+
+/// The server lock not as the package makes it (missing, a link, the folder without its sticky
+/// bit; another owner is `tests/state.rs`'s): a `session` request is refused with how to make it again, as `run` refuses;
+/// an `update` or `doctor` request is not refused for it.
+#[test]
+fn session_refused_while_the_server_lock_is_unusable() {
+    use std::os::unix::fs::PermissionsExt;
+    let hint = "systemd-tmpfiles --create factoryctl.conf";
+    let w = World::new().accepted();
+    let lock = w.server_lock();
+    let dir = lock.parent().unwrap().to_path_buf();
+    type Case<'a> = (&'a str, Box<dyn Fn() + 'a>, Box<dyn Fn() + 'a>);
+    let cases: Vec<Case> = vec![
+        (
+            "does not exist",
+            Box::new(|| fs::remove_file(&lock).unwrap()),
+            Box::new(|| {
+                common::server_lock_in(dir.parent().unwrap());
+            }),
+        ),
+        (
+            "sticky",
+            Box::new(|| fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap()),
+            Box::new(|| fs::set_permissions(&dir, fs::Permissions::from_mode(0o1770)).unwrap()),
+        ),
+        (
+            "link",
+            Box::new(|| {
+                fs::rename(&lock, dir.join("real")).unwrap();
+                std::os::unix::fs::symlink(dir.join("real"), &lock).unwrap();
+            }),
+            Box::new(|| {
+                fs::remove_file(&lock).unwrap();
+                fs::rename(dir.join("real"), &lock).unwrap();
+            }),
+        ),
+    ];
+    for (why, spoil, mend) in cases {
+        spoil();
+        *w.seen.borrow_mut() = Seen::Session {
+            area: "07".to_string(),
+        };
+        let got = w.run();
+        assert_refused(&got, why);
+        assert!(got.0.contains(hint), "{why}: {got:?}");
+        for seen in [Seen::Update, Seen::Doctor] {
+            *w.seen.borrow_mut() = seen.clone();
+            assert_eq!(
+                w.run(),
+                ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS),
+                "{why}: {seen:?}"
+            );
+        }
+        mend();
+    }
+    // Mended: ready again.
+    *w.seen.borrow_mut() = Seen::Session {
+        area: "07".to_string(),
+    };
+    assert_eq!(
+        w.run(),
+        ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
+    );
 }

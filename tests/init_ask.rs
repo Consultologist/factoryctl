@@ -59,6 +59,7 @@ fn m39() -> BTreeMap<String, String> {
         ("sessions.claude_args", "\n"),
         ("sessions.stop_on_skill_choice", "no"),
         ("sessions.effort", ""),
+        ("sessions.claude_version", "2.1.330"),
         ("home.binds", "/home/builder/Projects\n\n"),
         ("home.read_only_binds", "\n"),
         ("home.uses_playwright", "no"),
@@ -1205,4 +1206,34 @@ fn the_effort_level_is_optional() {
     let (level, out) = effort("higher\nmax");
     assert_eq!(level.as_deref(), Some("max"));
     assert!(out.contains("Answer low or medium"), "{out}");
+}
+
+/// 0.4.0, #86: the build's Claude Code version is asked, one of the tested versions, with no
+/// default: an empty answer or another version is asked again, and the answer is written.
+#[test]
+fn the_claude_version_is_one_of_the_tested_ones() {
+    let version = |answer: &str| {
+        let mut a = m39();
+        a.insert("sessions.claude_version".into(), answer.into());
+        let (r, out) = run_ask("m39", &script("m39", &a));
+        let text = render("m39", &r.unwrap());
+        parse_build("m39", &text, Path::new("x")).unwrap();
+        let table: toml::Table = text.parse().unwrap();
+        let v = table["sessions"]["claude_version"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (v, out)
+    };
+    for t in factoryctl::commands::version::TESTED_CLAUDE_VERSIONS {
+        assert_eq!(version(t).0, *t);
+    }
+    let (v, out) = version("\n2.1.331\n2.1.330");
+    assert_eq!(v, "2.1.330");
+    assert!(out.contains("Answer "), "{out}");
+    let q = questions("m39")
+        .into_iter()
+        .find(|q| q.key == "sessions.claude_version")
+        .unwrap();
+    assert!(matches!(q.default, factoryctl::init::ask::Default::None));
 }

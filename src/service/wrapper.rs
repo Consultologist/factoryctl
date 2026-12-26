@@ -17,7 +17,7 @@
 use crate::config::tool::{TOOL_CONFIG, load_tool_owned, refusal as tool_refusal};
 use crate::config::{
     BuildConfig, Effort, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, effort_in_force,
-    effort_text, load_only, template_dir_in, validate::is_plan_path,
+    effort_text, load_with_others, template_dir_in, validate::is_plan_path,
 };
 use crate::driver::ORGANISATION_POLICY;
 use crate::fingerprint::sha256_hex;
@@ -2226,7 +2226,7 @@ fn check_session_settings(env: &WrapperEnv, cfg: &BuildConfig, build: &str) -> R
     let plugins: BTreeSet<String> = cfg.plugins.iter().cloned().collect();
     let one_line = |e: String| e.replace('\n', " ");
     let own_dir = source_dir(env.settings_root, build);
-    let own = check_settings(&own_dir, owner, stop, &plugins).map_err(|e| {
+    let own = check_settings(&own_dir, owner, stop, &plugins, build).map_err(|e| {
         one_line(format!(
             "the build's own managed settings are not right (run sudo factoryctl init settings \
              {build}): {e}"
@@ -2241,7 +2241,7 @@ fn check_session_settings(env: &WrapperEnv, cfg: &BuildConfig, build: &str) -> R
             own_dir.display()
         ))
     };
-    let seen = check_settings(env.session_settings, owner, stop, &plugins).map_err(stale)?;
+    let seen = check_settings(env.session_settings, owner, stop, &plugins, build).map_err(stale)?;
     if seen != own {
         return Err(stale("it is another file.".to_string()));
     }
@@ -2267,8 +2267,14 @@ pub fn wrapper(
 ) -> u8 {
     let checked = (|| {
         let build = build_from_env(env.build)?;
-        // One build per server in this release: a config added after the root step still refuses.
-        let cfg = load_only(env.config_dir, &build).map_err(|e| e.to_string())?;
+        // Every other installed config read and kept apart (0.4.0, choices 2, 8 and 9): one added
+        // or changed after the root step still refuses, before `claude` starts.
+        let (cfg, _others) = load_with_others(env.config_dir, &build).map_err(|e| match e {
+            crate::config::ConfigError::BuildsClash { .. } => {
+                crate::session::worded_refusal("builds_clash", &e.to_string())
+            }
+            e => e.to_string(),
+        })?;
         // Who connected, before any byte of the request is read (0.2.0, Task 16): the build's
         // own driver user or root, nobody else.
         let driver_uid = (env.uid_of)(&cfg.driver_user)
@@ -2321,6 +2327,11 @@ pub fn wrapper(
             &mount_points,
         )?;
         let session = place_credentials(credentials, &home, r, env.tools)?;
+        // The build's own Claude Code (0.4.0, #86, choice 5), last, before any `claude` runs:
+        // what the unit shows as `/usr/bin/claude` must report the build's version.
+        if matches!(req, Request::Session { .. } | Request::Doctor { .. }) {
+            claude_is_the_builds(r, env.tools.claude, &cfg)?;
+        }
         Ok::<_, String>((req, cfg, session, effort))
     })();
     let (req, cfg, session, effort) = match checked {
@@ -2415,6 +2426,53 @@ pub fn wrapper(
             }
             code
         }
+    }
+}
+
+/// `<claude> --version` (`/usr/bin/claude` in production, the build's program as the unit binds
+/// it) reports the build's `[sessions] claude_version`, equal as a string, as its first word
+/// (0.4.0, #86, choice 5): `Err` is the refusal, naming what it reported and both fixes (a
+/// stale unit, a program of another version). Run with a fresh `HOME` of its own, removed after,
+/// so nothing it writes reaches the session's home, and with no token.
+fn claude_is_the_builds(r: &dyn Runner, claude: &str, cfg: &BuildConfig) -> Result<(), String> {
+    let want = &cfg.sessions.claude_version;
+    let build = &cfg.name;
+    let fix = format!(
+        "The session unit binds the build's own Claude Code, {}, over /usr/bin/claude: unpack \
+         Claude Code {want} there (factoryctl setup {build} prints how), or, if the unit is \
+         stale, run sudo factoryctl init units {build}, then sudo systemctl daemon-reload",
+        crate::claude_version::claude_program(want).display()
+    );
+    let home = temp_folder()
+        .map_err(|e| format!("cannot make a folder to run {claude} --version in: {e}"))?;
+    let env = ChildEnv::system().with("HOME", home.as_os_str());
+    let got = r.capture(&home, &words(&[claude, "--version"]), &env, CLAUDE_TIMEOUT);
+    let _ = fs::remove_dir_all(&home);
+    match got {
+        Ok(Captured::Exited { code: 0, output }) => {
+            let text = String::from_utf8_lossy(&output);
+            let first = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().next());
+            match first {
+                Some(v) if v == want => Ok(()),
+                Some(v) => Err(format!(
+                    "{claude} --version reports {v:?}, not the build's [sessions] claude_version \
+                     {want:?}: only that version runs. {fix}"
+                )),
+                None => Err(format!("{claude} --version printed no version. {fix}")),
+            }
+        }
+        Ok(Captured::Exited { code, output }) => Err(format!(
+            "{claude} --version failed (exit {code}): {}. {fix}",
+            whole_message(&output)
+        )),
+        Ok(Captured::TimedOut) => Err(format!(
+            "{claude} --version timed out after {} s. {fix}",
+            CLAUDE_TIMEOUT.as_secs()
+        )),
+        Err(e) => Err(format!("cannot run {claude} --version: {e}. {fix}")),
     }
 }
 

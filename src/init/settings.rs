@@ -7,7 +7,7 @@ use super::install::{
     Confirm, Installed, Target, check_folders, install_file_in, load_installed_build,
     read_installed,
 };
-use crate::doctor::probe::{GUARD_COMMAND, managed_settings_problems};
+use crate::doctor::probe::{guard_command, is_guard_command, managed_settings_problems};
 use crate::guard::tools::MCP_READ_SERVERS;
 use crate::session_settings::{SETTINGS_FILE, SETTINGS_ROOT, check};
 use serde_json::{Map, Value, json};
@@ -16,14 +16,14 @@ use std::io::Write;
 use std::path::Path;
 
 /// What the owner must add by hand when the file cannot be merged into.
-fn entries_to_add(plugins: &BTreeSet<String>) -> String {
+fn entries_to_add(plugins: &BTreeSet<String>, build: &str) -> String {
     let enabled: Map<String, Value> = plugins.iter().map(|p| (p.clone(), json!(true))).collect();
     let servers: Vec<Value> = MCP_READ_SERVERS
         .iter()
         .map(|s| json!({ "serverName": s }))
         .collect();
     let v = json!({
-        "hooks": {"PreToolUse": [guard_entry()]},
+        "hooks": {"PreToolUse": [guard_entry(build)]},
         "allowManagedHooksOnly": true,
         "forceRemoteSettingsRefresh": true,
         "autoMemoryEnabled": false,
@@ -37,55 +37,66 @@ fn entries_to_add(plugins: &BTreeSet<String>) -> String {
     serde_json::to_string_pretty(&v).unwrap_or_default()
 }
 
-/// docs/guard-hook.md's entry.
-fn guard_entry() -> Value {
+/// docs/guard-hook.md's entry, its command naming `build` (0.4.0, choice 1).
+fn guard_entry(build: &str) -> Value {
     json!({"matcher": "*", "hooks": [{
         "type": "command",
-        "command": GUARD_COMMAND,
+        "command": guard_command(build),
         "timeout": 30,
         "onFailure": "block",
     }]})
 }
 
-fn refuse(why: &str, plugins: &BTreeSet<String>) -> String {
+fn refuse(why: &str, plugins: &BTreeSet<String>, build: &str) -> String {
     format!(
         "The installed managed settings {why}, so there is nothing to merge into safely; it was \
          not changed. \
          Make it a JSON object (or move it aside), or add these entries by hand:\n{}",
-        entries_to_add(plugins)
+        entries_to_add(plugins, build)
     )
 }
 
-/// R10's merge: `old` (None when absent) with the keys factoryctl owns set for `plugins`.
-/// Err when `old` is not a JSON object.
-pub fn merge(old: Option<&str>, plugins: &BTreeSet<String>) -> Result<String, String> {
+/// R10's merge: `old` (None when absent) with the keys factoryctl owns set for `plugins`, and
+/// the guard's hook naming `build`. Every guard hook already there, in any form (0.3.0's without
+/// a build, or another build's), is replaced by this one. Err when `old` is not a JSON object.
+pub fn merge(old: Option<&str>, plugins: &BTreeSet<String>, build: &str) -> Result<String, String> {
     let mut root = match old {
         None => Map::new(),
         Some(text) => match serde_json::from_str::<Value>(text) {
             Ok(Value::Object(m)) => m,
-            Ok(_) => return Err(refuse("is not a JSON object", plugins)),
-            Err(e) => return Err(refuse(&format!("is not valid JSON ({e})"), plugins)),
+            Ok(_) => return Err(refuse("is not a JSON object", plugins, build)),
+            Err(e) => return Err(refuse(&format!("is not valid JSON ({e})"), plugins, build)),
         },
     };
-    // The hooks: the guard's entry first; other entries kept, minus any guard hook of ours.
+    // The hooks: the guard's entry first; other entries kept, minus any guard hook of ours, in
+    // any form.
     let hooks = root.entry("hooks").or_insert_with(|| json!({}));
     let Some(hooks) = hooks.as_object_mut() else {
-        return Err(refuse("holds a \"hooks\" that is not an object", plugins));
+        return Err(refuse(
+            "holds a \"hooks\" that is not an object",
+            plugins,
+            build,
+        ));
     };
     let pre = hooks.entry("PreToolUse").or_insert_with(|| json!([]));
     let Some(pre) = pre.as_array_mut() else {
         return Err(refuse(
             "holds a \"hooks.PreToolUse\" that is not a list",
             plugins,
+            build,
         ));
     };
-    let mut kept = vec![guard_entry()];
+    let mut kept = vec![guard_entry(build)];
     for mut entry in std::mem::take(pre) {
         if entry.get("matcher").and_then(Value::as_str) == Some("*")
             && let Some(list) = entry.get_mut("hooks").and_then(Value::as_array_mut)
         {
             let before = list.len();
-            list.retain(|h| h.get("command").and_then(Value::as_str) != Some(GUARD_COMMAND));
+            list.retain(|h| {
+                !h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_guard_command)
+            });
             if list.len() != before && list.is_empty() {
                 continue;
             }
@@ -109,7 +120,11 @@ pub fn merge(old: Option<&str>, plugins: &BTreeSet<String>) -> Result<String, St
     }
     let env = root.entry("env").or_insert_with(|| json!({}));
     let Some(env) = env.as_object_mut() else {
-        return Err(refuse("holds an \"env\" that is not an object", plugins));
+        return Err(refuse(
+            "holds an \"env\" that is not an object",
+            plugins,
+            build,
+        ));
     };
     env.insert("DISABLE_AUTOUPDATER".into(), json!("1"));
     env.insert("DISABLE_UPDATES".into(), json!("1"));
@@ -192,10 +207,10 @@ pub fn init_settings(
         }
     }
     let old = read_installed(t, &rel)?;
-    let text = merge(old.as_deref(), &plugins).map_err(|e| format!("{shown}: {e}"))?;
+    let text = merge(old.as_deref(), &plugins, build).map_err(|e| format!("{shown}: {e}"))?;
     let v: Value = serde_json::from_str(&text)
         .map_err(|e| format!("Cannot read back the merged settings: {e}; nothing was written."))?;
-    let problems = managed_settings_problems(&v, &plugins);
+    let problems = managed_settings_problems(&v, &plugins, build);
     if !problems.is_empty() {
         return Err(format!(
             "{shown} holds what factoryctl has not reviewed, so nothing was written. Remove it \
@@ -210,7 +225,7 @@ pub fn init_settings(
     match install_file_in(t, &rel, &text, None, confirm, out, Some(root_rel))? {
         Installed::Declined => Err(format!("{shown} was not written.")),
         _ => {
-            check(&dir, t.owner, t.base, &plugins).map_err(|e| {
+            check(&dir, t.owner, t.base, &plugins, build).map_err(|e| {
                 format!(
                     "{shown} is in place, but the sessions' check refuses it, so no session of \
                      {build} starts until it is fixed: {e}"

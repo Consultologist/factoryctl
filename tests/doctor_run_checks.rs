@@ -81,7 +81,7 @@ impl ProcessProbe for NoProcesses {
     fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
         Ok(vec![])
     }
-    fn claude_version(&self) -> Result<Option<String>, String> {
+    fn claude_version(&self, _program: &std::path::Path) -> Result<Option<String>, String> {
         Ok(Some(
             factoryctl::claude_version::newest().version.to_string(),
         ))
@@ -98,8 +98,8 @@ impl ProcessProbe for Manager {
     fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
         Ok(vec![])
     }
-    fn claude_version(&self) -> Result<Option<String>, String> {
-        NoProcesses.claude_version()
+    fn claude_version(&self, _program: &std::path::Path) -> Result<Option<String>, String> {
+        NoProcesses.claude_version(_program)
     }
     fn user_manager(&self, user: &str) -> factoryctl::user_manager::Facts {
         assert_eq!(user, "builder");
@@ -212,7 +212,7 @@ fn settings_in(tool_root: &std::path::Path) -> PathBuf {
     let file = dir.join("managed-settings.json");
     std::fs::write(
         &file,
-        factoryctl::init::settings::merge(None, &plugins).unwrap(),
+        factoryctl::init::settings::merge(None, &plugins, "m39").unwrap(),
     )
     .unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -301,6 +301,8 @@ impl World {
             users: &self.users,
             tool_config: &self.tool_config,
             tool_config_owner: nix::unistd::getuid().as_raw(),
+            others: &[],
+            server_lock: common::unused_server_lock(),
         }
     }
 }

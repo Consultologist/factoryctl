@@ -107,7 +107,7 @@ impl ProcessProbe for FakeProbe {
         self.calls.set(self.calls.get() + 1);
         self.answer.clone()
     }
-    fn claude_version(&self) -> Result<Option<String>, String> {
+    fn claude_version(&self, _program: &std::path::Path) -> Result<Option<String>, String> {
         self.version.borrow().clone()
     }
     fn user_manager(&self, user: &str) -> factoryctl::user_manager::Facts {
@@ -290,7 +290,7 @@ fn settings_in(tool_root: &std::path::Path) -> PathBuf {
     let file = dir.join("managed-settings.json");
     std::fs::write(
         &file,
-        factoryctl::init::settings::merge(None, &plugins).unwrap(),
+        factoryctl::init::settings::merge(None, &plugins, "m39").unwrap(),
     )
     .unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -331,6 +331,10 @@ struct World {
     users: common::FakeUsers,
     /// The tool's own config (0.3.0, #94).
     tool_config: PathBuf,
+    /// The other builds' configs (choice 8, #85).
+    others: Vec<BuildConfig>,
+    /// The server lock (choice 3, #80), as the package makes it, the test user's.
+    server_lock: PathBuf,
 }
 
 impl World {
@@ -364,6 +368,8 @@ impl World {
             tool_root,
             users: common::healthy_users(),
             tool_config: common::tool_config_in(&tmp.path().join("tool")),
+            others: Vec::new(),
+            server_lock: common::server_lock_in(tmp.path()),
             _tmp: tmp,
         }
     }
@@ -402,6 +408,8 @@ impl World {
             users: &self.users,
             tool_config: &self.tool_config,
             tool_config_owner: nix::unistd::getuid().as_raw(),
+            others: &self.others,
+            server_lock: common::server_lock_at(&self.server_lock),
         };
         preflight(&p, env, meta, unchanged)
     }
@@ -622,6 +630,8 @@ fn tool_config_not_roots_refused() {
         users: &w.users,
         tool_config: &w.tool_config,
         tool_config_owner: nix::unistd::getuid().as_raw() + 1,
+        others: &[],
+        server_lock: common::server_lock_at(&w.server_lock),
     };
     let refusal = preflight(&p, &no_env, &FakeMeta::good(), &|| Ok(()))
         .err()
@@ -949,6 +959,8 @@ fn gh_row() {
             users: &other.users,
             tool_config: &other.tool_config,
             tool_config_owner: nix::unistd::getuid().as_raw(),
+            others: &[],
+            server_lock: common::server_lock_at(&other.server_lock),
         };
         preflight(&p, &no_env, &FakeMeta::good(), &|| Ok(()))
             .err()
@@ -1663,9 +1675,9 @@ fn credentials_missing_folder_names_init_credentials() {
     }
 }
 
-/// Only a tested version passes `run`'s check, equal as a string; any other (newer, older, a
-/// pre-release, `2.1` for `2.1.0`) or an answer that cannot be read is refused with the install
-/// line. A record left by 0.1.0's `accept claude-version` changes nothing.
+/// Only the build's own version passes `run`'s check, equal as a string; any other (newer, older,
+/// a pre-release, `2.1` for `2.1.0`) or an answer that cannot be read is refused naming the build's
+/// program and the step that unpacks it (0.4.0, #86). A record left by 0.1.0's `accept claude-version` changes nothing.
 #[test]
 fn claude_version_row() {
     let w = World::new();
@@ -1673,7 +1685,9 @@ fn claude_version_row() {
     w.starter.push_doctor(Ok((vec![], 0)));
     let gh = good_gh(&w.cfg, &GhOpts::default());
     w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ()).unwrap();
-    let install = format!("sudo apt install claude-code={}", newest().apt);
+    // The build's own program, and the step that unpacks it (0.4.0, #86).
+    let install = "factoryctl setup m39";
+    let program = "/opt/factoryctl/claude/2.1.330/usr/bin/claude";
     // An old acceptance record for a newer version: still refused.
     std::fs::create_dir_all(&w.accepted).unwrap();
     std::fs::write(w.accepted.join("m39"), "99.0.0\n").unwrap();
@@ -1697,7 +1711,7 @@ fn claude_version_row() {
         let (errs, _) = w.refused();
         assert!(
             errs.iter()
-                .any(|e| e.contains(want) && e.contains(&install) && e.contains("apt-mark hold")),
+                .any(|e| e.contains(want) && e.contains(install) && e.contains(program)),
             "row {row}: {errs:#?}"
         );
         assert!(
@@ -1786,6 +1800,49 @@ fn group_overlap_rows() {
                 let all = r.problems.join("\n");
                 if r.lock.is_some() || !needles.iter().all(|n| all.contains(n)) {
                     failures.push(format!("{name}: {all} (lock {})", r.lock.is_some()));
+                }
+                assert_no_writes(&gh);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Choice 8 (#85): another build's config clashing with this one stops `run` before the lock,
+/// in the words `config::check_builds_apart` gives every caller; a build apart from it does not.
+#[test]
+fn builds_apart_rows() {
+    let mut w = World::new();
+    common::add_par_users(&mut w.users);
+    w.others = vec![common::par_from(&common::par_text(w._tmp.path()))];
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    if let Err(e) = w.run(&gh, &no_env, &FakeMeta::good()) {
+        panic!("refused beside a build apart: {e:#?}");
+    }
+    let mut failures = Vec::new();
+    for i in 0..common::clashes(w._tmp.path()).len() {
+        let mut w = World::new();
+        let (name, text, edit, _) = common::clashes(w._tmp.path()).swap_remove(i);
+        common::add_par_users(&mut w.users);
+        edit(&mut w.users);
+        let par = common::par_from(&text);
+        let want = factoryctl::config::check_builds_apart(
+            &w.cfg,
+            std::slice::from_ref(&par),
+            Some(&w.users),
+        )
+        .unwrap_err();
+        w.others = vec![par];
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        match w.run(&gh, &no_env, &FakeMeta::good()) {
+            Ok(_) => failures.push(format!("{name}: passed")),
+            Err(r) => {
+                if r.lock.is_some() || r.problems != vec![want.clone()] {
+                    failures.push(format!(
+                        "{name}: {:?} (lock {})",
+                        r.problems,
+                        r.lock.is_some()
+                    ));
                 }
                 assert_no_writes(&gh);
             }
@@ -1976,4 +2033,98 @@ fn no_effort_level_refused() {
                 && e.contains("[sessions] effort in /etc/factoryctl/factoryctl.toml")),
         "{errs:#?}"
     );
+}
+
+/// Choice 3 (#80): while build `par` holds the server lock, `run` of m39 is refused naming par,
+/// before anything is read or written, its own run lock let go; once par ends, m39's run takes
+/// the server lock and holds it with its run lock until the run ends.
+#[test]
+fn server_lock_held_by_another_build_refuses() {
+    let w = World::new();
+    let at = common::server_lock_at(&w.server_lock);
+    let par = at.acquire("par").unwrap();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let refusal = w.run(&gh, &no_env, &FakeMeta::good()).err().unwrap();
+    assert!(refusal.lock.is_none(), "refused after the lock");
+    assert!(
+        refusal
+            .problems
+            .iter()
+            .any(|e| e.contains("build par is running")
+                && e.contains("one build runs at a time")
+                && e.contains("m39")
+                && e.contains("factoryctl stop session par")),
+        "{:#?}",
+        refusal.problems
+    );
+    assert!(gh.calls().is_empty(), "GitHub was read");
+    assert!(!RunLock::is_held_in(&w.lock_dir, "m39").unwrap());
+    // `par`'s name not a build name: shown as `?`.
+    drop(par);
+    std::fs::write(&w.server_lock, "x y").unwrap();
+    let held = nix::fcntl::Flock::lock(
+        std::fs::File::open(&w.server_lock).unwrap(),
+        nix::fcntl::FlockArg::LockExclusive,
+    )
+    .unwrap();
+    let (errs, _) = w.refused();
+    named(&errs, &["build ? is running", "could not be named"]);
+    assert!(!errs.iter().any(|e| e.contains("x y")), "{errs:#?}");
+    assert!(
+        !errs.iter().any(|e| e.contains("stop session")),
+        "{errs:#?}"
+    );
+    drop(held);
+    // Free: m39 runs and holds it, named, until its lock is dropped.
+    let lock = w.run(&gh, &no_env, &FakeMeta::good()).unwrap();
+    assert_eq!(at.probe(), Ok(Some("m39".to_string())));
+    drop(lock);
+    assert_eq!(at.probe(), Ok(None));
+}
+
+/// The server lock missing, or not as the package makes it: refused before the lock, with the
+/// tmpfiles hint, and never created.
+#[test]
+fn server_lock_unusable_refuses() {
+    let w = World::new();
+    std::fs::remove_file(&w.server_lock).unwrap();
+    let (errs, gh) = w.refused();
+    named(
+        &errs,
+        &[
+            "server lock",
+            "does not exist",
+            "systemd-tmpfiles --create factoryctl.conf",
+        ],
+    );
+    assert!(gh.calls().is_empty(), "GitHub was read");
+    assert!(!w.server_lock.exists());
+}
+
+/// Permission denied on the server lock: the driver user's group and a new login, not the
+/// tmpfiles hint. (Root opens any file, so there is nothing to see as root.)
+#[test]
+fn server_lock_denied_names_the_group() {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let w = World::new();
+    std::fs::set_permissions(&w.server_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (errs, gh) = w.refused();
+    named(
+        &errs,
+        &[
+            "server lock",
+            "cannot be opened",
+            "must be in the group factoryctl-drivers",
+            "log in again",
+            "restart user@",
+        ],
+    );
+    assert!(
+        !errs.iter().any(|e| e.contains("systemd-tmpfiles")),
+        "{errs:#?}"
+    );
+    assert!(gh.calls().is_empty(), "GitHub was read");
 }

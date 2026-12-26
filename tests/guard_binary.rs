@@ -23,14 +23,21 @@ fn spawn() -> Child {
     spawn_as(Some("m39"))
 }
 
-/// The guard with `FACTORYCTL_BUILD` set to `build`, or removed (`None`).
+/// The guard as the managed hook runs it, `guard m39`, with `FACTORYCTL_BUILD` set to `build`,
+/// or removed (`None`).
 fn spawn_as(build: Option<&str>) -> Child {
+    spawn_with(&["m39"], build)
+}
+
+/// The guard given `args`, with `FACTORYCTL_BUILD` set to `build`, or removed (`None`).
+fn spawn_with(args: &[&str], build: Option<&str>) -> Child {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_factoryctl"));
     match build {
         Some(b) => cmd.env("FACTORYCTL_BUILD", b),
         None => cmd.env_remove("FACTORYCTL_BUILD"),
     };
     cmd.arg("guard")
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -169,14 +176,59 @@ fn binary_refuses_on_panic() {
     );
 }
 
-/// Without `FACTORYCTL_BUILD` the guard refuses every call, exit 2, whatever is installed.
+/// Choice 1 (0.4.0): the guard takes exactly one argument, a valid build name. None, two, or
+/// one that is not a name is refused, exit 2, before stdin is read: with stdin left open it
+/// still answers at once, not at the 5 s deadline. Whatever is installed.
 #[test]
-fn binary_refuses_without_its_build() {
+fn binary_refuses_a_bad_argument_before_reading_stdin() {
+    let cases: [&[&str]; 5] = [&[], &["a;b"], &[""], &["m39", "par"], &["--", "m39"]];
+    for args in cases {
+        let mut child = spawn_with(args, None);
+        let stdin = child.stdin.take().unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(2) {
+                let _ = child.kill();
+                panic!("guard {args:?}: still running after 2 s, so it read stdin");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().unwrap();
+        drop(stdin);
+        assert_refusal(&out);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.starts_with("Refused by factoryctl guard: factoryctl guard"),
+            "guard {args:?}: {stderr:?}"
+        );
+    }
+}
+
+/// A `FACTORYCTL_BUILD` that is not the hook's build is refused (a session that set it to
+/// another build's name), whatever is installed.
+#[test]
+fn binary_refuses_a_variable_naming_another_build() {
+    let out = run_as(Some("par"), READ_EVENT.as_bytes().to_vec());
+    assert_refusal(&out);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("FACTORYCTL_BUILD is par, but the managed hook names m39"),
+        "got {stderr:?}"
+    );
+}
+
+/// Unset, the variable is not needed (a nested `claude` under `env -u FACTORYCTL_BUILD`): the
+/// guard goes on to its build's config, absent here.
+#[test]
+fn binary_needs_no_variable() {
+    if skip() {
+        return;
+    }
     let out = run_as(None, READ_EVENT.as_bytes().to_vec());
     assert_refusal(&out);
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
-        stderr.contains("FACTORYCTL_BUILD is not set"),
+        stderr.starts_with("Refused by factoryctl guard: cannot load the build config: "),
         "got {stderr:?}"
     );
 }

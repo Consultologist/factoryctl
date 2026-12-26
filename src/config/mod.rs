@@ -115,43 +115,11 @@ pub enum ConfigError {
     BadName { name: String },
     #[error("no build configurations (*.toml) in {}", dir.display())]
     NoBuilds { dir: PathBuf },
-    #[error(
-        "several build configs in {} ({}): one build per server in this release: move the others out of {}",
-        dir.display(),
-        shown(files),
-        dir.display()
-    )]
-    SeveralBuilds { dir: PathBuf, files: Vec<PathBuf> },
-    #[error(
-        "the only build config in {} is {}, not {build}'s: one build per server in this release, and only the build whose config is installed runs",
-        dir.display(),
-        file.display()
-    )]
-    NotThisBuild {
-        dir: PathBuf,
-        file: PathBuf,
-        build: String,
-    },
-}
-
-/// Paths, comma-separated, for a message.
-fn shown(files: &[PathBuf]) -> String {
-    files
-        .iter()
-        .map(|f| f.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// The message for configs of other builds found where a command for one build allows none:
-/// names every file and what to do.
-pub fn other_configs_message(dir: &Path, others: &[PathBuf]) -> String {
-    format!(
-        "another build's config is installed ({}): one build per server in this release: move \
-         the others out of {}",
-        shown(others),
-        dir.display()
-    )
+    /// Another installed build's config cannot be read, or clashes with this build's (0.4.0,
+    /// choices 2, 8 and 9, #80, #85): the text names the file, and is the one every caller
+    /// shows (`run`, the root step, the wrapper, `doctor` and `init`).
+    #[error("{message}")]
+    BuildsClash { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,6 +310,10 @@ pub struct Sessions {
     pub stop_on_skill_choice: bool,
     /// The sessions' effort level (#123); `None`: the server's, [`effort_in_force`].
     pub effort: Option<Effort>,
+    /// The Claude Code version the sessions run (0.4.0, #86): one of the tested versions, as
+    /// `claude --version` prints it. The session unit binds its program
+    /// ([`crate::claude_version::claude_program`]) over `/usr/bin/claude`.
+    pub claude_version: String,
 }
 
 /// A session's effort level, as `claude --effort` takes it (2.1.330's `--help`,
@@ -515,6 +487,7 @@ pub fn parse_build(name: &str, text: &str, shown: &Path) -> Result<BuildConfig, 
     refuse_old_format(text)
         .and_then(|()| refuse_old_user_keys(text))
         .and_then(|()| refuse_old_home_keys(text))
+        .and_then(|()| refuse_missing_claude_version(text))
         .map_err(|problem| ConfigError::Invalid {
             path: path.clone(),
             problem,
@@ -585,6 +558,7 @@ const BUILD_KEYS: &[&str] = &[
     "limit_wait_hours",
     "claude_args",
     "effort",
+    "claude_version",
     "stop_on_skill_choice",
     "method",
     "ntfy_topic",
@@ -667,8 +641,8 @@ pub(crate) fn parse_error(text: &str, e: &toml::de::Error, keys: &[&str]) -> Str
 
 /// The build configs in `dir`, as `(build, path)` sorted by name: every `*.toml`, nothing else
 /// (a `.bak` file, a `README` and the like are not configs). A `*.toml` whose name is not a valid
-/// build name (a hidden one among them) fails the listing. [`load_all`], [`load_only`] and
-/// [`other_configs`] all count with this, so the guard, `run`, the root step, `doctor` and `init`
+/// build name (a hidden one among them) fails the listing. [`load_all`] and [`other_configs`]
+/// (so [`load_with_others`]) count with this, so `list`, `run`, the root step, `doctor` and `init`
 /// count the same files.
 pub fn config_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, ConfigError> {
     let read_err = |source| ConfigError::Read {
@@ -717,43 +691,15 @@ pub fn load_all(dir: &Path) -> Result<Vec<BuildConfig>, ConfigError> {
         .collect()
 }
 
-/// The one config in `dir`, which must be `build`'s: one build per server in this release
-/// (decision 2, 2026-12-01). Two or more configs (valid or not, readable or not) are
-/// [`ConfigError::SeveralBuilds`], naming every file; one of another build is
-/// [`ConfigError::NotThisBuild`]; none is [`ConfigError::NoBuilds`].
-pub fn load_only(dir: &Path, build: &str) -> Result<BuildConfig, ConfigError> {
-    only_this_build(dir, build)?;
+/// The guard's read (0.4.0, choice 2): `<dir>/<build>.toml` alone. The folder is not listed and
+/// no other file in it is opened, so another build's config, bad, new, unreadable or never
+/// ending, never changes how a running session is judged. `build` must be a valid name.
+pub fn load_own(dir: &Path, build: &str) -> Result<BuildConfig, ConfigError> {
     load_build(dir, build)
 }
 
-/// [`load_only`]'s count alone: `dir` holds exactly one config, `build`'s (not read). For the
-/// checks made again while a run is under way.
-pub fn only_this_build(dir: &Path, build: &str) -> Result<(), ConfigError> {
-    if !valid_name(build) {
-        return Err(ConfigError::BadName {
-            name: build.to_string(),
-        });
-    }
-    let files = config_files(dir)?;
-    match files.as_slice() {
-        [] => Err(ConfigError::NoBuilds {
-            dir: dir.to_path_buf(),
-        }),
-        [(name, _)] if name == build => Ok(()),
-        [(_, file)] => Err(ConfigError::NotThisBuild {
-            dir: dir.to_path_buf(),
-            file: file.clone(),
-            build: build.to_string(),
-        }),
-        _ => Err(ConfigError::SeveralBuilds {
-            dir: dir.to_path_buf(),
-            files: files.into_iter().map(|(_, f)| f).collect(),
-        }),
-    }
-}
-
-/// The configs in `dir` that are not `build`'s, by path: what `init` refuses to work beside. A
-/// missing folder holds none.
+/// The configs in `dir` that are not `build`'s, by path ([`load_others`] loads them). A missing
+/// folder holds none.
 pub fn other_configs(dir: &Path, build: &str) -> Result<Vec<PathBuf>, ConfigError> {
     if matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         return Ok(Vec::new());
@@ -765,34 +711,209 @@ pub fn other_configs(dir: &Path, build: &str) -> Result<Vec<PathBuf>, ConfigErro
         .collect())
 }
 
-/// The accounts of `cfg` against every other config's (E3): an account that is the driver user
-/// of one and the build user of another, or a build user shared by two, is refused, since a
-/// session of one build would then hold the other's driver groups or reach its files. A shared
-/// driver user is not refused here. `Err` names the account, the other build and the roles.
-pub fn check_roles_across(cfg: &BuildConfig, others: &[BuildConfig]) -> Result<(), String> {
+/// The configs in `dir` other than `build`'s, each loaded: what `run`, the root step, `doctor`
+/// and `init accounts` check `build`'s against ([`check_builds_apart`]). A config that cannot be
+/// read or is not valid fails the whole read, naming its file. A missing folder holds none.
+pub fn load_others(dir: &Path, build: &str) -> Result<Vec<BuildConfig>, ConfigError> {
+    other_configs(dir, build)?
+        .iter()
+        .filter_map(|f| f.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+        .map(|name| load_build(dir, &name))
+        .collect()
+}
+
+/// `build`'s config and every other installed one, kept apart (0.4.0, choices 2 and 8, #80,
+/// #85): what `run`, the root step, the wrapper, `doctor` and `init` read, so that any installed
+/// build runs while the others stay installed. `build`'s own config failing is its own error;
+/// another config that cannot be read or is not valid, or one that clashes with `build`'s by
+/// what the configs show ([`check_builds_apart`] without the accounts), is
+/// [`ConfigError::BuildsClash`], naming the file. The callers that can look up the accounts
+/// check them as well.
+pub fn load_with_others(
+    dir: &Path,
+    build: &str,
+) -> Result<(BuildConfig, Vec<BuildConfig>), ConfigError> {
+    let cfg = load_own(dir, build)?;
+    let others = others_apart(dir, &cfg)?;
+    Ok((cfg, others))
+}
+
+/// The other configs in `dir`, each loaded and kept apart from `cfg` by what the configs show
+/// ([`load_with_others`]'s second half, for a caller that has read `cfg` its own way).
+pub fn others_apart(dir: &Path, cfg: &BuildConfig) -> Result<Vec<BuildConfig>, ConfigError> {
+    let others = load_others(dir, &cfg.name).map_err(|e| ConfigError::BuildsClash {
+        message: other_unreadable(dir, &e),
+    })?;
+    check_builds_apart(cfg, &others, None)
+        .map_err(|message| ConfigError::BuildsClash { message })?;
+    Ok(others)
+}
+
+/// Another build's config that cannot be read (`e` names it): what to do, in the one wording
+/// every caller shows.
+pub fn other_unreadable(dir: &Path, e: &ConfigError) -> String {
+    format!(
+        "{e}: every build config in {} is read, to keep the builds apart, so no build runs \
+         beside one that cannot be read; correct it or move it out of {} (only when no build \
+         runs)",
+        dir.display(),
+        dir.display()
+    )
+}
+
+/// The folders of a build another build must not overlap, each with the key that names it.
+fn build_folders(c: &BuildConfig) -> Vec<(String, PathBuf)> {
+    let mut all = vec![
+        ("build.checkout".to_string(), c.checkout.clone()),
+        ("build.worktrees".to_string(), c.worktrees.clone()),
+    ];
+    all.extend(
+        c.content_repositories
+            .iter()
+            .map(|(r, p)| (content_key(r, "checkout"), p.clone())),
+    );
+    all.push(("the template".to_string(), c.template_dir()));
+    all.extend(
+        c.home
+            .binds
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (entry("home.binds", i), b.clone())),
+    );
+    all
+}
+
+/// The repositories of a build, each with the key that names it: its own, then its content
+/// repositories'.
+fn build_repositories(c: &BuildConfig) -> Vec<(String, &str)> {
+    std::iter::once(("build.repository".to_string(), c.repository.as_str()))
+        .chain(
+            c.content_repositories
+                .iter()
+                .map(|(r, _)| (format!("content_repositories.\"{r}\""), r.as_str())),
+        )
+        .collect()
+}
+
+/// What `a` and `b` share that two builds must not (choice 8, #85), each a phrase naming the
+/// keys of both: the accounts by name, and by user id and group when `users` is given; the
+/// folders; the repositories. Empty when they are apart.
+fn builds_shared(
+    a: &BuildConfig,
+    b: &BuildConfig,
+    users: Option<&dyn crate::doctor::sys::Users>,
+) -> Vec<String> {
+    let (an, bn) = (&a.name, &b.name);
+    let mut shared = Vec::new();
+    let roles = |c: &BuildConfig| {
+        [
+            ("accounts.build.user", c.build_user.clone()),
+            ("accounts.driver.user", c.driver_user.clone()),
+        ]
+    };
     // The keys and the builds, never the user names (final review I1).
-    for o in others.iter().filter(|o| o.name != cfg.name) {
-        let (b, d) = (&cfg.name, &o.name);
-        if o.build_user == cfg.driver_user {
-            return Err(format!(
-                "accounts.driver.user of {b} is accounts.build.user of {d}: an account is the \
-                 driver user or a build user, never both"
-            ));
-        }
-        if o.driver_user == cfg.build_user {
-            return Err(format!(
-                "accounts.build.user of {b} is accounts.driver.user of {d}: an account is the \
-                 driver user or a build user, never both"
-            ));
-        }
-        if o.build_user == cfg.build_user {
-            return Err(format!(
-                "accounts.build.user of {b} is accounts.build.user of {d}: a build user belongs \
-                 to one build only"
-            ));
+    for (ka, ua) in roles(a) {
+        for (kb, ub) in roles(b) {
+            if ua == ub {
+                shared.push(format!("{ka} of {an} is {kb} of {bn}"));
+            } else if let Some(u) = users
+                && let (Some(x), Some(y)) = (u.user(&ua), u.user(&ub))
+                && x.uid == y.uid
+            {
+                shared.push(format!(
+                    "{ka} of {an} and {kb} of {bn} are one account (user id {})",
+                    x.uid
+                ));
+            }
         }
     }
-    Ok(())
+    if let Some(u) = users {
+        // A build user and the other build's driver user, either way round. Every group counts,
+        // `factoryctl-drivers` too: the driver user is always in it, so it is shared only when
+        // the build user is in it as well, and then reaches every build's socket.
+        for (ka, ua, kb, ub) in [
+            (
+                "accounts.build.user",
+                &a.build_user,
+                "accounts.driver.user",
+                &b.driver_user,
+            ),
+            (
+                "accounts.driver.user",
+                &a.driver_user,
+                "accounts.build.user",
+                &b.build_user,
+            ),
+        ] {
+            if ua == ub {
+                continue;
+            }
+            let (Some(x), Some(y)) = (u.user(ua), u.user(ub)) else {
+                continue;
+            };
+            if x.uid == y.uid {
+                continue;
+            }
+            let theirs = u.groups_of(&y);
+            for gid in u.groups_of(&x) {
+                if theirs.contains(&gid) {
+                    let g = u.group_name(gid).unwrap_or_else(|| gid.to_string());
+                    shared.push(format!("{ka} of {an} and {kb} of {bn} share the group {g}"));
+                }
+            }
+        }
+    }
+    let theirs = build_folders(b);
+    for (ka, pa) in build_folders(a) {
+        if let Some((kb, _)) = theirs.iter().find(|(_, pb)| overlaps(&pa, pb)) {
+            shared.push(format!("{ka} of {an} overlaps {kb} of {bn}"));
+        }
+    }
+    let theirs = build_repositories(b);
+    for (ka, ra) in build_repositories(a) {
+        if let Some((kb, _)) = theirs.iter().find(|(_, rb)| rb.eq_ignore_ascii_case(ra)) {
+            shared.push(format!("{ka} of {an} is {kb} of {bn}"));
+        }
+    }
+    shared
+}
+
+/// The builds kept apart (0.4.0, choice 8, #85): `cfg` against every other installed config.
+/// Refused: a build user or driver user shared by two builds, one build's driver user as
+/// another's build user (by name, and by user id when `users` is given), a build user sharing a
+/// group with another build's driver user (when `users` is given; `factoryctl-drivers` among
+/// them: a build user in it reaches every build's socket), overlapping folders (the checkout, the worktrees folder, the
+/// content checkouts, the template, the home's binds), the same repository, and a content
+/// repository shared by two builds (GitHub's names ignore letter case). `run`, the root step,
+/// `doctor`'s `builds apart` row and `init accounts` all show this text unchanged. `Err` names
+/// both configs, each key and what they share, never a user name (final review I1).
+pub fn check_builds_apart(
+    cfg: &BuildConfig,
+    others: &[BuildConfig],
+    users: Option<&dyn crate::doctor::sys::Users>,
+) -> Result<(), String> {
+    let clashes: Vec<String> = others
+        .iter()
+        .filter(|o| o.name != cfg.name)
+        .filter_map(|o| {
+            let shared = builds_shared(cfg, o, users);
+            (!shared.is_empty()).then(|| {
+                format!(
+                    "the configs {}.toml and {}.toml clash: {}. Two builds share no account, no \
+                     group between one's build user and the other's driver user, no folder and \
+                     no repository: change one of the two configs",
+                    cfg.name,
+                    o.name,
+                    shared.join("; ")
+                )
+            })
+        })
+        .collect();
+    if clashes.is_empty() {
+        Ok(())
+    } else {
+        Err(clashes.join("\n"))
+    }
 }
 
 /// `[build] build_user` and `driver_user` were replaced by `[accounts]`: say so, rather than
@@ -812,6 +933,33 @@ fn refuse_old_user_keys(text: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `[sessions] claude_version` missing from a config of this format (0.4.0, #86, choice 7): say
+/// so by name, with docs/08's upgrade step, rather than "missing field". No default, not even the
+/// newest tested version: the version is the owner's to choose. A config without `[sessions]` at
+/// all is left to the parser, which names the table.
+pub(crate) fn refuse_missing_claude_version(text: &str) -> Result<(), String> {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Ok(());
+    };
+    if format_of(&table) != Some(i64::from(crate::commands::version::CONFIG_FORMAT)) {
+        return Ok(());
+    }
+    let Some(sessions) = table.get("sessions").and_then(|s| s.as_table()) else {
+        return Ok(());
+    };
+    if sessions.contains_key("claude_version") {
+        return Ok(());
+    }
+    Err(format!(
+        "[sessions] claude_version is missing: since factoryctl 0.4.0 each build names the Claude \
+         Code version its sessions run, one this factoryctl was tested with ({}), and there is no \
+         default. Add it, and unpack that version as \
+         /usr/share/doc/factoryctl/docs/08-distribution.md says (\"Upgrading from 0.3.0 to \
+         0.4.0\"; factoryctl setup <build> prints the commands)",
+        crate::claude_version::tested_list()
+    ))
 }
 
 /// 0.2.x's `[home] credentials` and `deploy_keys` in a config of this format: say what replaces
@@ -883,11 +1031,13 @@ fn refuse_old_format(text: &str) -> Result<(), String> {
          credentials are worked out). Add [build] stop_on_base_change (true or false), [areas] \
          issues_by (\"owner\" or \"session\"), [areas] plans_by (\"owner\" or \"session\"), [guard] \
          skills_refused (a list of <plugin>:<skill>, <folder>/<folder>:<skill> or <skill>, which may be empty) and \
-         [sessions] stop_on_skill_choice (true or false). With plans_by = \"owner\" only, also add \
+         [sessions] stop_on_skill_choice (true or false) and [sessions] claude_version (a \
+         Claude Code version this factoryctl was tested with: {tested}). With plans_by = \"owner\" only, also add \
          [areas] stop_on_plan_change (true or false) and the table [areas.plans] (each area's \
          path and sha256; it may be empty). Then set format = {current}. \
          /usr/share/doc/factoryctl/docs/05-configuration.md, \"Converting a format 2 config\", \
-         shows one config before and after"
+         shows one config before and after",
+        tested = crate::claude_version::tested_list()
     ))
 }
 
@@ -1005,6 +1155,7 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
             claude_args: raw.sessions.claude_args.clone(),
             stop_on_skill_choice: raw.sessions.stop_on_skill_choice,
             effort: raw.sessions.effort,
+            claude_version: raw.sessions.claude_version.clone(),
         },
         content_repositories,
         notify,

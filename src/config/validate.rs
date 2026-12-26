@@ -48,10 +48,27 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     check_limit_wait_hours(raw)?;
     accounts(raw)?;
     claude_args(raw)?;
+    claude_version(raw)?;
     notify(raw)?;
     protected_patterns(raw)?;
     doctor_checks(raw)?;
     Ok(())
+}
+
+/// `[sessions] claude_version` is one of the tested versions, equal as a string (0.4.0, #86): any
+/// other is refused naming the tested ones. The value goes into the session unit's path, so only
+/// a tested version (plain characters) ever does.
+fn claude_version(raw: &Raw) -> Result<(), String> {
+    let v = &raw.sessions.claude_version;
+    if crate::claude_version::tested(v).is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "sessions.claude_version {v:?} is not a Claude Code version this factoryctl was tested \
+         with ({}): only tested versions run. Set one of them, unpacked as factoryctl setup \
+         <build> prints",
+        crate::claude_version::tested_list()
+    ))
 }
 
 /// The names of the build user's own `doctor` rows, which a `[doctor] checks` entry may not take

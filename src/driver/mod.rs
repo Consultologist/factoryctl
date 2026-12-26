@@ -324,9 +324,10 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
             areas: todo.to_vec(),
         },
     )?;
-    // One build per server in this release: before GitHub is read or any session counted.
+    // The other builds' configs, read and kept apart (0.4.0, choice 9): before GitHub is read or
+    // any session counted.
     if let Some(first) = todo.first()
-        && let Err((reason, why)) = only_this_build(d)
+        && let Err((reason, why)) = builds_apart(d)
     {
         return owner(d, first, reason, why);
     }
@@ -453,20 +454,14 @@ fn after_merge(d: &Driver, area: &str) -> Step {
     clean_logs(d, &[])
 }
 
-/// The config folder holds this build's config and no other (one build per server in this
-/// release): a config added, moved out or swapped while the run is under way stops it for the
-/// owner (`several_builds`), since the guard would refuse every call of the next session.
-fn only_this_build(d: &Driver) -> Result<(), (OwnerReason, String)> {
-    use crate::config::ConfigError;
-    match crate::config::only_this_build(d.config_dir, &d.cfg.name) {
-        Ok(()) => Ok(()),
-        Err(
-            e @ (ConfigError::SeveralBuilds { .. }
-            | ConfigError::NotThisBuild { .. }
-            | ConfigError::NoBuilds { .. }),
-        ) => Err((OwnerReason::SeveralBuilds, e.to_string())),
-        Err(e) => Err((OwnerReason::Config, e.to_string())),
-    }
+/// Every other installed config still read and kept apart from this build's (0.4.0, choices 2,
+/// 8 and 9, #80, #85): a config added, changed or made unreadable while the run is under way
+/// stops it for the owner (`builds_clash`, naming the file) before the next session starts,
+/// never in the middle of one. The accounts are looked up by the root step before the session.
+fn builds_apart(d: &Driver) -> Result<(), (OwnerReason, String)> {
+    crate::config::others_apart(d.config_dir, d.cfg)
+        .map(|_| ())
+        .map_err(|e| (OwnerReason::BuildsClash, e.to_string()))
 }
 
 /// A look at every unbuilt area: the record as saved, or the run ends. An outage is waited out
@@ -1207,6 +1202,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     let spent_in = d.paths.session_log(area, d.clock.now());
     let Ready {
         folder_links,
+        update_said,
         not_updated,
         worktree,
     } = match before_session(d, area, &spent_in, bound.as_deref())? {
@@ -1220,8 +1216,8 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     if let Some(i) = d.clock.interrupted() {
         return interrupt(d, i);
     }
-    // The config folder again (E5): a config added while the run was under way.
-    if let Err((reason, why)) = only_this_build(d) {
+    // The config folder again (E5): a config added or changed while the run was under way.
+    if let Err((reason, why)) = builds_apart(d) {
         return owner(d, area, reason, why);
     }
     let plan = match plan {
@@ -1360,6 +1356,11 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // leaves `driver.json` showing no session.
     status.session = Some(n);
     status.session_started = Some(rfc3339(started));
+    // The update wrote its line in the log named at its own time: the session's log gets it too,
+    // unless the two fell in one second and are one file.
+    if let Some(said) = update_said.filter(|_| log != spent_in) {
+        note(&log, &said);
+    }
     if let Some(why) = not_updated {
         note(&log, &why);
     }
@@ -1510,6 +1511,7 @@ fn announced(
             request_bytes,
             send_buffer,
             effort,
+            claude_version: Some(d.cfg.sessions.claude_version.clone()),
         },
     )?;
     // 7. the session.
@@ -1617,6 +1619,7 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
         Err(why) => return Ok(Retry::Owner((area, OwnerReason::Config, why))),
     };
     match before_session(d, &area, run.log, since.as_deref())? {
+        // `update_said` is in the session's log already: this update was given that log.
         Ok(ready) => {
             if let Some(why) = ready.not_updated {
                 note(run.log, &why);
@@ -1985,11 +1988,11 @@ fn run_totals(d: &Driver) -> Option<crate::state::Totals> {
 }
 
 /// The reason to stop on for a refusal by the root step (its first line, trusted): its word
-/// ([`crate::session::refusal_word`]: `several_builds`, `user_manager`, `journal` (0.3.0, #94),
+/// ([`crate::session::refusal_word`]: `builds_clash`, `user_manager`, `journal` (0.3.0, #94),
 /// `groups` and `tool_config`, the last two as `config`), or else a changed configuration, as for a session (0.2.0, Task 15, review M2).
 fn refusal_reason(text: &str) -> OwnerReason {
     match crate::session::refusal_word(text) {
-        Some("several_builds") => OwnerReason::SeveralBuilds,
+        Some("builds_clash") => OwnerReason::BuildsClash,
         Some("user_manager") => OwnerReason::UserManager,
         Some("journal") => OwnerReason::Journal,
         Some(_) => OwnerReason::Config,
@@ -2291,25 +2294,14 @@ pub fn record_setup_failure(
     }
 }
 
-/// The installed Claude Code is one of the tested versions (docs/04): `Err` is the sentence for
-/// the owner. A version that cannot be read fails too, with the same install line.
+/// The build's own Claude Code (0.4.0, #86: its `[sessions] claude_version`, unpacked under
+/// `/opt/factoryctl/claude`) reports that version (docs/04): `Err` is the sentence for the owner.
+/// A version that cannot be read, a program missing or unsafe, and a missing `/usr/bin/claude`
+/// fail too.
 fn claude_version_ok(d: &Driver) -> Result<(), String> {
-    let installed = match d.probe.claude_version() {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            return Err(format!(
-                "Claude Code's --version printed no version. Install a tested one: {}.",
-                crate::claude_version::install_line()
-            ));
-        }
-        Err(e) => {
-            return Err(format!(
-                "cannot tell Claude Code's version: {e}. Install a tested one: {}.",
-                crate::claude_version::install_line()
-            ));
-        }
-    };
-    crate::claude_version::allowed(&installed)
+    let version = &d.cfg.sessions.claude_version;
+    let program = crate::claude_version::claude_program(version);
+    crate::claude_version::build_program_ok(&d.cfg.name, version, d.probe.claude_version(&program))
 }
 
 /// The order before every session (0.3.0, #72): no user manager of the build user, the installed
@@ -2370,8 +2362,13 @@ fn before_session(
         journal_missed(d, area, "update", unjournaled, log)?;
         // What the update said it did to the worktree, the build user's side's word (final
         // review, item 4).
-        if let Some(said) = sent.as_ref().ok().and_then(|r| r.worktree.as_ref()) {
-            note(log, &format!("factoryctl-driver: the update said: {said}"));
+        let update_said = sent
+            .as_ref()
+            .ok()
+            .and_then(|r| r.worktree.as_ref())
+            .map(|said| format!("factoryctl-driver: the update said: {said}"));
+        if let Some(line) = &update_said {
+            note(log, line);
         }
         // Logged whatever stops the run next.
         if let Ok(UpdateRun {
@@ -2490,6 +2487,7 @@ fn before_session(
                 return Ok(Ok(Ready {
                     folder_links: links,
                     worktree,
+                    update_said,
                     not_updated: failed.map(|f| {
                         format!(
                             "factoryctl-driver: {}; the tamper check passed, so the session \
@@ -2673,6 +2671,9 @@ struct Ready {
     folder_links: Vec<String>,
     /// What the area's worktree is.
     worktree: Worktree,
+    /// The line saying what the last update did to the worktree, already in the log
+    /// [`before_session`] was given.
+    update_said: Option<String>,
     /// The line for the session's log when the update did not work.
     not_updated: Option<String>,
 }

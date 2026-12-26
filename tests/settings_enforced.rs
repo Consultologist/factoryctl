@@ -70,7 +70,7 @@ impl ProcessProbe for Quiet {
     fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
         Ok(vec![])
     }
-    fn claude_version(&self) -> Result<Option<String>, String> {
+    fn claude_version(&self, _program: &std::path::Path) -> Result<Option<String>, String> {
         Ok(Some(newest().version.to_string()))
     }
     fn user_manager(&self, _: &str) -> factoryctl::user_manager::Facts {
@@ -652,7 +652,7 @@ fn root_step_with(stop: bool) -> (String, ExitCode, usize) {
     fs::create_dir_all(&settings).unwrap();
     fs::write(
         settings.join("managed-settings.json"),
-        factoryctl::init::settings::merge(None, &plugins).unwrap(),
+        factoryctl::init::settings::merge(None, &plugins, "m39").unwrap(),
     )
     .unwrap();
     let template = t.join("etc/templates/m39");
@@ -673,6 +673,8 @@ fn root_step_with(stop: bool) -> (String, ExitCode, usize) {
     let journal = Forgetful(RefCell::new(0));
     let users = common::healthy_users();
     let homes = TestHomes(t.to_path_buf());
+    // The server lock, as the package makes it (choice 3, #80), free.
+    common::server_lock_in(&t.join("run"));
     let (line, code) = root_step(&RootEnv {
         euid: 0,
         peer_uid: Ok(me),
@@ -694,6 +696,13 @@ fn root_step_with(stop: bool) -> (String, ExitCode, usize) {
         request: &|| Seen::Session {
             area: AREA.to_string(),
         },
+        server_lock: factoryctl::state::lock::ServerLockAt {
+            path: &t.join("run/factoryctl-drivers/server.lock"),
+            owner: me,
+            group: None,
+        },
+        // The build's driver holds the server lock, as a running `run` does.
+        lock_holder: &move |_, _| Ok(Some(me)),
     });
     let sent = *journal.0.borrow();
     (line, code, sent)

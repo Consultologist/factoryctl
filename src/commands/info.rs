@@ -5,8 +5,8 @@
 use super::{current_user, not_readable};
 use crate::config::load_build;
 use crate::doctor::probe::{
-    MAX_SYSTEM_FILE, SYSTEMCTL, claude_version, has_guard_hook, read_root_file, service_unit,
-    socket_unit, tool_version, unit_enabled, verified,
+    MAX_SYSTEM_FILE, SYSTEMCTL, claude_version, claude_version_at, has_build_guard_hook,
+    read_root_file, service_unit, socket_unit, tool_version, unit_enabled, verified,
 };
 use crate::doctor::sys::Sys;
 use crate::guard::CONFIG_DIR;
@@ -35,9 +35,10 @@ fn tool(sys: &Sys, path: &str, probe: impl FnOnce() -> Result<String, String>) -
     json!({"path": path, "version": probed(sys, path, probe)})
 }
 
-/// Whether the managed settings at `path` have the guard's hook: `true`, `false` (none there,
-/// or no hook), `unreadable` when reading it was denied, or `unknown (<why>)`.
-fn guard_hook_of(sys: &Sys, path: &str, unreadable: &str) -> Value {
+/// Whether the managed settings at `path` have `build`'s guard hook: `true`, `false` (none
+/// there, no hook, or one not naming `build`), `unreadable` when reading it was denied, or
+/// `unknown (<why>)`.
+fn guard_hook_of(sys: &Sys, path: &str, build: &str, unreadable: &str) -> Value {
     // Only to tell a permission denial from other failures: never following a link, never
     // blocking on a FIFO. `read_root_file` then reads it as doctor does.
     let denied = matches!(
@@ -52,7 +53,7 @@ fn guard_hook_of(sys: &Sys, path: &str, unreadable: &str) -> Value {
     }
     match read_root_file(sys, path, MAX_SYSTEM_FILE) {
         Ok(Some(text)) => match serde_json::from_str::<Value>(&text) {
-            Ok(v) => json!(has_guard_hook(&v)),
+            Ok(v) => json!(has_build_guard_hook(&v, build)),
             Err(_) => json!("unknown (not valid JSON)"),
         },
         Ok(None) => json!(false),
@@ -104,7 +105,7 @@ fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<S
         .filter_map(Value::as_str)
         .map(|b| {
             let path = format!("{SETTINGS_ROOT}/{b}/{SETTINGS_FILE}");
-            let hook = guard_hook_of(sys, &path, &unreadable);
+            let hook = guard_hook_of(sys, &path, b, &unreadable);
             json!({"build": b, "path": path, "guard_hook": hook})
         })
         .collect();
@@ -141,8 +142,18 @@ fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<S
                 Err(e) => json!(format!("unknown ({e})")),
             },
         };
+        // The build's own Claude Code (0.4.0, #86), which its session unit binds over
+        // /usr/bin/claude.
+        let program = crate::claude_version::claude_program(&cfg.sessions.claude_version);
+        let program = program.to_string_lossy();
+        let claude = tool(sys, &program, || {
+            claude_version_at(sys, &program)
+                .and_then(|v| v.ok_or("no version in its output".to_string()))
+        });
         all["build"] = json!({
             "name": cfg.name,
+            "claude_version": cfg.sessions.claude_version,
+            "claude": claude,
             "checkout": cfg.checkout,
             "worktrees": cfg.worktrees,
             "base_branch": cfg.base_branch,
@@ -223,6 +234,14 @@ pub fn run(sys: &Sys, build: Option<&str>, json: bool, out: &mut dyn Write) -> R
         ] {
             writeln!(out, "  {label}: {}", text(&b[k])).map_err(io)?;
         }
+        writeln!(
+            out,
+            "  claude ([sessions] claude_version {}): {} {}",
+            text(&b["claude_version"]),
+            text(&b["claude"]["path"]),
+            text(&b["claude"]["version"])
+        )
+        .map_err(io)?;
     }
     Ok(())
 }

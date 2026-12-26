@@ -69,7 +69,9 @@ impl Tools<'_> {
 }
 
 /// The tools the session service runs. `/usr/bin/sh`, not `/bin/sh`: on a merged-`/usr`
-/// system `/bin` is a link, which the check refuses on a tool's way.
+/// system `/bin` is a link, which the check refuses on a tool's way. `claude` is `/usr/bin/claude`
+/// as the session unit shows it: the build's own program bound read-only over the package's (0.4.0,
+/// #86), whose version the wrapper checks before any `claude` runs.
 pub const SYSTEM_TOOLS: Tools<'static> = Tools {
     owner: 0,
     stop: "/",

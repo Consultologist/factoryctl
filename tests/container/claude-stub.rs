@@ -2,8 +2,11 @@
 //! `/usr/bin/claude`. A compiled program, not a script: factoryctl runs only binaries as
 //! its tools. Built by `run.sh` on the host, beside the program that renders the units.
 //!
-//! - `claude --version` (doctor's check): prints `2.1.330 (Claude Code)`, the version
-//!   factoryctl was tested with, and exits 0; nothing else.
+//! - `claude --version` (doctor's check, the wrapper's before any `claude`): prints `2.1.330
+//!   (Claude Code)`, the version factoryctl was tested with, and exits 0; nothing else. Built with
+//!   `CLAUDE_STUB_VERSION` set, it prints that version instead: `run.sh` builds one at 2.1.200
+//!   for `/usr/bin/claude` (the package's, which the session unit covers) and the default for the
+//!   build's own program, `/opt/factoryctl/claude/2.1.330/usr/bin/claude` (0.4.0, #86).
 //! - `claude auth status` (doctor's check): answers as Claude Code 2.1.333 did (the stand-in,
 //!   2026-12-01): with `CLAUDE_CODE_OAUTH_TOKEN` set and not empty,
 //!   `{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}` and exit 0, whatever
@@ -62,7 +65,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout();
     if args.first().map(String::as_str) == Some("--version") {
-        let _ = writeln!(out, "2.1.330 (Claude Code)");
+        let version = option_env!("CLAUDE_STUB_VERSION").unwrap_or("2.1.330");
+        let _ = writeln!(out, "{version} (Claude Code)");
         std::process::exit(0);
     }
     if args.first().map(String::as_str) == Some("auth") {

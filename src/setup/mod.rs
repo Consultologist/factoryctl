@@ -32,6 +32,55 @@ pub struct DeployKey {
     pub checkout: String,
 }
 
+/// One Claude Code version to unpack under `/opt/factoryctl/claude` (0.4.0, #86), with the builds
+/// that name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeInstall {
+    /// As `claude --version` prints it: the folder's name.
+    pub version: String,
+    /// The apt package's version, which `apt-get download` takes.
+    pub apt: String,
+    pub builds: Vec<String>,
+}
+
+/// `list` with one entry per version, its builds joined in the order they come, the versions in
+/// the tested list's order (oldest first), any other after.
+pub(crate) fn merge_installs(list: Vec<ClaudeInstall>) -> Vec<ClaudeInstall> {
+    let mut merged: Vec<ClaudeInstall> = Vec::new();
+    for item in list {
+        match merged.iter_mut().find(|m| m.version == item.version) {
+            Some(m) => {
+                for b in item.builds {
+                    if !m.builds.contains(&b) {
+                        m.builds.push(b);
+                    }
+                }
+            }
+            None => merged.push(item),
+        }
+    }
+    let rank = |v: &str| {
+        crate::commands::version::TESTED_CLAUDE_CODE
+            .iter()
+            .position(|t| t.version == v)
+            .unwrap_or(usize::MAX)
+    };
+    merged.sort_by_key(|m| rank(&m.version));
+    merged
+}
+
+fn install_of(cfg: &BuildConfig) -> ClaudeInstall {
+    let version = cfg.sessions.claude_version.clone();
+    let apt = crate::claude_version::tested(&version)
+        .map(|t| t.apt.to_string())
+        .unwrap_or_default();
+    ClaudeInstall {
+        version,
+        apt,
+        builds: vec![cfg.name.clone()],
+    }
+}
+
 /// Every value a step prints, from a build's config or as placeholders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Values {
@@ -65,6 +114,11 @@ pub struct Values {
     pub session_account: String,
     pub plugins: Vec<String>,
     pub notify: Notice,
+    /// The Claude Code versions to unpack: the build's own, then the other installed builds'
+    /// (0.4.0, #86).
+    pub claude: Vec<ClaudeInstall>,
+    /// Why the other builds' versions are not all shown: another config could not be read.
+    pub others_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +204,12 @@ impl Values {
             session_account: s("<session-account-login>"),
             plugins: vec![s("<plugin>@<marketplace>")],
             notify: Notice::Placeholder,
+            claude: vec![ClaudeInstall {
+                version: s("<claude-version>"),
+                apt: s("<apt-version>"),
+                builds: vec![s("<build>")],
+            }],
+            others_note: None,
         }
     }
 
@@ -218,7 +278,16 @@ impl Values {
                     topic: topic.clone(),
                 },
             },
+            claude: vec![install_of(cfg)],
+            others_note: None,
         }
+    }
+
+    /// The other installed builds' Claude Code versions, after the build's own.
+    pub fn add_builds(&mut self, others: &[BuildConfig]) {
+        let mut all = std::mem::take(&mut self.claude);
+        all.extend(others.iter().map(install_of));
+        self.claude = merge_installs(all);
     }
 
     /// `x` as a word of a command: quoted when filled in, as it is for a placeholder.
@@ -310,7 +379,19 @@ pub fn setup_text_in(dir: &Path, build: Option<&str>) -> Result<String, String> 
                     "{e}. Run factoryctl setup without a build for the steps with placeholders."
                 )
             })?;
-            Values::from_config(&cfg)
+            let mut values = Values::from_config(&cfg);
+            // Every installed build's version is unpacked (0.4.0, #86); a config that cannot be
+            // read is named, and only the versions read are shown.
+            match config::load_others(dir, b) {
+                Ok(others) => values.add_builds(&others),
+                Err(e) => {
+                    values.others_note = Some(format!(
+                        "Another build's config cannot be read ({e}), so its Claude Code version \
+                         is not shown here: correct it, then run factoryctl setup again."
+                    ))
+                }
+            }
+            values
         }
     };
     let mut out = Vec::new();
@@ -404,6 +485,55 @@ mod tests {
             }
             assert!(text.contains(&doc("07-build-server.md")));
         }
+    }
+
+    /// `setup <build>` prints one block per version every installed build names (0.4.0, #86):
+    /// the build's own, then the others'. Another config that cannot be read leaves only the
+    /// build's own, with a line naming that file.
+    #[test]
+    fn setup_reads_every_builds_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let m39 = include_str!("../../tests/fixtures/m39.toml");
+        std::fs::write(dir.path().join("m39.toml"), m39).unwrap();
+        let par = m39
+            .replace("user = \"builder\"", "user = \"builder2\"")
+            .replace("user = \"driver\"", "user = \"driver2\"")
+            .replace("/home/builder", "/home/builder2")
+            .replace("/home/driver", "/home/driver2")
+            .replace("Consultologist/Consultologist-Blazor", "Consultologist/par")
+            .replace("Consultologist/consultologist-", "Consultologist/par-");
+        std::fs::write(dir.path().join("par.toml"), &par).unwrap();
+        let text = setup_text_in(dir.path(), Some("m39")).unwrap();
+        assert!(
+            text.contains("Claude Code 2.1.330, for the builds m39 and par:"),
+            "{text}"
+        );
+        assert_eq!(text.matches("apt-get download claude-code=").count(), 1);
+        if cfg!(feature = "test-versions") {
+            let stub = par.replace(
+                "claude_version = \"2.1.330\"",
+                "claude_version = \"0.0.0-test\"",
+            );
+            std::fs::write(dir.path().join("par.toml"), stub).unwrap();
+            let text = setup_text_in(dir.path(), Some("m39")).unwrap();
+            assert!(
+                text.contains("Claude Code 2.1.330, for the build m39:"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Claude Code 0.0.0-test, for the build par:"),
+                "{text}"
+            );
+            assert_eq!(text.matches("apt-get download claude-code=").count(), 2);
+        }
+        std::fs::write(dir.path().join("par.toml"), "format = 3\n").unwrap();
+        let text = setup_text_in(dir.path(), Some("m39")).unwrap();
+        assert!(
+            text.contains("Claude Code 2.1.330, for the build m39:"),
+            "{text}"
+        );
+        assert!(text.contains("par.toml"), "{text}");
+        assert_eq!(text.matches("apt-get download claude-code=").count(), 1);
     }
 
     #[test]
@@ -624,11 +754,11 @@ mod tests {
         assert!(!text.contains("[home] deploy_keys"), "{text}");
     }
 
-    /// One build per server in this release: before step 2's commands (the config), the text
-    /// says so, names the one file the builds' folder keeps, and says a config changes only when
-    /// no build is running; `doctor`'s `one build` row checks it.
+    /// Several builds installed, one running at a time (0.4.0, #80): before step 2's commands
+    /// (the config), the text says so, names the build's own file, and says a config changes only
+    /// when no build is running; `doctor`'s `builds` and `builds apart` rows check it.
     #[test]
-    fn setup_says_one_build_per_server() {
+    fn setup_says_several_builds_one_at_a_time() {
         for (v, file) in [
             (fixture_values(), "/etc/factoryctl/builds/m39.toml"),
             (
@@ -643,14 +773,17 @@ mod tests {
                 panic!("step 2 starts with no text: {:?}", config.lines);
             };
             for want in [
-                "One build per server in this release",
+                "several builds may be installed",
+                "one runs at a time",
                 file,
                 "change a config only when no build is running",
             ] {
                 assert!(first.contains(want), "{want:?} not in {first:?}");
             }
             assert!(
-                matches!(&config.check, Check::Rows(r) if r.contains(&"one build")),
+                matches!(&config.check, Check::Rows(r) if r.contains(&"builds")
+                    && r.contains(&"builds apart")
+                    && !r.contains(&"one build")),
                 "{:?}",
                 config.check
             );
@@ -751,6 +884,10 @@ mod tests {
             "(umask ",
             "sysctl ",
             "g= ",
+            // The admin's own folder for each Claude Code version unpacked (0.4.0, #86).
+            "w=",
+            "dpkg-deb ",
+            "cd ",
         ];
         for v in [fixture_values(), Values::placeholders()] {
             for step in steps(&v) {

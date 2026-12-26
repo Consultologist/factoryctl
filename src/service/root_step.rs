@@ -12,8 +12,7 @@
 //! network call and runs nothing it reads.
 
 use crate::config::{
-    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_only,
-    template_dir_in,
+    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, template_dir_in,
 };
 use crate::fingerprint::{
     self, Entry, Fingerprint, Kind, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, RawHashes, Sources,
@@ -993,9 +992,16 @@ pub struct RootEnv<'a> {
     pub user_manager: &'a dyn Fn(&str) -> crate::user_manager::Facts,
     /// factoryctl's journal, where each decision is recorded (0.3.0, #94).
     pub journal: &'a dyn crate::service::journal::Journal,
-    /// What the request is, as its line is peeked at on the connection: called once, after the
-    /// decision.
+    /// What the request is, as its line is peeked at on the connection: called at most once,
+    /// when the decision needs it (another build holds the server lock) or after the decision.
     pub request: &'a dyn Fn() -> crate::service::journal::Seen,
+    /// The server lock (choice 3, #80), the installed one
+    /// ([`ServerLockAt::installed`](crate::state::lock::ServerLockAt::installed)) in production:
+    /// a `session` request is refused while another build holds it.
+    pub server_lock: crate::state::lock::ServerLockAt<'a>,
+    /// Who holds the server lock, by the kernel's word: its user id
+    /// ([`holder_uid`](crate::state::lock::holder_uid) in production).
+    pub lock_holder: LockHolder<'a>,
 }
 
 /// The build's own managed settings: [`check_settings`] from `stop` with `owner`, then
@@ -1010,7 +1016,7 @@ fn check_builds_settings(
     let dir = source_dir(settings_root, &cfg.name);
     let fix = format!("run sudo factoryctl init settings {}", cfg.name);
     let plugins: BTreeSet<String> = cfg.plugins.iter().cloned().collect();
-    check_settings(&dir, owner, stop, &plugins).map_err(|e| {
+    check_settings(&dir, owner, stop, &plugins, &cfg.name).map_err(|e| {
         format!("the build's managed settings are not right ({fix}): {e}").replace('\n', " ")
     })?;
     searchable_by_others(&dir, stop)?;
@@ -1040,7 +1046,10 @@ struct Found {
 /// and is refused (`journal: …`) with `true`, an accepted baseline staying recorded.
 pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
     let mut found = Found::default();
-    let d = gather_and_decide(env, &mut found);
+    // The request, looked at once, when first needed.
+    let looked = std::cell::OnceCell::new();
+    let seen = || looked.get_or_init(|| (env.request)()).clone();
+    let d = gather_and_decide(env, &mut found, &seen);
     let decided = match &d {
         RootDecision::Ready => Decided::Ready,
         RootDecision::Accept { paths, .. } => Decided::Accepted {
@@ -1055,7 +1064,7 @@ pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
     let written = if env.euid == 0 {
         let entry = journal::Entry {
             build: found.build.clone(),
-            request: (env.request)(),
+            request: seen(),
             decided,
         };
         journal::record(env.journal, &entry)
@@ -1091,7 +1100,77 @@ pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
     (format!("{note}{}", render(&d)), exit_code(&d))
 }
 
-fn gather_and_decide(env: &RootEnv, found: &mut Found) -> RootDecision {
+/// The root step's check of the builds kept apart (choice 8, #85): `cfg` against every other
+/// installed config, the accounts looked up in `users`. `Err` is the refusal, worded for the
+/// driver (`builds_clash`, an owner's stop), around the text
+/// [`check_builds_apart`](crate::config::check_builds_apart) gives every caller.
+pub fn builds_apart(
+    cfg: &BuildConfig,
+    others: &[BuildConfig],
+    users: &dyn crate::doctor::sys::Users,
+) -> Result<(), String> {
+    crate::config::check_builds_apart(cfg, others, Some(users))
+        .map_err(|e| worded_refusal("builds_clash", &e))
+}
+
+/// Who holds the lock on a file, by its device and inode: the holder's user id, `None` while
+/// nobody holds it ([`holder_uid`](crate::state::lock::holder_uid) in production).
+pub type LockHolder<'a> = &'a dyn Fn(u64, u64) -> Result<Option<u32>, String>;
+
+/// The root step's check of the server lock (choice 3, #80). The holder is told by its user id,
+/// as the kernel reports it (`holder`), never by the name in the file, which every driver user
+/// can rewrite: the name is for display only. `Err` is the refusal, worded for the driver
+/// (`builds_clash`, an owner's stop), of a `session` request (or one that cannot be seen, so
+/// never let through unseen) unless the build's driver user (`driver_uid`) holds the lock, as
+/// its running `run` does: held by another user, held by nobody, a holder that cannot be told,
+/// and a lock not as the package makes it are all refused. An `update` or `doctor` request passes; `seen` is asked only when the session would be
+/// refused.
+pub fn server_lock_free(
+    at: crate::state::lock::ServerLockAt,
+    build: &str,
+    driver_uid: u32,
+    seen: &dyn Fn() -> crate::service::journal::Seen,
+    holder: LockHolder,
+) -> Result<(), String> {
+    use crate::service::journal::Seen;
+    let why = match at.identity() {
+        Err(e) => e,
+        Ok((dev, ino)) => match holder(dev, ino) {
+            Ok(Some(uid)) if uid == driver_uid => return Ok(()),
+            // A session request comes only from a running `run`, which holds the lock.
+            Ok(None) => format!(
+                "build {build}'s driver does not hold the server lock {}: a session starts only \
+                 while its `run` holds it, so that one build runs at a time",
+                at.path.display()
+            ),
+            Ok(Some(uid)) => {
+                let named = at.probe().ok().flatten().unwrap_or_else(|| "?".to_string());
+                format!(
+                    "another build is running on this server: user id {uid}, not build \
+                     {build}'s driver user, holds the server lock {} (its file names build \
+                     {named}), and one build runs at a time: no session of build {build} starts \
+                     until it ends",
+                    at.path.display()
+                )
+            }
+            Err(e) => format!(
+                "who holds the server lock {} cannot be told ({e}), so no session of build \
+                 {build} starts: one build runs at a time",
+                at.path.display()
+            ),
+        },
+    };
+    if matches!(seen(), Seen::Update | Seen::Doctor) {
+        return Ok(());
+    }
+    Err(worded_refusal("builds_clash", &why))
+}
+
+fn gather_and_decide(
+    env: &RootEnv,
+    found: &mut Found,
+    seen: &dyn Fn() -> crate::service::journal::Seen,
+) -> RootDecision {
     use RootDecision::Refuse;
     if env.euid != 0 {
         return Refuse(format!(
@@ -1105,16 +1184,15 @@ fn gather_and_decide(env: &RootEnv, found: &mut Found) -> RootDecision {
         Err(e) => return Refuse(e),
     };
     found.build = Some(build.clone());
-    // One build per server in this release: exactly one config, this build's. Before anything
-    // else is read or acted on, a pending accept request included.
-    let cfg = match load_only(env.config_dir, &build) {
-        Ok(c) => c,
-        // One build per server, with its word for the driver (0.2.0, Task 15, review M2).
-        Err(
-            e @ (crate::config::ConfigError::SeveralBuilds { .. }
-            | crate::config::ConfigError::NotThisBuild { .. }
-            | crate::config::ConfigError::NoBuilds { .. }),
-        ) => return Refuse(worded_refusal("several_builds", &e.to_string())),
+    // The build's config, and every other installed one read and kept apart by what the configs
+    // show (0.4.0, choices 2, 8 and 9): before anything else is read or acted on, a pending
+    // accept request included. The accounts are looked up below, once who connected is known.
+    let (cfg, others) = match crate::config::load_with_others(env.config_dir, &build) {
+        Ok(x) => x,
+        // Another build's config, with its word for the driver (0.2.0, Task 15, review M2).
+        Err(e @ crate::config::ConfigError::BuildsClash { .. }) => {
+            return Refuse(worded_refusal("builds_clash", &e.to_string()));
+        }
         // A refusal of the config names the file, the line or the key, and the rule broken,
         // never a value of the file (final review I1), so the reply and the journal's entry may
         // carry it as it is.
@@ -1154,6 +1232,21 @@ fn gather_and_decide(env: &RootEnv, found: &mut Found) -> RootDecision {
     let groups = crate::doctor::sys::groups_apart(env.users, &cfg.driver_user, &cfg.build_user);
     if !groups.is_empty() {
         return Refuse(worded_refusal("groups", &groups.join("; ")));
+    }
+    // The builds kept apart (choice 8, #85), the accounts looked up by user id and group.
+    if let Err(e) = builds_apart(&cfg, &others, env.users) {
+        return Refuse(e);
+    }
+    // One build running at a time (choice 3, #80): no session while another build holds the
+    // server lock, before anything is acted on, a pending accept request included.
+    if let Err(e) = server_lock_free(
+        env.server_lock,
+        &cfg.name,
+        driver_uid,
+        seen,
+        env.lock_holder,
+    ) {
+        return Refuse(e);
     }
     // No user manager of the build user (0.2.0, Task 17), before anything is acted on.
     let manager =
@@ -2070,6 +2163,8 @@ pub fn root_main() -> ExitCode {
             use std::os::fd::AsFd;
             crate::service::journal::seen_on(io::stdin().as_fd(), PEEK_WAIT)
         },
+        server_lock: crate::state::lock::ServerLockAt::installed(),
+        lock_holder: &crate::state::lock::holder_uid,
     });
     let mut out = io::stdout().lock();
     if out

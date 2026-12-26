@@ -22,7 +22,8 @@ fn unknown_command_fails() {
 #[test]
 fn guard_refuses_empty_stdin() {
     let mut child = bin()
-        .arg("guard")
+        .args(["guard", "m39"])
+        .env_remove("FACTORYCTL_BUILD")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -46,7 +47,16 @@ fn guard_refuses_empty_stdin() {
 
 #[test]
 fn guard_help_refuses() {
-    let cases: [&[&str]; 5] = [&["--help"], &["-h"], &["--version"], &["extra"], &["--"]];
+    // The guard takes one argument, a build name: none of these is one, and two are too many.
+    let cases: [&[&str]; 7] = [
+        &["--help"],
+        &["-h"],
+        &["--version"],
+        &["--"],
+        &[],
+        &["m39", "--help"],
+        &["m39", "extra"],
+    ];
     for extra in cases {
         let out = bin()
             .arg("guard")
@@ -61,25 +71,29 @@ fn guard_help_refuses() {
         let h = &v["hookSpecificOutput"];
         assert_eq!(h["hookEventName"], "PreToolUse", "guard {extra:?}");
         assert_eq!(h["permissionDecision"], "deny", "guard {extra:?}");
-        assert_eq!(
-            h["permissionDecisionReason"], "factoryctl guard takes no arguments",
-            "guard {extra:?}"
+        let reason = h["permissionDecisionReason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("factoryctl guard takes one argument")
+                || reason.starts_with("factoryctl guard's argument is not a valid build name"),
+            "guard {extra:?}: {reason:?}"
         );
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert_eq!(
-            stderr, "Refused by factoryctl guard: factoryctl guard takes no arguments\n",
+            stderr,
+            format!("Refused by factoryctl guard: {reason}\n"),
             "guard {extra:?}"
         );
     }
 }
 
+/// The stub of `--features test-versions` (0.4.0, choice 4) is first when built with it.
 #[test]
 fn version_line_shape() {
     let out = bin().arg("version").output().unwrap();
     assert!(out.status.success());
     let line = String::from_utf8(out.stdout).unwrap();
     let re = regex::Regex::new(
-        r"^factoryctl 0\.3\.0 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code \d+\.\d+\.\d+(, \d+\.\d+\.\d+)*\)\n$",
+        r"^factoryctl 0\.3\.0 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code (0\.0\.0-test, )?\d+\.\d+\.\d+(, \d+\.\d+\.\d+)*\)\n$",
     )
     .unwrap();
     assert!(re.is_match(&line), "got {line:?}");

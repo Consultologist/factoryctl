@@ -93,6 +93,8 @@ struct Fx {
     cfg: BuildConfig,
     paths: StatePaths,
     lock_dir: std::path::PathBuf,
+    /// The server lock (choice 3, #80), as the package makes it, the test user's.
+    server_lock: std::path::PathBuf,
     meta: Meta,
     notifier: Rec,
     now: OffsetDateTime,
@@ -108,11 +110,13 @@ impl Fx {
         cfg.state = tmp.path().join("state");
         let paths = StatePaths::for_build(&cfg);
         let lock_dir = tmp.path().join("run");
+        let server_lock = common::server_lock_in(tmp.path());
         Fx {
             _tmp: tmp,
             cfg,
             paths,
             lock_dir,
+            server_lock,
             meta: Meta {
                 current: DRIVER_UID,
             },
@@ -128,6 +132,7 @@ impl Fx {
             lock_dir: &self.lock_dir,
             notifier: &self.notifier,
             now: self.now,
+            server_lock: common::server_lock_at(&self.server_lock),
         }
     }
     fn events(&self) -> Vec<factoryctl::events::Envelope> {
@@ -1169,6 +1174,7 @@ fn unreadable_state_says_not_readable_as_the_user() {
     list::run(
         &fx.cfg_dir(),
         &|_| Ok(fx.lock_dir.clone()),
+        common::server_lock_at(&fx.server_lock),
         "tester",
         false,
         PLAIN,
@@ -1222,6 +1228,7 @@ fn list_out(fx: &Fx, json: bool) -> String {
     list::run(
         &fx.cfg_dir(),
         &|_| Ok(fx.lock_dir.clone()),
+        common::server_lock_at(&fx.server_lock),
         "tester",
         json,
         PLAIN,
@@ -1266,6 +1273,50 @@ fn list_shows_running_and_stop() {
     assert!(busy.contains("stop: area pending"), "{busy}");
 }
 
+/// Several builds installed (0.4.0, #80): `list` shows every build, a result per file. One whose
+/// config cannot be read is named with its error beside the others, in the text and the JSON
+/// (`repository` null, `unreadable.config` its error), and never hides them.
+#[test]
+fn list_shows_every_build_and_names_a_bad_config() {
+    let fx = list_fx();
+    fx.paths.ensure().unwrap();
+    std::fs::write(fx.cfg_dir().join("par.toml"), common::par_text(&fx.root())).unwrap();
+    std::fs::write(fx.cfg_dir().join("bad.toml"), "[build]\nnot_a_key = 1\n").unwrap();
+    let text = list_out(&fx, false);
+    assert!(
+        text.contains("m39  Consultologist/Consultologist-Blazor"),
+        "{text}"
+    );
+    assert!(text.contains("par  Consultologist/par"), "{text}");
+    let bad = text
+        .lines()
+        .find(|l| l.starts_with("bad  "))
+        .unwrap_or_else(|| panic!("no line for bad in {text}"));
+    assert!(
+        bad.contains("the config cannot be read") && bad.contains("bad.toml"),
+        "{bad}"
+    );
+    // The listing order is the files' order: bad, m39, par.
+    let order: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with(' ') && !l.starts_with("server:"))
+        .map(|l| l.split("  ").next().unwrap_or_default())
+        .collect();
+    assert_eq!(order, ["bad", "m39", "par"], "{text}");
+    let got: Value = serde_json::from_str(&list_out(&fx, true)).unwrap();
+    let rows = got.as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{got}");
+    assert_eq!(rows[0]["build"], "bad");
+    assert_eq!(rows[0]["repository"], Value::Null);
+    assert_eq!(rows[0]["driver_running"], Value::Null);
+    let why = rows[0]["unreadable"]["config"].as_str().unwrap();
+    assert!(why.contains("bad.toml"), "{why}");
+    assert_eq!(rows[1]["build"], "m39");
+    assert_eq!(rows[1]["driver_running"], false);
+    assert_eq!(rows[2]["build"], "par");
+    assert_eq!(rows[2]["repository"], "Consultologist/par");
+}
+
 #[test]
 fn list_json_shape() {
     let fx = list_fx();
@@ -1284,6 +1335,7 @@ fn list_json_shape() {
             "waiting": null,
             "wait_until": null,
             "stop": "session",
+            "server_lock_held_by": null,
             "unreadable": {}
         }])
     );
@@ -1520,6 +1572,7 @@ fn status_json_shape() {
                         "cost_usd": 0.25, "models": ["claude-haiku-5"]}},
                     "02": {"sessions": 1, "unknown": 1, "usage": null}
                 },
+                "server_lock_held_by": null,
                 "unreadable": {}
             },
             "areas": [
@@ -2584,7 +2637,7 @@ impl ProcessProbe for NoProc {
     fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
         Ok(vec![])
     }
-    fn claude_version(&self) -> Result<Option<String>, String> {
+    fn claude_version(&self, _program: &std::path::Path) -> Result<Option<String>, String> {
         Ok(Some(
             factoryctl::claude_version::newest().version.to_string(),
         ))
@@ -3117,67 +3170,92 @@ fn wiring<'a>(load: TestLoader<'a>, check: TestChecker<'a>) -> run::Wiring<'a> {
     run::Wiring {
         load,
         check,
-        one_build: &|_| Ok(()),
+        builds_apart: &|_| Ok(()),
         notifier: &|_| Box::new(factoryctl::notify::NoNotify),
         clock: &WiringClock,
     }
 }
 
-/// One build per server in this release: with a second config installed, `run foreground` and
-/// `run background` stop before any check that could reach a session (exit 3, naming the files
-/// and what to do), and a background run is notified and disabled.
+/// Several builds installed (0.4.0, #80): with a second config that clashes or cannot be read,
+/// `run foreground` and `run background` stop before any check that could reach a session (exit
+/// 3, `builds_clash`, naming the file and what to do), and a background run is notified and
+/// disabled. With a second config apart, the run goes on to its checks.
 #[test]
-fn run_stops_with_several_builds() {
-    for background_cmd in [false, true] {
-        for background in [false, true] {
-            if background_cmd && background {
-                continue;
+fn run_stops_when_builds_clash() {
+    for (case_name, apart, par) in [
+        ("clashing", false, None),
+        ("not valid", false, Some("[build]\nnot_a_key = 1\n")),
+        ("apart", true, None),
+    ] {
+        for background_cmd in [false, true] {
+            for background in [false, true] {
+                if background_cmd && background {
+                    continue;
+                }
+                let fx = Fx::new();
+                let etc = fx._tmp.path().join("etc");
+                let text = match (apart, par) {
+                    (true, _) => common::par_text(fx._tmp.path()),
+                    (false, Some(t)) => t.to_string(),
+                    (false, None) => std::fs::read_to_string(etc.join("m39.toml")).unwrap(),
+                };
+                std::fs::write(etc.join("par.toml"), text).unwrap();
+                let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
+                let checked = std::cell::Cell::new(false);
+                let check = |_: &BuildConfig,
+                             _: &StatePaths,
+                             _: &dyn factoryctl::github::Gh,
+                             _: &Protected,
+                             _: run::Unchanged|
+                 -> Result<RunLock, Refusal> {
+                    assert!(apart, "no check may run beside a config that clashes");
+                    checked.set(true);
+                    Err(Refusal {
+                        problems: vec!["checks reached".into()],
+                        lock: None,
+                        transient: false,
+                    })
+                };
+                let builds_apart = |b: &str| run::builds_apart_in(&etc, b);
+                let w = run::Wiring {
+                    load: &load,
+                    check: &check,
+                    builds_apart: &builds_apart,
+                    notifier: &|_| Box::new(factoryctl::notify::NoNotify),
+                    clock: &WiringClock,
+                };
+                let (count, f) = disable_counter();
+                let toggle = || f(&count);
+                let mut err = Vec::new();
+                let code = if background_cmd {
+                    run::background_with("m39", None, &w, &toggle, &mut err)
+                } else {
+                    run::foreground_with("m39", None, background, &w, &toggle, &mut err)
+                };
+                let err = String::from_utf8(err).unwrap();
+                let case = format!(
+                    "{case_name}: background_cmd {background_cmd}, background {background}"
+                );
+                if apart {
+                    assert!(checked.get(), "{case}: {err}");
+                    assert_ne!(code, 3, "{case}: {err}");
+                    assert!(!err.contains("par.toml"), "{case}: {err}");
+                    continue;
+                }
+                assert_eq!(code, 3, "{case}: {err}");
+                for want in ["par.toml", "only when no build runs", "run the build again"] {
+                    assert!(err.contains(want), "{case}: no {want:?} in {err}");
+                }
+                let why = if par.is_some() {
+                    "is read, to keep the builds apart"
+                } else {
+                    "the configs m39.toml and par.toml clash"
+                };
+                assert!(err.contains(why), "{case}: no {why:?} in {err}");
+                // Nothing enabled; a background run's service disabled once, as on every path out.
+                let toggled = *count.lock().unwrap();
+                assert_eq!(toggled, u32::from(background), "{case}");
             }
-            let fx = Fx::new();
-            let etc = fx._tmp.path().join("etc");
-            std::fs::copy(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
-            let keep = format!("Keep {} alone", etc.join("m39.toml").display());
-            let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
-            let check = |_: &BuildConfig,
-                         _: &StatePaths,
-                         _: &dyn factoryctl::github::Gh,
-                         _: &Protected,
-                         _: run::Unchanged|
-             -> Result<RunLock, Refusal> {
-                panic!("no check may run with several build configs")
-            };
-            let one_build = |b: &str| run::one_build_in(&etc, b);
-            let w = run::Wiring {
-                load: &load,
-                check: &check,
-                one_build: &one_build,
-                notifier: &|_| Box::new(factoryctl::notify::NoNotify),
-                clock: &WiringClock,
-            };
-            let (count, f) = disable_counter();
-            let toggle = || f(&count);
-            let mut err = Vec::new();
-            let code = if background_cmd {
-                run::background_with("m39", None, &w, &toggle, &mut err)
-            } else {
-                run::foreground_with("m39", None, background, &w, &toggle, &mut err)
-            };
-            let err = String::from_utf8(err).unwrap();
-            let case = format!("background_cmd {background_cmd}, background {background}");
-            assert_eq!(code, 3, "{case}: {err}");
-            assert!(err.contains(&keep), "{case}: {err}");
-            for want in [
-                "several build configs",
-                "m39.toml",
-                "par.toml",
-                "one build per server in this release: move the others out of",
-                "only when no build runs",
-            ] {
-                assert!(err.contains(want), "{case}: no {want:?} in {err}");
-            }
-            // Nothing enabled; a background run's service disabled once, as on every path out.
-            let toggled = *count.lock().unwrap();
-            assert_eq!(toggled, u32::from(background), "{case}");
         }
     }
 }
@@ -3592,7 +3670,7 @@ fn log_not_opened_after_the_lock_notifies_in_the_background() {
         let w = run::Wiring {
             load: &load,
             check: &check,
-            one_build: &|_| Ok(()),
+            builds_apart: &|_| Ok(()),
             notifier: &factory,
             clock: &WiringClock,
         };
@@ -4371,4 +4449,87 @@ fn stop_after_with_a_driver_naming_no_area_yet_sets_it() {
         "{text}"
     );
     assert_eq!(read_stop(&fx.paths).unwrap(), named(StopMode::Area, "00"));
+}
+
+// ---- the server lock (choice 3, #80) ----
+
+/// `list` names the build holding the server lock, in its text and in each row's JSON; free, it
+/// says no build is running; not as the package makes it, it says why.
+#[test]
+fn list_names_the_server_lock_holder() {
+    let fx = list_fx();
+    let out = list_out(&fx, false);
+    assert!(out.contains("server: no build is running"), "{out}");
+    let rows: Value = serde_json::from_str(&list_out(&fx, true)).unwrap();
+    assert_eq!(rows[0]["server_lock_held_by"], Value::Null, "{rows}");
+    let par = common::server_lock_at(&fx.server_lock)
+        .acquire("par")
+        .unwrap();
+    let out = list_out(&fx, false);
+    assert!(
+        out.contains(
+            "server: build par is running; any other build's run is refused until it ends"
+        ),
+        "{out}"
+    );
+    let rows: Value = serde_json::from_str(&list_out(&fx, true)).unwrap();
+    assert_eq!(rows[0]["server_lock_held_by"], "par", "{rows}");
+    // The probe does not take the lock from its holder.
+    assert_eq!(
+        common::server_lock_at(&fx.server_lock).probe(),
+        Ok(Some("par".to_string()))
+    );
+    drop(par);
+    std::fs::remove_file(&fx.server_lock).unwrap();
+    let out = list_out(&fx, false);
+    assert!(
+        out.contains("server: ") && out.contains("does not exist"),
+        "{out}"
+    );
+    let rows: Value = serde_json::from_str(&list_out(&fx, true)).unwrap();
+    assert!(
+        rows[0]["unreadable"]["server_lock"]
+            .as_str()
+            .unwrap()
+            .contains("does not exist"),
+        "{rows}"
+    );
+}
+
+/// `status` of m39 while build par holds the server lock: named in the JSON, and its text says
+/// m39's run is refused until par ends; held by m39 itself, nothing more is said.
+#[test]
+fn status_names_another_build_holding_the_server_lock() {
+    let fx = status_fx();
+    let got = status_json(&fx, status_gh(&fx));
+    assert_eq!(got["driver"]["server_lock_held_by"], Value::Null, "{got}");
+    let par = common::server_lock_at(&fx.server_lock)
+        .acquire("par")
+        .unwrap();
+    let got = status_json(&fx, status_gh(&fx));
+    assert_eq!(got["driver"]["server_lock_held_by"], "par", "{got}");
+    let mut out = Vec::new();
+    status::run(&fx.env(), &status_gh(&fx), "tester", false, PLAIN, &mut out).unwrap();
+    let out = string(out);
+    assert!(
+        out.contains("Server: build par is running; run m39 is refused until it ends"),
+        "{out}"
+    );
+    drop(par);
+    let own = common::server_lock_at(&fx.server_lock)
+        .acquire("m39")
+        .unwrap();
+    let mut out = Vec::new();
+    status::run(&fx.env(), &status_gh(&fx), "tester", false, PLAIN, &mut out).unwrap();
+    assert!(!string(out).contains("Server:"));
+    drop(own);
+    std::fs::remove_file(&fx.server_lock).unwrap();
+    let got = status_json(&fx, status_gh(&fx));
+    assert!(
+        got["driver"]["unreadable"]["server_lock"]
+            .as_str()
+            .unwrap()
+            .contains("does not exist"),
+        "{got}"
+    );
 }

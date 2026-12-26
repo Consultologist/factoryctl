@@ -188,8 +188,12 @@ fn systemctl(action: &str, build: &str) -> Result<(), String> {
 /// check, the lock folder and config path of the current user and build) and hands it to `f`.
 /// `run`'s preflight and `doctor`'s read-only checks both build it here, so they check the same
 /// things.
+///
+/// `others` are the other builds' configs, which `preflight` checks this build's apart from
+/// (`doctor`'s read-only checks do not use them: its `builds apart` row reads them itself).
 pub(crate) fn with_real_preflight<T>(
     cfg: &BuildConfig,
+    others: &[BuildConfig],
     paths: &StatePaths,
     gh: &dyn Gh,
     protected: &Protected,
@@ -216,6 +220,8 @@ pub(crate) fn with_real_preflight<T>(
         users: &crate::doctor::sys::SystemUsers,
         tool_config: Path::new(crate::config::tool::TOOL_CONFIG),
         tool_config_owner: 0,
+        others,
+        server_lock: lock::ServerLockAt::installed(),
     };
     f(&p)
 }
@@ -228,7 +234,15 @@ fn real_preflight(
     protected: &Protected,
     unchanged: Unchanged,
 ) -> Result<RunLock, Refusal> {
-    with_real_preflight(cfg, paths, gh, protected, |p| {
+    // The other builds' configs, for the builds kept apart (choice 8, #85): one that cannot be
+    // read refuses, naming it.
+    let dir = Path::new(CONFIG_DIR);
+    let others = crate::config::load_others(dir, &cfg.name).map_err(|e| Refusal {
+        problems: vec![crate::config::other_unreadable(dir, &e)],
+        lock: None,
+        transient: false,
+    })?;
+    with_real_preflight(cfg, &others, paths, gh, protected, |p| {
         preflight(p, &real_env, &SystemMeta as &dyn ConfigMeta, unchanged)
     })
 }
@@ -347,8 +361,9 @@ pub fn foreground(build: &str, from_arg: Option<&str>) -> u8 {
 pub struct Wiring<'a> {
     pub load: Loader<'a>,
     pub check: Checker<'a>,
-    /// One build per server in this release: `Err` names every config and what to do.
-    pub one_build: &'a dyn Fn(&str) -> Result<(), String>,
+    /// Every other installed config read and kept apart from the build's (0.4.0, choices 2, 8
+    /// and 9): `Err` names the file and what to do.
+    pub builds_apart: &'a dyn Fn(&str) -> Result<(), String>,
     /// The build's notifier.
     pub notifier: &'a dyn Fn(&BuildConfig) -> Box<dyn Notifier>,
     /// The clock of the checks' retries.
@@ -359,7 +374,7 @@ fn real_wiring() -> Wiring<'static> {
     Wiring {
         load: &|b| super::load(b),
         check: &real_preflight,
-        one_build: &|b| one_build_in(Path::new(CONFIG_DIR), b),
+        builds_apart: &|b| builds_apart_in(Path::new(CONFIG_DIR), b),
         notifier: &notifier_for,
         clock: &SystemClock,
     }
@@ -379,21 +394,21 @@ fn unchanged(w: &Wiring, build: &str, cfg: &BuildConfig) -> Result<(), String> {
     }
 }
 
-/// `dir` holds `build`'s config and no other (one build per server in this release). `Err` is
-/// the problem and what to do, naming the file to keep (`several_builds`).
-pub fn one_build_in(dir: &Path, build: &str) -> Result<(), String> {
-    crate::config::only_this_build(dir, build).map_err(|e| {
-        format!(
-            "{e}.\nKeep {} alone in {} (change a config only when no build runs), then run the \
-             build again.",
-            dir.join(format!("{build}.toml")).display(),
-            dir.display()
-        )
-    })
+/// `build`'s config and every other one in `dir` read and kept apart
+/// ([`load_with_others`](crate::config::load_with_others)), so that any installed build runs
+/// while the others stay installed. `Err` is the problem (`builds_clash`, naming the file) and
+/// what to do.
+pub fn builds_apart_in(dir: &Path, build: &str) -> Result<(), String> {
+    crate::config::load_with_others(dir, build)
+        .map(|_| ())
+        .map_err(|e| {
+            format!("{e}.\nChange a config only when no build runs, then run the build again.")
+        })
 }
 
-/// Exit 3 for the owner: the run stops before any check that could reach a session.
-const SEVERAL_BUILDS_EXIT: u8 = 3;
+/// Exit 3 for the owner (`builds_clash`): the run stops before any check that could reach a
+/// session.
+const BUILDS_CLASH_EXIT: u8 = 3;
 
 /// `run foreground` with its system parts passed in. In a background run the service is
 /// disabled (`disable`) on every path out, including every early one.
@@ -448,13 +463,14 @@ fn foreground_inner(
         notify_early(&setup, &problems, err);
         5
     };
-    // One build per server in this release: before any check, so no session (not even
-    // preflight's doctor session) is asked for beside another build's config.
-    if let Err(e) = (w.one_build)(build) {
+    // The other builds' configs read and kept apart: before any check, so no session (not
+    // even preflight's doctor session) is asked for beside a config that cannot be read or
+    // clashes.
+    if let Err(e) = (w.builds_apart)(build) {
         let problems = [e];
         print_problems(err, &problems);
         notify_early(&setup, &problems, err);
-        return SEVERAL_BUILDS_EXIT;
+        return BUILDS_CLASH_EXIT;
     }
     let from = match (from_arg, background) {
         (Some(a), _) => Some(a.to_string()),
@@ -633,9 +649,9 @@ pub fn background_with(
         let _ = writeln!(err, "{e}");
         return 2;
     }
-    if let Err(e) = (w.one_build)(build) {
+    if let Err(e) = (w.builds_apart)(build) {
         print_problems(err, &[e]);
-        return SEVERAL_BUILDS_EXIT;
+        return BUILDS_CLASH_EXIT;
     }
     let protected = match Protected::for_build(&cfg) {
         Ok(p) => p,

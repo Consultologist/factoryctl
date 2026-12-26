@@ -20,7 +20,26 @@ pub const CLAUDE: &str = "/usr/bin/claude";
 pub const SERVER_MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.json";
 /// The most a unit or the managed settings may hold.
 pub const MAX_SYSTEM_FILE: u64 = 1024 * 1024;
+/// The guard's command without its build: 0.3.0's managed hook, and the start of every guard
+/// hook. Since 0.4.0 the hook names its build: [`guard_command`].
 pub const GUARD_COMMAND: &str = "/usr/bin/factoryctl guard";
+
+/// The managed hook's command for `build` (0.4.0, choice 1): the guard takes its build from this
+/// argument alone, never from the session's environment.
+pub fn guard_command(build: &str) -> String {
+    format!("{GUARD_COMMAND} {build}")
+}
+
+/// Whether `cmd` runs the guard, in any form: 0.3.0's [`GUARD_COMMAND`] alone, or followed by
+/// anything after a space (any build's hook). For `init settings`, which replaces each such hook
+/// with this build's, and for finding a guard hook that is not this build's.
+pub fn is_guard_command(cmd: &str) -> bool {
+    let cmd = cmd.trim();
+    cmd == GUARD_COMMAND
+        || cmd
+            .strip_prefix(GUARD_COMMAND)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
 /// The least hook timeout accepted, in seconds: well above the guard's own 5 s.
 pub const MIN_HOOK_TIMEOUT: f64 = 10.0;
 /// The only keys the guard's hook object may hold (docs/guard-hook.md's entry).
@@ -103,8 +122,24 @@ pub fn tool_version(sys: &Sys, tool: &str) -> Result<String, String> {
 /// tested list (`claude_version::allowed`), so a pre-release such as `2.1.331-beta` is named, not
 /// lost. None when the line holds no word.
 pub fn claude_version(sys: &Sys) -> Result<Option<String>, String> {
-    let line = tool_version(sys, CLAUDE)?;
+    claude_version_at(sys, CLAUDE)
+}
+
+/// [`claude_version`] of the program at `program` (a build's own, 0.4.0, #86).
+pub fn claude_version_at(sys: &Sys, program: &str) -> Result<Option<String>, String> {
+    let line = tool_version(sys, program)?;
     Ok(line.split_whitespace().next().map(str::to_string))
+}
+
+/// Why `/usr/bin/claude` cannot be the mount point of a build's program (`why`, from
+/// [`verified`]), and what to do: the session unit binds the build's own program over it, and
+/// systemd would make a missing one (0.4.0, choice 5).
+pub fn usr_bin_claude_missing(why: &str) -> String {
+    format!(
+        "{CLAUDE} is not right ({why}): the session unit binds the build's own Claude Code over \
+         it, so it must be there, root's: install the claude-code package as factoryctl setup \
+         prints (sudo apt install claude-code=<version>, then sudo apt-mark hold claude-code)"
+    )
 }
 
 /// The numbers of a dotted numeric version; None when it is not one.
@@ -235,15 +270,20 @@ pub fn file_meta_ok(sys: &Sys, shown: &str, m: &std::fs::Metadata) -> Result<(),
 /// What the managed settings `v` get wrong: one sentence per key, naming the key and the value
 /// expected. Empty when every rule holds. Only the reviewed keys ([`ALLOWED_KEYS`],
 /// [`ALLOWED_ENV`]) may be there, `policyHelper` named on its own line, and `hooks` holds only the
-/// guard's one `PreToolUse` entry. `plugins` is the build's `[guard] plugins` (every build's,
+/// guard's one `PreToolUse` entry, running [`guard_command`] of `build` and no other guard hook.
+/// `plugins` is the build's `[guard] plugins` (every build's,
 /// where a caller still checks the server-wide file): `enabledPlugins` must force-enable exactly
 /// those, each `true` (an object of
 /// `plugin@marketplace` to a Boolean, checked against the docs on 2026-11-26, see
 /// reference/claude-code-notes.md).
-pub fn managed_settings_problems(v: &Value, plugins: &BTreeSet<String>) -> Vec<String> {
+pub fn managed_settings_problems(
+    v: &Value,
+    plugins: &BTreeSet<String>,
+    build: &str,
+) -> Vec<String> {
     let mut out = Vec::new();
     out.extend(reviewed_keys_problems(v));
-    if let Err(e) = guard_hook(v) {
+    if let Err(e) = guard_hook(v, build) {
         out.push(e);
     }
     let want = |out: &mut Vec<String>, key: &str, got: Option<&Value>, expected: Value| {
@@ -421,14 +461,35 @@ fn reviewed_keys_problems(v: &Value) -> Vec<String> {
     out
 }
 
-/// Whether the managed settings `v` hold the guard's hook entry (docs/guard-hook.md).
+/// Whether the managed settings `v` hold a guard hook in any form ([`is_guard_command`]: 0.3.0's
+/// without a build, or naming any build), in any `PreToolUse` entry: for the server's own
+/// `/etc/claude-code`, which no session reads.
 pub fn has_guard_hook(v: &Value) -> bool {
-    guard_hook(v).is_ok()
+    v.get("hooks")
+        .and_then(|h| h.get("PreToolUse"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.get("hooks").and_then(Value::as_array))
+        .flatten()
+        .any(|h| {
+            h.get("command")
+                .and_then(Value::as_str)
+                .is_some_and(is_guard_command)
+        })
+}
+
+/// Whether the managed settings `v` hold `build`'s guard hook as docs/guard-hook.md writes it,
+/// and no other guard hook.
+pub fn has_build_guard_hook(v: &Value, build: &str) -> bool {
+    guard_hook(v, build).is_ok()
 }
 
 /// `Ok` when `hooks.PreToolUse` holds an entry with `matcher` `"*"` whose `hooks` hold one
-/// running the guard as docs/guard-hook.md writes it; else what is wrong.
-fn guard_hook(v: &Value) -> Result<(), String> {
+/// running `build`'s guard ([`guard_command`]) as docs/guard-hook.md writes it, and no other
+/// guard hook (0.3.0's without a build, another build's, or a second one); else what is wrong.
+fn guard_hook(v: &Value, build: &str) -> Result<(), String> {
+    let want = guard_command(build);
     let guards: Vec<&Value> = v
         .get("hooks")
         .and_then(|h| h.get("PreToolUse"))
@@ -438,13 +499,35 @@ fn guard_hook(v: &Value) -> Result<(), String> {
         .filter(|e| e.get("matcher").and_then(Value::as_str) == Some("*"))
         .filter_map(|e| e.get("hooks").and_then(Value::as_array))
         .flatten()
-        .filter(|h| h.get("command").and_then(Value::as_str) == Some(GUARD_COMMAND))
+        .filter(|h| {
+            h.get("command")
+                .and_then(Value::as_str)
+                .is_some_and(is_guard_command)
+        })
         .collect();
     if guards.is_empty() {
         return Err(format!(
             "hooks.PreToolUse must hold an entry with matcher \"*\" whose hooks run the command \
-             \"{GUARD_COMMAND}\" (type \"command\", onFailure \"block\", timeout 30). Write it as \
+             \"{want}\" (type \"command\", onFailure \"block\", timeout 30). Write it as \
              /usr/share/doc/factoryctl/docs/guard-hook.md shows."
+        ));
+    }
+    if let Some(other) = guards
+        .iter()
+        .filter_map(|h| h.get("command").and_then(Value::as_str))
+        .find(|c| *c != want)
+    {
+        return Err(format!(
+            "hooks.PreToolUse runs the guard as \"{other}\": the only guard hook runs \
+             \"{want}\", which names this build, so its sessions are judged by its own config. \
+             Write it as /usr/share/doc/factoryctl/docs/guard-hook.md shows."
+        ));
+    }
+    if guards.len() > 1 {
+        return Err(format!(
+            "hooks.PreToolUse runs \"{want}\" {} times: it runs it once. Write it as \
+             /usr/share/doc/factoryctl/docs/guard-hook.md shows.",
+            guards.len()
         ));
     }
     let mut first_problem = None;
@@ -489,7 +572,7 @@ fn guard_hook(v: &Value) -> Result<(), String> {
         first_problem.get_or_insert(problems);
     }
     Err(format!(
-        "hooks.PreToolUse's entry running \"{GUARD_COMMAND}\": {}. Write it as \
+        "hooks.PreToolUse's entry running \"{want}\": {}. Write it as \
          /usr/share/doc/factoryctl/docs/guard-hook.md shows.",
         first_problem.unwrap_or_default().join("; ")
     ))

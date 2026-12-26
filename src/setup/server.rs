@@ -1,6 +1,6 @@
 //! The server's own steps, after the build's config (accounts to Claude Code), and the caches.
 
-use super::{Check, Line, Step, Values, doc, shell_quote};
+use super::{Check, ClaudeInstall, Line, Step, Values, doc, shell_quote};
 use crate::doctor::probe::CLAUDE;
 
 fn text(t: &str) -> Line {
@@ -245,6 +245,18 @@ pub fn tool_step() -> Step {
     }
 }
 
+/// The admin's steps before a project's next build reuses this build's pair (0.4.0, #85; the
+/// design's "printed by `setup`"; docs/07, "A project's next build on the same pair"). Prose only:
+/// the old build's name is the admin's to fill in, and factoryctl cannot tell that the pair
+/// served one once its config is gone. Printed, never acted on.
+fn reused_pair(v: &Values) -> String {
+    let (b, d) = (&v.builder, &v.driver);
+    format!(
+        "If {d} and {b} served an earlier build of the project (its config since removed: factoryctl refuses a pair only while both configs are installed, and cannot tell afterwards), clean up after it first, with no build running ({}, \"A project's next build on the same pair\"). 1. Keep what you want of the old build: its logs and state in <state>/<old build>/ ({d}'s [paths] state) and its baseline in /var/lib/factoryctl/<old build>/. 2. Remove the old build's files: move /etc/factoryctl/builds/<old build>.toml out of the folder; sudo systemctl disable --now factoryctl-session-<old build>.socket, remove /etc/systemd/system/factoryctl-session-<old build>.socket and factoryctl-session-<old build>@.service, then sudo systemctl daemon-reload; remove /etc/factoryctl/claude-code/<old build>/, /etc/factoryctl/templates/<old build>/, /etc/factoryctl/credentials/<old build>/ and /var/lib/factoryctl/<old build>/. 3. As {d}, remove <state>/<old build>/; as {b}, the old checkouts and worktrees this build's config does not name. 4. Replace the tokens and deploy keys if this build's repositories differ: they are limited to the old build's. 5. Then go on with these steps.",
+        doc("07-build-server.md")
+    )
+}
+
 pub fn steps(v: &Values) -> Vec<Step> {
     let accounts = Step {
         title: "The accounts".to_string(),
@@ -259,6 +271,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
             text(
                 "If the build user is listed in /etc/cron.allow or /etc/at.allow, remove that line first: init never edits an allow file, and stops if it finds one.",
             ),
+            text(&reused_pair(v)),
         ],
         check: Check::Rows(vec![
             "users",
@@ -300,7 +313,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
         check: Check::Rows(vec!["git system config"]),
     };
 
-    let claude = claude_step();
+    let claude = claude_step(v);
 
     vec![accounts, sudo, ssh, git, claude]
 }
@@ -311,7 +324,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
 /// channel's line and the key's fingerprint, "the only fingerprint gpg prints". What apt does with
 /// a held package named in `apt install` or `apt upgrade` was seen in a container on 2026-12-03
 /// (apt 3.2.1, Ubuntu 26.04; reference/claude-code-notes.md).
-fn claude_step() -> Step {
+fn claude_step(v: &Values) -> Step {
     let apt = crate::claude_version::newest().apt;
     // The key is fetched into a throwaway gpg home and imported there; only when that home holds
     // exactly one public key, with Anthropic's fingerprint, and no secret key, is gpg's own export
@@ -335,9 +348,7 @@ fn claude_step() -> Step {
         " [ -z \"$g\" ] || { gpgconf --homedir \"$g\" --kill all 2>/dev/null; rm -rf \"$g\"; };",
         " [ -z \"$why\" ]",
     );
-    Step {
-        title: "Claude Code, from Anthropic's apt package".to_string(),
-        lines: vec![
+    let mut lines = vec![
             text(&format!(
                 "Claude Code comes from Anthropic's apt repository, on its stable channel, at a version this factoryctl was tested with ({}): only those run. The package puts one program at {CLAUDE}, owned by root. A package install never updates itself, and auto-update goes off in step 10.",
                 crate::claude_version::tested_list()
@@ -360,15 +371,82 @@ fn claude_step() -> Step {
             text(
                 "Never run apt install claude-code or apt upgrade claude-code without =<version>. Naming a held package changes it after one question (Continue? [Y/n], yes by default) and drops the hold: without =<version>, to the newest the channel offers. After a change to a listed version with =<version>, hold it again. A plain apt upgrade leaves it held. A newer Claude Code runs only with a factoryctl release that lists it.",
             ),
+            text(&format!(
+                "{CLAUDE} stays for whoever else uses the server, and must be there: each build's session unit binds the build's own version over it (below), and systemd would make a missing one. Change it only when nothing uses it."
+            )),
             text(
-                "Claude Code is one program for the whole server: anything else that runs claude (another build tool, your own account) gets the same version. Change it only when nothing uses it.",
+                "A copy placed at /usr/local/bin/claude before (factoryctl 0.1.0's step) would run first, since the session's PATH puts /usr/local/bin first: once nothing else uses it, sudo rm /usr/local/bin/claude. doctor shows a ✗ while it is there.",
             ),
-            text(
-                "A copy placed at /usr/local/bin/claude before (factoryctl 0.1.0's step) would run first, since the session's PATH puts /usr/local/bin first: once nothing else uses it, sudo rm /usr/local/bin/claude. doctor shows a ! while it is there.",
-            ),
-        ],
+        ];
+    lines.extend(unpack_lines(v));
+    Step {
+        title: "Claude Code, from Anthropic's apt package".to_string(),
+        lines,
         check: Check::Rows(vec!["tools", "claude version"]),
     }
+}
+
+/// `builds` as prose: `the build a`, `the builds a and b`, `the builds a, b and c`.
+fn builds_text(builds: &[String]) -> String {
+    match builds {
+        [one] => format!("the build {one}"),
+        [rest @ .., last] => format!("the builds {} and {last}", rest.join(", ")),
+        [] => "no build".to_string(),
+    }
+}
+
+/// Each build's own Claude Code (0.4.0, #86, choice 5): one block per version the installed
+/// builds name, unpacked from Anthropic's package into `/opt/factoryctl/claude/<version>/`.
+/// The package held one program, `usr/bin/claude`, and its copyright file (2.1.330-1, Step 0 on
+/// the server, 2026-12-25), so no link is resolved. Then how to change a build's version, and
+/// the planning account's note.
+fn unpack_lines(v: &Values) -> Vec<Line> {
+    let root = crate::claude_version::CLAUDE_VERSIONS_ROOT;
+    let mut lines = vec![
+        text(&format!(
+            "Each build's sessions run the Claude Code version its config names ([sessions] claude_version), one this factoryctl was tested with ({}). Each version is unpacked from Anthropic's package into {root}/<version>/, root's, and the build's session unit binds its program, {root}/<version>/usr/bin/claude, read-only over {CLAUDE}, so a nested claude is the same version. apt-get download checks the repository's signature as apt install does; the package holds one program, usr/bin/claude, and its copyright file. The folder, once:",
+            crate::claude_version::tested_list()
+        )),
+        cmd(format!(
+            "sudo install -d -m 0755 -o root -g root /opt/factoryctl {root}"
+        )),
+    ];
+    if let Some(note) = &v.others_note {
+        lines.push(text(note));
+    }
+    for ClaudeInstall {
+        version,
+        apt,
+        builds,
+    } in &v.claude
+    {
+        let (ver, apt) = (v.q(version), v.q(apt));
+        let dir = format!("{root}/{ver}");
+        lines.push(text(&format!(
+            "Claude Code {version}, for {}: downloaded and unpacked in a folder of its own, copied, made root's and not writable by group or others, the folder removed after.",
+            builds_text(builds)
+        )));
+        lines.push(cmd(format!(
+            "w=$(mktemp -d) && cd \"$w\" && apt-get download claude-code={apt}"
+        )));
+        lines.push(cmd(format!("dpkg-deb -x claude-code_{apt}_*.deb unpacked")));
+        lines.push(cmd(format!(
+            "sudo install -d -m 0755 -o root -g root {dir}"
+        )));
+        lines.push(cmd(format!("sudo cp -a unpacked/. {dir}/")));
+        lines.push(cmd(format!("sudo chown -R root:root {dir}")));
+        lines.push(cmd(format!(
+            "sudo chmod -R go-w {dir} && sudo chmod 0755 {dir}/usr/bin/claude"
+        )));
+        lines.push(cmd("cd / && rm -rf \"$w\"".to_string()));
+    }
+    lines.push(text(
+        "To change a build's version, between runs (not during an area): set [sessions] claude_version in its config, unpack that version as above, then sudo factoryctl init units <build> and sudo systemctl daemon-reload. Each session started line names the version, so the log shows when it changed.",
+    ));
+    lines.push(text(&format!(
+        "An account you use yourself, such as a planning account for attended sessions, is not managed by factoryctl, and the tested-versions rule does not apply to it: it keeps the package's {CLAUDE}, or runs an unpacked version by its full path, {root}/<version>/usr/bin/claude (an alias in its own shell profile, say)."
+    )));
+    lines
 }
 
 /// Step 13: `None` when the build has no read-only source to own.
@@ -471,6 +549,26 @@ mod tests {
         assert_eq!(commands(&all[0]), ["sudo factoryctl init accounts m39"]);
         let ph = steps(&Values::placeholders());
         assert_eq!(commands(&ph[0]), ["sudo factoryctl init accounts <build>"]);
+    }
+
+    /// 0.4.0 (#85): the accounts step ends with the admin's steps before a project's next build
+    /// reuses the pair (docs/07), the pair's names filled in, the old build left as
+    /// `<old build>`; prose, so nothing of it is a command to run.
+    #[test]
+    fn accounts_step_says_how_to_reuse_a_pair() {
+        let want = "If driver and builder served an earlier build of the project (its config since removed: factoryctl refuses a pair only while both configs are installed, and cannot tell afterwards), clean up after it first, with no build running (/usr/share/doc/factoryctl/docs/07-build-server.md, \"A project's next build on the same pair\"). 1. Keep what you want of the old build: its logs and state in <state>/<old build>/ (driver's [paths] state) and its baseline in /var/lib/factoryctl/<old build>/. 2. Remove the old build's files: move /etc/factoryctl/builds/<old build>.toml out of the folder; sudo systemctl disable --now factoryctl-session-<old build>.socket, remove /etc/systemd/system/factoryctl-session-<old build>.socket and factoryctl-session-<old build>@.service, then sudo systemctl daemon-reload; remove /etc/factoryctl/claude-code/<old build>/, /etc/factoryctl/templates/<old build>/, /etc/factoryctl/credentials/<old build>/ and /var/lib/factoryctl/<old build>/. 3. As driver, remove <state>/<old build>/; as builder, the old checkouts and worktrees this build's config does not name. 4. Replace the tokens and deploy keys if this build's repositories differ: they are limited to the old build's. 5. Then go on with these steps.";
+        let all = steps(&fixture_values());
+        assert_eq!(texts(&all[0]).last().copied(), Some(want));
+        let ph = steps(&Values::placeholders());
+        let last = texts(&ph[0]).last().copied().unwrap_or_default();
+        assert!(
+            last.starts_with("If <driver> and <builder> served an earlier build"),
+            "{last}"
+        );
+        assert!(
+            last.contains("As <driver>, remove <state>/<old build>/; as <builder>,"),
+            "{last}"
+        );
     }
 
     #[test]
@@ -941,7 +1039,7 @@ mod tests {
         for v in [fixture_values(), Values::placeholders()] {
             let s = claude_step(&v);
             assert_eq!(
-                commands(&s),
+                commands(&s)[..6],
                 [
                     "grep -rns downloads.claude.ai /etc/apt/sources.list /etc/apt/sources.list.d/",
                     KEY_CHAIN,
@@ -992,18 +1090,131 @@ mod tests {
             ] {
                 assert!(all[never].contains(n), "{n:?} not in {}", all[never]);
             }
-            let one = at("Claude Code is one program for the whole server");
+            let one = at("stays for whoever else uses the server");
             assert!(
-                all[one].contains("anything else that runs claude (another build tool, your own account) gets the same version. Change it only when nothing uses it."),
+                all[one]
+                    .contains("each build's session unit binds the build's own version over it"),
                 "{}",
                 all[one]
             );
-            assert!(at("/usr/local/bin/claude") > 0);
+            assert!(all[at("/usr/local/bin/claude")].contains("doctor shows a ✗"));
             match &s.check {
                 Check::Rows(r) => assert_eq!(r, &["tools", "claude version"]),
                 Check::Not(_) => panic!("doctor checks Claude Code"),
             }
         }
+    }
+
+    /// The lines that unpack `version` (whose apt version is `apt`) under /opt/factoryctl/claude.
+    fn unpack_block(version: &str, apt: &str) -> Vec<String> {
+        vec![
+            format!("w=$(mktemp -d) && cd \"$w\" && apt-get download claude-code={apt}"),
+            format!("dpkg-deb -x claude-code_{apt}_*.deb unpacked"),
+            format!("sudo install -d -m 0755 -o root -g root /opt/factoryctl/claude/{version}"),
+            format!("sudo cp -a unpacked/. /opt/factoryctl/claude/{version}/"),
+            format!("sudo chown -R root:root /opt/factoryctl/claude/{version}"),
+            format!(
+                "sudo chmod -R go-w /opt/factoryctl/claude/{version} && sudo chmod 0755 /opt/factoryctl/claude/{version}/usr/bin/claude"
+            ),
+            "cd / && rm -rf \"$w\"".to_string(),
+        ]
+    }
+
+    /// 0.4.0, #86: after the package, one block per version the installed builds name, each
+    /// naming its builds: downloaded (apt-get download checks the repository's signature),
+    /// unpacked with `dpkg-deb -x`, copied to /opt/factoryctl/claude/<version>/, made root's and
+    /// not writable by group or others, the program 0755; then the planning account's note.
+    #[test]
+    fn claude_step_unpacks_each_builds_version() {
+        let v = fixture_values();
+        let s = claude_step(&v);
+        let c = commands(&s);
+        let mut want = vec![
+            "sudo install -d -m 0755 -o root -g root /opt/factoryctl /opt/factoryctl/claude"
+                .to_string(),
+        ];
+        want.extend(unpack_block("2.1.330", "2.1.330-1"));
+        assert_eq!(c[6..], want);
+        let t = texts(&s);
+        assert!(
+            t.iter()
+                .any(|l| l.starts_with("Claude Code 2.1.330, for the build m39:")),
+            "{t:?}"
+        );
+        let planning = t
+            .iter()
+            .find(|l| l.contains("planning account"))
+            .expect("the planning account's note");
+        for n in [
+            "not managed by factoryctl",
+            "the tested-versions rule does not apply",
+            "/opt/factoryctl/claude/<version>/usr/bin/claude",
+        ] {
+            assert!(planning.contains(n), "{n:?} not in {planning}");
+        }
+        assert!(
+            t.iter().any(|l| l.contains("init units")
+                && l.contains("daemon-reload")
+                && l.contains("between runs")),
+            "{t:?}"
+        );
+    }
+
+    /// Two builds on one version: one block naming both; on two versions: one block each, in the
+    /// order of the versions.
+    #[test]
+    fn claude_step_one_block_per_version() {
+        let mut v = fixture_values();
+        v.claude.push(ClaudeInstall {
+            version: "2.1.330".to_string(),
+            apt: "2.1.330-1".to_string(),
+            builds: vec!["par".to_string()],
+        });
+        v.claude = super::super::merge_installs(v.claude);
+        let s = claude_step(&v);
+        let t = texts(&s);
+        assert!(
+            t.iter()
+                .any(|l| l.starts_with("Claude Code 2.1.330, for the builds m39 and par:")),
+            "{t:?}"
+        );
+        assert_eq!(commands(&s).len(), 6 + 1 + 7);
+
+        // A version the tested list lacks comes after the tested ones.
+        let mut v = fixture_values();
+        v.claude.insert(
+            0,
+            ClaudeInstall {
+                version: "9.9.9".to_string(),
+                apt: "9.9.9-1".to_string(),
+                builds: vec!["par".to_string()],
+            },
+        );
+        v.claude = super::super::merge_installs(v.claude);
+        let s = claude_step(&v);
+        let c = commands(&s);
+        let mut want = vec![
+            "sudo install -d -m 0755 -o root -g root /opt/factoryctl /opt/factoryctl/claude"
+                .to_string(),
+        ];
+        want.extend(unpack_block("2.1.330", "2.1.330-1"));
+        want.extend(unpack_block("9.9.9", "9.9.9-1"));
+        assert_eq!(c[6..], want);
+    }
+
+    /// With placeholders: one block for `<claude-version>`, its apt version `<apt-version>`, and
+    /// the tested versions named.
+    #[test]
+    fn claude_step_placeholders() {
+        let s = claude_step(&Values::placeholders());
+        let c = commands(&s);
+        assert_eq!(c[7..], unpack_block("<claude-version>", "<apt-version>"));
+        let t = texts(&s);
+        assert!(
+            t.iter()
+                .any(|l| l.contains("Claude Code <claude-version>, for the build <build>:")),
+            "{t:?}"
+        );
     }
 
     /// Runs the printed key chain on files made here: the download becomes a copy of a test file,

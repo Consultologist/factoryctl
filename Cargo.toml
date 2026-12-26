@@ -27,6 +27,9 @@ toml_edit = { version = "0.24", default-features = false, features = ["parse", "
 # Test-only: `evaluate` panics on an event whose tool_name is "__panic__", so the binary
 # test can see the panic hook refuse. Never a default feature, never in a release build.
 panic-test = []
+# Test-only (0.4.0, choice 4): a second tested Claude Code version, the stub `0.0.0-test`, so two
+# builds on two versions can be tested. Never a default feature, never in a release build.
+test-versions = []
 
 [profile.release]
 # The guard must never fail open: a panic is caught and turned into a refusal,

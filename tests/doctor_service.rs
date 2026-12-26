@@ -28,6 +28,9 @@ const SETTINGS_DIR: &str = "/etc/factoryctl/claude-code/m39";
 const SERVER_MANAGED: &str = "/etc/claude-code/managed-settings.json";
 /// Run by the socket row; checked as every program is before it runs.
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
+/// The build's own Claude Code (0.4.0, #86): `[sessions] claude_version`'s program, which the
+/// session unit binds over `/usr/bin/claude`.
+const PROGRAM: &str = "/opt/factoryctl/claude/2.1.330/usr/bin/claude";
 const TOOLS: [&str; 6] = [
     "/usr/bin/claude",
     "/usr/bin/git",
@@ -46,7 +49,7 @@ const GOOD_MANAGED: &str = r#"{
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/factoryctl guard",
+            "command": "/usr/bin/factoryctl guard m39",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -68,6 +71,8 @@ const GOOD_MANAGED: &str = r#"{
 fn ids(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
+
+const SERVER_LOCK: &str = "/run/factoryctl-drivers/server.lock";
 
 fn all_ids() -> Vec<String> {
     ids(&[
@@ -127,7 +132,7 @@ impl World {
             0o644,
         );
         w.dir("/etc/factoryctl/credentials/m39", 0o710);
-        for t in TOOLS.iter().chain(&[SYSTEMCTL]) {
+        for t in TOOLS.iter().chain(&[SYSTEMCTL, PROGRAM]) {
             w.file(t, "\x7fELF\x02\x01\x01\0", 0o755);
         }
         w.file(MANAGED, GOOD_MANAGED, 0o644);
@@ -145,6 +150,9 @@ impl World {
         );
         let git = w.git_argv();
         w.runner.answer(&git, 0, "explicit\n");
+        // The server lock, as the package's tmpfiles.d makes it (choice 3, #80), free.
+        w.dir("/run/factoryctl-drivers", 0o1770);
+        w.file(SERVER_LOCK, "", 0o660);
         w
     }
     fn at(&self, p: &str) -> PathBuf {
@@ -179,8 +187,9 @@ impl World {
     fn install_service(&self, credentials: &[String]) {
         self.file(SERVICE_UNIT, &self.rendered_service(credentials), 0o644);
     }
+    /// What the build's program answers to `--version`.
     fn claude(&mut self, out: &str) {
-        self.runner.answer("/usr/bin/claude --version", 0, out);
+        self.runner.answer(&format!("{PROGRAM} --version"), 0, out);
     }
     fn git_argv(&self) -> String {
         format!(
@@ -223,7 +232,32 @@ impl World {
             now: time::OffsetDateTime::now_utc(),
             uid: 1001,
         };
-        factoryctl::driver::claude_version_in(&sys)
+        factoryctl::driver::claude_version_in(&sys, Path::new(PROGRAM))
+    }
+    /// The `builds` row (0.4.0, #80) alone, with `in_progress` as the area in progress.
+    fn builds(&self, in_progress: Result<Option<String>, String>) -> (String, bool) {
+        let env = |_: &str| None;
+        let sys = Sys {
+            root: self.root.path(),
+            owner: nix::unistd::getuid().as_raw(),
+            users: &self.users,
+            runner: &self.runner,
+            env: &env,
+            now: time::OffsetDateTime::now_utc(),
+            uid: 1001,
+        };
+        let mut buf = Vec::new();
+        let failed = {
+            let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
+            factoryctl::doctor::service::builds_row(
+                &sys,
+                &self.cfg,
+                &|| in_progress.clone(),
+                &mut r,
+            );
+            r.failed()
+        };
+        (String::from_utf8(buf).unwrap(), failed)
     }
     fn rows_on(&self, sys: &Sys) -> (String, bool) {
         let mut buf = Vec::new();
@@ -248,8 +282,9 @@ fn dirs(root: &Path, p: &str) {
     }
 }
 
-const ROWS: [&str; 11] = [
-    "one build",
+const ROWS: [&str; 12] = [
+    "builds apart",
+    "server lock",
     "units",
     "socket",
     "template",
@@ -638,49 +673,61 @@ fn tool_group_writable_fails() {
     assert_fail(&out, "tools", &["/usr/bin/git", "writable"]);
 }
 
-/// Only a tested version passes the row, equal as a string; any other, older or newer, fails
-/// with the install line. A record left by 0.1.0's `accept claude-version` is ignored and named
-/// with a `!`.
+/// The row reads the build's own program (0.4.0, #86), not `/usr/bin/claude`: it passes only when
+/// that program reports the build's `claude_version`, equal as a string; any other, older or
+/// newer, fails naming both, the program and the step that unpacks it. A record left by 0.1.0's
+/// `accept claude-version` is ignored and named with a `!`.
 #[test]
-fn claude_old_fails() {
-    let install = format!(
-        "sudo apt install claude-code={}",
-        factoryctl::claude_version::newest().apt
-    );
+fn claude_version_row_reads_the_builds_program() {
+    let unpack = "factoryctl setup m39";
     let mut w = World::new();
     w.claude("2.1.200 (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(failed);
-    assert_fail(&out, "claude version", &["2.1.200", "2.1.330", &install]);
+    assert_fail(
+        &out,
+        "claude version",
+        &["2.1.200", "2.1.330", PROGRAM, unpack],
+    );
 
     w.claude("2.1.330 (Claude Code)\n");
     let (out, _) = w.rows();
     assert_pass(&out, "claude version");
+    assert!(
+        out.lines()
+            .any(|l| l == format!("✓ claude version: 2.1.330 ({PROGRAM})")),
+        "{out}"
+    );
     assert!(!out.contains("! claude version"), "{out}");
+    // The server's /usr/bin/claude is not asked its version: only the build's program is.
+    assert!(
+        !w.runner
+            .calls()
+            .iter()
+            .any(|c| c == "/usr/bin/claude --version"),
+        "{:?}",
+        w.runner.calls()
+    );
 
-    // Newer than the tested version: a failure, naming the install line, not acceptance.
+    // Newer than the build's version: a failure, not acceptance.
     w.claude("2.1.400 (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(failed, "{out}");
-    assert_fail(
-        &out,
-        "claude version",
-        &["2.1.400", "2.1.330", &install, "apt-mark hold claude-code"],
-    );
+    assert_fail(&out, "claude version", &["2.1.400", "2.1.330", unpack]);
     assert!(!out.contains("accept claude-version <"), "{out}");
 
     // An old acceptance record for it: still a failure, and a `!` naming the record.
     w.file("/etc/factoryctl/claude-version/m39", "2.1.400\n", 0o644);
     let (out, failed) = w.rows();
     assert!(failed, "{out}");
-    assert_fail(&out, "claude version", &["2.1.400", &install]);
+    assert_fail(&out, "claude version", &["2.1.400"]);
     assert!(
         out.lines().any(|l| l.starts_with("! claude version: ")
             && l.contains("/etc/factoryctl/claude-version/m39")
             && l.contains("ignored")),
         "{out}"
     );
-    // With the tested version the row passes, and the `!` stays until the record goes.
+    // With the build's version the row passes, and the `!` stays until the record goes.
     w.claude("2.1.330 (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(!failed, "{out}");
@@ -698,30 +745,22 @@ fn claude_old_fails() {
 }
 
 /// A pre-release goes through the real parsing to the exact match: doctor's row, and the
-/// driver's probe (`run`'s and the driver's check), name it, the tested list and the install line.
+/// driver's probe (`run`'s and the driver's check), name it.
 #[test]
 fn claude_pre_release_is_named() {
-    let list = factoryctl::claude_version::tested_list();
-    let install = factoryctl::claude_version::install_line();
     let mut w = World::new();
     w.claude("2.1.331-beta (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(failed, "{out}");
-    assert_fail(&out, "claude version", &["2.1.331-beta", &list, &install]);
+    assert_fail(&out, "claude version", &["2.1.331-beta", "2.1.330"]);
     let got = w.driver_probe();
     assert_eq!(got, Ok(Some("2.1.331-beta".to_string())));
-    let e = factoryctl::claude_version::allowed("2.1.331-beta").unwrap_err();
-    assert!(
-        e.contains("2.1.331-beta") && e.contains(&list) && e.contains(&install),
-        "{e}"
-    );
 }
 
-/// An answer that is no version, or nothing at all, still fails, naming the install line; never
-/// a pass.
+/// An answer that is no version, or nothing at all, still fails, naming the step that unpacks
+/// the build's version; never a pass.
 #[test]
 fn claude_not_a_version_fails() {
-    let install = factoryctl::claude_version::install_line();
     for answer in ["Claude Code\n", "latest\n", "\n", "   \n", ""] {
         let mut w = World::new();
         w.claude(answer);
@@ -729,29 +768,82 @@ fn claude_not_a_version_fails() {
         w.file("/etc/factoryctl/claude-version/m39", "99.0.0\n", 0o644);
         let (out, failed) = w.rows();
         assert!(failed, "{answer:?}: {out}");
-        assert_fail(&out, "claude version", &[&install]);
+        assert_fail(&out, "claude version", &["factoryctl setup m39"]);
         assert!(!out.contains("✓ claude version"), "{answer:?}: {out}");
         assert!(out.contains("! claude version: "), "{answer:?}: {out}");
         if let Ok(Some(v)) = w.driver_probe() {
-            assert!(
-                factoryctl::claude_version::allowed(&v).is_err(),
-                "{answer:?}"
-            );
+            assert_ne!(v, "2.1.330", "{answer:?}");
         }
     }
 }
 
-/// A copy of Claude Code at /usr/local/bin/claude (where 0.1.0's step put it): a `!`, since the
-/// session's `PATH` puts /usr/local/bin first (review R1-17). A link there counts too.
+/// A tested version that is not unpacked: a `✗` naming the program and the step, and the
+/// driver's probe fails (the session stops `claude_version`, tests/driver_loop.rs).
 #[test]
-fn local_bin_claude_warns() {
+fn claude_not_installed_fails() {
+    let w = World::new();
+    fs::remove_file(w.at(PROGRAM)).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(
+        &out,
+        "claude version",
+        &[PROGRAM, "was not run", "factoryctl setup m39"],
+    );
+    assert!(w.driver_probe().is_err());
+    assert!(w.runner.calls().iter().all(|c| !c.contains("--version")));
+}
+
+/// A program the build user could write (not root's, or writable by group or others, or a
+/// folder on its way so): refused, never run, by doctor and the driver's probe alike.
+#[test]
+fn claude_program_writable_refused() {
+    for (path, mode) in [
+        (PROGRAM, 0o775),
+        (PROGRAM, 0o757),
+        ("/opt/factoryctl/claude/2.1.330/usr/bin", 0o777),
+        ("/opt/factoryctl/claude/2.1.330", 0o775),
+        ("/opt/factoryctl/claude", 0o777),
+    ] {
+        let w = World::new();
+        w.chmod(path, mode);
+        let (out, failed) = w.rows();
+        assert!(failed, "{path}: {out}");
+        assert_fail(
+            &out,
+            "claude version",
+            &[PROGRAM, "writable", "factoryctl setup m39"],
+        );
+        let e = w.driver_probe().unwrap_err();
+        assert!(e.contains("writable"), "{path}: {e}");
+        assert!(w.runner.calls().iter().all(|c| !c.contains("--version")));
+    }
+}
+
+/// `/usr/bin/claude` missing (0.4.0, choice 5): a `✗`, since the unit binds the build's program
+/// over it and systemd would make it; the driver's probe fails too, naming it.
+#[test]
+fn usr_bin_claude_missing_fails() {
+    let w = World::new();
+    fs::remove_file(w.at("/usr/bin/claude")).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "tools", &["/usr/bin/claude", "binds", "claude-code"]);
+    let e = w.driver_probe().unwrap_err();
+    assert!(e.contains("/usr/bin/claude"), "{e}");
+}
+
+/// A copy of Claude Code at /usr/local/bin/claude (where 0.1.0's step put it): a `✗` since 0.4.0
+/// (choice 5), since the session's `PATH` puts /usr/local/bin first, before the build's program
+/// bound over /usr/bin/claude. A link there counts too.
+#[test]
+fn local_bin_claude_fails() {
     let w = World::new();
     w.dir("/usr/local/bin", 0o755);
     w.file("/usr/local/bin/claude", "x", 0o755);
     let (out, failed) = w.rows();
-    assert!(!failed, "{out}");
-    assert_pass(&out, "tools");
-    assert_warn(
+    assert!(failed, "{out}");
+    assert_fail(
         &out,
         "tools",
         &[
@@ -762,16 +854,17 @@ fn local_bin_claude_warns() {
     );
     std::fs::remove_file(w.at("/usr/local/bin/claude")).unwrap();
     std::os::unix::fs::symlink("/nowhere", w.at("/usr/local/bin/claude")).unwrap();
-    let (out, _) = w.rows();
-    assert_warn(&out, "tools", &["/usr/local/bin/claude"]);
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "tools", &["/usr/local/bin/claude"]);
 }
 
 #[test]
 fn claude_cannot_run_fails() {
     let mut w = World::new();
     w.runner.error(
-        "/usr/bin/claude --version",
-        "/usr/bin/claude did not finish in 15 s",
+        &format!("{PROGRAM} --version"),
+        &format!("{PROGRAM} did not finish in 15 s"),
     );
     let (out, _) = w.rows();
     assert_fail(&out, "claude version", &["did not finish in 15 s"]);
@@ -814,7 +907,7 @@ fn managed_other_command_fails() {
     assert_fail(
         &out,
         "managed settings",
-        &["hooks.PreToolUse", "\"/usr/bin/factoryctl guard\""],
+        &["hooks.PreToolUse", "\"/usr/bin/factoryctl guard m39\""],
     );
 }
 
@@ -1161,6 +1254,40 @@ fn settings_folder_other_entry_fails() {
 /// The server's own `/etc/claude-code/managed-settings.json`: a `!` when it still has the
 /// guard's hook or cannot be read, saying nothing is removed; nothing to say when it is missing
 /// or has no such hook.
+/// Choice 1 (0.4.0): the hook names the build. One naming another build, or the old form
+/// without a build (0.3.0's), fails the row, naming the command expected.
+#[test]
+fn managed_hook_naming_another_build_fails() {
+    for cmd in ["/usr/bin/factoryctl guard par", "/usr/bin/factoryctl guard"] {
+        let w = World::new();
+        w.managed(|v| hook(v)["command"] = cmd.into());
+        let (out, _) = w.rows();
+        assert_fail(
+            &out,
+            "managed settings",
+            &["\"/usr/bin/factoryctl guard m39\""],
+        );
+    }
+}
+
+/// The server's own file is looked at for any guard hook: 0.3.0's form without a build, and a
+/// hook naming any build.
+#[test]
+fn old_settings_sees_every_form_of_the_hook() {
+    for cmd in [
+        "/usr/bin/factoryctl guard",
+        "/usr/bin/factoryctl guard m39",
+        "/usr/bin/factoryctl guard par",
+    ] {
+        let w = World::new();
+        let mut v: serde_json::Value = serde_json::from_str(GOOD_MANAGED).unwrap();
+        hook(&mut v)["command"] = cmd.into();
+        w.file(SERVER_MANAGED, &v.to_string(), 0o644);
+        let (out, _) = w.rows();
+        assert_warn(&out, "old settings", &[SERVER_MANAGED, "guard's hook"]);
+    }
+}
+
 #[test]
 fn old_settings_rows() {
     let w = World::new();
@@ -1260,7 +1387,7 @@ fn managed_mcp_list_missing_fails() {
 #[test]
 fn unverified_programs_are_not_run() {
     for (program, row) in [
-        ("/usr/bin/claude", "claude version"),
+        (PROGRAM, "claude version"),
         ("/usr/bin/git", "git system config"),
         (SYSTEMCTL, "socket"),
     ] {
@@ -1493,37 +1620,153 @@ fn claude_link_rows() {
     assert!(session.is_err());
 }
 
-/// One build per server in this release: `one build` fails with a second config of any kind,
-/// naming both files and what to do; a `.bak` file and a `README` are not configs.
+/// Several builds installed (0.4.0, #80): `builds` lists every config in the builds' folder (a
+/// `.bak` file and a `README` are not configs) and passes with a second one beside this build's;
+/// a name that is not a build name fails it; this build's area in progress is a `!` (upgrade
+/// between areas), and so is one that cannot be told.
 #[test]
-fn one_build_row() {
+fn builds_row() {
     let w = World::new();
     w.file("/etc/factoryctl/builds/m39.toml.bak", "x", 0o644);
     w.file("/etc/factoryctl/builds/README", "x", 0o644);
-    let (out, failed) = w.rows();
-    assert_pass(&out, "one build");
+    let (out, failed) = w.builds(Ok(None));
     assert!(!failed, "{out}");
-    for (name, text) in [("par.toml", common::FIXTURE), ("bad.toml", "[x")] {
-        let w = World::new();
-        w.file(&format!("/etc/factoryctl/builds/{name}"), text, 0o644);
+    assert_eq!(
+        out.trim(),
+        "✓ builds: installed: m39; one build runs at a time"
+    );
+    // A second build installed, apart or not: listed (`builds apart` judges them).
+    let w = World::new();
+    w.file(
+        "/etc/factoryctl/builds/par.toml",
+        &common::par_text(w._cfg_dir.path()),
+        0o644,
+    );
+    let (out, failed) = w.builds(Ok(None));
+    assert!(!failed, "{out}");
+    assert_pass(&out, "builds");
+    assert!(out.contains("installed: m39, par;"), "{out}");
+    // A name that is not a build name.
+    let w = World::new();
+    w.file("/etc/factoryctl/builds/.par.toml", "x", 0o644);
+    let (out, failed) = w.builds(Ok(None));
+    assert!(failed, "{out}");
+    assert_fail(&out, "builds", &[".par.toml", "not a valid build name"]);
+    // An area in progress: a `!`, not a fail.
+    let w = World::new();
+    let (out, failed) = w.builds(Ok(Some("03".into())));
+    assert!(!failed, "{out}");
+    assert_warn(
+        &out,
+        "builds",
+        &[
+            "installed: m39",
+            "area 03 of build m39 is in progress",
+            "upgrade factoryctl between areas",
+        ],
+    );
+    let (out, failed) = w.builds(Err("no network".into()));
+    assert!(!failed, "{out}");
+    assert_warn(
+        &out,
+        "builds",
+        &[
+            "cannot be told (no network)",
+            "upgrade factoryctl between areas",
+        ],
+    );
+}
+
+/// The area in progress: the area `driver.json` names, unless it is built; GitHub is read only
+/// when there is one.
+#[test]
+fn area_in_progress_from_driver_json() {
+    use factoryctl::doctor::service::area_in_progress;
+    use factoryctl::state::{DriverStatus, Mode, StatePaths};
+    use std::cell::Cell;
+    use std::collections::BTreeSet;
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StatePaths {
+        dir: tmp.path().to_path_buf(),
+    };
+    let reads = Cell::new(0);
+    let built = || {
+        reads.set(reads.get() + 1);
+        Ok(BTreeSet::from(["01".to_string(), "02".to_string()]))
+    };
+    assert_eq!(area_in_progress(&paths, &built), Ok(None));
+    let write = |area: Option<&str>| {
+        DriverStatus {
+            run: "2026-12-25T10:00:00Z".into(),
+            mode: Mode::Background,
+            area: area.map(str::to_string),
+            session: None,
+            session_started: None,
+            last_exit: Some(0),
+            waiting: None,
+            wait_until: None,
+        }
+        .write(&paths)
+        .unwrap();
+    };
+    write(None);
+    assert_eq!(area_in_progress(&paths, &built), Ok(None));
+    assert_eq!(reads.get(), 0, "GitHub read with no area");
+    write(Some("02"));
+    assert_eq!(area_in_progress(&paths, &built), Ok(None));
+    write(Some("03"));
+    assert_eq!(area_in_progress(&paths, &built), Ok(Some("03".to_string())));
+    let failing = || Err("no network".to_string());
+    assert_eq!(
+        area_in_progress(&paths, &failing),
+        Err("no network".to_string())
+    );
+    fs::write(paths.status(), "not json").unwrap();
+    assert!(area_in_progress(&paths, &built).is_err());
+}
+
+/// Choice 8 (#85): `builds apart` reads every other config in the builds' folder and fails on
+/// each clash with the words `config::check_builds_apart` gives every caller, and on a config
+/// that cannot be read, naming it; a build apart from this one passes.
+#[test]
+fn builds_apart_row() {
+    let par_file = "/etc/factoryctl/builds/par.toml";
+    let mut w = World::new();
+    common::add_par_users(&mut w.users);
+    w.file(par_file, &common::par_text(w._cfg_dir.path()), 0o644);
+    let (out, _) = w.rows();
+    assert_pass(&out, "builds apart");
+    let n = common::clashes(w._cfg_dir.path()).len();
+    for i in 0..n {
+        let mut w = World::new();
+        let (name, text, edit, _) = common::clashes(w._cfg_dir.path()).swap_remove(i);
+        common::add_par_users(&mut w.users);
+        edit(&mut w.users);
+        w.file(par_file, &text, 0o644);
+        let want = factoryctl::config::check_builds_apart(
+            &w.cfg,
+            &[common::par_from(&text)],
+            Some(&w.users),
+        )
+        .unwrap_err();
         let (out, failed) = w.rows();
-        assert!(failed, "{out}");
-        assert_fail(
-            &out,
-            "one build",
-            &[
-                "several build configs",
-                "m39.toml",
-                name,
-                "one build per server in this release: move the others out of /etc/factoryctl/builds",
-            ],
+        assert!(failed, "{name}: {out}");
+        assert!(
+            out.lines().any(|l| l == format!("✗ builds apart: {want}")),
+            "{name}: no ✗ builds apart: {want}\nin:\n{out}"
         );
     }
-    // The config swapped for another's.
     let w = World::new();
-    fs::rename(w.at(CONFIG), w.at("/etc/factoryctl/builds/par.toml")).unwrap();
+    w.file(par_file, "[x", 0o644);
     let (out, _) = w.rows();
-    assert_fail(&out, "one build", &["par.toml", "not m39's"]);
+    assert_fail(
+        &out,
+        "builds apart",
+        &[
+            "/etc/factoryctl/builds/par.toml",
+            "every build config in /etc/factoryctl/builds is read, to keep the builds apart",
+        ],
+    );
 }
 
 #[test]
@@ -1571,4 +1814,55 @@ fn template_missing_advice() {
         &["could not tell whether a staged copy is waiting ("],
     );
     assert!(!out.contains("Make it"), "{out}");
+}
+
+/// Choice 3 (#80): the `server lock` row. Free, or held by this build's driver: passes. Held by
+/// another build: a `!` naming it, saying this build's run is refused until it ends. Not as the
+/// package's tmpfiles.d makes it (missing, a link, another group, no sticky bit): fails with how
+/// to make it again.
+#[test]
+fn server_lock_row() {
+    let w = World::new();
+    let lock = w.at(SERVER_LOCK);
+    let at = factoryctl::state::lock::ServerLockAt {
+        path: &lock,
+        owner: nix::unistd::getuid().as_raw(),
+        group: None,
+    };
+    let par = at.acquire("par").unwrap();
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    assert_warn(
+        &out,
+        "server lock",
+        &["build par is running; run m39 is refused until it ends"],
+    );
+    drop(par);
+    let own = at.acquire("m39").unwrap();
+    let (out, _) = w.rows();
+    assert_pass(&out, "server lock");
+    drop(own);
+    let hint = "sudo systemd-tmpfiles --create factoryctl.conf";
+    fs::remove_file(&lock).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "server lock", &["does not exist", hint]);
+    std::os::unix::fs::symlink(w.at("/etc/gitconfig"), &lock).unwrap();
+    let (out, _) = w.rows();
+    assert_fail(&out, "server lock", &["link", hint]);
+    fs::remove_file(&lock).unwrap();
+    w.file(SERVER_LOCK, "", 0o660);
+    w.chmod("/run/factoryctl-drivers", 0o770);
+    let (out, _) = w.rows();
+    assert_fail(&out, "server lock", &["sticky", hint]);
+    w.chmod("/run/factoryctl-drivers", 0o1770);
+    // Another group than factoryctl-drivers: checked as root can tell it.
+    let mut w = World::new();
+    let me = nix::unistd::getgid().as_raw();
+    w.users.groups.retain(|g| g.0 != "factoryctl-drivers");
+    w.users
+        .groups
+        .push(("factoryctl-drivers".into(), me + 1, vec!["driver".into()]));
+    let (out, _) = w.rows();
+    assert_fail(&out, "server lock", &["not factoryctl-drivers", hint]);
 }

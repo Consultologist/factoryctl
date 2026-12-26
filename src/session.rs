@@ -278,13 +278,14 @@ pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
 const CONTROL: &[u8] = b"factoryctl: ";
 
 /// The word a refusal by the root step begins with, `<word>: <text>`, when it is one the driver
-/// stops on with its own reason (0.2.0, Task 15, review M2): one build per server
-/// (`several_builds`), the build user's manager (`user_manager`), the groups the build user
+/// stops on with its own reason (0.2.0, Task 15, review M2): another build's config that cannot
+/// be read or clashes, or another build holding the server lock (`builds_clash`, 0.4.0, choice 9;
+/// `several_builds` before), the build user's manager (`user_manager`), the groups the build user
 /// shares with the driver user (`groups`), the tool's own config (`tool_config`, 0.3.0, #94), and
 /// a decision that could not be written to factoryctl's journal with `stop_on_write_failure =
 /// true` (`journal`, 0.3.0, #94). Any other refusal has no word.
 pub const REFUSAL_WORDS: [&str; 5] = [
-    "several_builds",
+    "builds_clash",
     "user_manager",
     "groups",
     "tool_config",

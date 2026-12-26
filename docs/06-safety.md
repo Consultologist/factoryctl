@@ -841,15 +841,19 @@ and push settings hide what a command does"); where a push goes, `git remote` in
 changes where a push goes"); or another configuration, home or git directory, `safe.bareRepository`
 included ("this points git at another configuration, home or git directory").
 
-**Every build on the server counts.** An edit tool sees the real path. It is checked against its
+**Every build it is given counts.** Since 0.2.0 the guard is given its own build's config alone
+(since 0.4.0 it reads no other file, [layer 5](#5-the-sessions-read-only-trusted-settings)), so in a
+session "every build" below is that one build; the rules for several configs, 0.1.0's, stay in the
+guard's engine and its table tests. An edit tool sees the real path. It is checked against its
 own build's full protected list and against every build's `**/` patterns. A build's root-anchored
 patterns apply to edits only inside that build's repositories. A Bash command is checked against the
 rules of every build, wherever it runs: base and integration branches, protected patterns
 (root-anchored and `**/`), `forbid_commands`, the Claude Code and git configuration paths and the
 session-socket folder. Shell text cannot tell reliably which repository a command touches, and the
-working folder is the session's own (it can `cd`). So one build's `forbid_commands` and
-root-anchored patterns apply to Bash commands everywhere on the server, and builds that share a
-server should agree on them.
+working folder is the session's own (it can `cd`). So the guard's `forbid_commands` and
+root-anchored patterns apply to a session's Bash commands wherever on the server they run. Since
+0.4.0 the guard reads only its own build's config, so each build's lists apply in its own sessions
+alone; builds sharing a server need not agree on them.
 
 **An edit tool's path is read in up to six ways,** and refused if any reading is protected or cannot
 be checked. The path as written and lexically cleaned (`..` applied without the file system) are each
@@ -1166,21 +1170,58 @@ changes to its copy vanish with it.
 
 Which build a session belongs to: until 0.1.0 the hook in managed settings was one for the whole
 server, so it could not carry `--build <build>`, and the guard applied the rules of **every**
-installed config. **Decided (decision 20, review R2-6; 0.2.0's Task 8):** the guard reads
-`FACTORYCTL_BUILD`, which the session unit sets, and applies that build's config alone; it refuses
-**every** call unless exactly one config is installed in `/etc/factoryctl/builds` and it is that
-build's: the variable missing (the hook runs only in sessions since Task 7) or naming another
-build, a second config (valid or not), or the running build's config moved out or swapped for
-another's. Applying the union would have left a session whose config was moved out guarded by
-another build's rules. Claude Code passes the session's environment to its hook processes: the hooks
-documentation says "A hook process inherits the parent environment, apart from the `OTEL_*`
-exporter variables …" (code.claude.com/docs/en/hooks, read 2026-12-02), and a run of Claude Code
-2.1.330 in a container, with no network and a stand-in API whose reply asked for one Bash call, had
-a PreToolUse hook see `FACTORYCTL_BUILD=m39` (2026-12-02). So **one build per server in this
-release**, and a config changes only when no build runs ([05](05-configuration.md)). The account
-rule across configs (E3): no account is the driver user of one config and the build user of
-another, and no build user is shared; the build user is never in `factoryctl-drivers` nor shares a
-group with the driver user, which `run` and the root step refuse at every session (R2-8).
+installed config. From 0.2.0 (decision 20, review R2-6; Task 8) the guard read `FACTORYCTL_BUILD`,
+which the session unit sets, and refused every call unless exactly one config was installed: one
+build per server. **Decided (the owner, 2026-12-22, 0.4.0, choices 1 and 2):** the managed settings
+are one file per build, mounted read-only in that build's sessions only (0.2.0, Task 7), so the
+build comes from them: **the managed hook's command names it,** `/usr/bin/factoryctl guard
+<build>` (written by `init settings <build>`, checked by the root step, `run` and `doctor`, which
+refuse a hook naming no build, another build, or a second guard hook). The guard takes exactly that
+one argument, a valid build name, and refuses (exit 2) before it reads the event when there is none,
+more than one, or a bad one. `FACTORYCTL_BUILD`, when set, must equal it (a session controls its own
+environment, so a valid name that differs is refused, and one that is not a valid name is refused
+without being repeated); unset is fine. **The guard reads only its own build's config,**
+`/etc/factoryctl/builds/<build>.toml` (`load_own`): it never lists the folder nor opens another
+build's file, so another build's config, bad, new or a FIFO, never changes or blocks a running
+session's guard (`other_builds_config_is_not_read`), and the read stays inside its 5-second deadline.
+A session that writes another build's name into its own `settings.json`, or a nested `claude` run
+under `env -u FACTORYCTL_BUILD`, does not change the guard's build: managed settings outrank the
+rest, and with `allowManagedHooksOnly` no user hook runs at all (Claude Code 2.1.330 as tested,
+[`reference/claude-code-notes.md`](../reference/claude-code-notes.md); a real nested `claude` under
+both is *to verify* in the server test). The running build's config moved out, swapped or made
+invalid under a running session refuses its every call, so a config changes only when no build runs
+([05](05-configuration.md)). An untested `[sessions] claude_version` makes the config fail to load,
+so the guard refuses every call: it fails closed.
+
+**Builds kept apart (Decided, the owner, 2026-12-22, 0.4.0, choice 8, #85).** Several configs may
+be installed. `run`, the root step, `doctor` and `init accounts` read every config and refuse, in
+one wording naming both configs, two builds that share an account, a group between one's build user
+and the other's driver user (`factoryctl-drivers` included), a folder or a repository; and one
+build's driver user that is another's build user (E3), by name or by user id. Within a build the
+build user is never in `factoryctl-drivers` nor shares a group with the driver user, which `run` and
+the root step refuse at every session (R2-8). Another config that cannot be read refuses as well, so
+an account clash is never missed: a session of build A stops before it starts, never in the middle
+(`builds_clash`, [04](04-commands.md#factoryctl-run-backgroundforeground-build---from-area)).
+
+**One build runs at a time (Decided, the owner, 2026-12-22, 0.4.0, choice 3, #80).** The package's
+`tmpfiles.d` makes `/run/factoryctl-drivers` `1770 root:factoryctl-drivers` (sticky, so no driver
+user can unlink another's file) and `server.lock` in it `0660 root:factoryctl-drivers`, without the
+creation-only `:`, so boot and every `systemd-tmpfiles --create` repair them. `run` takes the lock
+after its build's own, opening it without creating it and without following a link, and checks the
+folder by its path (a real folder, root's, sticky, nothing for others) and the file on the open
+descriptor (a plain file, root's, nothing for others). The build
+name it writes in the file is for display only. **The root step decides by the holder's user id:**
+for a `session` request, or one it cannot see, it reads `/proc/locks` for the file's device and
+inode and allows the session only while the build's own driver user's process holds the one
+exclusive `FLOCK` on it; another user holding it, nobody holding it, a holder it cannot tell (a line
+it cannot read that could be the file's, two holders, a pid it cannot read) or a lock not as the
+package makes it all refuse (`builds_clash`). An `update` or `doctor` request passes. The `+` step
+is not in the unit's private PID namespace, so it sees the holder's real process (seen in the
+container, systemd 259.9; *to verify* on the server). **Driver users of different builds are not
+trusted with each other:** each shares only the session sockets' group, in which each build's root
+step serves its own driver user alone, and the lock's folder. A driver user that holds the lock, or
+waits on it, can keep every other build from running: a denial of service, never a way into
+another build's sessions, state or tokens.
 
 ### 6. The tamper check (before every session)
 
@@ -1917,13 +1958,18 @@ the session's own). git, gh, ssh and gpg do not need them.
 #### The root step's decision
 
 **Decided (plan 3b build, 2026-11-23/24; plan 3c build, 2026-11-24).** It checks first that it
-runs as root, that `FACTORYCTL_BUILD` is set and the build's config loads, that factoryctl's own
+runs as root, that `FACTORYCTL_BUILD` is set and the build's config loads, that every other
+installed config loads and is apart from it (0.4.0, `builds_clash`, before anything is acted on),
+that factoryctl's own
 settings (`/etc/factoryctl/factoryctl.toml`, root's, [05](05-configuration.md#the-tools-own-settings))
 load (0.3.0, #94: otherwise `tool_config`, before anything is acted on), that whoever connected
 is the build's driver user or root (`SO_PEERCRED`; 0.2.0, Task 16, review B4: before anything is
 acted on, a pending accept request included), that the build user has a
 home, shares no group with the driver user, and neither lingers nor has a user manager (0.2.0, Task
-17, [above](#no-user-manager-no-system-bus-no-other-process-020-task-17)), and that every `read_only_binds` source and the template's path are root's all the way up
+17, [above](#no-user-manager-no-system-bus-no-other-process-020-task-17)), that the builds are
+still apart once the accounts are looked up by user id and group, that for a `session` request
+the build's own driver user holds the server lock (0.4.0, [above](#5-the-sessions-read-only-trusted-settings);
+both `builds_clash`), and that every `read_only_binds` source and the template's path are root's all the way up
 (each a refusal naming it); then it decides, in this order, the first that applies:
 
 | # | When | First line |

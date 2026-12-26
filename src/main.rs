@@ -26,12 +26,10 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     // The guard's command line never reaches clap: clap's --help and --version exit 0, which
     // Claude Code takes as an allow, and a panic while parsing would exit 101 (also an allow).
+    // Its one argument is its build, as the managed hook names it (0.4.0, choice 1).
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|a| a == "guard") {
-        return match args.next() {
-            None => factoryctl::guard::guard_main(),
-            Some(_) => factoryctl::guard::refuse_arguments(),
-        };
+        return factoryctl::guard::guard_entry(&args.collect::<Vec<_>>());
     }
     // Nor does the session service's: its root step's exit 0 lets the session start, and its
     // first line must be a control line, so `--help` or a parse error must never answer it. This
@@ -50,8 +48,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let result: Result<(), String> = match cli.command {
-        // Unreachable in practice: a guard command line is handled above, before clap.
-        Some(Command::Guard) => return factoryctl::guard::guard_main(),
+        // Unreachable in practice: a guard command line is handled above, before clap. Refused:
+        // no build was named.
+        Some(Command::Guard) => return factoryctl::guard::guard_entry(&[]),
         Some(Command::Add { mode }) => {
             let cmd = match mode {
                 AddMode::Area { build, id } => add::AddCommand::Area { build, id },
@@ -359,6 +358,7 @@ fn main() -> ExitCode {
         Some(Command::List { json }) => list::run(
             std::path::Path::new(factoryctl::guard::CONFIG_DIR),
             &|cfg| commands::lock_dir_for(cfg, &SystemMeta),
+            factoryctl::state::lock::ServerLockAt::installed(),
             &commands::current_user(),
             json,
             stdout,
@@ -385,6 +385,7 @@ fn main() -> ExitCode {
                         lock_dir: &dir,
                         notifier: &factoryctl::notify::NoNotify,
                         now: time::OffsetDateTime::now_utc(),
+                        server_lock: factoryctl::state::lock::ServerLockAt::installed(),
                     }
                     .driver_running()
                 });
@@ -426,6 +427,7 @@ fn with_env(build: &str, f: impl FnOnce(&Env) -> Result<(), String>) -> Result<(
         lock_dir: &lock_dir,
         notifier: notifier.as_ref(),
         now: time::OffsetDateTime::now_utc(),
+        server_lock: factoryctl::state::lock::ServerLockAt::installed(),
     })
 }
 
