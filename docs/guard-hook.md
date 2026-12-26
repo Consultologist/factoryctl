@@ -138,7 +138,13 @@ one of the checks before each release ([below](#the-release-check-a-real-session
 Claude Code version goes on factoryctl's tested list (`factoryctl version`) only once those checks
 have run on it; no other version runs, and there is no check here for the owner to make before
 accepting one (`accept claude-version` is off since 0.2.0,
-[04](04-commands.md#factoryctl-accept-claude-version-build)).
+[04](04-commands.md#factoryctl-accept-claude-version-build)). Since 0.4.0 each build runs its own
+version of those, `[sessions] claude_version` ([05](05-configuration.md#sessions)).
+
+**After an upgrade from 0.3.0** the build's file still holds 0.3.0's hook, `/usr/bin/factoryctl
+guard` without a build, which the root step, `run` and `doctor` refuse: run `sudo factoryctl init
+settings <build>` for every build before its first session
+([08](08-distribution.md#upgrading-from-030-to-040)).
 
 ## The release check: a real session refused
 
@@ -152,6 +158,12 @@ FACTORYCTL_REAL_TOKEN=<file holding a token from claude setup-token> \
 FACTORYCTL_REAL_CLAUDE=<the claude binary of the version to list> \
     tests/container/run.sh
 ```
+
+Since 0.4.0 (#86) the binary is copied to the build's own program,
+`/opt/factoryctl/claude/2.1.330/usr/bin/claude`, which the session unit binds over `/usr/bin/claude`,
+so the container's build (`[sessions] claude_version = "2.1.330"`) runs it. The script names
+2.1.330: a binary of another version is refused by the wrapper's version check until the script's
+version and the config's are changed with it.
 
 It passes only when, in one session of the container's build, a push to the base branch and an
 edit of the runbook each come back as `PreToolUse:<tool> hook error: <the guard's reason>` and the

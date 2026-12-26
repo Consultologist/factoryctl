@@ -33,16 +33,47 @@ itself. The other ways were weighed and not chosen:
 
 A plain account with no sudo is the simplest of the three and gives the least away.
 
-**One build per server in this release (Decided, the owner, 2026-12-01, decision 2; 0.2.0's Task
-8).** `/etc/factoryctl/builds` holds one config: with a second, `run` stops (exit 3), the root
-step refuses every session, the guard refuses every call and `doctor` fails `one build`
-([05](05-configuration.md)). **A config changes only when no build runs.** Across configs (E3), an
-account is never the driver user of one and the build user of another, and no build user is
-shared; and the build user is never in `factoryctl-drivers` nor shares a group with `<driver>`
-(the primary groups included): `run` and the root step refuse it at every session, naming the
-`sudo gpasswd -d` that ends it (R2-8). The driver reads the checkouts through the ACL below, never
-through a group. Several builds on one server are a later release's
-([`TODO/2026-12-01-several-builds.md`](../TODO/2026-12-01-several-builds.md)).
+**Several builds, a pair of users each (Decided, the owner, 2026-12-22, 0.4.0, #80, #85; 0.2.0 to
+0.3.0 allowed one config per server).** `/etc/factoryctl/builds` may hold several configs, and one
+build runs at a time ([05](05-configuration.md)). **Each build has its own pair: a driver user and
+a build user, never shared** with another build, and one build's driver user is never another's
+build user; a build user shares no group with another build's driver user. `run`, the root step,
+`doctor` (`builds apart`) and `init accounts` refuse otherwise, naming both configs. Within a build,
+the build user is never in `factoryctl-drivers` nor shares a group with `<driver>` (the primary
+groups included): `run` and the root step refuse it at every session, naming the `sudo gpasswd -d`
+that ends it (R2-8). The driver reads the checkouts through the ACL below, never through a group.
+**Driver users of different builds are not trusted with each other** (choice 3): each is in
+`factoryctl-drivers`, which opens the session sockets (each build's root step serves only its own
+driver user) and the server lock's folder, and nothing more; no driver user can read another's
+state. **Every build's config stays readable** by every driver user and build user (installed
+`0644`): each reads them all to keep the builds apart, and one it cannot read stops it
+(`builds_clash`). **A config changes only when no build runs.**
+
+**One driver token per build.** Each build's driver user holds its own driver token, a
+fine-grained token limited to that build's repositories ([below](#the-two-tokens-permissions)).
+factoryctl cannot tell two tokens apart, so this is documented, not checked: never copy one
+build's driver token to another.
+
+**A project's next build on the same pair.** factoryctl refuses a pair shared by two installed
+configs, but once the old config is removed it cannot tell that the users served an earlier build.
+Before a project's next build reuses the pair, with no build running, as `<admin>` (`setup` does not
+print these yet; deferred past 0.4.0, [`TODO/2026-12-25-0.4.0-plan-3-carried.md`](../TODO/2026-12-25-0.4.0-plan-3-carried.md)):
+
+1. Keep what you want from the old build first: its logs and state in `<driver>`'s `[paths] state`
+   folder (`<state>/<old build>/`), and its root step baseline in `/var/lib/factoryctl/<old build>/`.
+2. Remove the old build's files: its config (`/etc/factoryctl/builds/<old build>.toml`, moved out
+   of the folder), its units (`sudo systemctl disable --now factoryctl-session-<old build>.socket`,
+   then `/etc/systemd/system/factoryctl-session-<old build>.socket` and `…@.service`, and `sudo
+   systemctl daemon-reload`), its managed settings (`/etc/factoryctl/claude-code/<old build>/`),
+   its template (`/etc/factoryctl/templates/<old build>/`), its credentials
+   (`/etc/factoryctl/credentials/<old build>/`) and its baseline folder.
+3. As `<driver>`, remove `<state>/<old build>/`, and as `<builder>`, the old checkouts and
+   worktrees the new config does not name (the checkout, the worktrees folder, the content
+   checkouts).
+4. Replace the tokens and keys if the new build's repositories differ: the driver token and the
+   session token are limited to the old build's repositories, and the deploy keys belong to them.
+5. Then install the new build's config and follow `factoryctl setup <new build>`; `sudo factoryctl
+   doctor <new build>` checks each step.
 
 | Account | Purpose | Rights |
 |---|---|---|
@@ -186,6 +217,11 @@ RemoveIPC=yes
 PrivateDevices=yes
 # the whole system read-only, /home included; the session's home is its own empty tmpfs
 ProtectSystem=strict
+# this build's own managed settings, over the server's (0.2.0, Task 7)
+BindReadOnlyPaths=/etc/factoryctl/claude-code/<build>:/etc/claude-code
+# this build's own Claude Code ([sessions] claude_version), read-only over the package's program,
+# so a nested claude is the same; no "-": a missing program stops the session (0.4.0, #86)
+BindReadOnlyPaths=/opt/factoryctl/claude/<version>/usr/bin/claude:/usr/bin/claude
 TemporaryFileSystem=/home/<builder>:mode=0700,uid=<builder uid>,gid=<builder gid>
 # one line per [home] binds folder
 BindPaths=/home/<builder>/Projects
@@ -756,7 +792,10 @@ GitHub still deletes the branch after the merge.
 
 Both are fine-grained tokens of a machine account, never the owner's (question 25). For each:
 the resource owner is the organisation, repository access is **Only select repositories** with
-only the build's repositories (its content repositories too), and there is an expiry date.
+only the build's repositories (its content repositories too), and there is an expiry date. With
+several builds installed (0.4.0), **each build has its own two tokens**, limited to its own
+repositories: two builds never share a repository, so one build's driver token cannot merge in
+another's ([above](#accounts); documented, not checked).
 
 | Permission | Session token | Driver token | Why |
 |---|---|---|---|
@@ -821,11 +860,39 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   leaves it (seen in a container, apt 3.2.1, 2026-12-03,
   [notes](../reference/claude-code-notes.md)); after any deliberate change, hold it again with
   `sudo apt-mark hold claude-code`. A newer Claude Code runs only
-  with a factoryctl release that lists it; `run`, `doctor` and the driver before every session
-  refuse any other, naming the commands. Remove a copy left at `/usr/local/bin/claude` by 0.1.0's
-  step (`doctor`'s `tools` row shows a `!`): the session's `PATH` finds it first.
-- **One program for the whole server:** anything else that runs `claude` (another build tool, the
-  admin's own account) gets the same version. Change it only when nothing uses it, between builds.
+  with a factoryctl release that lists it. Remove a copy left at `/usr/local/bin/claude` by 0.1.0's
+  step (since 0.4.0 `doctor`'s `tools` row fails on it): the session's `PATH` finds it first.
+  `/usr/bin/claude` stays for whoever else uses the server, and must be there: each build's
+  session unit binds its own version over it, and systemd would make a missing one.
+- **A version per build, unpacked under `/opt/factoryctl/claude/` (Decided, the owner, 2026-12-22,
+  0.4.0, #86, choices 4 to 6).** Each build names its version, `[sessions] claude_version`
+  ([05](05-configuration.md#sessions)), one this factoryctl lists. Each version is unpacked from
+  Anthropic's package into `/opt/factoryctl/claude/<version>/`, root's and not writable by group or
+  others; the package (2.1.330-1, read on the server on 2026-12-25) holds one program,
+  `usr/bin/claude`, a single file and no link, and its copyright file. `setup <build>`'s step 7
+  prints the commands, one block per version, naming the builds that use it (the build's own, then
+  every other installed build's): `apt-get download claude-code=<apt version>` in a temporary
+  folder (apt checks the repository's signature as for `apt install`), `dpkg-deb -x`, a copy into
+  `/opt/factoryctl/claude/<version>/`, `chown -R root:root`, `chmod -R go-w`, the program `0755`.
+  Each build's session unit binds `/opt/factoryctl/claude/<version>/usr/bin/claude` read-only over
+  `/usr/bin/claude` ([the unit](#the-session-service)), so every `claude` a session runs, by name
+  or by path, a nested one too, is the build's (seen in the container with a stand-in program; a
+  real nested `claude`, and that it cannot update itself under the read-only bind, are *to verify*
+  in the server test). `run`, the driver before every session and `doctor` run the build's program
+  for its version (only once it is root's along its whole path), and the wrapper runs `/usr/bin/claude
+  --version` inside the unit; any other version, a tested one too, is refused, naming
+  `factoryctl setup <build>`. Two builds may run different versions, one at a time.
+- **Changing a build's version** is a config edit, the new version unpacked, then `sudo factoryctl
+  init units <build>` and `sudo systemctl daemon-reload`, **between runs, before the next `run`**
+  (between areas is best: each `session_started` names the version, so the logs show where it
+  changed). A unit left for the old version is found by `doctor`'s `units` row, and by the
+  wrapper's version check at the next session, which then counts as a failed session rather than
+  a clean stop.
+- **Other accounts:** an account the admin uses by hand, such as a planning account for attended
+  sessions, is not managed by factoryctl, and the tested-versions rule does not apply to it: it
+  keeps the package's `/usr/bin/claude`, or runs an unpacked version by its full path,
+  `/opt/factoryctl/claude/<version>/usr/bin/claude`. Change the package's version only when nothing
+  uses it.
 - **Logged in with the subscription,** through a long-lived token from `claude setup-token` in the
   credentials folder (since plan 3c, [above](#the-sessions-home-and-its-credentials)), given to
   `claude` as `CLAUDE_CODE_OAUTH_TOKEN`. With it, Claude Code 2.1.333 (the stand-in, 2026-12-01)
@@ -888,9 +955,9 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   so it goes in the managed settings' `env`) stops Claude Code's background updates, and plugins'
   too. A Claude Code update mid-build can change the hook's event format, so updating is a step
   between builds, followed by `factoryctl doctor`; since 0.2.0 only the Claude Code versions
-  this factoryctl was tested with run: any other, newer or older, is refused by `run` and
-  `doctor`, and before every session, naming `sudo apt install claude-code=<version>` then
-  `sudo apt-mark hold claude-code` (`accept claude-version` is off,
+  this factoryctl was tested with run, and since 0.4.0 each build's own: any other is refused by
+  `run` and `doctor`, before every session and inside the unit, naming `factoryctl setup <build>`
+  (`accept claude-version` is off,
   [04](04-commands.md#factoryctl-accept-claude-version-build)). Managed `requiredMinimumVersion` and
   `requiredMaximumVersion` can also pin the version Claude Code agrees to start with (**Proposed**:
   pin to the version factoryctl was tested with). Claude Code installed from a package manager does

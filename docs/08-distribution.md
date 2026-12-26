@@ -302,6 +302,19 @@ then upgrade, and start the builds again. The 0.1.0 package has no such check: t
 0.1.0 is checked by the new package's `preinst`, so it applies already. The release's changelog entry
 repeats this.
 
+**Between areas, and every build (0.4.0).** An area can last days, and the upgrade is refused while
+a driver runs, so upgrade between areas: since 0.4.0 `doctor`'s `builds` row is a `!` while the
+build has an area in progress (the area its `driver.json` names, not yet built). Each build's
+`doctor` sees only its own build's area, since one driver user cannot read another's state: before
+an upgrade, run `sudo factoryctl doctor <build>` for every installed build.
+
+**A release that drops a tested Claude Code version** (0.4.0, #86): a build whose `[sessions]
+claude_version` the new release does not list has a config that no longer loads, so its guard
+refuses every call and every other build stops (`builds_clash`, naming that config) until it names
+a version the release lists. Read the release's notes, and change such a build's version first
+([below](#upgrading-from-030-to-040), "Changing a build's Claude Code version later"). factoryctl
+does not warn of it before the upgrade yet.
+
 ### Upgrading from 0.1.0 to 0.2.0
 
 0.2.0 changes what a build's config, its template and the server must hold. A 0.1.0 server that is
@@ -316,7 +329,8 @@ changelog entry (`/usr/share/doc/factoryctl/changelog.Debian.gz`) repeats them.
    refuses the upgrade while a `run`, a `session` or an active session unit is found.
 2. **One build's config per server.** 0.2.0 runs only the build whose config is the only file in
    `/etc/factoryctl/builds` (`several_builds`; `doctor`'s `one build` row): move the others' configs
-   out of the folder (keep them elsewhere).
+   out of the folder (keep them elsewhere). (0.2.0 to 0.3.0 only: 0.4.0 allows several again, kept
+   apart, one running at a time.)
 3. **Rename `[doctor] checks`.** 0.2.0 refuses a check whose name is not 1 to 40 characters of
    `a-z`, `0-9` and `-` (`playwright browser` becomes `playwright-browser`), that takes one of
    factoryctl's own row names (`claude login`, `gh login`, `signing`, `organisation policy`), or that
@@ -598,14 +612,17 @@ Then start the build.
 
 ### Upgrading from 0.3.0 to 0.4.0
 
-**Not released yet:** this section is written as 0.4.0 is built (plan 2 merged; the release's own
-plan adds the version, the changelog entry and the package test `upgrade_from_0_3_0`). The config's
-format stays 3 and the tool's 1: the new keys are optional in the files, but the sessions need an
-effort level from one of them. Until steps 2 and 3 are done the build is refused, never unguarded.
-Steps 1, 4 and 5 are not refused: without step 1 `doctor`'s `environments` row warns (`!`), and
-steps 4 and 5 are not checked, so do them before the first run. With
-**no build running** ([stop every build](#upgrading-stop-every-build-first)), after `sudo apt
-update && sudo apt install factoryctl`, in this order:
+**Not released yet:** this section is written as 0.4.0 is built (plans 1 to 3; the release's own
+plan sets the version and the changelog entry; the package test's `upgrade_from_0_3_0` checks the
+steps below that it can). The config's format stays 3 and the tool's 1, but a build's config now
+needs `[sessions] claude_version`, and the sessions need an effort level from the build's config or
+the tool's. Until steps 2 to 5 are done the build is refused, never unguarded: a config without
+`claude_version` does not load, so `run`, `doctor`, `setup` and the session service refuse it and
+its guard refuses every call; 0.3.0's managed hook names no build, so the root step refuses every
+session and `run` and `doctor` refuse it. Steps 1, 6 and 7 are not refused: without step 1
+`doctor`'s `environments` row warns (`!`), and steps 6 and 7 are not checked, so do them before the
+first run. With **no build running** ([stop every build](#upgrading-stop-every-build-first)), after
+`sudo apt update && sudo apt install factoryctl`, in this order, for every installed build:
 
 1. **The driver token gets Environments: read** (#124), between runs, in the token's settings on
    GitHub (fine-grained, the build's repositories only; read-only, and neither token may write it,
@@ -629,7 +646,25 @@ update && sudo apt install factoryctl`, in this order:
    `doctor` refuse, naming both keys, and the session service refuses every session. A build's
    config is changed with `sudo factoryctl init config file <build> <file>`. An `[areas] branch`
    holding `/` is refused too (#121: it names the area's worktree folder).
-4. **Each build's runbook** (#121): the update before every session now makes the area's worktree,
+4. **The build's Claude Code version** (#86, choices 4 to 7): add `claude_version` to the build's
+   `[sessions]`, a version `factoryctl version` lists (`claude_version = "2.1.330"`; there is no
+   default, [05](05-configuration.md#sessions)), with `sudo factoryctl init config file <build>
+   <file>`. Without it the config is refused by name, pointing here. Then unpack that version under
+   `/opt/factoryctl/claude/`: `factoryctl setup <build>` prints the commands in its step 7, one
+   block per version, naming the builds that use it, so two builds on one version unpack it once
+   ([07](07-build-server.md#claude-code)). The package's `/usr/bin/claude` stays, and must be there:
+   each build's unit binds its own version over it. Remove any `/usr/local/bin/claude` (0.1.0's
+   step): `doctor`'s `tools` row now fails on it. Until the program is unpacked, `run`, the driver
+   and `doctor` stop with `claude_version`, naming `factoryctl setup <build>`.
+5. **Each build's managed settings and units** (#80, #86), before its first session: `sudo
+   factoryctl init settings <build>` writes the managed hook naming the build, `/usr/bin/factoryctl
+   guard <build>`, in place of 0.3.0's (the root step, `run` and `doctor` refuse a hook naming no
+   build); `sudo factoryctl init units <build>`, then `sudo systemctl daemon-reload`, writes the
+   session unit with its new line, `BindReadOnlyPaths=/opt/factoryctl/claude/<version>/usr/bin/claude:/usr/bin/claude`.
+   Each shows the difference and asks. Until `init units`, `doctor`'s `units` row fails, and a
+   session runs the package's `/usr/bin/claude`, only if it reports the build's version (the
+   wrapper refuses it otherwise).
+6. **Each build's runbook** (#121): the update before every session now makes the area's worktree,
    and the session starts in it. A runbook from 0.3.0's skeleton has a step "Make the worktree"
    (`git worktree add --no-track -b …`): remove it, and say instead that the session starts in the
    area's worktree, `<worktrees>/<area branch>`, and works only inside it (`factoryctl runbook
@@ -637,16 +672,19 @@ update && sudo apt install factoryctl`, in this order:
    on the base branch, so the owner commits the change there before the first run. A session that
    still runs the old step finds the worktree there and its `git worktree add` fails; the prompt
    tells it the step is already done.
-5. **The session template's trust** (#121): sessions start in `<worktrees>/<area branch>`, not in
+7. **The session template's trust** (#121): sessions start in `<worktrees>/<area branch>`, not in
    the checkout. Add `projects.<worktrees>.hasTrustDialogAccepted = true` beside the checkout's in
    the template's `.claude.json`: `factoryctl stage config <build>`, the edit in the staged copy,
    then `factoryctl accept config <build>` (setup's template step says so). Whether `claude -p`
    needs a trusted folder at all, and whether trusting `<worktrees>` covers each worktree under it,
    is *to verify* in the server test before the release.
-6. **`sudo factoryctl doctor <build>`**: every row passes. New: `workflow writes` (#131; advisory,
+8. **`sudo factoryctl doctor <build>`**: every row passes. New: `workflow writes` (#131; advisory,
    `run` does not check it); `journal socket` now covers the varlink socket; `config` names the
    effort level; `environments` warns where the token lacks Environments: read; `stop file` shows a
-   stop naming an area as a `!`.
+   stop naming an area as a `!`; `builds` (replacing `one build`: the installed builds, a `!` while
+   this build has an area in progress), `builds apart` and `server lock` (#80, #85); `claude
+   version` reads the build's own program; `tools` fails on a missing `/usr/bin/claude` or any
+   `/usr/local/bin/claude`.
 
 **A build under way.** A worktree made by a 0.3.0 session is of the same shape as the update's
 (`git worktree add`, an absolute `gitdir:` line), so the update finds it and leaves it, or
@@ -655,10 +693,24 @@ integration branch lacks and its branch not on GitHub (*to verify* on the
 server: a worktree made under 0.3.0 found and used). A worktree the update cannot use stops the run
 (`worktree`) before the session is counted.
 
-**Going back to 0.3.0** refuses what 0.4.0 added: 0.3.0 refuses `[sessions] effort` in the build's
-config and the `[sessions]` table in `factoryctl.toml` as unknown keys, and a stop file holding
-`session after <area>` or `area after <area>` as one it cannot read. Remove them first (`stop clear
-<build>` for the stop), and put `--effort` back in `claude_args` if it is wanted.
+**A second build** (#80, #85): once the first build runs on 0.4.0, another may be installed
+beside it, with its own pair of accounts, folders, repositories and tokens
+([07](07-build-server.md#accounts)); `init config` refuses one that clashes. One build runs at a
+time: a second `run` is refused, naming the build that holds the server lock, until it ends.
+
+**Changing a build's Claude Code version later** (choice 6): edit `[sessions] claude_version`,
+unpack the new version (`factoryctl setup <build>`), then `sudo factoryctl init units <build>` and
+`sudo systemctl daemon-reload`, **between runs, before the next `run`**, best between areas. A unit
+left for the old version is found by `doctor`'s `units` row; found only at the next session, by the
+wrapper's version check, it costs a counted failed session rather than a clean stop. Each
+`session_started` names the version, so the logs show where it changed.
+
+**Going back to 0.3.0** refuses what 0.4.0 added: 0.3.0 refuses `[sessions] effort` and
+`[sessions] claude_version` in the build's config and the `[sessions]` table in `factoryctl.toml`
+as unknown keys, a managed hook naming the build (0.3.0's root step wants `/usr/bin/factoryctl
+guard` alone, so `init settings` again), a stop file holding `session after <area>` or `area after
+<area>` as one it cannot read, and any second config in `/etc/factoryctl/builds`. Remove them first
+(`stop clear <build>` for the stop), and put `--effort` back in `claude_args` if it is wanted.
 
 #### What changes, nothing to do
 
@@ -673,4 +725,15 @@ config and the `[sessions]` table in `factoryctl.toml` as unknown keys, and a st
 - **New stop reason** `worktree` (#121): the update could not make or refresh the area's worktree,
   or it is not there after the update.
 - **`session_started`** names the effort level and where it came from; the session's log holds the
-  same words, the session service's line before Claude Code's own.
+  same words, the session service's line before Claude Code's own. Since plan 3 it also names the
+  build's Claude Code version (`claude_version`, #86), and the session's log starts with what the
+  update before it said about the area's worktree.
+- **Several builds installed** (#80, #85): `/etc/factoryctl/builds` may hold several configs, kept
+  apart; the stop reason `builds_clash` replaces `several_builds` (which older logs still show): a
+  config of another build that cannot be read or clashes, or another build holding the server lock
+  when the root step looks. The guard reads only its own build's config.
+- **The server lock** (#80): the package's `tmpfiles.d` now makes `/run/factoryctl-drivers` and
+  `server.lock` in it at every boot and every `systemd-tmpfiles --create` (the package's `postinst`
+  runs it). `list` ends with the build running on the server and lists a config it cannot read as
+  a row of its own; `status` names another build running; both carry `server_lock_held_by` in
+  JSON. `info <build>` names the build's Claude Code version and its program.

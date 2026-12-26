@@ -1,10 +1,12 @@
 #!/bin/sh
 set -e
 
-# On an upgrade (a reinstall is one too), refuse while any factoryctl driver or session runs:
-# the new guard refuses the old configs at once, and an old driver still in memory could start
-# new sessions under the old gate. This script changes nothing; on exit 1 dpkg leaves the
-# installed version as it was. A first install is not checked.
+# On an upgrade (a reinstall is one too), refuse while any factoryctl driver or session runs,
+# of any installed build (several may be installed since 0.4.0, one running at a time): the new
+# guard, started for every tool call, refuses at once a config the new version no longer reads,
+# and an old driver still in memory could start new sessions under the old gate. This script
+# changes nothing; on exit 1 dpkg leaves the installed version as it was. A first install is not
+# checked. Between areas is the admin's to choose (doctor's builds row warns, docs/08).
 
 say() { echo "$@" >&2; }
 

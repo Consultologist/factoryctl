@@ -26,25 +26,48 @@ skill's choices comes from `[sessions] stop_on_skill_choice`
 ([06](06-safety.md)). factoryctl's own settings, the same for every build, are in a file of their
 own ([below](#the-tools-own-settings)).
 
-**One build per server in this release (Decided, the owner, 2026-12-01, decision 2; 0.2.0's
-Task 8).** `/etc/factoryctl/builds` holds **one** config, counted as every loader counts
-them: each `*.toml` (a `.bak` file or a `README` is not a config; a hidden `*.toml` is refused).
-With a second, valid or not, `run` stops before any session (exit 3, `several_builds`), the root
-step refuses every session, the guard refuses every call, `doctor` fails its `one build` row, and
-`init` refuses to work on a build beside another's config ([04](04-commands.md#factoryctl-init-config-askfile-units-credentials-settings)).
+**Several builds installed, one running at a time (Decided, the owner, 2026-12-22, 0.4.0, #80,
+#85; 0.2.0 to 0.3.0 allowed one config per server).** `/etc/factoryctl/builds` may hold several
+configs, counted as every loader counts them: each `*.toml` (a `.bak` file or a `README` is not a
+config; a hidden `*.toml` is refused). One build runs at a time, through a server lock
+([04](04-commands.md#factoryctl-run-backgroundforeground-build---from-area)).
+
+**Builds apart (choice 8).** Two builds share no account, no group between one's build user and the
+other's driver user, no folder and no repository. Refused across configs: a build user or driver
+user shared by two builds; one build's driver user as another's build user (by name, and by user id
+where the accounts can be looked up); a build user sharing a group with another build's driver user,
+`factoryctl-drivers` included; overlapping folders (one inside the other: the checkout, the worktrees
+folder, the content checkouts, the template, the home's binds); the same main repository; and a
+repository shared by two builds, main or content (GitHub's names, letter case ignored). `run`, the
+root step, `doctor` (row `builds apart`) and `init accounts` refuse with the same words, naming both
+configs and the keys, never a user name: "the configs A.toml and B.toml clash: … change one of the
+two configs".
+
+**Every config must be readable, and load.** `run`, the root step, the session's wrapper, `doctor`,
+`init` and `add` read every config in the folder to keep the builds apart, so another build's config
+that cannot be read or does not load stops every other build: `run` exits 3, a running driver stops
+before its next session with `builds_clash`, naming the file. Configs are installed `0644` by
+`init`; one made unreadable to the driver user or the build user (`0600 root`, for one) does this.
+**The guard is the exception (choice 2):** it reads only its own build's config, so another build's
+config, bad or new, never changes a running session's guard.
+
 **A config changes only when no build runs:** the guard applies the running session's own build's
-config alone, so a config moved out, swapped or added under a running session refuses its every
-call, and the driver stops for the owner before its next session. **The accounts across configs
-(E3):** an account is the driver user of one config or a build user of one, never both, and a build
-user is one build's alone; `init accounts` refuses otherwise, reading every config in the folder,
-so the rule holds when several builds return. Several builds on one server are a later release's
-(question 11, [`TODO/2026-12-01-several-builds.md`](../TODO/2026-12-01-several-builds.md)).
+config alone, so that build's config moved out or swapped under a running session refuses its every
+call, and the driver stops for the owner before its next session. A config is not added, removed or
+changed while another build runs either: a clash or an unreadable config found mid-run stops the
+running build (`builds_clash`).
+
+**A release that drops a tested Claude Code version** makes every config naming it fail to load:
+that build's guard refuses every call, and every other build stops with `builds_clash`, naming the
+config, until it names a version the release lists ([`[sessions]`](#sessions)). Read the release's
+notes before an upgrade. A warning before that happens is a later release's
+([`TODO/2026-12-25-0.4.0-plan-3-carried.md`](../TODO/2026-12-25-0.4.0-plan-3-carried.md)).
 
 ## Where the files live
 
 | File | Owner and mode | Holds |
 |---|---|---|
-| `/etc/factoryctl/builds/<build>.toml` | root, `0644` | the build's config, the folder's only one (one build per server in this release); written by `factoryctl init config ask` or `init config file` (plan 4b) |
+| `/etc/factoryctl/builds/<build>.toml` | root, `0644`, readable by every build's driver user and build user (each reads every config, as said above) | one build's config; several may be installed (0.4.0); written by `factoryctl init config ask` or `init config file` (plan 4b) |
 | `/etc/factoryctl/factoryctl.toml` | root, `0644`, not writable by group or others, nor its folders | **0.3.0, #94:** factoryctl's own settings, the same for every build: the session logs' limits and the journal's ([below](#the-tools-own-settings)); written by `sudo factoryctl init tool`. Read by `run` (before each clean-up again), the root step and `doctor`, so the driver user must be able to read it |
 | `/etc/systemd/journald@factoryctl.conf` | root, `0644` | **0.3.0, #94:** the journal namespace `factoryctl`'s settings, the stricter of `[journal]` and the server's own limits, written by `init tool` ([07](07-build-server.md#the-root-steps-record)) |
 | `/usr/lib/systemd/system/systemd-journald@factoryctl.socket.d/factoryctl.conf` | root, `0644`; the package's | **0.3.0, #94:** the namespace's sockets root's alone (`SocketMode=0600`) and kept open (`StopWhenUnneeded=no`) |
@@ -67,6 +90,8 @@ so the rule holds when several builds return. Several builds on one server are a
 | `<state>/<build>/plans.json` | driver user, `0600` | **0.3.0, with `plans_by = "owner"`:** per area, by SHA-256, the approved plan last given to a session (saved before that session is counted, with the session's number), last read (from a receipt), and last accepted with `accept plan`, and whether a plan given since a replacement is still unread ([06](06-safety.md#approved-plans)). A file that cannot be read stops the run, and the gate merges nothing. Without it, an area that already had sessions counts its plan as replaced, and nothing counts as read |
 | `<state>/<build>/after-session.json` | driver user, `0600` | **0.2.0, Task 14:** the snapshot of the owner's comments taken before a session and that session's exit, for the step after it ([03](03-build-model.md#after-a-session)); cleared once the step is done, kept when the driver ended the session or died |
 | `/run/user/<driver uid>/factoryctl/<build>.lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5). **Decided (2026-11-23):** in the driver user's runtime folder (the place `XDG_RUNTIME_DIR` names), not in `<state>`; see below |
+| `/run/factoryctl-drivers/server.lock` | root, `0660`, group `factoryctl-drivers`, in a root folder `1770` of that group | **0.4.0, #80:** the server lock, held by the running build's `run`, so one build runs at a time; made at every boot and every `systemd-tmpfiles --create` by the package's `tmpfiles.d`. The build name written in it is for display only ([04](04-commands.md#factoryctl-run-backgroundforeground-build---from-area)) |
+| `/opt/factoryctl/claude/<version>/usr/bin/claude` | root, `0755`, every folder root's and not writable by group or others | **0.4.0, #86:** a Claude Code version unpacked from Anthropic's package, one per version the installed builds name in `[sessions] claude_version`; each build's session unit binds its own over `/usr/bin/claude`; `factoryctl setup <build>` prints how to unpack it ([07](07-build-server.md#claude-code)) |
 | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` | root, `0644` | the build's session socket and service, written by `factoryctl init units` (plan 4b), rendered from the config as `doctor` renders them ([07](07-build-server.md#the-session-service)); the admin then runs `daemon-reload` and enables the socket (printed by `setup`, plan 4c) |
 | `/var/lib/factoryctl/<build>/` | root, `0700` | the folder of the build's baseline, made by the root step if missing |
 | `/var/lib/factoryctl/<build>/baseline.json` | root, `0600` | the baseline fingerprint of the build user's configuration (the template, and the `.git` of every repository in the persistent folders) and the nonce of the accept request it was accepted with, format 3 (since 0.2.1), written atomically by the session service's root step ([06](06-safety.md#the-root-steps-decision)) |
@@ -286,6 +311,7 @@ path, and matches shell text, is in [06](06-safety.md#4-the-guard-factoryctl-gua
 | `limit_wait_hours` | **0.2.0 (Task 11):** the most one area may wait on usage limits, outages and sign-in retries, **in all, across every run**, counted sessions' waits included: a whole number of hours from 1 to 720 ([03](03-build-model.md), point 4; [06](06-safety.md#failed-sessions-and-the-cap-on-waiting)) | required | `192` (8 days: a weekly limit, with room) |
 | `claude_args` | extra arguments for `claude -p` (for example a model); never `--effort` (below) nor a bare `--` | required | `[]` |
 | `effort` | **0.4.0 (#123).** The sessions' effort level, passed as `claude -p … --effort <level>` with factoryctl's own flags, before `claude_args` (which may hold neither `--effort` nor a bare `--`): `"low"`, `"medium"`, `"high"`, `"xhigh"` or `"max"` (the levels `claude --help` lists on 2.1.330). Left out, the server's `[sessions] effort` in [factoryctl's own settings](#the-tools-own-settings) applies; the build's wins when both are set. With neither, `run` and `doctor` (`config`) refuse, naming both keys, and the session service refuses every session; no level is filled in | the server's | not set (M39's driver passed no `--effort`) |
+| `claude_version` | **0.4.0 (#86, choices 4 to 7).** The Claude Code version the build's sessions run, exactly as `claude --version` reports it and as `factoryctl version` lists it: only a version this factoryctl was tested with loads, equal as a string (`2.1.330`; not `2.1`, `2.1.330-1`, `latest` or `2.1.331`). That version is unpacked from Anthropic's package into `/opt/factoryctl/claude/<version>/` (`factoryctl setup <build>` prints how; [07](07-build-server.md#claude-code)), and the build's session unit binds its program, `/opt/factoryctl/claude/<version>/usr/bin/claude`, read-only over `/usr/bin/claude`, so every `claude` a session runs, a nested one too, is that version. `run`, the driver before every session, `doctor` and the session's wrapper check it, and each `session_started` names it. Two builds may name different versions. **No default** (choice 7), not even from factoryctl's own settings: a format 3 config with `[sessions]` but no `claude_version` is refused by name, pointing at [08's upgrade step](08-distribution.md#upgrading-from-030-to-040). An untested version makes the config fail to load, so its guard refuses every call and every other build stops with `builds_clash` until it is changed (the top of this page). **Changing it** (choice 6) is a config edit, the new version unpacked, then `sudo factoryctl init units <build>` and `sudo systemctl daemon-reload`, between runs, before the next `run` ([08](08-distribution.md#upgrading-from-030-to-040)) | required, no default | not set (M39 ran the server's one Claude Code) |
 | `stop_on_skill_choice` | **0.3.0.** A boolean, the prompt's last paragraph ([04](04-commands.md#factoryctl-session)). When a skill asks a session for a choice or an approval, the session first follows the rulings, the plan and the runbook; where they say to stop it records a block; otherwise `false`: it takes the skill's recommended choice and records it in the pull request, and `true`: it records a block | required | `false` |
 
 `max_sessions` is counted in the driver's state. To give an area more sessions after exit 4, the
@@ -731,7 +757,8 @@ running** (a config changes only when no build runs):
      "owner"` only, also add `stop_on_plan_change` (`true` or `false`) and the table `[areas.plans]`
      (it may be empty). With `"session"`, leave both out: they are refused.
    - **`[guard]`:** add `skills_refused`, a list of skill names (it may be empty).
-   - **`[sessions]`:** add `stop_on_skill_choice` (`true` or `false`).
+   - **`[sessions]`:** add `stop_on_skill_choice` (`true` or `false`) and, for 0.4.0 or later,
+     `claude_version` (a version `factoryctl version` lists, [above](#sessions)).
    - Set `format = 3`.
 2. **Install it:** `sudo factoryctl init config file <build> <file>` shows the difference and asks
    `Replace <path>? [y/N]`. The file is checked by the same loader `run` uses, so a mistake is named
