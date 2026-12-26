@@ -26,6 +26,7 @@ jobs:
       - run: cargo test --features test-versions
       # Only a release build is held to the guard's 5-second deadline.
       - run: cargo test --release --test guard_run
+      - run: cargo test --release --test guard_run --features test-versions
 
   package:
     runs-on: ubuntu-latest
