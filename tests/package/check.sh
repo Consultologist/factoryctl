@@ -11,7 +11,7 @@ src=$(cd "$(dirname "$0")/../.." && pwd)
 export DEBIAN_FRONTEND=noninteractive
 fails=0
 # The version the upgrade rows expect the new package to be.
-newv=0.3.0
+newv=0.4.0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1: $2"; fails=$((fails + 1)); }
 # row <name> <why-on-failure> <command...>
@@ -345,7 +345,6 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
         # is v0.3.0's fixture), the accounts, a credentials folder, a format-3 baseline, and the
         # managed settings and session units 0.3.0's own init wrote. Then what the upgrade asks
         # for (docs/08, "Upgrading from 0.3.0 to 0.4.0"), each refused until it is done.
-        # --reinstall: until the release plan sets 0.4.0 the branch's version is 0.3.0 too.
         reset
         u=/etc/systemd/system/factoryctl-session-m39
         ms=/etc/factoryctl/claude-code/m39/managed-settings.json
@@ -377,7 +376,7 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
                   getent group factoryctl-drivers; } 2>&1
             }
             before=$(snap)
-            out=$(apt-get install -y --reinstall "$deb" 2>&1); rc=$?
+            out=$(apt-get install -y "$deb" 2>&1); rc=$?
             after=$(snap)
             if [ $irc -ne 0 ]; then
                 fail upgrade_from_0_3_0 "0.3.0's init settings or init units failed: $iout"
