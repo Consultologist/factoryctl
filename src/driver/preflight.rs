@@ -632,13 +632,23 @@ pub fn preflight(
 /// Why `run` of `build` cannot take the server lock (choice 3, #80).
 fn server_lock_refusal(e: &lock::ServerLockError, build: &str) -> String {
     match e {
-        lock::ServerLockError::Held(held) => format!(
-            "build {} is running on this server (it holds {}), and one build runs at a time: \
-             run {build} is refused until it ends. Wait for it to end, or stop it with \
-             `factoryctl stop session {0}` as its driver user.",
-            held.shown(),
-            lock::SERVER_LOCK
-        ),
+        lock::ServerLockError::Held(held) => {
+            // A holder that could not be named (`?`) gets no command to stop it: there is no
+            // build name to put in one.
+            let advice = match &held.build {
+                Some(b) => format!(
+                    "Wait for it to end, or stop it with `factoryctl stop session {b}` as its \
+                     driver user."
+                ),
+                None => "The holder could not be named; wait for it to end.".to_string(),
+            };
+            format!(
+                "build {} is running on this server (it holds {}), and one build runs at a \
+                 time: run {build} is refused until it ends. {advice}",
+                held.shown(),
+                lock::SERVER_LOCK
+            )
+        }
         lock::ServerLockError::Unusable(why) => why.clone(),
     }
 }

@@ -2052,7 +2052,8 @@ fn server_lock_held_by_another_build_refuses() {
             .iter()
             .any(|e| e.contains("build par is running")
                 && e.contains("one build runs at a time")
-                && e.contains("m39")),
+                && e.contains("m39")
+                && e.contains("factoryctl stop session par")),
         "{:#?}",
         refusal.problems
     );
@@ -2067,8 +2068,12 @@ fn server_lock_held_by_another_build_refuses() {
     )
     .unwrap();
     let (errs, _) = w.refused();
-    named(&errs, &["build ? is running"]);
+    named(&errs, &["build ? is running", "could not be named"]);
     assert!(!errs.iter().any(|e| e.contains("x y")), "{errs:#?}");
+    assert!(
+        !errs.iter().any(|e| e.contains("stop session")),
+        "{errs:#?}"
+    );
     drop(held);
     // Free: m39 runs and holds it, named, until its lock is dropped.
     let lock = w.run(&gh, &no_env, &FakeMeta::good()).unwrap();
@@ -2094,4 +2099,32 @@ fn server_lock_unusable_refuses() {
     );
     assert!(gh.calls().is_empty(), "GitHub was read");
     assert!(!w.server_lock.exists());
+}
+
+/// Permission denied on the server lock: the driver user's group and a new login, not the
+/// tmpfiles hint. (Root opens any file, so there is nothing to see as root.)
+#[test]
+fn server_lock_denied_names_the_group() {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let w = World::new();
+    std::fs::set_permissions(&w.server_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (errs, gh) = w.refused();
+    named(
+        &errs,
+        &[
+            "server lock",
+            "cannot be opened",
+            "must be in the group factoryctl-drivers",
+            "log in again",
+            "restart user@",
+        ],
+    );
+    assert!(
+        !errs.iter().any(|e| e.contains("systemd-tmpfiles")),
+        "{errs:#?}"
+    );
+    assert!(gh.calls().is_empty(), "GitHub was read");
 }

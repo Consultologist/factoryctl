@@ -228,6 +228,20 @@ impl ServerLockAt<'_> {
         )
     }
 
+    /// Permission denied: most often a user not (yet) in the group the package makes for the
+    /// drivers, so making the file again would not help.
+    fn denied(&self, e: &std::io::Error) -> String {
+        let uid = nix::unistd::getuid();
+        format!(
+            "The server lock {} cannot be opened: {e}. The driver user must be in the group \
+             factoryctl-drivers (`sudo usermod -aG factoryctl-drivers <driver>`) and must log in \
+             again after being added, since its running processes, its user manager included, \
+             keep their old groups (`sudo systemctl restart user@{uid}.service`). If it is in \
+             the group already, check the file with `factoryctl doctor`.",
+            self.path.display()
+        )
+    }
+
     /// The folder: a real folder (not a link), `owner`'s, sticky, nothing for others, and the
     /// group when given.
     fn check_folder(&self) -> Result<(), String> {
@@ -307,6 +321,7 @@ impl ServerLockAt<'_> {
                 Some(nix::libc::ENOENT) => self.unusable("does not exist"),
                 Some(nix::libc::ELOOP) => self.unusable("is a link"),
                 Some(nix::libc::ENXIO) => self.unusable("is not a plain file"),
+                Some(nix::libc::EACCES) => self.denied(&e),
                 _ => self.unusable(&format!("cannot be opened: {e}")),
             })?;
         self.check_file(&f)?;
