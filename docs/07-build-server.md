@@ -56,8 +56,9 @@ build's driver token to another.
 
 **A project's next build on the same pair.** factoryctl refuses a pair shared by two installed
 configs, but once the old config is removed it cannot tell that the users served an earlier build.
-Before a project's next build reuses the pair, with no build running, as `<admin>` (`setup` does not
-print these yet; deferred past 0.4.0, [`TODO/2026-12-25-0.4.0-plan-3-carried.md`](../TODO/2026-12-25-0.4.0-plan-3-carried.md)):
+Before a project's next build reuses the pair, with no build running, as `<admin>` (`factoryctl
+setup <build>` prints these steps at the end of its accounts step, step 3, with the pair's names
+filled in and the old build left as `<old build>`; it prints them, never acts):
 
 1. Keep what you want from the old build first: its logs and state in `<driver>`'s `[paths] state`
    folder (`<state>/<old build>/`), and its root step baseline in `/var/lib/factoryctl/<old build>/`.

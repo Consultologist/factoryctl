@@ -245,6 +245,18 @@ pub fn tool_step() -> Step {
     }
 }
 
+/// The admin's steps before a project's next build reuses this build's pair (0.4.0, #85; the
+/// design's "printed by `setup`"; docs/07, "A project's next build on the same pair"). Prose only:
+/// the old build's name is the admin's to fill in, and factoryctl cannot tell that the pair
+/// served one once its config is gone. Printed, never acted on.
+fn reused_pair(v: &Values) -> String {
+    let (b, d) = (&v.builder, &v.driver);
+    format!(
+        "If {d} and {b} served an earlier build of the project (its config since removed: factoryctl refuses a pair only while both configs are installed, and cannot tell afterwards), clean up after it first, with no build running ({}, \"A project's next build on the same pair\"). 1. Keep what you want of the old build: its logs and state in <state>/<old build>/ ({d}'s [paths] state) and its baseline in /var/lib/factoryctl/<old build>/. 2. Remove the old build's files: move /etc/factoryctl/builds/<old build>.toml out of the folder; sudo systemctl disable --now factoryctl-session-<old build>.socket, remove /etc/systemd/system/factoryctl-session-<old build>.socket and factoryctl-session-<old build>@.service, then sudo systemctl daemon-reload; remove /etc/factoryctl/claude-code/<old build>/, /etc/factoryctl/templates/<old build>/, /etc/factoryctl/credentials/<old build>/ and /var/lib/factoryctl/<old build>/. 3. As {d}, remove <state>/<old build>/; as {b}, the old checkouts and worktrees this build's config does not name. 4. Replace the tokens and deploy keys if this build's repositories differ: they are limited to the old build's. 5. Then go on with these steps.",
+        doc("07-build-server.md")
+    )
+}
+
 pub fn steps(v: &Values) -> Vec<Step> {
     let accounts = Step {
         title: "The accounts".to_string(),
@@ -259,6 +271,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
             text(
                 "If the build user is listed in /etc/cron.allow or /etc/at.allow, remove that line first: init never edits an allow file, and stops if it finds one.",
             ),
+            text(&reused_pair(v)),
         ],
         check: Check::Rows(vec![
             "users",
@@ -536,6 +549,26 @@ mod tests {
         assert_eq!(commands(&all[0]), ["sudo factoryctl init accounts m39"]);
         let ph = steps(&Values::placeholders());
         assert_eq!(commands(&ph[0]), ["sudo factoryctl init accounts <build>"]);
+    }
+
+    /// 0.4.0 (#85): the accounts step ends with the admin's steps before a project's next build
+    /// reuses the pair (docs/07), the pair's names filled in, the old build left as
+    /// `<old build>`; prose, so nothing of it is a command to run.
+    #[test]
+    fn accounts_step_says_how_to_reuse_a_pair() {
+        let want = "If driver and builder served an earlier build of the project (its config since removed: factoryctl refuses a pair only while both configs are installed, and cannot tell afterwards), clean up after it first, with no build running (/usr/share/doc/factoryctl/docs/07-build-server.md, \"A project's next build on the same pair\"). 1. Keep what you want of the old build: its logs and state in <state>/<old build>/ (driver's [paths] state) and its baseline in /var/lib/factoryctl/<old build>/. 2. Remove the old build's files: move /etc/factoryctl/builds/<old build>.toml out of the folder; sudo systemctl disable --now factoryctl-session-<old build>.socket, remove /etc/systemd/system/factoryctl-session-<old build>.socket and factoryctl-session-<old build>@.service, then sudo systemctl daemon-reload; remove /etc/factoryctl/claude-code/<old build>/, /etc/factoryctl/templates/<old build>/, /etc/factoryctl/credentials/<old build>/ and /var/lib/factoryctl/<old build>/. 3. As driver, remove <state>/<old build>/; as builder, the old checkouts and worktrees this build's config does not name. 4. Replace the tokens and deploy keys if this build's repositories differ: they are limited to the old build's. 5. Then go on with these steps.";
+        let all = steps(&fixture_values());
+        assert_eq!(texts(&all[0]).last().copied(), Some(want));
+        let ph = steps(&Values::placeholders());
+        let last = texts(&ph[0]).last().copied().unwrap_or_default();
+        assert!(
+            last.starts_with("If <driver> and <builder> served an earlier build"),
+            "{last}"
+        );
+        assert!(
+            last.contains("As <driver>, remove <state>/<old build>/; as <builder>,"),
+            "{last}"
+        );
     }
 
     #[test]

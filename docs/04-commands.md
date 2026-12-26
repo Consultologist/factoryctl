@@ -2103,7 +2103,7 @@ signing key); a test pins that every such block has one.
 |---|---|---|
 | 1 | factoryctl itself (the apt repositories of `gh` and of the package, then `sudo apt install factoryctl`; the same in both forms) | not checked: `doctor` runs factoryctl itself, so it cannot run before it |
 | 2 | The build's config (its first line, since 0.4.0: each build has its own config, several may be installed, each with its own accounts, folders and repositories, and one runs at a time; change a config only when no build is running) | `config`, `builds`, `builds apart` |
-| 3 | The accounts (prints `sudo factoryctl init accounts <build>`) | `users`, `passwords`, `groups`, `lingering`, `runtime folder`, `cron and at` |
+| 3 | The accounts (prints `sudo factoryctl init accounts <build>`; since 0.4.0, #85, it ends with the admin's steps before a project's next build reuses the pair, as prose: what to keep, the old build's files and units to remove, the old checkouts, the tokens and keys, [07](07-build-server.md#accounts)) | `users`, `passwords`, `groups`, `lingering`, `runtime folder`, `cron and at` |
 | 4 | The admin's sudo (the cloud-init rule and `visudo -c`, printed: a mistake locks the admin out) | `sudo`, `cloud-init sudo rule` |
 | 5 | SSH (only the driver user, from `localhost`: looks first, keeps a copy in `/root/ssh-before-<build>/` and prints the line that puts it back; on a server that has SSH settings, guided `sudoedit` edits, never a generated command; on a new server, the three files; both end with `sudo sshd -t && sudo systemctl reload ssh`, the driver's key file and a new login) | `ssh` |
 | 6 | Git ignores bare repositories | `git system config` |
