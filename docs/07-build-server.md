@@ -879,9 +879,10 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   `/opt/factoryctl/claude/<version>/`, `chown -R root:root`, `chmod -R go-w`, the program `0755`.
   Each build's session unit binds `/opt/factoryctl/claude/<version>/usr/bin/claude` read-only over
   `/usr/bin/claude` ([the unit](#the-session-service)), so every `claude` a session runs, by name
-  or by path, a nested one too, is the build's (seen in the container with a stand-in program; a
-  real nested `claude`, and that it cannot update itself under the read-only bind, are *to verify*
-  in the server test). `run`, the driver before every session and `doctor` run the build's program
+  or by path, a nested one too, is the build's (seen in the container with a stand-in program, and
+  on the server, fctest area 21, 2026-12-27: the session's `claude --version` gave 2.1.330,
+  `touch /usr/bin/claude` failed with `Read-only file system`, and `claude update` said updates are
+  disabled; a nested `claude` there could not sign in, so none runs, [06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)). `run`, the driver before every session and `doctor` run the build's program
   for its version (only once it is root's along its whole path), and the wrapper runs `/usr/bin/claude
   --version` inside the unit; any other version, a tested one too, is refused, naming
   `factoryctl setup <build>`. Two builds may run different versions, one at a time.
@@ -972,13 +973,14 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   superpowers). An update is a deliberate step between runs: `factoryctl stage config <build>`, the
   update made in the staged copy, then `factoryctl accept config <build>`
   ([06](06-safety.md#6-the-tamper-check-before-every-session)).
-- **Trust:** accepted once in the checkout and, since 0.4.0 (#121), in the worktrees folder:
-  sessions start in the area's worktree, `<worktrees>/<area branch>`, which the update before each
-  session makes or refreshes. Since plan 3c a session's `~/.claude.json` is the template's, so the
-  trust must be recorded there (`projects.<checkout>.hasTrustDialogAccepted` and
-  `projects.<worktrees>.hasTrustDialogAccepted`, setup's template step); whether a `-p` session
-  needs it is *to verify* with a real `claude` (the container test's row 13), and whether trusting
-  `<worktrees>` covers each worktree under it is *to verify* in the server test.
+- **Trust:** accepted once in the checkout. Since plan 3c a session's `~/.claude.json` is the
+  template's, so the trust is recorded there (`projects.<checkout>.hasTrustDialogAccepted`,
+  setup's template step); whether a `-p` session needs it in the checkout is *to verify* with a
+  real `claude` (the container test's row 13). Since 0.4.0 (#121) sessions start in the area's
+  worktree, `<worktrees>/<area branch>`, which the update before each session makes or refreshes,
+  and that needs no entry: the server test (fctest area 21, 2026-12-27, Claude Code 2.1.330) ran a
+  `-p` session in a worktree no entry trusted, and it worked as usual.
+  `projects.<worktrees>.hasTrustDialogAccepted` stays allowed in the template.
 - **Usage limits:** a session that hits a limit ends (it does not wait, unlike interactive mode:
   factoryctl does not set `CLAUDE_CODE_RETRY_WATCHDOG`, [06](06-safety.md#failed-sessions-and-the-cap-on-waiting)).
   **Decided (0.2.0, Task 11):** factoryctl waits until 2 minutes after the reset Claude Code gives

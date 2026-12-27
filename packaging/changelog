@@ -21,8 +21,8 @@ factoryctl (0.4.0-1) unstable; urgency=medium
        (#80, #86).
     6. Drop "Make the worktree" from each runbook; the session starts in the
        area's worktree (#121).
-    7. Trust <worktrees> in the session template: stage config, edit, accept
-       config (#121).
+    7. Nothing to do for the template's trust: a session needs no entry for
+       its worktree (the server test, 2026-12-27) (#121).
     8. sudo factoryctl doctor <build>: every row passes.
   * Plan 1's fixes: secrets cleaned from quoted command text in events, a
     stop's detail and status (#103); doctor reads an area's open pull request

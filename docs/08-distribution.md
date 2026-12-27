@@ -677,11 +677,10 @@ socket` row fails (`✗`), and steps 6 and 7 are not checked, so do them before 
    still runs the old step finds the worktree there and its `git worktree add` fails; the prompt
    tells it the step is already done.
 7. **The session template's trust** (#121): sessions start in `<worktrees>/<area branch>`, not in
-   the checkout. Add `projects.<worktrees>.hasTrustDialogAccepted = true` beside the checkout's in
-   the template's `.claude.json`: `factoryctl stage config <build>`, the edit in the staged copy,
-   then `factoryctl accept config <build>` (setup's template step says so). Whether `claude -p`
-   needs a trusted folder at all, and whether trusting `<worktrees>` covers each worktree under it,
-   is *to verify* in the server test before the release.
+   the checkout, and **need no trust entry there**: the server test (fctest area 21, 2026-12-27,
+   Claude Code 2.1.330) ran a `-p` session in a worktree that no entry trusted, and it worked as
+   usual. Nothing to do; a `projects.<worktrees>.hasTrustDialogAccepted` entry, if added, is allowed
+   and harmless.
 8. **`sudo factoryctl doctor <build>`**: every row passes. New: `workflow writes` (#131; advisory,
    `run` does not check it); `journal socket` now covers the varlink socket; `config` names the
    effort level; `environments` warns where the token lacks Environments: read; `stop file` shows a
