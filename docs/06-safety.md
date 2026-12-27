@@ -1187,8 +1187,13 @@ session's guard (`other_builds_config_is_not_read`), and the read stays inside i
 A session that writes another build's name into its own `settings.json`, or a nested `claude` run
 under `env -u FACTORYCTL_BUILD`, does not change the guard's build: managed settings outrank the
 rest, and with `allowManagedHooksOnly` no user hook runs at all (Claude Code 2.1.330 as tested,
-[`reference/claude-code-notes.md`](../reference/claude-code-notes.md); a real nested `claude` under
-both is *to verify* in the server test). The running build's config moved out, swapped or made
+[`reference/claude-code-notes.md`](../reference/claude-code-notes.md)). On the server (fctest area
+21, 2026-12-27, 2.1.330) the session's `Write` of a `settings.json` naming another build was
+refused (the file is in the build user's Claude Code configuration), and a nested `claude` started
+from its Bash under `env -u FACTORYCTL_BUILD` ended at once with `Not logged in`: the session's
+Claude token does not reach its Bash commands (the session's `gh` token does), so no nested session
+runs at all, and the guard's build under one was not exercised. A nested `claude` whose prompt
+names a refused command is refused by the session's own guard before it starts. The running build's config moved out, swapped or made
 invalid under a running session refuses its every call, so a config changes only when no build runs
 ([05](05-configuration.md)). An untested `[sessions] claude_version` makes the config fail to load,
 so the guard refuses every call: it fails closed.
@@ -1427,12 +1432,11 @@ Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorit
   outage. The session service starts `claude` only in a real folder (not a link) holding a `.git`
   file, and never falls back to the checkout. The prompt names the worktree and the runbook's path
   in the checkout (`<checkout>/<runbook>`), so the runbook read is always the checkout's, which the
-  tamper check compared with the base branch. Still *to verify* in the server test, on Claude Code
-  2.1.330 with the worktree as the working folder: that the `LSP` tool finds the project, that the
-  guard's hook runs as before, that the worktree's `CLAUDE.md` is read, whether `claude -p` needs a
-  trusted folder at all, and whether trusting `<worktrees>` in the template's `.claude.json` trusts
-  every folder under it (what that exposes is a folder of the build user's own worktrees, all
-  compared with the integration branch before each session).
+  tamper check compared with the base branch. Checked on the server, on Claude Code 2.1.330 with
+  the worktree as the working folder: the `LSP` tool finds the project and the guard's hook runs as
+  before (fctest area 20, 2026-12-25), and the worktree needs no trust entry in the template's
+  `.claude.json` (fctest area 21, 2026-12-27: the template trusted only the checkout). Still *to
+  verify*: that the worktree's `CLAUDE.md` is read (the test repository has none).
 
 **The build user's configuration: a root step in the session service.** The files that change what
 a session does, listed in layer 5, were written in 3b by Claude Code itself with modes that shut the
