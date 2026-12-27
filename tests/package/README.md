@@ -12,21 +12,21 @@ Installs the built `.deb` in a fresh `ubuntu:26.04` container and checks it row 
   the upgrade while a factoryctl driver or session runs, and lets it through when none does.
   Its last row, `upgrade_from_0_1_0`, upgrades a fresh 0.1.0 holding a build config, a
   credentials file, a baseline, a group member and a server-wide
-  `/etc/claude-code/managed-settings.json`: the version must be 0.3.0, all of these unchanged
+  `/etc/claude-code/managed-settings.json`: the version must be 0.4.0, all of these unchanged
   (contents, owners, modes) and `/etc/factoryctl/claude-code` there, `root:root 0755`.
 - `check.sh <deb> upgrade-0.2.0 <0.2.0-deb>` installs 0.2.0 and checks the preinst refuses the
   upgrade while a driver runs (`refuses_upgrade_while_driver_runs`); `upgrade_from_0_2_0` upgrades
   a 0.2.0 server holding a format-2 build config, a credentials folder, a baseline and a build's
-  managed settings: the version must be 0.3.0 and all of these unchanged (contents, owners, modes).
+  managed settings: the version must be 0.4.0 and all of these unchanged (contents, owners, modes).
 - `check.sh <deb> upgrade-0.2.1 <0.2.1-deb>` installs 0.2.1 and checks the same refusal;
   `upgrade_from_0_2_1` upgrades a 0.2.1 server holding a format-2 build config, a credentials
-  folder, a format-3 baseline and a build's managed settings: the version must be 0.3.0 and all
+  folder, a format-3 baseline and a build's managed settings: the version must be 0.4.0 and all
   of these unchanged (contents, owners, modes). No new baseline format, so no accept config.
 - `check.sh <deb> upgrade-0.2.2 <0.2.2-deb>` installs 0.2.2 and checks the same refusal;
   `upgrade_from_0_2_2` upgrades a 0.2.2 server holding the accounts, a format-2 build config
   (`m39-format-2.toml`: 0.2.2's `tests/fixtures/m39.toml`, its credentials in the order 0.3.0
   works them out), a credentials folder, a format-3 baseline, and the managed settings and session
-  units 0.2.2's own `init settings` and `init units` wrote: the version must be 0.3.0 and all of
+  units 0.2.2's own `init settings` and `init units` wrote: the version must be 0.4.0 and all of
   these unchanged (contents, owners, modes). Then `doctor_names_the_conversion` (doctor refuses
   the format-2 config, naming the changes and docs/05's "Converting a format 2 config"); the
   config is replaced by its format-3 form (`tests/fixtures/m39.toml`), and
@@ -39,9 +39,8 @@ Installs the built `.deb` in a fresh `ubuntu:26.04` container and checks it row 
   refusal; `upgrade_from_0_3_0` upgrades a 0.3.0 server holding the accounts, its format-3 build
   config (`tests/fixtures/m39.toml` without `claude_version`, which is v0.3.0's fixture), a
   credentials folder, a format-3 baseline, and the managed settings and session units 0.3.0's own
-  `init` wrote: all of these unchanged (contents, owners, modes). Until the release plan sets 0.4.0
-  the branch's version is 0.3.0 too, so the upgrade is `apt-get install --reinstall`, and the two
-  builds are told apart by the binary's hash. Then `server_lock_after_upgrade` (the postinst made
+  `init` wrote: the version must be 0.4.0 and all of these unchanged (contents, owners, modes).
+  Then `server_lock_after_upgrade` (the postinst made
   `/run/factoryctl-drivers` `1770` and `server.lock` `0660`, `root:factoryctl-drivers`);
   `claude_version_named` (`setup m39` refuses the config, naming `[sessions] claude_version` and
   docs/08's "Upgrading from 0.3.0 to 0.4.0", never "missing field"); `guard_refuses_without_claude_version`

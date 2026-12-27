@@ -1856,6 +1856,33 @@ fn server_lock_row() {
     let (out, _) = w.rows();
     assert_fail(&out, "server lock", &["sticky", hint]);
     w.chmod("/run/factoryctl-drivers", 0o1770);
+    // The group's modes a driver needs: `run` cannot open what lacks them.
+    for mode in [0o600, 0o640] {
+        w.chmod(SERVER_LOCK, mode);
+        let (out, failed) = w.rows();
+        assert!(failed, "{mode:o}: {out}");
+        assert_fail(
+            &out,
+            "server lock",
+            &[
+                "server.lock is not readable and writable by its group",
+                hint,
+            ],
+        );
+    }
+    w.chmod(SERVER_LOCK, 0o660);
+    w.chmod("/run/factoryctl-drivers", 0o1700);
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(
+        &out,
+        "server lock",
+        &[
+            "its folder /run/factoryctl-drivers is not usable by its group",
+            hint,
+        ],
+    );
+    w.chmod("/run/factoryctl-drivers", 0o1770);
     // Another group than factoryctl-drivers: checked as root can tell it.
     let mut w = World::new();
     let me = nix::unistd::getgid().as_raw();

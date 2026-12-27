@@ -26,10 +26,14 @@ settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 
 and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10, plan 2's rows, K1 to K5, PL0
 to PL4, IM and BC, and plan 3's, J1 to J6, PN1 to PN4, E11 to E13, SK, US, LG and TC, or 0.4.0
 plan 2's, J7, WT and NS, or 0.4.0 plan 3's, SL1 to SL4, CV1 to CV5, and the two builds' O1 and B0
-to B5), and every
+to B5, or 0.4.0 plan 4's, SL5, the server lock's modes), and every
 connection prints the raw lines it received (indented, after `|`).
 
-**Last run: 2026-12-26, on `build-0.4.0-plan-3` after `9c18c0b` (0.4.0 plan 3, Task 6: two
+**Last run: 2026-12-26, on `build-0.4.0-release` (0.4.0 plan 4's final review: SL5's refusals
+name the group's modes), 580 rows pass and 1 skipped (X5's Node; row 13 not run), on Ubuntu
+26.04.1 with systemd 259.9. Before it: 2026-12-26, on `build-0.4.0-release` (0.4.0 plan 4, Task 3:
+SL5, the server lock at `0600` and `0640`), 580 rows pass and 1 skipped (X5's Node; row 13 not run), in about 50 minutes,
+on Ubuntu 26.04.1 with systemd 259.9. Before it: 2026-12-26, on `build-0.4.0-plan-3` after `9c18c0b` (0.4.0 plan 3, Task 6: two
 builds installed for every row, `par` beside `m39` on the test version `0.0.0-test`, the binary
 built with `test-versions`; O1 rewritten as "two configs accepted", B0 to B5 added, and the m40 and
 m41 rows keep both configs installed), 575 rows pass and 1 skipped (X5's Node; row 13 not run), in
