@@ -57,7 +57,7 @@ factoryctl (0.4.0-1) unstable; urgency=medium
     - tmpfiles.d makes the server lock; list and status name the build
       running, and info the build's Claude Code version (#80, #86).
 
- -- Consultologist <noreply@consultologist.ai>  Sat, 26 Dec 2026 00:00:00 +0000
+ -- Consultologist <noreply@consultologist.ai>  Sun, 27 Dec 2026 00:00:00 +0000
 
 factoryctl (0.3.0-1) unstable; urgency=medium
 
