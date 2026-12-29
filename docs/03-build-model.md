@@ -479,7 +479,8 @@ Nothing else in factoryctl compares the area's branch with the integration branc
 
 A merge into the integration branch that touches no protected path never stops a build: the worktree
 check compares only protected paths and the worktree's links, the gate reads only the area's pull
-request, and the fingerprint reads no branch's files. On the base branch, a change to no protected
+request, the integration branch's newest commit and the trees of the merge base and the head, and
+the fingerprint reads no branch's files. On the base branch, a change to no protected
 path does not stop either: the update brings it into the checkout, and the tamper check compares
 only protected paths and symbolic links (`tamper::compare`). A conflict with an area in progress, or
 an area branch not up to date where the ruleset requires it, is not about protection: it stops as

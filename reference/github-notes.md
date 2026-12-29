@@ -247,6 +247,11 @@ two meet. `per_page` pages the commits, and the changed files (up to 300) appear
 only. factoryctl asks for `per_page=1`, reads `merge_base_commit.sha` alone and ignores the file
 list: the changed paths come from the two trees.
 
+**Live evidence:** the same read (`compare/<a>...<b>?per_page=1`, `merge_base_commit.sha`, through
+`github::history::merge_base`) has served the pins' check (`moved_pins`) and the base-change check on
+the server since 0.3.0 and 0.4.0. *To verify in the server test:* the comparison of a pull request of
+more than 3,000 files answers, with no 5xx.
+
 ## Environments' deployment rules and reviewers, 2026-12-18 (0.3.0, #68)
 
 Not read in GitHub's documentation for this change and not run: the network was not used. What
