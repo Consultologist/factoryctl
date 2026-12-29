@@ -4,17 +4,15 @@
 mod common;
 
 use common::links::{base_branch, link, rows};
-use common::pins::{base64, blob_reads, file, tree};
+use common::pins::{base64, blob_reads, file};
 use factoryctl::config::BuildConfig;
-use factoryctl::events::OwnerReason;
 use factoryctl::gate::commits::CommitsProblem;
 use factoryctl::gate::links::{LinkOut, links_out};
 use factoryctl::gate::run::ReadFail;
-use factoryctl::github::area::PrFile;
 use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, GhErrorKind, Method};
 use factoryctl::protected::Protected;
-use factoryctl::tamper::git_blob_sha;
+use factoryctl::tamper::{Entry, Tree, git_blob_sha};
 use serde_json::{Value, json};
 
 const R: &str = "repos/Consultologist/Consultologist-Blazor";
@@ -27,27 +25,44 @@ fn m39() -> (tempfile::TempDir, BuildConfig, Protected) {
     (tmp, cfg, protected)
 }
 
-/// The pull request's files, by name.
-fn files(paths: &[&str]) -> Vec<PrFile> {
-    paths
+/// The paths the pull request changes.
+fn changed(paths: &[&str]) -> Vec<String> {
+    paths.iter().map(|p| p.to_string()).collect()
+}
+
+/// A tree holding `entries`, as GitHub's answer lists them.
+fn tree_of(entries: &[Value]) -> Tree {
+    entries
         .iter()
-        .map(|p| PrFile {
-            filename: p.to_string(),
-            previous_filename: None,
+        .map(|e| {
+            let field = |k: &str| e[k].as_str().unwrap().to_string();
+            (
+                field("path"),
+                Entry {
+                    mode: field("mode"),
+                    sha: field("sha"),
+                },
+            )
         })
         .collect()
 }
 
-/// The head's tree holds `at_head`, every link in it can be read, and the base branch holds `base`.
-fn script(cfg: &BuildConfig, at_head: &[(&str, &[u8])], base: Vec<Value>) -> FakeGh {
+/// The head's tree, holding `at_head` beside `src/main.rs`; every link in it can be read, and the
+/// base branch holds `base`. The gate read the head's tree before the links' check, which reads no
+/// tree of the head.
+fn script(cfg: &BuildConfig, at_head: &[(&str, &[u8])], base: Vec<Value>) -> (FakeGh, Tree) {
     let mut gh = FakeGh::new();
-    let mut entries = vec![file("src/main.rs", b"fn main() {}\n")];
-    entries.extend(at_head.iter().map(|(p, t)| link(p, t)));
-    tree(&mut gh, cfg, HEAD, entries);
     let targets: Vec<&[u8]> = at_head.iter().map(|(_, t)| *t).collect();
     blob_reads(&mut gh, cfg, &targets);
     base_branch(&mut gh, cfg, base);
-    gh
+    (gh, head_tree(at_head))
+}
+
+/// The head's tree of [`script`].
+fn head_tree(at_head: &[(&str, &[u8])]) -> Tree {
+    let mut entries = vec![file("src/main.rs", b"fn main() {}\n")];
+    entries.extend(at_head.iter().map(|(p, t)| link(p, t)));
+    tree_of(&entries)
 }
 
 fn out(path: &str, target: &[u8], why: &str) -> LinkOut {
@@ -73,8 +88,8 @@ fn the_shared_table() {
     for row in rows() {
         let mut at_head: Vec<(&str, &[u8])> = vec![(row.path, row.target.as_bytes())];
         at_head.extend(row.also.iter().map(|(p, t)| (*p, t.as_bytes())));
-        let gh = script(&cfg, &at_head, vec![]);
-        let got = links_out(&gh, &cfg, &protected, HEAD, &files(&[row.path]));
+        let (gh, tree) = script(&cfg, &at_head, vec![]);
+        let got = links_out(&gh, &cfg, &protected, HEAD, &tree, &changed(&[row.path]));
         let want: Vec<LinkOut> = row
             .gate()
             .map(|why| out(row.path, row.target.as_bytes(), &why))
@@ -94,8 +109,16 @@ fn links_above_a_protected_path_stop() {
     let (_t, mut cfg, _) = m39();
     cfg.protected_extra = vec!["gen/rules.md".into(), "**/ci/steps.md".into()];
     let protected = Protected::for_build(&cfg).unwrap();
-    let gh = script(&cfg, &[("gen", b"src"), ("lib/ci", b"../src")], vec![]);
-    let got = links_out(&gh, &cfg, &protected, HEAD, &files(&["gen", "lib/ci"])).unwrap();
+    let (gh, tree) = script(&cfg, &[("gen", b"src"), ("lib/ci", b"../src")], vec![]);
+    let got = links_out(
+        &gh,
+        &cfg,
+        &protected,
+        HEAD,
+        &tree,
+        &changed(&["gen", "lib/ci"]),
+    )
+    .unwrap();
     assert_eq!(
         got,
         [
@@ -122,8 +145,8 @@ fn odd_targets_stop() {
         (b"", "its target is empty"),
         (b"src/a\0b", "its target holds a NUL byte"),
     ] {
-        let gh = script(&cfg, &[("x", target)], vec![]);
-        let got = links_out(&gh, &cfg, &protected, HEAD, &files(&["x"]));
+        let (gh, tree) = script(&cfg, &[("x", target)], vec![]);
+        let got = links_out(&gh, &cfg, &protected, HEAD, &tree, &changed(&["x"]));
         assert_eq!(got, Ok(vec![out("x", target, why)]), "{target:?}");
     }
 }
@@ -133,13 +156,14 @@ fn odd_targets_stop() {
 #[test]
 fn only_the_prs_links_are_read() {
     let (_t, cfg, protected) = m39();
-    let gh = script(&cfg, &[("old", b"/etc"), ("x", b"src/main.rs")], vec![]);
+    let (gh, tree) = script(&cfg, &[("old", b"/etc"), ("x", b"src/main.rs")], vec![]);
     let got = links_out(
         &gh,
         &cfg,
         &protected,
         HEAD,
-        &files(&["x", "src/main.rs", "removed.txt"]),
+        &tree,
+        &changed(&["x", "src/main.rs", "removed.txt"]),
     );
     assert_eq!(got, Ok(vec![]));
     let blobs: Vec<String> = gh
@@ -182,8 +206,8 @@ fn the_base_branchs_own_links_pass() {
             vec![out("x", target, why)],
         ),
     ] {
-        let gh = script(&cfg, &[("x", target)], base);
-        let got = links_out(&gh, &cfg, &protected, HEAD, &files(&["x"]));
+        let (gh, tree) = script(&cfg, &[("x", target)], base);
+        let got = links_out(&gh, &cfg, &protected, HEAD, &tree, &changed(&["x"]));
         assert_eq!(got, Ok(want), "{name}");
         assert_eq!(base_reads(&gh, &cfg), 1, "{name}");
     }
@@ -204,17 +228,9 @@ fn failed_reads_keep_their_kind() {
     let (_t, cfg, protected) = m39();
     let target: &[u8] = b"../out";
     let blob = format!("{R}/git/blobs/{}", git_blob_sha(target));
-    let commit = format!("{R}/git/commits/{HEAD}");
     let branch = format!("{R}/branches/{}", cfg.base_branch);
     type Change = Box<dyn Fn(&mut FakeGh)>;
     let rows: Vec<(&str, Change, bool)> = vec![
-        (
-            "the head's tree, an outage",
-            Box::new(move |gh| {
-                gh.on(Method::Get, &commit, failed(GhErrorKind::Unreachable, None));
-            }),
-            true,
-        ),
         (
             "the link's blob, an outage",
             Box::new({
@@ -271,7 +287,8 @@ fn failed_reads_keep_their_kind() {
         let mut gh = FakeGh::new();
         change(&mut gh);
         let gh = with_the_rest(gh, &cfg, target);
-        match links_out(&gh, &cfg, &protected, HEAD, &files(&["x"])) {
+        let tree = head_tree(&[("x", target)]);
+        match links_out(&gh, &cfg, &protected, HEAD, &tree, &changed(&["x"])) {
             Err(CommitsProblem::Read(ReadFail { text, waits: w })) => {
                 assert_eq!(w, waits, "{name}: {text}");
                 assert!(!text.is_empty(), "{name}");
@@ -285,17 +302,8 @@ fn failed_reads_keep_their_kind() {
 /// base branch).
 fn with_the_rest(gh: FakeGh, cfg: &BuildConfig, target: &[u8]) -> FakeGh {
     let mut gh = gh;
-    let commit = format!("{R}/git/commits/{HEAD}");
     let blob = format!("{R}/git/blobs/{}", git_blob_sha(target));
     let branch = format!("{R}/branches/{}", cfg.base_branch);
-    if !gh.has(Method::Get, &commit) {
-        tree(
-            &mut gh,
-            cfg,
-            HEAD,
-            vec![file("src/main.rs", b"fn main() {}\n"), link("x", target)],
-        );
-    }
     if !gh.has(Method::Get, &blob) {
         blob_reads(&mut gh, cfg, &[target]);
     }
@@ -313,39 +321,31 @@ fn with_the_rest(gh: FakeGh, cfg: &BuildConfig, target: &[u8]) -> FakeGh {
 fn a_link_whose_way_a_later_pr_changes() {
     let (_t, cfg, protected) = m39();
     let first: (&str, &[u8]) = ("p/q/r/x", b"../a/../../../src");
-    let gh = script(&cfg, &[first], vec![]);
-    let got = links_out(&gh, &cfg, &protected, HEAD, &files(&["p/q/r/x"]));
+    let (gh, tree) = script(&cfg, &[first], vec![]);
+    let got = links_out(&gh, &cfg, &protected, HEAD, &tree, &changed(&["p/q/r/x"]));
     assert_eq!(
         got,
         Ok(vec![out(first.0, first.1, common::links::DOWN_AND_UP)])
     );
 
     let second: (&str, &[u8]) = ("p/q/a", b"../../src");
-    let gh = script(&cfg, &[first, second], vec![link(first.0, first.1)]);
-    let got = links_out(&gh, &cfg, &protected, HEAD, &files(&["p/q/a"]));
+    let (gh, tree) = script(&cfg, &[first, second], vec![link(first.0, first.1)]);
+    let got = links_out(&gh, &cfg, &protected, HEAD, &tree, &changed(&["p/q/a"]));
     assert_eq!(got, Ok(vec![]));
 }
 
-/// The head's tree cut short (`truncated`) stops for the owner (`commit_list_short`), as the
-/// commits' check does, rather than being read again until the gate's time runs out (final review
-/// M2).
+/// The links' check reads no tree of the head (0.5.0, #83): it judges the one the gate read for what
+/// the pull request changes. A changed path the head's tree does not hold, one the pull request
+/// deleted, is not read either.
 #[test]
-fn a_truncated_head_tree_stops() {
+fn no_head_tree_is_read() {
     let (_t, cfg, protected) = m39();
-    let mut gh = FakeGh::new();
-    gh.on(
-        Method::Get,
-        &format!("{R}/git/commits/{HEAD}"),
-        Ok(serde_json::json!({"sha": HEAD, "tree": {"sha": "t-head"}})),
+    let (gh, tree) = script(&cfg, &[("x", b"src/main.rs")], vec![]);
+    let got = links_out(&gh, &cfg, &protected, HEAD, &tree, &changed(&["gone", "x"]));
+    assert_eq!(got, Ok(vec![]));
+    let paths: Vec<String> = gh.calls().into_iter().map(|c| c.1).collect();
+    assert_eq!(
+        paths,
+        [format!("{R}/git/blobs/{}", git_blob_sha(b"src/main.rs"))]
     );
-    gh.on(
-        Method::Get,
-        &format!("{R}/git/trees/t-head?recursive=1"),
-        Ok(serde_json::json!({"truncated": true, "tree": []})),
-    );
-    match links_out(&gh, &cfg, &protected, HEAD, &files(&["x"])) {
-        Err(CommitsProblem::Stop(OwnerReason::CommitListShort, text))
-            if text.contains(HEAD) && text.contains("truncated") => {}
-        other => panic!("want a commit_list_short stop, got {other:?}"),
-    }
 }

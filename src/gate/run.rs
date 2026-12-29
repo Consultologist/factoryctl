@@ -10,11 +10,14 @@
 //! needs the owner. A read that failed on an outage at the last poll is `Unreachable`, for the
 //! driver's capped wait. A merge is attempted at most once per pass.
 
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use time::OffsetDateTime;
 
-use super::commits::{CommitsProblem, Squashed, protected_commits, squashed_names};
+use super::changed::{changed_paths, merge_base};
+use super::commits::{CommitsProblem, Squashed, protected_commits, squashed_names, tree_cut_short};
 use super::links::{link_out_detail, links_out};
 use super::pins::{Pin, PinProblem, moved_pins};
 use super::{GateFacts, GateStep, PlanRead, Rulings, decide, plan_read, rulings_of};
@@ -22,7 +25,6 @@ use crate::config::{BuildConfig, MergeMethod};
 use crate::events::{OwnerReason, WaitReason};
 use crate::github::area::{
     AreaIssue, PrDetail, area_branch, area_issues, area_pr, check_runs, has_label, pr_detail,
-    pr_files,
 };
 use crate::github::comments::{IssueLook, look};
 use crate::github::{Gh, Method};
@@ -30,6 +32,7 @@ use crate::protected::Protected;
 use crate::session::{Interrupt, WATCH_EVERY};
 use crate::state::StatePaths;
 use crate::state::comments::AreaRecord;
+use crate::tamper::{TRUNCATED, Tree, branch_head, commit_tree, head_commit, is_commit};
 
 /// The time between two reads of the check runs (M39's).
 const POLL: Duration = Duration::from_secs(60);
@@ -129,7 +132,8 @@ pub enum GateOutcome {
     /// The merge call of PR `pr` at `head_sha` failed as unreachable or busy, or timed out: its
     /// result is unknown (the gate_waiting reason `merge_unknown`). Never sent again as it is:
     /// the driver waits, reads the PR, and the gate makes every check again before any new
-    /// merge call. `squashed` as in [`GateOutcome::Merged`]: what a merge found afterwards squashed.
+    /// merge call. `squashed` as in [`GateOutcome::Merged`]: what a merge found afterwards
+    /// squashed.
     MergeUnknown {
         pr: u64,
         head_sha: String,
@@ -173,8 +177,8 @@ impl ReadFail {
 
 /// Runs the gate for `area`, against `record`, what the driver knows of the owner's comments on
 /// the area's issue: it merges only when every owner comment is the same as one marked read. It
-/// reads the comments itself on every poll and never writes the record. With approved plans, it merges
-/// only when the state in `paths` says that a session read the plan approved now.
+/// reads the comments itself on every poll and never writes the record. With approved plans, it
+/// merges only when the state in `paths` says that a session read the plan approved now.
 pub fn run_gate(
     gh: &dyn Gh,
     clock: &dyn Clock,
@@ -187,10 +191,12 @@ pub fn run_gate(
     let limit = time::Duration::minutes(i64::from(cfg.gate.check_minutes));
     let t0 = clock.now();
     let mut rereads = 0;
+    // Each commit's tree, read once across the polls: a commit's tree never changes.
+    let mut trees = Trees::default();
     loop {
         // The facts are gathered fresh each time, so a moved head is read at its new SHA. `t0`
         // stays: a head that keeps moving, like checks that never finish, ends in `NotYet`.
-        let waiting = match gather(gh, cfg, area, record, paths) {
+        let waiting = match gather(gh, cfg, area, record, paths, &mut trees) {
             Err(read) => Waiting::Read(read),
             Ok(Pass::Moved(n)) => Waiting::Gate(
                 WaitReason::Changed,
@@ -199,6 +205,8 @@ pub fn run_gate(
                     cfg.gate.check_minutes
                 ),
             ),
+            // A tree GitHub cut short: reading it again would not make it whole.
+            Ok(Pass::Stop(reason, text)) => return GateOutcome::NeedsOwner(reason, text),
             Ok(Pass::Read(facts)) => match decide(&facts, &cfg.gate, &cfg.labels, protected) {
                 GateStep::Merge { pr, sha } => {
                     match last_checks(gh, cfg, protected, area, paths, &facts, (pr, &sha)) {
@@ -251,10 +259,13 @@ pub fn run_gate(
 }
 
 /// The last checks of PR `n` at `sha`, each made only when every check before it would merge, so no
-/// pass that waits reads the trees (0.3.0, plan 3): the links it adds (#101), then its own commits
-/// (#100, not with `merge_method = "squash"`), then the submodule pins it moves (#65, #66), then the
-/// merge, with a squash when one of its commits changed what the net change does not show. `Err` is
-/// a read that failed: nothing was merged.
+/// pass that waits reads its commits' trees nor its pins (0.3.0, plan 3): the links it adds (#101),
+/// judged in the head's tree [`gather`] read, then its own commits (#100, not with
+/// `merge_method = "squash"`), then the submodule pins it moves (#65, #66), then the merge, with a
+/// squash when one of its commits changed what the net change does not show. [`gather`] reads the
+/// head's and the merge base's trees once per commit id across the polls (0.5.0, #83); the commits'
+/// check and the pins' check read the trees they need themselves, the head's among them, on each
+/// pass that reaches them. `Err` is a read that failed: nothing was merged.
 fn last_checks(
     gh: &dyn Gh,
     cfg: &BuildConfig,
@@ -264,7 +275,7 @@ fn last_checks(
     facts: &GateFacts,
     (n, sha): (u64, &str),
 ) -> Result<GateOutcome, ReadFail> {
-    let out = match links_out(gh, cfg, protected, sha, &facts.files) {
+    let out = match links_out(gh, cfg, protected, sha, &facts.head_tree, &facts.changed) {
         Ok(out) => out,
         Err(CommitsProblem::Stop(reason, text)) => {
             return Ok(GateOutcome::NeedsOwner(reason, format!("PR #{n}: {text}")));
@@ -351,6 +362,59 @@ enum Pass {
     Read(Box<GateFacts>),
     /// PR `n` changed between the two reads of its detail: the facts may mix two heads.
     Moved(u64),
+    /// The owner is needed at once: a tree GitHub cut short (`commit_list_short`), which no
+    /// later poll would read whole.
+    Stop(OwnerReason, String),
+}
+
+/// The trees read so far, by commit id (0.5.0, #83): a commit's tree never changes, so each is read
+/// from GitHub once in a run of the gate, however many polls and heads it reads.
+#[derive(Default)]
+struct Trees(HashMap<String, Rc<Tree>>);
+
+/// Why a tree was not read.
+enum TreeFail {
+    /// GitHub cut it short: the owner is needed (`commit_list_short`); the stop's text.
+    Short(String),
+    /// A read that failed: read again at the next poll; an outage is waited out.
+    Read(ReadFail),
+}
+
+impl From<ReadFail> for TreeFail {
+    fn from(read: ReadFail) -> Self {
+        TreeFail::Read(read)
+    }
+}
+
+impl Trees {
+    /// The tree of `commit`, read from GitHub only the first time. `what` names it for a tree cut
+    /// short, as [`tree_cut_short`] words it; `read` names it for a read that failed.
+    fn of(
+        &mut self,
+        gh: &dyn Gh,
+        repo: &str,
+        commit: &str,
+        (what, read): (&str, &str),
+    ) -> Result<Rc<Tree>, TreeFail> {
+        if let Some(tree) = self.0.get(commit) {
+            return Ok(Rc::clone(tree));
+        }
+        let tree = Rc::new(commit_tree(gh, repo, commit).map_err(|(text, waits)| {
+            if text.contains(TRUNCATED) {
+                match tree_cut_short(what) {
+                    CommitsProblem::Stop(_, text) => TreeFail::Short(text),
+                    CommitsProblem::Read(read) => TreeFail::Read(read),
+                }
+            } else {
+                TreeFail::Read(ReadFail {
+                    text: format!("{read}: {text}"),
+                    waits,
+                })
+            }
+        })?);
+        self.0.insert(commit.to_string(), Rc::clone(&tree));
+        Ok(tree)
+    }
 }
 
 /// Reads PR `n`'s detail; an answer for another PR is an error.
@@ -365,20 +429,24 @@ fn read_detail(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<PrDetail, ReadF
     Ok(pr)
 }
 
-/// Reads every fact `decide` needs. The files and comments are read per PR, not per head, so the
-/// detail is read before and after them: only if both reads agree are the facts one head's. The
-/// expected base and head come from the config, never from the PR. An error names what was being
-/// read.
+/// Reads every fact `decide` needs. What the PR changes is the head's tree against its merge base's
+/// with the integration branch's newest commit (0.5.0, #83): the merge base is read at every pass,
+/// the trees from `trees`, once per commit id, which never changes. The comments are read per PR,
+/// not per head, so the detail is read before and after them: only if both reads agree are the
+/// facts one head's. The expected base and head come from the config, never from the PR. An error
+/// names what was being read; a tree GitHub cut short is a [`Pass::Stop`].
 fn gather(
     gh: &dyn Gh,
     cfg: &BuildConfig,
     area: &str,
     record: &AreaRecord,
     paths: &StatePaths,
+    trees: &mut Trees,
 ) -> Result<Pass, ReadFail> {
     let mut facts = GateFacts {
         pr: None,
-        files: Vec::new(),
+        changed: Vec::new(),
+        head_tree: Tree::new(),
         runs: Vec::new(),
         runs_total: 0,
         rulings: Rulings::Read,
@@ -394,8 +462,13 @@ fn gather(
     };
     let n = found.number;
     let pr = read_detail(gh, cfg, n)?;
-    facts.files = pr_files(gh, cfg, n)
-        .map_err(|e| ReadFail::of(format!("reading the files of PR #{n}"), &e))?;
+    let (base, head) = match changes(gh, cfg, n, &pr.head_sha, trees) {
+        Ok(both) => both,
+        Err(TreeFail::Short(text)) => return Ok(Pass::Stop(OwnerReason::CommitListShort, text)),
+        Err(TreeFail::Read(read)) => return Err(read),
+    };
+    facts.changed = changed_paths(&base, &head);
+    facts.head_tree = (*head).clone();
     let runs = check_runs(gh, cfg, &pr.head_sha).map_err(|e| {
         ReadFail::of(
             format!("reading the check runs of PR #{n} at {}", pr.head_sha),
@@ -411,6 +484,59 @@ fn gather(
     }
     facts.pr = Some(pr);
     Ok(Pass::Read(Box::new(facts)))
+}
+
+/// The trees of PR `n`'s merge base with the integration branch's newest commit, and of its head
+/// `head`, for what it changes. A read that fails, or an answer without a commit id, is an error:
+/// never "nothing changed"; so is a tree GitHub cut short, which stops.
+fn changes(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    n: u64,
+    head: &str,
+    trees: &mut Trees,
+) -> Result<(Rc<Tree>, Rc<Tree>), TreeFail> {
+    let (repo, branch) = (&cfg.repository, &cfg.integration_branch);
+    // The head goes into paths and is the cache's key: anything but a commit id is not used.
+    if !is_commit(head) {
+        let text = format!("PR #{n}: GitHub gave its head as {head:?}, not a commit id");
+        return Err(ReadFail::other(text).into());
+    }
+    let answer = branch_head(gh, repo, branch).map_err(|e| {
+        ReadFail::of(
+            format!("reading branch {branch}, for the paths PR #{n} changes"),
+            &e,
+        )
+    })?;
+    let newest = head_commit(branch, &answer).map_err(ReadFail::other)?;
+    let base = merge_base(gh, repo, &newest, head).map_err(|read| ReadFail {
+        text: format!("PR #{n}: {}", read.text),
+        waits: read.waits,
+    })?;
+    let base_tree = trees.of(
+        gh,
+        repo,
+        &base,
+        (
+            &format!("the merge base {base} of PR #{n}"),
+            &format!("reading the tree of the merge base {base} of PR #{n}"),
+        ),
+    )?;
+    let head_tree = trees
+        .of(
+            gh,
+            repo,
+            head,
+            (
+                &format!("PR head {head}, for the files it changes"),
+                &format!("reading the tree of PR #{n}'s head {head}"),
+            ),
+        )
+        .map_err(|fail| match fail {
+            TreeFail::Short(text) => TreeFail::Short(format!("PR #{n}: {text}")),
+            read => read,
+        })?;
+    Ok((base_tree, head_tree))
 }
 
 /// The owner's comments on the area's issue against `record`, read now: the area's issues, then

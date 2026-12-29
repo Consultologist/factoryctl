@@ -460,7 +460,7 @@ fn a_read_that_fails_keeps_its_kind() {
                 text.contains(&format!("GitHub's tree of {C1} is truncated")),
                 "{text}"
             );
-            assert!(text.contains("smaller pull requests"), "{text}");
+            assert!(!text.contains("split"), "{text}");
             assert!(text.contains("merge it yourself"), "{text}");
         }
         other => panic!("{other:?}"),

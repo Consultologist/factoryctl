@@ -27,7 +27,7 @@
 
 #![deny(clippy::indexing_slicing)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use serde_json::Value;
@@ -43,15 +43,12 @@ use crate::protected::Protected;
 use crate::service::root_step::named;
 use crate::service::shown;
 use crate::tamper::{
-    Entry, SUBMODULE, SYMLINK, TRUNCATED, branch_head, branch_tree_read, commit_tree, head_commit,
+    SUBMODULE, SYMLINK, TRUNCATED, Tree, branch_head, branch_tree_read, commit_tree, head_commit,
     is_commit,
 };
 
 /// The most commits the gate reads one by one: GitHub's own limit for a pull request's list.
 pub const MAX_COMMITS: u64 = 250;
-
-/// A commit's files, as GitHub's tree gives them.
-type Tree = BTreeMap<String, Entry>;
 
 /// The tree of `commit`, one of the commits of the PR head `head` or a parent of one, from `trees`
 /// when it is held there, else read and held. A tree GitHub cuts short stops for the owner
@@ -71,10 +68,10 @@ fn tree_once(
             return Err(CommitsProblem::Stop(
                 OwnerReason::CommitListShort,
                 format!(
-                    "GitHub's tree of {commit} is truncated (too many files for GitHub to give in \
-                     one answer), so the gate cannot read that commit's own change; split the \
-                     area's work into smaller pull requests, or read its commits and merge it \
-                     yourself"
+                    "GitHub's tree of {commit} is truncated (the repository is too large for \
+                     GitHub to give its recursive tree whole), so the gate cannot read that \
+                     commit's own change; read the pull request's commits, and if they are right \
+                     merge it yourself with a squash"
                 ),
             ));
         }
@@ -117,9 +114,9 @@ pub(crate) fn tree_cut_short(what: &str) -> CommitsProblem {
     CommitsProblem::Stop(
         OwnerReason::CommitListShort,
         format!(
-            "GitHub's tree of {what} is truncated (too many files for GitHub to give in one \
-             answer), so the gate cannot read it whole; split the area's work into smaller pull \
-             requests, or read the pull request and merge it yourself"
+            "GitHub's tree of {what} is truncated (the repository is too large for GitHub to \
+             give its recursive tree whole), so the gate cannot read it; read the pull request \
+             and merge it yourself"
         ),
     )
 }

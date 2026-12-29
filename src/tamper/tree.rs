@@ -16,15 +16,14 @@ pub struct Entry {
     pub sha: String,
 }
 
+/// A commit's files by path, as GitHub's tree gives them.
+pub type Tree = BTreeMap<String, Entry>;
+
 /// The branch's files by path: `GET branches/<branch>` for the head's tree SHA, then the
 /// recursive tree. Blobs (files, executables, symlinks) and submodule commits are kept; trees
 /// are skipped. Any GitHub error, missing field, unknown type or `truncated` other than
 /// exactly `false` is an error.
-pub fn branch_tree(
-    gh: &dyn Gh,
-    repo: &str,
-    branch: &str,
-) -> Result<BTreeMap<String, Entry>, String> {
+pub fn branch_tree(gh: &dyn Gh, repo: &str, branch: &str) -> Result<Tree, String> {
     branch_tree_read(gh, repo, branch)
         .map(|(_, files)| files)
         .map_err(|(e, _)| e)
@@ -37,7 +36,7 @@ pub(crate) fn branch_tree_read(
     gh: &dyn Gh,
     repo: &str,
     branch: &str,
-) -> Result<(Value, BTreeMap<String, Entry>), (String, bool)> {
+) -> Result<(Value, Tree), (String, bool)> {
     let head = branch_head(gh, repo, branch)
         .map_err(|e| (format!("cannot read branch {branch}: {e}"), e.kind.waits()))?;
     let files = head_tree(gh, repo, branch, &head)?;
@@ -78,7 +77,7 @@ pub(crate) fn head_tree(
     repo: &str,
     branch: &str,
     head: &Value,
-) -> Result<BTreeMap<String, Entry>, (String, bool)> {
+) -> Result<Tree, (String, bool)> {
     let shape = |e: String| (e, false);
     let tree_sha = head
         .pointer("/commit/commit/tree/sha")
@@ -96,7 +95,7 @@ pub fn tree_of(
     repo: &str,
     tree_sha: &str,
     what: &str,
-) -> Result<BTreeMap<String, Entry>, (String, bool)> {
+) -> Result<Tree, (String, bool)> {
     let shape = |e: String| (e, false);
     let tree = gh
         .call(
@@ -167,11 +166,7 @@ pub fn tree_of(
 /// The files of commit `commit`: `GET git/commits/<sha>` for its tree, then [`tree_of`]. Any
 /// GitHub error, a commit without a tree sha, or a truncated tree is an error; each with whether
 /// it is waited out.
-pub fn commit_tree(
-    gh: &dyn Gh,
-    repo: &str,
-    commit: &str,
-) -> Result<BTreeMap<String, Entry>, (String, bool)> {
+pub fn commit_tree(gh: &dyn Gh, repo: &str, commit: &str) -> Result<Tree, (String, bool)> {
     let answer = gh
         .call(
             Method::Get,
@@ -205,7 +200,7 @@ pub(crate) enum NotRead {
 pub(crate) fn file_in(
     gh: &dyn Gh,
     repo: &str,
-    files: &BTreeMap<String, Entry>,
+    files: &Tree,
     path: &str,
     on: &str,
 ) -> Result<Vec<u8>, NotRead> {

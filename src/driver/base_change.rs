@@ -6,7 +6,7 @@
 //! integration branch"). Before an area's first session the driver says which files that is about,
 //! or stops, as `stop_on_base_change` says. It never merges the branches itself.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use super::{Before, Driver, GITHUB_TRIES, RETRY, stop_before};
 use crate::config::{BuildConfig, Plans};
@@ -15,7 +15,7 @@ use crate::events::{OwnerReason, base_change_names};
 use crate::github::history::merge_base;
 use crate::github::{Gh, GhError};
 use crate::protected::Protected;
-use crate::tamper::{Entry, branch_head, commit_tree, head_commit};
+use crate::tamper::{Tree, branch_head, commit_tree, head_commit};
 
 /// The protected files that changed on the base branch since the commit where the two branches meet,
 /// and that differ now between the base and the integration branch, by path. A change is in the mode
@@ -92,8 +92,6 @@ pub(crate) fn compared(
         integration_at: Some(integration_at),
     })
 }
-
-type Tree = BTreeMap<String, Entry>;
 
 /// The rule of [`base_changes`], on the three trees.
 fn changed(

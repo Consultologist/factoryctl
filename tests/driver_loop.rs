@@ -488,21 +488,29 @@ fn gate(
     second: &str,
     conclusion: &str,
 ) {
-    gate_bare(gh, cfg, area, merge, second, conclusion);
+    gate_bare(gh, cfg, area, merge, conclusion);
     // No submodule at the head (nor at the head some tests move it to), nor in a merge of it found
-    // afterwards.
-    common::pins::no_pins(gh, cfg, HEAD);
+    // afterwards. The head's tree holds `src/a.rs` and `second`, its merge base's nothing: what
+    // the PR changes (0.5.0, #83).
+    use common::pins::file;
+    common::pins::trees_alone(
+        gh,
+        cfg,
+        HEAD,
+        vec![],
+        vec![file("src/a.rs", b"a"), file(second, b"b")],
+    );
     common::pins::no_pins(gh, cfg, HEAD2);
     common::pins::merged_no_pins(gh, cfg, MERGE_SHA, HEAD);
 }
 
-/// [`gate`] without the answers for the submodule pins.
+/// [`gate`] without the answers for the submodule pins, nor the trees of the head and its merge
+/// base.
 fn gate_bare(
     gh: &mut FakeGh,
     cfg: &BuildConfig,
     area: &str,
     merge: Vec<Result<Value, GhError>>,
-    second: &str,
     conclusion: &str,
 ) {
     // The heads' own commits (0.3.0, #100): with the integration branch at `HEAD`, as the scripts
@@ -533,15 +541,17 @@ fn gate_bare(
             "head": {"sha": HEAD, "ref": format!("m39-area-{area}")},
             "base": {"ref": cfg.integration_branch},
             "labels": [{"name": cfg.labels.area}],
-            "changed_files": 2,
             "merge_commit_sha": MERGE_SHA
         })),
     );
-    gh.on(
-        Method::Get,
-        &format!("{R}/pulls/{pr}/files?per_page=100&page=1"),
-        Ok(json!([{"filename": "src/a.rs"}, {"filename": second}])),
-    );
+    // What the PR changes (0.5.0, #83): each head's merge base with the integration branch, at
+    // `HEAD` or at the pins' newest commit, is the pins' merge base, whose tree and the heads' the
+    // pins' answers give.
+    for newest in [HEAD, INTEGRATION_HEAD] {
+        for head in [HEAD, HEAD2] {
+            common::merge_base_at(gh, cfg, newest, head);
+        }
+    }
     gh.on(
         Method::Get,
         &format!("{R}/commits/{HEAD}/check-runs?per_page=100&page=1"),
@@ -565,6 +575,15 @@ fn gate_bare(
         &format!("{R}/issues/{n}/comments"),
         Ok(json!({"id": 1})),
     );
+}
+
+/// Whether `p` is the gate's comparison for what the PR at `HEAD` changes (0.5.0, #83): read once
+/// per pass, from the integration branch's newest commit's id (the pins' compares its name).
+fn gathered(p: &str) -> bool {
+    use common::pins::INTEGRATION_HEAD;
+    [HEAD, INTEGRATION_HEAD]
+        .iter()
+        .any(|newest| p == format!("{R}/compare/{newest}...{HEAD}?per_page=1"))
 }
 
 /// The merge commit the merge call answers with (not the head that was checked).
@@ -6431,7 +6450,6 @@ fn pr17(cfg: &BuildConfig, head: &str, merged: Option<bool>) -> Value {
         "head": {"sha": head, "ref": "m39-area-07"},
         "base": {"ref": cfg.integration_branch},
         "labels": [{"name": cfg.labels.area}],
-        "changed_files": 2,
         "merge_commit_sha": MERGE_SHA
     });
     if let Some(m) = merged {
@@ -6979,13 +6997,14 @@ fn merge_outage() {
                     }
                 }
                 _ => {
-                    // The second merge call only after the files and the checks were read again.
+                    // The second merge call only after what the PR changes and the checks were
+                    // read again.
                     if got != end(0, RunEndReason::Built) || puts.len() != 2 {
                         bad.push(format!("{row}: {got:?}, {} merges", puts.len()));
                         continue;
                     }
                     let between = &calls[puts[0]..puts[1]];
-                    let reread = between.iter().any(|(_, p, _)| p.contains("/files?"))
+                    let reread = between.iter().any(|(_, p, _)| gathered(p))
                         && between.iter().any(|(_, p, _)| p.contains("/check-runs?"));
                     if !reread {
                         bad.push(format!("{row}: merged again without every check"));
@@ -7835,7 +7854,7 @@ fn killed_in_the_step_checks_first() {
 }
 
 /// A `409 Head branch was modified` twice in a row (review M1): `changed` both times; the fresh
-/// pass between them reads the files and the checks again before its merge call, and only then
+/// pass between them reads what the PR changes and the checks again before its merge call, and only then
 /// does a session follow. No merge is ever sent without every check.
 #[test]
 fn moved_at_merge_twice() {
@@ -7866,7 +7885,7 @@ fn moved_at_merge_twice() {
     for pair in puts.windows(2) {
         let between = &calls[pair[0]..pair[1]];
         assert!(
-            between.iter().any(|(_, p, _)| p.contains("/files?"))
+            between.iter().any(|(_, p, _)| gathered(p))
                 && between.iter().any(|(_, p, _)| p.contains("/check-runs?")),
             "a merge call without every check"
         );
@@ -11737,14 +11756,7 @@ fn area_built_names_the_pins_a_merge_moved() {
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
     pin_moved(&mut gh, &w.cfg);
-    gate_bare(
-        &mut gh,
-        &w.cfg,
-        "07",
-        vec![merged_ok()],
-        "src/b.rs",
-        "success",
-    );
+    gate_bare(&mut gh, &w.cfg, "07", vec![merged_ok()], "success");
     let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
     assert_eq!(got, end(0, RunEndReason::Built));
     let (event, text) = the_area_built(&w);
@@ -11810,7 +11822,6 @@ fn area_built_names_the_pins_of_an_owed_merge() {
         &w.cfg,
         "07",
         vec![Err(down_err(GhErrorKind::Unreachable)), merged_ok()],
-        "src/b.rs",
         "success",
     );
     let pr = format!("{R}/pulls/17");
@@ -11885,14 +11896,7 @@ fn merged_squashed_comes_before_area_built() {
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
     put_back(&mut gh, &w.cfg);
-    gate_bare(
-        &mut gh,
-        &w.cfg,
-        "07",
-        vec![merged_ok()],
-        "src/b.rs",
-        "success",
-    );
+    gate_bare(&mut gh, &w.cfg, "07", vec![merged_ok()], "success");
     let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
     assert_eq!(got, end(0, RunEndReason::Built));
     assert_eq!(methods(&gh), ["squash"]);
@@ -11928,7 +11932,6 @@ fn merged_squashed_for_an_owed_merge() {
         &w.cfg,
         "07",
         vec![Err(down_err(GhErrorKind::Unreachable)), merged_ok()],
-        "src/b.rs",
         "success",
     );
     let pr = format!("{R}/pulls/17");

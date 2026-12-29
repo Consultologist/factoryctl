@@ -181,8 +181,8 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | it is not a draft | another session |
 | it is not labelled `needs-decision` | stop: the owner is needed |
 | the area's one issue is not labelled `needs-decision`, as read with its comments (**0.4.0**: the owner may add it while the gate waits) | stop: the owner is needed |
-| the list of its files is complete: as many files as the PR's `changed_files` (**new, A7b**) | stop: the owner is needed |
-| none of its files, **including the old name of a renamed file**, matches a protected path | stop: the owner is needed |
+| what it changes is read whole: GitHub's trees of its head and of its merge base with the integration branch, neither cut short (**0.5.0, #83**, below; until 0.5.0, A7b: GitHub's list of its files, as many as the PR's `changed_files`) | stop: the owner is needed (`commit_list_short`); any other failed read is read again, or waited out |
+| no path that differs between those two trees (added, removed, or changed in content or mode), **so both names of a renamed file**, matches a protected path | stop: the owner is needed |
 | every check run on its head (GitHub's latest runs, `filter=latest`), all of them listed once, has completed, within `check_minutes` | another session |
 | every required check is among them | (keeps waiting) |
 | every **required** check concluded `success` (**new, A7a**) | another session |
@@ -196,8 +196,8 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | GitHub merges **exactly the head SHA that was checked** (`sha=` on the merge call) | another session |
 
 - **The head SHA:** a push between the check and the merge makes GitHub refuse the merge, rather
-  than merging unchecked code. The files and the check runs are read for that same SHA.
-- **One head per reading:** a PR's files and the owner's comments are read per PR, not per head, so
+  than merging unchecked code. The trees and the check runs are read for that same SHA.
+- **One head per reading:** the owner's comments are read per PR, not per head, so
   the gate reads the PR before and after them and uses what it read only if the head SHA, the base
   and the head branch are the same both times; otherwise it reads again, within `check_minutes`.
   Just before merging it reads the PR once more and re-applies the draft and `needs-decision`
@@ -232,7 +232,7 @@ factoryctl merges an area's pull request only when **all** of these hold:
   pull request adds or changes by its target's text, with the worktree's rules for a link to
   nothing, from one function (`tamper::by_its_text`), so the two judge a link's text alike. Seeing
   only the text, never the disk where sessions run, and judging only the links the pull request
-  lists, the gate adds rules of its own: every absolute target stops (`/usr` and `/opt` too, which
+  changes, the gate adds rules of its own: every absolute target stops (`/usr` and `/opt` too, which
   the worktree accepts); so does a target above the root (the worktree passes a link to nothing
   outside it); a `..` after a named part (`a/../b`), which on disk climbs from wherever that part
   leads, so that a later pull request making the part a link would turn a link already merged
@@ -276,7 +276,9 @@ factoryctl merges an area's pull request only when **all** of these hold:
   (`truncated`: too many files for one answer; also the head's tree the links' check reads, and the
   trees the pins' check reads, final review M2), stops for the owner (`commit_list_short`), whose
   advice is to read the commits and merge the pull request by hand with a squash, or to split the
-  area's work into smaller pull requests;
+  area's work into smaller pull requests (for too many commits or a short list only: a tree cut
+  short is the whole repository's, so splitting does not help, and the owner reads the pull request
+  and merges it);
   an answer that cannot be used (no total, a commit listed twice, the head missing, an id that is not
   a commit's) is a failed read, never "nothing found". When GitHub refuses the squash (the repository
   does not allow squash merging, or a ruleset's allowed merge methods leave it out) the run stops at
@@ -294,10 +296,22 @@ factoryctl merges an area's pull request only when **all** of these hold:
   repository at once; a commit that many others name as a parent is held until the last of them.
 - **Renames** were an M39 review finding: a PR that moves a protected file elsewhere changes it as
   surely as one that edits it.
-- **The file list's limit:** GitHub's PR files endpoint returns at most 3000 files (*confirmed*). A
-  longer PR could hide a protected path past the limit, so a short list stops the build.
-  `changed_files` is only in the single pull request's response, not in the list of pull requests,
-  so the gate reads the PR on its own (*confirmed*).
+- **What a pull request changes, from the trees (0.5.0, #83; *deliberate change from M39*,
+  [09](09-m39-handover.md)):** until 0.5.0 the gate read GitHub's list of the pull request's files,
+  which returns at most 3,000 (*confirmed*), so a longer pull request stopped the build. Now each
+  pass reads the integration branch's newest commit, the merge base of the pull request's head with
+  it (`compare/<newest>...<head>`, `merge_base_commit.sha`), and the recursive trees of the merge
+  base and of the head (`git/commits/<sha>`, `git/trees/<tree>?recursive=1`), each tree once per
+  commit id across the polls of one gate run. What the pull request changes is every path in only
+  one of the two trees, and every path whose mode or blob differs: a rename is its old path and its new
+  one. The protected-path rule and the links' check judge that list, which has no limit of its own.
+  Measuring from the merge base leaves out what the integration branch gained since the area branch
+  left it. **The limit:** GitHub cuts a recursive tree short (`truncated`) at about 100,000 entries
+  or 7 MB; the limit is on the whole repository, not on the change. A tree cut short stops for the
+  owner at once (`commit_list_short`), since no later read would be whole. A failed read, or a
+  comparison that names no merge base, is read again or waited out, never "nothing changed". *To
+  verify* in the server test: `merge_base_commit.sha` in a live answer
+  ([github-notes](../reference/github-notes.md)).
 - **Required checks must succeed:** M39 accepted a required check concluding `skipped` or `neutral`.
   A required check that did not run proves nothing. (**Deliberate change from M39.**)
 - **Every run counts:** every check run GitHub returns for the head counts, as M39 did: a later
@@ -2279,9 +2293,9 @@ under a subscription nothing is billed by it.
 2026-11-21's) is a regression test.
 
 - **The gate:** a table of PR states (draft, labelled, protected file, renamed protected file, a
-  file list shorter than `changed_files`, pending, red, required check skipped, missing required
-  check, head moved, a newer owner comment, `built` label without a merged PR) → the expected
-  outcome, against a fake GitHub responder.
+  head's tree that differs from the merge base's in more than 3,000 paths, a tree GitHub cuts short,
+  pending, red, required check skipped, missing required check, head moved, a newer owner comment,
+  `built` label without a merged PR) → the expected outcome, against a fake GitHub responder.
 - **The guard:** a table of hook events → allow or refuse, including every M39 sample, the bypasses
   the reviews found (separators around paths, case in `-X`, `--method=`, field flags), unknown tools,
   MCP write tools, branch deletion, pushes to the integration branch, `factoryctl run`, and paths

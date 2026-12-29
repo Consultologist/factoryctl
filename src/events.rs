@@ -136,6 +136,8 @@ impl OwnerReason {
             OwnerReason::WrongBranches => {
                 "Look at the pull request, close or retarget it, then run the build again."
             }
+            // No longer written since 0.5.0 (#83): the gate compares trees; kept so older logs
+            // still read.
             OwnerReason::ShortFileList => {
                 "Look at the pull request on GitHub, then run the build again."
             }
@@ -284,12 +286,13 @@ impl OwnerReason {
             }
             OwnerReason::CommitListShort => {
                 "GitHub did not list every commit of the pull request, it has more than the gate \
-                 reads one by one (250), or GitHub cut a commit's tree short, so the gate cannot \
-                 tell whether one of them changes a protected path, a submodule's pin or adds a \
-                 link that leads outside the project (the detail says which): look at its \
-                 commits, and if they are right merge the pull request yourself with a squash \
-                 (the next run marks the area built); or have the area's work split into smaller \
-                 pull requests."
+                 reads one by one (250), or GitHub cut a tree short, so the gate cannot tell what \
+                 the pull request or one of its commits changes (the detail says which): look at \
+                 the pull request and its commits, and if they are right merge it yourself with a \
+                 squash (the next run marks the area built). For too many commits or a short list \
+                 you can instead have the area's work split into smaller pull requests; a tree \
+                 cut short is the whole repository's, too large for GitHub to give, so a smaller \
+                 pull request does not help."
             }
             OwnerReason::Journal => {
                 "The root step's decision could not be written to factoryctl's journal, and \

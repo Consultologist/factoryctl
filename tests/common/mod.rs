@@ -833,3 +833,54 @@ pub fn unused_server_lock() -> factoryctl::state::lock::ServerLockAt<'static> {
         group: None,
     }
 }
+
+/// The comparison the gate reads for the merge base of a pull request at `head` (0.5.0, #83), with
+/// the integration branch at `newest`.
+pub fn merge_base_path(cfg: &BuildConfig, newest: &str, head: &str) -> String {
+    format!(
+        "repos/{}/compare/{newest}...{head}?per_page=1",
+        cfg.repository
+    )
+}
+
+/// The comparison of `newest`, the integration branch's newest commit, with `head` names the pins'
+/// merge base [`pins::PIN_BASE`] (0.5.0, #83).
+pub fn merge_base_at(
+    gh: &mut factoryctl::github::fake::FakeGh,
+    cfg: &BuildConfig,
+    newest: &str,
+    head: &str,
+) {
+    gh.on(
+        factoryctl::github::Method::Get,
+        &merge_base_path(cfg, newest, head),
+        Ok(serde_json::json!({"merge_base_commit": {"sha": pins::PIN_BASE}})),
+    );
+}
+
+/// What the gate reads for the paths a pull request at `head` changes (0.5.0, #83), with the
+/// integration branch at `newest`: the branch, when it is not scripted yet; the comparison, naming
+/// the pins' merge base [`pins::PIN_BASE`]; and the trees of that merge base and of `head`, each
+/// empty when it is not scripted yet (the pins' scripts, [`pins::no_pins`] and [`pins::trees`],
+/// hold the same trees, so every check reads one tree for one commit).
+pub fn trees(
+    gh: &mut factoryctl::github::fake::FakeGh,
+    cfg: &BuildConfig,
+    newest: &str,
+    head: &str,
+) {
+    use factoryctl::github::Method;
+    let r = format!("repos/{}", cfg.repository);
+    if !gh.has(
+        Method::Get,
+        &format!("{r}/branches/{}", cfg.integration_branch),
+    ) {
+        pins::branch_at(gh, &cfg.repository, &cfg.integration_branch, newest);
+    }
+    merge_base_at(gh, cfg, newest, head);
+    for commit in [pins::PIN_BASE, head] {
+        if !gh.has(Method::Get, &format!("{r}/git/commits/{commit}")) {
+            pins::tree(gh, cfg, commit, vec![]);
+        }
+    }
+}

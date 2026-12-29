@@ -23,7 +23,6 @@ const R: &str = "repos/Consultologist/Consultologist-Blazor";
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 const AREA: &str = "03";
 const DETAIL: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12";
-const FILES: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12/files?per_page=100&page=1";
 const MERGE: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12/merge";
 const LABELS: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/labels";
 const COMMENT: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/comments";
@@ -103,8 +102,7 @@ fn detail(cfg: &BuildConfig) -> Value {
         "draft": false,
         "head": {"sha": HEAD, "ref": "m39-area-03"},
         "base": {"ref": cfg.integration_branch},
-        "labels": [{"name": "m39-area"}],
-        "changed_files": 2
+        "labels": [{"name": "m39-area"}]
     })
 }
 
@@ -135,7 +133,9 @@ struct Script {
     issues: Answer,
     closed: Answer,
     open: Answer,
-    files: Answer,
+    /// The comparison that names the head's merge base with the integration branch, for what the
+    /// PR changes (0.5.0, #83).
+    merge_base: Answer,
     runs: Answer,
     comments: Answer,
     merge: Answer,
@@ -149,7 +149,7 @@ impl Script {
             issues: Ok(issue(cfg, &[])),
             closed: Ok(json!([])),
             open: Ok(json!([{"number": 12}])),
-            files: Ok(json!([{"filename": "src/a.rs"}, {"filename": "src/b.rs"}])),
+            merge_base: Ok(json!({"merge_base_commit": {"sha": common::pins::PIN_BASE}})),
             runs: Ok(runs("success")),
             comments: Ok(comments_answer(vec![], vec![])),
             merge: Ok(json!({"sha": "merge-commit", "merged": true})),
@@ -174,7 +174,11 @@ impl Script {
         gh.on(Method::Get, &pulls_path(cfg, "closed"), self.closed);
         gh.on(Method::Get, &pulls_path(cfg, "open"), self.open);
         gh.on(Method::Get, DETAIL, Ok(detail(cfg)));
-        gh.on(Method::Get, FILES, self.files);
+        gh.on(
+            Method::Get,
+            &common::merge_base_path(cfg, common::pins::INTEGRATION_HEAD, HEAD),
+            self.merge_base,
+        );
         gh.on(Method::Get, &runs_path(), self.runs);
         gh.on_comments(&first_page(5), self.comments);
         gh.on(Method::Put, MERGE, self.merge);
@@ -765,9 +769,18 @@ fn red_checks_mean_session() {
 #[test]
 fn protected_path_needs_owner() {
     let (_t, cfg, protected) = m39();
-    let mut script = Script::good(&cfg);
-    script.files = Ok(json!([{"filename": "src/a.rs"}, {"filename": "CLAUDE.md"}]));
-    let gh = script.fake(&cfg);
+    let mut gh = Script::good(&cfg).bare(&cfg);
+    common::pins::trees(
+        &mut gh,
+        &cfg,
+        HEAD,
+        vec![common::pins::file("src/a.rs", b"a")],
+        vec![
+            common::pins::file("src/a.rs", b"a"),
+            common::pins::file("CLAUDE.md", b"rules"),
+        ],
+        &[],
+    );
     let got = pass(&gh, &cfg, &protected);
     owner(
         &got,
@@ -802,8 +815,9 @@ fn github_error_needs_owner() {
         ),
         (
             "gate read",
-            |s, _| s.files = http(403, "rate limit"),
-            "reading the files of PR #12",
+            |s, _| s.merge_base = http(403, "rate limit"),
+            "PR #12: reading the merge base of 0123456789abcdef0123456789abcdef01234567 and \
+             1e9a00001e9a00001e9a00001e9a00001e9a0000",
             Some(12),
         ),
     ];

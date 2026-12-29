@@ -1479,7 +1479,7 @@ fn status_gh_areas(fx: &Fx) -> FakeGh {
         Method::Get,
         &format!("{REPO}/pulls/14"),
         Ok(json!({
-            "number": 14, "draft": false, "labels": [], "changed_files": 3,
+            "number": 14, "draft": false, "labels": [],
             "head": {"sha": "abc1234def5678", "ref": "m39-area-01"},
             "base": {"ref": "m39-build"}
         })),
@@ -1947,7 +1947,7 @@ fn area_case_gh(fx: &Fx, case: Case) -> FakeGh {
             Method::Get,
             &format!("{REPO}/pulls/14"),
             Ok(json!({
-                "number": 14, "draft": false, "labels": [], "changed_files": 3,
+                "number": 14, "draft": false, "labels": [],
                 "head": {"sha": "abc1234def5678", "ref": "m39-area-01"},
                 "base": {"ref": "m39-build"}
             })),
@@ -2125,7 +2125,7 @@ fn status_checks_summary_table() {
         gh.on(
             Method::Get,
             &format!("{REPO}/pulls/14"),
-            Ok(json!({"number": 14, "draft": false, "labels": [], "changed_files": 3,
+            Ok(json!({"number": 14, "draft": false, "labels": [],
                 "head": {"sha": "abc1234def5678", "ref": "m39-area-01"}, "base": {"ref": "m39-build"}})),
         );
         gh.on(
@@ -2693,12 +2693,7 @@ fn foreground_wiring() {
             "head": {"sha": HEAD, "ref": "m39-area-07"},
             "base": {"ref": cfg.integration_branch},
             "labels": [{"name": cfg.labels.area}],
-            "changed_files": 2, "merge_commit_sha": HEAD})),
-    );
-    gh.on(
-        Method::Get,
-        &format!("{R}/pulls/17/files?per_page=100&page=1"),
-        Ok(json!([{"filename": "src/a.rs"}, {"filename": "src/b.rs"}])),
+            "merge_commit_sha": HEAD})),
     );
     gh.on(
         Method::Get,
@@ -2714,6 +2709,7 @@ fn foreground_wiring() {
     );
     common::pins::no_pins(&mut gh, cfg, HEAD);
     common::commits::one_commit(&mut gh, cfg, HEAD);
+    common::trees(&mut gh, cfg, common::pins::INTEGRATION_HEAD, HEAD);
     gh.on(
         Method::Post,
         &format!("{R}/issues/47/labels"),
@@ -3956,7 +3952,7 @@ fn compare_error_gh(fx: &Fx) -> FakeGh {
         Method::Get,
         &format!("{REPO}/pulls/14"),
         Ok(json!({
-            "number": 14, "draft": false, "labels": [], "changed_files": 3,
+            "number": 14, "draft": false, "labels": [],
             "head": {"sha": "abc1234def5678", "ref": "m39-area-01"},
             "base": {"ref": "m39-build"}
         })),

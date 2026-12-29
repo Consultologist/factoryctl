@@ -392,7 +392,7 @@ mod area_lookups {
             &mut gh,
             &format!("{R}/pulls/12"),
             json!({"number": 12, "draft": false, "head": {"sha": "abc", "ref": "m39-area-00"},
-                   "base": {"ref": "m39-build"}, "labels": [{"name": "x"}], "changed_files": 4}),
+                   "base": {"ref": "m39-build"}, "labels": [{"name": "x"}]}),
         );
         let d = pr_detail(&gh, &cfg, 12).unwrap();
         assert_eq!(d.number, 12);
@@ -401,43 +401,20 @@ mod area_lookups {
         assert_eq!(d.head_ref, "m39-area-00");
         assert_eq!(d.base, "m39-build");
         assert_eq!(d.labels, ["x"]);
-        assert_eq!(d.changed_files, 4);
     }
 
     #[test]
     fn pr_detail_missing_field_is_error() {
         let (_t, cfg) = cfg();
         let full = json!({"number": 12, "draft": false, "head": {"sha": "abc", "ref": "b"},
-                   "base": {"ref": "m39-build"}, "labels": [], "changed_files": 4});
-        for field in ["number", "draft", "head", "base", "labels", "changed_files"] {
+                   "base": {"ref": "m39-build"}, "labels": []});
+        for field in ["number", "draft", "head", "base", "labels"] {
             let mut v = full.clone();
             v.as_object_mut().unwrap().remove(field);
             let mut gh = FakeGh::new();
             ok(&mut gh, &format!("{R}/pulls/12"), v);
             assert!(pr_detail(&gh, &cfg, 12).is_err(), "row {field}");
         }
-    }
-
-    #[test]
-    fn files_with_renames() {
-        let (_t, cfg) = cfg();
-        let mut gh = FakeGh::new();
-        ok(
-            &mut gh,
-            &format!("{R}/pulls/12/files?per_page=100&page=1"),
-            json!([{"filename": "new.rs", "previous_filename": "old.rs"}, {"filename": "a.rs"}]),
-        );
-        let f = pr_files(&gh, &cfg, 12).unwrap();
-        assert_eq!(f[0].filename, "new.rs");
-        assert_eq!(f[0].previous_filename.as_deref(), Some("old.rs"));
-        assert_eq!(f[1].previous_filename, None);
-        let mut bad = FakeGh::new();
-        ok(
-            &mut bad,
-            &format!("{R}/pulls/12/files?per_page=100&page=1"),
-            json!([{"status": "added"}]),
-        );
-        assert!(pr_files(&bad, &cfg, 12).is_err());
     }
 
     #[test]
@@ -530,20 +507,6 @@ mod area_lookups {
     #[test]
     fn odd_field_types_are_errors() {
         let (_t, cfg) = cfg();
-        let mut gh = FakeGh::new();
-        ok(
-            &mut gh,
-            &format!("{R}/pulls/12/files?per_page=100&page=1"),
-            json!([{"filename": "a", "previous_filename": 5}]),
-        );
-        assert!(pr_files(&gh, &cfg, 12).is_err());
-        let mut gh = FakeGh::new();
-        ok(
-            &mut gh,
-            &format!("{R}/pulls/12/files?per_page=100&page=1"),
-            json!([{"filename": "a", "previous_filename": null}]),
-        );
-        assert_eq!(pr_files(&gh, &cfg, 12).unwrap()[0].previous_filename, None);
         let runs = |c: Value| {
             let mut gh = FakeGh::new();
             ok(

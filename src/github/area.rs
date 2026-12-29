@@ -1,5 +1,5 @@
-//! Lookups for one build area: its issue, its pull requests, their files and check runs, and the
-//! owner's comments. The gate decides from these, so an answer missing a field it needs is an
+//! Lookups for one build area: its issue, its pull requests and their check runs, and the owner's
+//! comments. The gate decides from these, so an answer missing a field it needs is an
 //! error, never a skipped entry.
 
 use std::collections::BTreeMap;
@@ -40,15 +40,8 @@ pub struct PrDetail {
     pub draft: bool,
     pub head_sha: String,
     pub labels: Vec<String>,
-    pub changed_files: u64,
     pub base: String,
     pub head_ref: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrFile {
-    pub filename: String,
-    pub previous_filename: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,20 +283,7 @@ pub fn pr_detail(gh: &dyn Gh, cfg: &BuildConfig, number: u64) -> Result<PrDetail
         head_ref: nested("head", "ref")?,
         base: nested("base", "ref")?,
         labels: labels_of(&v, &what)?,
-        changed_files: u64_of(&v, "changed_files", &what)?,
     })
-}
-
-pub fn pr_files(gh: &dyn Gh, cfg: &BuildConfig, number: u64) -> Result<Vec<PrFile>, GhError> {
-    get_all(gh, &format!("{}/pulls/{number}/files", repo(cfg)), None)?
-        .iter()
-        .map(|f| {
-            Ok(PrFile {
-                filename: str_of(f, "filename", "a PR file")?.to_string(),
-                previous_filename: opt_str(f, "previous_filename", "a PR file")?,
-            })
-        })
-        .collect()
 }
 
 /// Every check run on `sha` (GitHub's default, `filter=latest`), and its `total_count`, which

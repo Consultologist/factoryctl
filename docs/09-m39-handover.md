@@ -112,11 +112,15 @@ the M39 test samples pass.
   plan and leaves a receipt for it after every session, and an area starts only on the owner's issue
   (M39: the first session filed every issue and each area's session wrote its plan, which stays the
   behaviour with `"session"`).
-- The gate: required checks must be `success` (M39 accepted `skipped` and `neutral`); a file list
-  shorter than `changed_files` stops the build; an owner comment not yet read by a session that
-  finished (and left a receipt, 0.2.0) holds the merge, by exact comment, never by time; a change
-  to the owner's comments by anyone else stops the build; a `built` label needs a merged PR behind
-  it.
+- The gate: required checks must be `success` (M39 accepted `skipped` and `neutral`); an owner
+  comment not yet read by a session that finished (and left a receipt, 0.2.0) holds the merge, by
+  exact comment, never by time; a change to the owner's comments by anyone else stops the build; a
+  `built` label needs a merged PR behind it.
+- **What a pull request changes is read from GitHub's trees (0.5.0, #83), on purpose unlike M39**,
+  which read GitHub's list of the pull request's files: that list stops at 3,000, so a larger pull
+  request could not be judged. The gate compares the tree of the head with the tree of its merge
+  base with the integration branch, and stops on a tree GitHub cuts short
+  ([06](06-safety.md#3-the-gate-factoryctl)).
 - Sessions follow only the owner's comments.
 - The guard keeps its own deadline inside a short hook `timeout` (a timed-out hook does not block);
   managed `permissions.deny` rules back it up.
