@@ -261,9 +261,10 @@ pub fn run_gate(
 /// pass that waits reads its commits' trees nor its pins (0.3.0, plan 3): the links it adds (#101),
 /// judged in the head's tree [`gather`] read, then its own commits (#100, not with
 /// `merge_method = "squash"`), then the submodule pins it moves (#65, #66), then the merge, with a
-/// squash when one of its commits changed what the net change does not show. The head's and the
-/// merge base's trees are read by [`gather`], once per commit id (0.5.0, #83). `Err` is a read
-/// that failed: nothing was merged.
+/// squash when one of its commits changed what the net change does not show. [`gather`] reads the
+/// head's and the merge base's trees once per commit id across the polls (0.5.0, #83); the commits'
+/// check and the pins' check read the trees they need themselves, the head's among them, on each
+/// pass that reaches them. `Err` is a read that failed: nothing was merged.
 fn last_checks(
     gh: &dyn Gh,
     cfg: &BuildConfig,

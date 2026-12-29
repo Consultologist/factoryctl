@@ -3,27 +3,29 @@
 //!
 //! The tamper check stops before a session on a symbolic link in the area's worktree that leads out
 //! of it, unless the base branch holds that same link; but once the gate has merged such a link it
-//! is in the integration branch's history, and in the base branch's after the final merge, where the
-//! tamper check takes it as the owner's. So the gate looks at the pull request's added and changed
-//! entries of mode `120000` in GitHub's tree of its head, the one the gate read for what the pull
-//! request changes (0.5.0, #83), reads each one's target, the blob's text, and stops for the owner
-//! (`link_out`) on one that leads out of the project.
+//! is in the integration branch's history, and in the base branch's after the final merge, where
+//! the tamper check takes it as the owner's. So the gate looks at the pull request's added and
+//! changed entries of mode `120000` in GitHub's tree of its head, the one the gate read for what
+//! the pull request changes (0.5.0, #83), reads each one's target, the blob's text, and stops for
+//! the owner (`link_out`) on one that leads out of the project.
 //!
 //! The judgement from a link's text is the worktree's tamper check's, from one function
-//! ([`by_its_text`]), so the two cannot disagree: into a `.git` or a packages folder, to a protected
-//! path, or to a folder that is the root, protected or holding a protected path. The gate sees only
-//! the text, never the disk where sessions run, so it is stricter on purpose (R2): every absolute
-//! target stops (`/usr` and `/opt` too), so does a target above the repository's root counted from
-//! the link's own folder, a `..` after a named part, which on disk climbs from wherever that part
-//! leads and so changes meaning when a later pull request makes the part a link (R11), a way
-//! through another link of the head's tree, which it cannot follow,
-//! and a link with a protected path under it, wherever it leads. A link the base branch's newest
-//! commit holds at the same path with the same target is the owner's and passes.
+//! ([`by_its_text`]), so the two cannot disagree: into a `.git` or a packages folder, to a
+//! protected path, or to a folder that is the root, protected or holding a protected path. The
+//! gate sees only the text, never the disk where sessions run, so it is stricter on purpose
+//! (R2): every absolute target stops (`/usr` and `/opt` too), so does a target above the
+//! repository's root counted from the link's own folder, a `..` after a named part, which on
+//! disk climbs from wherever that part leads and so changes meaning when a later pull request
+//! makes the part a link (R11), a way through another link of the head's tree, which it cannot
+//! follow, and a link with a protected path under it, wherever it leads. A link the base
+//! branch's newest commit holds at the same path with the same target is the owner's and
+//! passes.
 //!
-//! Only the pull request's net changes are read, its head's tree against its merge base's: a link
-//! added and removed in two of its commits is #100's; a link it deletes is not read. A read that fails is read again, and an outage waited out, as every read of the gate is;
-//! never "no link leads out". Paths and targets are names, not file content: they are shown
-//! escaped, at most 300 bytes each.
+//! Only the pull request's net changes are read, its head's tree against its merge base's: a
+//! link added and removed in two of its commits is #100's; a link it deletes is not read. A
+//! read that fails is read again, and an outage waited out, as every read of the gate is; never
+//! "no link leads out". Paths and targets are names, not file content: they are shown escaped,
+//! at most 300 bytes each.
 
 #![deny(clippy::indexing_slicing)]
 

@@ -3366,6 +3366,50 @@ fn new_head_reads_new_tree() {
     assert_eq!(tree_reads(&moved), want);
 }
 
+/// An outage on the gate's read of the head's commit, for its tree, is waited out and the read made
+/// again, never cached as an empty tree: one 502 then merges; one that lasts is `Unreachable`, and
+/// nothing is merged.
+#[test]
+fn tree_read_outage_retried_not_cached() {
+    let (_t, mut cfg, protected) = m39();
+    let commit = format!("{R}/git/commits/{HEAD}");
+    let outage = || {
+        kinded(
+            Some(502),
+            "Server Error",
+            factoryctl::github::GhErrorKind::Busy,
+        )
+    };
+
+    let mut gh = FakeGh::new();
+    gh.on(Method::Get, &commit, outage());
+    common::pins::tree(&mut gh, &cfg, HEAD, vec![file("src/a.rs", b"a")]);
+    let mut gh = Script::good(&cfg).bare_after(&cfg, gh);
+    common::commits::one_commit(&mut gh, &cfg, HEAD);
+    common::pins::no_pins(&mut gh, &cfg, HEAD);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert!(matches!(got, GateOutcome::Merged { .. }), "{got:?}");
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
+    assert!(count(&gh, &commit) >= 2);
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+
+    cfg.gate.check_minutes = 2;
+    let mut gh = FakeGh::new();
+    gh.on(Method::Get, &commit, outage());
+    common::pins::tree(&mut gh, &cfg, PIN_BASE, vec![]);
+    let gh = Script::good(&cfg).bare_after(&cfg, gh);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert!(
+        matches!(&got, GateOutcome::Unreachable(t) if t.starts_with("reading the tree of PR #12's head")),
+        "{got:?}"
+    );
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60); 2]);
+    assert_eq!(count(&gh, &commit), 3);
+    assert!(puts(&gh).is_empty());
+}
+
 /// A tree GitHub cut short, the head's or the merge base's, stops for the owner at once
 /// (`commit_list_short`), naming it; never read again until the time runs out.
 #[test]
