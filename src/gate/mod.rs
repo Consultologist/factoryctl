@@ -23,11 +23,12 @@ pub use receipt::{Receipt, parse_receipt, receipt_ok};
 
 use crate::config::{BuildConfig, Gate, Labels, Plans};
 use crate::events::{OwnerReason, WaitReason};
-use crate::github::area::{AreaIssue, CheckRun, PrDetail, PrFile, has_label, numbers_and_creators};
+use crate::github::area::{AreaIssue, CheckRun, PrDetail, has_label, numbers_and_creators};
 use crate::github::comments::IssueLook;
 use crate::protected::Protected;
 use crate::state::comments::{AreaRecord, Change, describe};
 use crate::state::{Counts, PlansRecord, StateError, StatePaths};
+use crate::tamper::Tree;
 
 /// What the owner's comments on the area's issue say about a merge, against the record: the same
 /// comparison the driver's looks and `factoryctl rulings` make.
@@ -123,8 +124,13 @@ pub fn plan_read(cfg: &BuildConfig, paths: &StatePaths, area: &str) -> PlanRead 
 pub struct GateFacts {
     /// The open PR from the area's branch into the integration branch, if any.
     pub pr: Option<PrDetail>,
-    /// Every file of the PR, all pages.
-    pub files: Vec<PrFile>,
+    /// Every path the PR changes, a rename as its old path and its new one; empty with no PR.
+    pub changed: Vec<String>,
+    /// The tree of the PR's head; empty with no PR.
+    pub head_tree: Tree,
+    /// How many files GitHub's list of the PR held, against its `changed_files`. Removed in 0.5.0
+    /// Task 3, with the count rule.
+    pub listed_files: u64,
     /// Every check run on the PR's head, all pages.
     pub runs: Vec<CheckRun>,
     /// How many check runs GitHub says the head has (`total_count`); more than `runs` holds
@@ -219,20 +225,22 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
     }
 
     // 4. the file list is complete
-    let listed = facts.files.len() as u64;
-    if listed < pr.changed_files {
+    if facts.listed_files < pr.changed_files {
         return GateStep::NeedsOwner(
             OwnerReason::ShortFileList,
-            format!("PR #{n} lists {listed} of {} files", pr.changed_files),
+            format!(
+                "PR #{n} lists {} of {} files",
+                facts.listed_files, pr.changed_files
+            ),
         );
     }
 
-    // 5. no protected path, old names of renamed files included. A path the matcher cannot
-    // judge (empty, absolute, `..`) is reported by `matches` as protected.
+    // 5. no protected path among the changed ones, both names of a rename included. A path the
+    // matcher cannot judge (empty, absolute, `..`) is reported by `matches` as protected.
     let touched: Vec<&str> = facts
-        .files
+        .changed
         .iter()
-        .flat_map(|f| std::iter::once(f.filename.as_str()).chain(f.previous_filename.as_deref()))
+        .map(String::as_str)
         .filter(|p| protected.matches(p).is_some())
         .collect();
     if !touched.is_empty() {

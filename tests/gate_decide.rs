@@ -5,8 +5,9 @@ mod common;
 use factoryctl::config::BuildConfig;
 use factoryctl::events::{OwnerReason as O, WaitReason as W};
 use factoryctl::gate::{GateFacts, GateStep, PlanRead, Rulings, decide};
-use factoryctl::github::area::{AreaIssue, CheckRun, PrDetail, PrFile};
+use factoryctl::github::area::{AreaIssue, CheckRun, PrDetail};
 use factoryctl::protected::Protected;
+use factoryctl::tamper::Tree;
 
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -32,18 +33,14 @@ fn issue() -> AreaIssue {
     }
 }
 
-fn file(name: &str) -> PrFile {
-    PrFile {
-        filename: name.to_string(),
-        previous_filename: None,
-    }
+/// One changed path.
+fn file(name: &str) -> String {
+    name.to_string()
 }
 
-fn renamed(from: &str, to: &str) -> PrFile {
-    PrFile {
-        filename: to.to_string(),
-        previous_filename: Some(from.to_string()),
-    }
+/// A rename, as the two trees show it: the old path and the new one.
+fn renamed(from: &str, to: &str) -> Vec<String> {
+    vec![from.to_string(), to.to_string()]
 }
 
 fn run(id: u64, name: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
@@ -59,11 +56,13 @@ fn done(id: u64, name: &str, conclusion: &str) -> CheckRun {
     run(id, name, "completed", Some(conclusion))
 }
 
-/// A PR that passes every rule: two ordinary files, `test` and `lint` green.
+/// A PR that passes every rule: two ordinary changed paths, `test` and `lint` green.
 fn good() -> GateFacts {
     GateFacts {
         pr: Some(pr()),
-        files: vec![file("src/a.rs"), file("src/b.rs")],
+        changed: vec![file("src/a.rs"), file("src/b.rs")],
+        head_tree: Tree::new(),
+        listed_files: 2,
         runs: vec![done(1, "test", "success"), done(2, "lint", "success")],
         runs_total: 2,
         rulings: Rulings::Read,
@@ -169,43 +168,49 @@ fn rows() -> Vec<Row> {
             "protected_file",
             Want::Owner(O::ProtectedPath),
             "PR #12 changes protected paths: .github/workflows/ci.yml",
-            |f| f.files[1] = file(".github/workflows/ci.yml"),
+            |f| f.changed[1] = file(".github/workflows/ci.yml"),
         ),
         row(
             "protected_paths_all_named",
             Want::Owner(O::ProtectedPath),
             "PR #12 changes protected paths: CLAUDE.md, docs/AGENTS.md",
-            |f| f.files = vec![file("CLAUDE.md"), file("docs/AGENTS.md")],
+            |f| f.changed = vec![file("CLAUDE.md"), file("docs/AGENTS.md")],
         ),
         row(
             "renamed_from_protected",
             Want::Owner(O::ProtectedPath),
             ".github/x",
-            |f| f.files[1] = renamed(".github/x", "src/x"),
+            |f| f.changed = renamed(".github/x", "src/x"),
         ),
         row(
             "renamed_to_protected",
             Want::Owner(O::ProtectedPath),
             "src/.claude/settings.json",
-            |f| f.files[1] = renamed("src/settings.json", "src/.claude/settings.json"),
+            |f| f.changed = renamed("src/settings.json", "src/.claude/settings.json"),
+        ),
+        row(
+            "protected_path_with_space",
+            Want::Owner(O::ProtectedPath),
+            "PR #12 changes protected paths: .github/a b.yml",
+            |f| f.changed[1] = file(".github/a b.yml"),
         ),
         row(
             "unjudgeable_path_is_protected",
             Want::Owner(O::ProtectedPath),
             "../x",
-            |f| f.files[1] = file("../x"),
+            |f| f.changed[1] = file("../x"),
         ),
         row(
             "unjudgeable_previous_path_is_protected",
             Want::Owner(O::ProtectedPath),
             "/etc/x",
-            |f| f.files[1] = renamed("/etc/x", "src/x"),
+            |f| f.changed = renamed("/etc/x", "src/x"),
         ),
         row(
             "empty_path_is_protected",
             Want::Owner(O::ProtectedPath),
             "PR #12 changes protected paths: \"\"",
-            |f| f.files[1] = file(""),
+            |f| f.changed[1] = file(""),
         ),
         row(
             "no_runs_waits",
@@ -476,7 +481,7 @@ fn rows() -> Vec<Row> {
             Want::Owner(O::NeedsDecision),
             "issue #5",
             |f| {
-                f.files[1] = file(".github/x");
+                f.changed[1] = file(".github/x");
                 f.issue
                     .iter_mut()
                     .for_each(|i| i.labels.push("needs-decision".to_string()));
@@ -487,7 +492,7 @@ fn rows() -> Vec<Row> {
             Want::Owner(O::NeedsDecision),
             "needs-decision",
             |f| {
-                f.files[1] = file(".github/x");
+                f.changed[1] = file(".github/x");
                 if let Some(p) = f.pr.as_mut() {
                     p.labels.push("needs-decision".to_string());
                 }
@@ -498,7 +503,7 @@ fn rows() -> Vec<Row> {
             Want::Owner(O::ProtectedPath),
             ".github/x",
             |f| {
-                f.files[1] = file(".github/x");
+                f.changed[1] = file(".github/x");
                 f.runs.clear();
             },
         ),

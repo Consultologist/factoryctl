@@ -21,8 +21,8 @@ use super::{GateFacts, GateStep, PlanRead, Rulings, decide, plan_read, rulings_o
 use crate::config::{BuildConfig, MergeMethod};
 use crate::events::{OwnerReason, WaitReason};
 use crate::github::area::{
-    AreaIssue, PrDetail, area_branch, area_issues, area_pr, check_runs, has_label, pr_detail,
-    pr_files,
+    AreaIssue, PrDetail, PrFile, area_branch, area_issues, area_pr, check_runs, has_label,
+    pr_detail, pr_files,
 };
 use crate::github::comments::{IssueLook, look};
 use crate::github::{Gh, Method};
@@ -30,6 +30,7 @@ use crate::protected::Protected;
 use crate::session::{Interrupt, WATCH_EVERY};
 use crate::state::StatePaths;
 use crate::state::comments::AreaRecord;
+use crate::tamper::Tree;
 
 /// The time between two reads of the check runs (M39's).
 const POLL: Duration = Duration::from_secs(60);
@@ -199,9 +200,18 @@ pub fn run_gate(
                     cfg.gate.check_minutes
                 ),
             ),
-            Ok(Pass::Read(facts)) => match decide(&facts, &cfg.gate, &cfg.labels, protected) {
+            Ok(Pass::Read(facts, files)) => match decide(&facts, &cfg.gate, &cfg.labels, protected)
+            {
                 GateStep::Merge { pr, sha } => {
-                    match last_checks(gh, cfg, protected, area, paths, &facts, (pr, &sha)) {
+                    match last_checks(
+                        gh,
+                        cfg,
+                        protected,
+                        area,
+                        paths,
+                        (&facts, &files),
+                        (pr, &sha),
+                    ) {
                         Ok(outcome) => return outcome,
                         // A read that failed, the re-read before the merge too: nothing was
                         // merged, read again at the next poll; an outage is waited out.
@@ -261,10 +271,10 @@ fn last_checks(
     protected: &Protected,
     area: &str,
     paths: &StatePaths,
-    facts: &GateFacts,
+    (facts, files): (&GateFacts, &[PrFile]),
     (n, sha): (u64, &str),
 ) -> Result<GateOutcome, ReadFail> {
-    let out = match links_out(gh, cfg, protected, sha, &facts.files) {
+    let out = match links_out(gh, cfg, protected, sha, files) {
         Ok(out) => out,
         Err(CommitsProblem::Stop(reason, text)) => {
             return Ok(GateOutcome::NeedsOwner(reason, format!("PR #{n}: {text}")));
@@ -347,8 +357,9 @@ impl Waiting {
 
 /// One gathering pass.
 enum Pass {
-    /// Every fact, all read for one head.
-    Read(Box<GateFacts>),
+    /// Every fact, all read for one head, and GitHub's list of the PR's files, which the links'
+    /// check still reads.
+    Read(Box<GateFacts>, Vec<PrFile>),
     /// PR `n` changed between the two reads of its detail: the facts may mix two heads.
     Moved(u64),
 }
@@ -378,7 +389,9 @@ fn gather(
 ) -> Result<Pass, ReadFail> {
     let mut facts = GateFacts {
         pr: None,
-        files: Vec::new(),
+        changed: Vec::new(),
+        head_tree: Tree::new(),
+        listed_files: 0,
         runs: Vec::new(),
         runs_total: 0,
         rulings: Rulings::Read,
@@ -390,12 +403,14 @@ fn gather(
     let Some(found) = area_pr(gh, cfg, area)
         .map_err(|e| ReadFail::of(format!("finding the PR of area {area}"), &e))?
     else {
-        return Ok(Pass::Read(Box::new(facts)));
+        return Ok(Pass::Read(Box::new(facts), Vec::new()));
     };
     let n = found.number;
     let pr = read_detail(gh, cfg, n)?;
-    facts.files = pr_files(gh, cfg, n)
+    let files = pr_files(gh, cfg, n)
         .map_err(|e| ReadFail::of(format!("reading the files of PR #{n}"), &e))?;
+    facts.changed = changed_of(&files);
+    facts.listed_files = files.len() as u64;
     let runs = check_runs(gh, cfg, &pr.head_sha).map_err(|e| {
         ReadFail::of(
             format!("reading the check runs of PR #{n} at {}", pr.head_sha),
@@ -410,7 +425,19 @@ fn gather(
         return Ok(Pass::Moved(n));
     }
     facts.pr = Some(pr);
-    Ok(Pass::Read(Box::new(facts)))
+    Ok(Pass::Read(Box::new(facts), files))
+}
+
+/// Every name in GitHub's file list, a renamed file's old one too, in byte order, each once.
+fn changed_of(files: &[PrFile]) -> Vec<String> {
+    let mut changed: Vec<String> = files
+        .iter()
+        .flat_map(|f| std::iter::once(&f.filename).chain(&f.previous_filename))
+        .cloned()
+        .collect();
+    changed.sort_unstable();
+    changed.dedup();
+    changed
 }
 
 /// The owner's comments on the area's issue against `record`, read now: the area's issues, then
