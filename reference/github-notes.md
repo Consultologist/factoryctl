@@ -237,6 +237,16 @@ every page, and in which order; that a squash refused by the repository's settin
 refused login); that `allow_squash_merge` is in the driver token's answer; and that
 `rules/branches/<branch>` carries `allowed_merge_methods` in a `pull_request` rule's `parameters`.
 
+## A pull request's merge base, 2026-12-29 (0.5.0, #83)
+
+From GitHub's REST docs, Compare two commits; checked 2026-12-29 against the docs as quoted in the
+0.5.0 plan, to verify against a live answer in the server test.
+
+`GET compare/<base>...<head>` answers with `merge_base_commit`, whose `sha` is the commit where the
+two meet. `per_page` pages the commits, and the changed files (up to 300) appear on the first page
+only. factoryctl asks for `per_page=1`, reads `merge_base_commit.sha` alone and ignores the file
+list: the changed paths come from the two trees.
+
 ## Environments' deployment rules and reviewers, 2026-12-18 (0.3.0, #68)
 
 Not read in GitHub's documentation for this change and not run: the network was not used. What

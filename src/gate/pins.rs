@@ -25,7 +25,9 @@ use crate::config::BuildConfig;
 use crate::github::history::{Place, merge_base, place_on};
 use crate::github::{Gh, GhError, Method, base64_decode, enc};
 use crate::service::shown;
-use crate::tamper::{Entry, SUBMODULE, SYMLINK, commit_tree, git_blob_sha, head_commit, is_commit};
+use crate::tamper::{
+    Entry, SUBMODULE, SYMLINK, Tree, commit_tree, git_blob_sha, head_commit, is_commit,
+};
 
 pub use crate::events::Pin;
 
@@ -161,7 +163,7 @@ fn read(what: String, e: &GhError) -> PinProblem {
 
 /// A tree that could not be read: waited out when it is an outage, otherwise (an answer that
 /// cannot be used, a truncated tree) never "nothing moved".
-fn tree(gh: &dyn Gh, repo: &str, commit: &str) -> Result<BTreeMap<String, Entry>, PinProblem> {
+fn tree(gh: &dyn Gh, repo: &str, commit: &str) -> Result<Tree, PinProblem> {
     commit_tree(gh, repo, commit).map_err(|(text, waits)| {
         if text.contains(crate::tamper::TRUNCATED) {
             match super::commits::tree_cut_short(&format!("{commit}, for the submodule pins")) {
@@ -344,7 +346,7 @@ fn stop(path: &str, from: &Option<String>, to: &str, why: &str) -> PinProblem {
 fn gitmodules(
     gh: &dyn Gh,
     repo: &str,
-    files: &BTreeMap<String, Entry>,
+    files: &Tree,
     on: &str,
 ) -> Result<Option<BTreeMap<String, String>>, PinProblem> {
     let at = shown(on);

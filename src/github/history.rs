@@ -64,18 +64,28 @@ pub fn place_on(gh: &dyn Gh, repo: &str, commit: &str, branch: &str) -> Result<P
 /// The commit where `a` and `b` (branch names or commits) meet, from the comparison's
 /// `merge_base_commit.sha`; anything but a commit id is an error.
 pub fn merge_base(gh: &dyn Gh, repo: &str, a: &str, b: &str) -> Result<String, GhError> {
+    merge_base_sha(gh, repo, a, b)?.ok_or_else(|| {
+        GhError::other(format!(
+            "GitHub's comparison of {a} and {b} has no merge base commit id"
+        ))
+    })
+}
+
+/// [`merge_base`]'s read, for a caller with its own words for an answer without a commit id:
+/// `None` then, and only then.
+pub(crate) fn merge_base_sha(
+    gh: &dyn Gh,
+    repo: &str,
+    a: &str,
+    b: &str,
+) -> Result<Option<String>, GhError> {
     let path = format!("{}?per_page=1", compare_path(repo, a, b));
     let answer = gh.call(Method::Get, &path, &[])?;
-    answer
+    Ok(answer
         .pointer("/merge_base_commit/sha")
         .and_then(Value::as_str)
         .filter(|s| is_commit(s))
-        .map(str::to_string)
-        .ok_or_else(|| {
-            GhError::other(format!(
-                "GitHub's comparison of {a} and {b} has no merge base commit id"
-            ))
-        })
+        .map(str::to_string))
 }
 
 /// Whether a commit is on a branch's first-parent line.

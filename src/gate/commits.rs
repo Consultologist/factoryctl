@@ -27,7 +27,7 @@
 
 #![deny(clippy::indexing_slicing)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use serde_json::Value;
@@ -43,15 +43,12 @@ use crate::protected::Protected;
 use crate::service::root_step::named;
 use crate::service::shown;
 use crate::tamper::{
-    Entry, SUBMODULE, SYMLINK, TRUNCATED, branch_head, branch_tree_read, commit_tree, head_commit,
+    SUBMODULE, SYMLINK, TRUNCATED, Tree, branch_head, branch_tree_read, commit_tree, head_commit,
     is_commit,
 };
 
 /// The most commits the gate reads one by one: GitHub's own limit for a pull request's list.
 pub const MAX_COMMITS: u64 = 250;
-
-/// A commit's files, as GitHub's tree gives them.
-type Tree = BTreeMap<String, Entry>;
 
 /// The tree of `commit`, one of the commits of the PR head `head` or a parent of one, from `trees`
 /// when it is held there, else read and held. A tree GitHub cuts short stops for the owner
