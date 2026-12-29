@@ -276,7 +276,9 @@ factoryctl merges an area's pull request only when **all** of these hold:
   (`truncated`: too many files for one answer; also the head's tree the links' check reads, and the
   trees the pins' check reads, final review M2), stops for the owner (`commit_list_short`), whose
   advice is to read the commits and merge the pull request by hand with a squash, or to split the
-  area's work into smaller pull requests;
+  area's work into smaller pull requests (for too many commits or a short list only: a tree cut
+  short is the whole repository's, so splitting does not help, and the owner reads the pull request
+  and merges it);
   an answer that cannot be used (no total, a commit listed twice, the head missing, an id that is not
   a commit's) is a failed read, never "nothing found". When GitHub refuses the squash (the repository
   does not allow squash merging, or a ruleset's allowed merge methods leave it out) the run stops at
@@ -300,8 +302,8 @@ factoryctl merges an area's pull request only when **all** of these hold:
   pass reads the integration branch's newest commit, the merge base of the pull request's head with
   it (`compare/<newest>...<head>`, `merge_base_commit.sha`), and the recursive trees of the merge
   base and of the head (`git/commits/<sha>`, `git/trees/<tree>?recursive=1`), each tree once per
-  commit id across the polls of a run. What the pull request changes is every path in only one of
-  the two trees, and every path whose mode or blob differs: a rename is its old path and its new
+  commit id across the polls of one gate run. What the pull request changes is every path in only
+  one of the two trees, and every path whose mode or blob differs: a rename is its old path and its new
   one. The protected-path rule and the links' check judge that list, which has no limit of its own.
   Measuring from the merge base leaves out what the integration branch gained since the area branch
   left it. **The limit:** GitHub cuts a recursive tree short (`truncated`) at about 100,000 entries

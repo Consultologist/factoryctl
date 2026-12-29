@@ -3433,6 +3433,8 @@ fn truncated_head_tree_stops() {
         GateOutcome::NeedsOwner(OwnerReason::CommitListShort, d) => {
             assert!(d.contains(&format!("PR head {HEAD}")), "{d}");
             assert!(d.contains("PR #12") && d.contains("truncated"), "{d}");
+            assert!(d.contains("merge it yourself"), "{d}");
+            assert!(!d.contains("split"), "{d}");
         }
         other => panic!("{other:?}"),
     }

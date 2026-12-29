@@ -68,10 +68,10 @@ fn tree_once(
             return Err(CommitsProblem::Stop(
                 OwnerReason::CommitListShort,
                 format!(
-                    "GitHub's tree of {commit} is truncated (too many files for GitHub to give in \
-                     one answer), so the gate cannot read that commit's own change; split the \
-                     area's work into smaller pull requests, or read its commits and merge it \
-                     yourself"
+                    "GitHub's tree of {commit} is truncated (the repository is too large for \
+                     GitHub to give its recursive tree whole), so the gate cannot read that \
+                     commit's own change; read the pull request's commits, and if they are right \
+                     merge it yourself with a squash"
                 ),
             ));
         }
@@ -114,9 +114,9 @@ pub(crate) fn tree_cut_short(what: &str) -> CommitsProblem {
     CommitsProblem::Stop(
         OwnerReason::CommitListShort,
         format!(
-            "GitHub's tree of {what} is truncated (too many files for GitHub to give in one \
-             answer), so the gate cannot read it whole; split the area's work into smaller pull \
-             requests, or read the pull request and merge it yourself"
+            "GitHub's tree of {what} is truncated (the repository is too large for GitHub to \
+             give its recursive tree whole), so the gate cannot read it; read the pull request \
+             and merge it yourself"
         ),
     )
 }
