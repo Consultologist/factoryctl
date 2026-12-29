@@ -3254,6 +3254,57 @@ fn renamed_away_from_protected_stops() {
     assert!(puts(&gh).is_empty());
 }
 
+/// 3,001 files under `src/`, more than GitHub's list of a pull request's files would give.
+fn many_files() -> Vec<Value> {
+    (0..3001)
+        .map(|i| file(&format!("src/f{i}.rs"), b"f"))
+        .collect()
+}
+
+/// A pull request that adds more than 3,000 files, none protected, merges at the checked head.
+#[test]
+fn more_than_3000_files_merges() {
+    let (_t, cfg, protected) = m39();
+    let gh = changing(&cfg, vec![], many_files());
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(
+        matches!(&got, GateOutcome::Merged { head_sha, .. } if head_sha == HEAD),
+        "{got:?}"
+    );
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+}
+
+/// With one protected file among more than 3,000, the gate stops and names it.
+#[test]
+fn more_than_3000_files_one_protected_stops() {
+    let (_t, cfg, protected) = m39();
+    let mut at_head = many_files();
+    at_head.push(file(".github/z.yml", b"on: push"));
+    let gh = changing(&cfg, vec![], at_head);
+    assert_eq!(
+        run(&gh, &FakeClock::new(), &cfg, &protected),
+        GateOutcome::NeedsOwner(
+            OwnerReason::ProtectedPath,
+            "PR #12 changes protected paths: .github/z.yml".to_string()
+        )
+    );
+    assert!(puts(&gh).is_empty());
+}
+
+/// A head that is not a commit id is never put in a path nor cached: a failed read, never a merge.
+#[test]
+fn odd_head_sha_never_merges() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 1;
+    let mut script = Script::good(&cfg);
+    script.details = vec![Ok(detail(&cfg, "../../x"))];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    github_error(&got, "\"../../x\", not a commit id");
+    assert!(puts(&gh).is_empty());
+    assert!(!gh.calls().iter().any(|(_, p, _)| p.contains("../")));
+}
+
 /// With the integration branch merged into the area's branch, the merge base is the integration
 /// branch's newest commit: a protected file the integration branch gained, which the head holds
 /// too, is not the PR's change, and it merges.

@@ -32,7 +32,7 @@ use crate::protected::Protected;
 use crate::session::{Interrupt, WATCH_EVERY};
 use crate::state::StatePaths;
 use crate::state::comments::AreaRecord;
-use crate::tamper::{TRUNCATED, Tree, branch_head, commit_tree, head_commit};
+use crate::tamper::{TRUNCATED, Tree, branch_head, commit_tree, head_commit, is_commit};
 
 /// The time between two reads of the check runs (M39's).
 const POLL: Duration = Duration::from_secs(60);
@@ -132,7 +132,8 @@ pub enum GateOutcome {
     /// The merge call of PR `pr` at `head_sha` failed as unreachable or busy, or timed out: its
     /// result is unknown (the gate_waiting reason `merge_unknown`). Never sent again as it is:
     /// the driver waits, reads the PR, and the gate makes every check again before any new
-    /// merge call. `squashed` as in [`GateOutcome::Merged`]: what a merge found afterwards squashed.
+    /// merge call. `squashed` as in [`GateOutcome::Merged`]: what a merge found afterwards
+    /// squashed.
     MergeUnknown {
         pr: u64,
         head_sha: String,
@@ -176,8 +177,8 @@ impl ReadFail {
 
 /// Runs the gate for `area`, against `record`, what the driver knows of the owner's comments on
 /// the area's issue: it merges only when every owner comment is the same as one marked read. It
-/// reads the comments itself on every poll and never writes the record. With approved plans, it merges
-/// only when the state in `paths` says that a session read the plan approved now.
+/// reads the comments itself on every poll and never writes the record. With approved plans, it
+/// merges only when the state in `paths` says that a session read the plan approved now.
 pub fn run_gate(
     gh: &dyn Gh,
     clock: &dyn Clock,
@@ -496,6 +497,11 @@ fn changes(
     trees: &mut Trees,
 ) -> Result<(Rc<Tree>, Rc<Tree>), TreeFail> {
     let (repo, branch) = (&cfg.repository, &cfg.integration_branch);
+    // The head goes into paths and is the cache's key: anything but a commit id is not used.
+    if !is_commit(head) {
+        let text = format!("PR #{n}: GitHub gave its head as {head:?}, not a commit id");
+        return Err(ReadFail::other(text).into());
+    }
     let answer = branch_head(gh, repo, branch).map_err(|e| {
         ReadFail::of(
             format!("reading branch {branch}, for the paths PR #{n} changes"),
