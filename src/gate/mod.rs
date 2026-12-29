@@ -128,9 +128,6 @@ pub struct GateFacts {
     pub changed: Vec<String>,
     /// The tree of the PR's head; empty with no PR.
     pub head_tree: Tree,
-    /// How many files GitHub's list of the PR held, against its `changed_files`. Removed in 0.5.0
-    /// Task 3, with the count rule.
-    pub listed_files: u64,
     /// Every check run on the PR's head, all pages.
     pub runs: Vec<CheckRun>,
     /// How many check runs GitHub says the head has (`total_count`); more than `runs` holds
@@ -224,18 +221,7 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         );
     }
 
-    // 4. the file list is complete
-    if facts.listed_files < pr.changed_files {
-        return GateStep::NeedsOwner(
-            OwnerReason::ShortFileList,
-            format!(
-                "PR #{n} lists {} of {} files",
-                facts.listed_files, pr.changed_files
-            ),
-        );
-    }
-
-    // 5. no protected path among the changed ones, both names of a rename included. A path the
+    // 4. no protected path among the changed ones, both names of a rename included. A path the
     // matcher cannot judge (empty, absolute, `..`) is reported by `matches` as protected.
     let touched: Vec<&str> = facts
         .changed
@@ -263,7 +249,7 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         );
     }
 
-    // 6. every check run listed, every run completed, and every required check reported. Every
+    // 5. every check run listed, every run completed, and every required check reported. Every
     // run counts, as in M39: GitHub's latest runs (`filter=latest`) may still hold several of one
     // name, and a later success never hides a failure, so a run a workflow creates under a
     // required name cannot cover a red one.
@@ -316,7 +302,7 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         ));
     }
 
-    // 7. every run of a required check concluded success
+    // 6. every run of a required check concluded success
     let red_required: Vec<String> = facts
         .runs
         .iter()
@@ -334,7 +320,7 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         );
     }
 
-    // 8. every other run concluded in accepted_conclusions
+    // 7. every other run concluded in accepted_conclusions
     let red_other: Vec<String> = facts
         .runs
         .iter()
@@ -353,7 +339,7 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         );
     }
 
-    // 9. every owner comment is the same as one a finished session read: never by time
+    // 8. every owner comment is the same as one a finished session read: never by time
     if let Rulings::Unread(ids) = &facts.rulings {
         let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
         return GateStep::NotYet(
@@ -367,12 +353,12 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         );
     }
 
-    // 10. the plan approved now is one a finished session read
+    // 9. the plan approved now is one a finished session read
     if let PlanRead::No(text) = &facts.plan {
         return GateStep::NotYet(WaitReason::PlanUnread, text.clone());
     }
 
-    // 11. merge exactly the head that was checked
+    // 10. merge exactly the head that was checked
     GateStep::Merge {
         pr: n,
         sha: pr.head_sha.clone(),

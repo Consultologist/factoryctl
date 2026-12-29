@@ -81,7 +81,7 @@ pub fn trees(
 
 /// [`trees`] without the integration branch's newest commit, which is read only when a pin is
 /// checked.
-fn trees_alone(
+pub fn trees_alone(
     gh: &mut FakeGh,
     cfg: &BuildConfig,
     head: &str,

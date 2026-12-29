@@ -72,7 +72,6 @@ fn pulls_path(cfg: &BuildConfig) -> String {
 }
 
 const DETAIL: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12";
-const FILES: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12/files?per_page=100&page=1";
 const MERGE: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12/merge";
 const ISSUES: &str = "repos/Consultologist/Consultologist-Blazor/issues?labels=m39-area&state=all&per_page=100&page=1";
 
@@ -112,8 +111,7 @@ fn detail(cfg: &BuildConfig, sha: &str) -> Value {
         "draft": false,
         "head": {"sha": sha, "ref": "m39-area-03"},
         "base": {"ref": cfg.integration_branch},
-        "labels": [{"name": "m39-area"}],
-        "changed_files": 2
+        "labels": [{"name": "m39-area"}]
     })
 }
 
@@ -137,11 +135,22 @@ fn merged() -> Value {
 
 type Answer = Result<Value, GhError>;
 
+/// The comparison the gate reads for the merge base of `head` and the integration branch's newest
+/// commit (0.5.0, #83).
+fn gather_compare(head: &str) -> String {
+    format!(
+        "{R}/compare/{}...{head}?per_page=1",
+        common::pins::INTEGRATION_HEAD
+    )
+}
+
 /// What FakeGh answers, path by path; answers for one path are served in order, the last repeats.
 struct Script {
     prs: Answer,
     details: Vec<Answer>,
-    files: Answer,
+    /// The comparison of the integration branch's newest commit with `HEAD`, which names the
+    /// merge base whose tree the gate compares with the head's (0.5.0, #83).
+    merge_base: Answer,
     runs: Vec<(String, Answer)>,
     issues: Vec<Answer>,
     comments: Vec<Answer>,
@@ -154,7 +163,7 @@ impl Script {
         Script {
             prs: Ok(json!([{"number": 12}])),
             details: vec![Ok(detail(cfg, HEAD))],
-            files: Ok(json!([{"filename": "src/a.rs"}, {"filename": "src/b.rs"}])),
+            merge_base: Ok(json!({"merge_base_commit": {"sha": PIN_BASE}})),
             runs: vec![(runs_path(HEAD), Ok(green()))],
             issues: vec![Ok(json!([issue(ISSUE, true)]))],
             comments: vec![Ok(comments_answer(vec![ruling()], vec![]))],
@@ -193,7 +202,12 @@ impl Script {
         for d in self.details {
             gh.on(Method::Get, DETAIL, d);
         }
-        gh.on(Method::Get, FILES, self.files);
+        gh.on(Method::Get, &gather_compare(HEAD), self.merge_base);
+        gh.on(
+            Method::Get,
+            &gather_compare(HEAD2),
+            Ok(json!({"merge_base_commit": {"sha": PIN_BASE}})),
+        );
         for (path, r) in self.runs {
             gh.on(Method::Get, &path, r);
         }
@@ -418,14 +432,17 @@ fn head_moved_restarts() {
 fn api_error_never_merges() {
     let (_t, cfg, protected) = m39();
     let mut script = Script::good(&cfg);
-    script.files = http(502, "Bad Gateway");
+    script.merge_base = http(502, "Bad Gateway");
     let gh = script.fake(&cfg);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(
         got,
         GateOutcome::NeedsOwner(
             OwnerReason::GithubError,
-            "reading the files of PR #12: GitHub: Bad Gateway (HTTP 502)".to_string()
+            format!(
+                "PR #12: reading the merge base of {HEAD} and {}: GitHub: Bad Gateway (HTTP 502)",
+                common::pins::INTEGRATION_HEAD
+            )
         )
     );
     assert!(puts(&gh).is_empty());
@@ -454,9 +471,10 @@ fn every_read_error_never_merges() {
             "reading PR #12",
         ),
         (
-            "files",
-            |s| s.files = http(403, "rate limit"),
-            "reading the files of PR #12",
+            "merge base",
+            |s| s.merge_base = http(403, "rate limit"),
+            "PR #12: reading the merge base of 0123456789abcdef0123456789abcdef01234567 and \
+             1e9a00001e9a00001e9a00001e9a00001e9a0000",
         ),
         (
             "runs",
@@ -690,7 +708,7 @@ fn gate_read_error_until_timeout_needs_owner() {
     let (_t, mut cfg, protected) = m39();
     cfg.gate.check_minutes = 2;
     let mut script = Script::good(&cfg);
-    script.files = http(502, "Bad Gateway");
+    script.merge_base = http(502, "Bad Gateway");
     let gh = script.fake(&cfg);
     let clock = FakeClock::new();
     let got = run(&gh, &clock, &cfg, &protected);
@@ -698,7 +716,10 @@ fn gate_read_error_until_timeout_needs_owner() {
         got,
         GateOutcome::NeedsOwner(
             OwnerReason::GithubError,
-            "reading the files of PR #12: GitHub: Bad Gateway (HTTP 502)".to_string()
+            format!(
+                "PR #12: reading the merge base of {HEAD} and {}: GitHub: Bad Gateway (HTTP 502)",
+                common::pins::INTEGRATION_HEAD
+            )
         )
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60); 2]);
@@ -930,7 +951,16 @@ fn head_moved_during_gather_regathers() {
             squashed: vec![],
         }
     );
-    assert_eq!(count(&gh, FILES), 2, "the files were not read again");
+    assert_eq!(
+        count(&gh, &gather_compare(HEAD)),
+        1,
+        "the merge base was not read for the first head"
+    );
+    assert_eq!(
+        count(&gh, &gather_compare(HEAD2)),
+        1,
+        "the merge base was not read for the new head"
+    );
     assert_eq!(count(&gh, &runs_path(HEAD2)), 1, "no runs for the new head");
     assert_eq!(puts(&gh), [fields("merge", HEAD2)]);
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -1430,12 +1460,12 @@ fn outage_at_the_last_poll() {
     ] {
         let (_t, cfg, protected) = m39();
         let mut script = Script::good(&cfg);
-        script.files = kinded(Some(502), "Server Error", kind);
+        script.merge_base = kinded(Some(502), "Server Error", kind);
         let gh = script.fake(&cfg);
         let got = run(&gh, &FakeClock::new(), &cfg, &protected);
         match (&got, outage) {
             (GateOutcome::Unreachable(t), true) => {
-                assert!(t.contains("reading the files of PR #12"), "{t}")
+                assert!(t.contains("PR #12: reading the merge base of"), "{t}")
             }
             (GateOutcome::NeedsOwner(OwnerReason::GithubError, _), false) => {}
             _ => panic!("{kind:?}: {got:?}"),
@@ -1657,11 +1687,25 @@ fn merged_with(pins: Vec<Pin>) -> GateOutcome {
     }
 }
 
-/// Every call made to a content repository or for a tree.
+/// The gate's own reads for what the PR at `HEAD` changes (0.5.0, #83): the comparison naming its
+/// merge base, and the commits and trees of the two.
+fn gather_reads() -> Vec<String> {
+    let mut reads = vec![gather_compare(HEAD)];
+    for commit in [PIN_BASE, HEAD] {
+        reads.push(format!("{R}/git/commits/{commit}"));
+        reads.push(format!("{R}/git/trees/tree-{commit}?recursive=1"));
+    }
+    reads
+}
+
+/// Every call made to a content repository or for a tree, but the gate's own for what the PR
+/// changes ([`gather_reads`]).
 fn pin_reads(gh: &FakeGh) -> usize {
+    let gather = gather_reads();
     gh.calls()
         .iter()
         .filter(|(_, p, _)| p.contains("/git/") || p.contains("/compare/"))
+        .filter(|(_, p, _)| !gather.contains(p))
         .count()
 }
 
@@ -2130,6 +2174,9 @@ fn truncated_tree_never_merges() {
         Ok(json!({"merge_base_commit": {"sha": PIN_BASE}})),
     );
     common::pins::tree(&mut gh2, &cfg, PIN_BASE, vec![]);
+    // The gate's own read of the head's tree, for what the PR changes, is whole (0.5.0, #83);
+    // the next, the last checks', is cut short.
+    common::pins::tree(&mut gh2, &cfg, HEAD, vec![]);
     gh2.on(
         Method::Get,
         &format!("{R}/git/commits/{HEAD}"),
@@ -2141,7 +2188,7 @@ fn truncated_tree_never_merges() {
         Ok(json!({"truncated": true, "tree": []})),
     );
     let got = run(&gh2, &FakeClock::new(), &cfg, &protected);
-    // The links' check reads the head's tree first: a tree cut short stops for the owner at once
+    // The commits' check reads the head's tree next: a tree cut short stops for the owner at once
     // (final review M2), never read again until the time runs out.
     match &got {
         GateOutcome::NeedsOwner(OwnerReason::CommitListShort, d)
@@ -2166,6 +2213,9 @@ fn truncated_merge_base_tree_stops() {
         &format!("{R}/compare/{}...{HEAD}?per_page=1", cfg.integration_branch),
         Ok(json!({"merge_base_commit": {"sha": PIN_BASE}})),
     );
+    // The gate's own read of the merge base's tree, for what the PR changes, is whole (0.5.0,
+    // #83); the pins' is cut short.
+    common::pins::tree(&mut gh2, &cfg, PIN_BASE, vec![]);
     gh2.on(
         Method::Get,
         &format!("{R}/git/commits/{PIN_BASE}"),
@@ -2188,7 +2238,7 @@ fn truncated_merge_base_tree_stops() {
 }
 
 /// The pins are the last check: while anything else would not merge (checks running here), no
-/// tree is read.
+/// tree is read but the head's and its merge base's, once each, for what the PR changes.
 #[test]
 fn pins_read_only_when_all_else_would_merge() {
     let (_t, mut cfg, protected) = m39();
@@ -2202,6 +2252,9 @@ fn pins_read_only_when_all_else_would_merge() {
         "{got:?}"
     );
     assert_eq!(pin_reads(&gh), 0, "{:?}", gh.calls());
+    for path in gather_reads().iter().skip(1) {
+        assert_eq!(count(&gh, path), 1, "{path}");
+    }
 }
 
 // ---- round 1: `.gitmodules` changes (R6), the branch's commit id (R9), the reader, more rows ----
@@ -2627,28 +2680,21 @@ fn the_integration_branchs_address_is_checked_too() {
 
 use common::links::{base_branch, link};
 
-/// The good script, with the PR listing `listed` (and `src/a.rs`), the head's tree holding `links`
-/// (each can be read) beside `src/a.rs`, and the base branch holding `base`; no submodule anywhere.
-fn linked(cfg: &BuildConfig, listed: &[&str], links: &[(&str, &[u8])], base: Vec<Value>) -> FakeGh {
-    linked_after(cfg, listed, links, base, &|_| {})
+/// The good script, with the head's tree holding `links` (each can be read) beside `src/a.rs`, and
+/// its merge base none of them, so the PR changes them all; the base branch holds `base`; no
+/// submodule anywhere.
+fn linked(cfg: &BuildConfig, links: &[(&str, &[u8])], base: Vec<Value>) -> FakeGh {
+    linked_after(cfg, links, base, &|_| {})
 }
 
 /// [`linked`], with the answers `first` scripts served before the usual ones for the same paths.
 fn linked_after(
     cfg: &BuildConfig,
-    listed: &[&str],
     links: &[(&str, &[u8])],
     base: Vec<Value>,
     first: &dyn Fn(&mut FakeGh),
 ) -> FakeGh {
-    let mut s = Script::good(cfg);
-    let mut names: Vec<Value> = listed.iter().map(|p| json!({"filename": p})).collect();
-    names.push(json!({"filename": "src/a.rs"}));
-    let mut d = detail(cfg, HEAD);
-    d["changed_files"] = json!(names.len());
-    s.details = vec![Ok(d)];
-    s.files = Ok(Value::Array(names));
-    let mut gh = s.bare(cfg);
+    let mut gh = Script::good(cfg).bare(cfg);
     first(&mut gh);
     let mut at_head = vec![file("src/a.rs", b"a")];
     at_head.extend(links.iter().map(|(p, t)| link(p, t)));
@@ -2658,9 +2704,12 @@ fn linked_after(
     gh
 }
 
-/// Every call that reads the pins (the merge base, a content repository).
+/// Every call that reads the pins (their merge base, a content repository); the gate's own
+/// comparison for what the PR changes (0.5.0, #83) is not one.
 fn pins_read(gh: &FakeGh) -> bool {
-    gh.calls().iter().any(|(_, p, _)| p.contains("/compare/"))
+    gh.calls()
+        .iter()
+        .any(|(_, p, _)| p.contains("/compare/") && *p != gather_compare(HEAD))
 }
 
 /// Each kind of target #101 names stops for the owner (`link_out`), naming the path, the target and
@@ -2688,7 +2737,7 @@ fn links_out_stop() {
             "it leads to the protected path CLAUDE.md",
         ),
     ] {
-        let gh = linked(&cfg, &[path], &[(path, target.as_bytes())], vec![]);
+        let gh = linked(&cfg, &[(path, target.as_bytes())], vec![]);
         let got = run(&gh, &FakeClock::new(), &cfg, &protected);
         let named = format!(
             "PR #12 adds a symbolic link that leads outside the project: {path} -> {target} ({why}"
@@ -2710,7 +2759,6 @@ fn links_out_are_all_named() {
     let (_t, cfg, protected) = m39();
     let gh = linked(
         &cfg,
-        &["b", "a", "c"],
         &[("a", b"/etc"), ("b", b"../up"), ("c", b"src/a.rs")],
         vec![],
     );
@@ -2731,7 +2779,7 @@ fn links_out_are_all_named() {
 #[test]
 fn links_inside_or_the_owners_merge() {
     let (_t, cfg, protected) = m39();
-    let gh = linked(&cfg, &["lib/x"], &[("lib/x", b"../src/a.rs")], vec![]);
+    let gh = linked(&cfg, &[("lib/x", b"../src/a.rs")], vec![]);
     assert_eq!(
         run(&gh, &FakeClock::new(), &cfg, &protected),
         merged_with(vec![])
@@ -2741,7 +2789,6 @@ fn links_inside_or_the_owners_merge() {
     let python: &[u8] = b"/usr/bin/python3";
     let gh = linked(
         &cfg,
-        &["venv/python"],
         &[("venv/python", python)],
         vec![link("venv/python", python)],
     );
@@ -2752,7 +2799,6 @@ fn links_inside_or_the_owners_merge() {
 
     let gh = linked(
         &cfg,
-        &["venv/python"],
         &[("venv/python", python)],
         vec![link("venv/python", b"/usr/bin/python3.12")],
     );
@@ -2774,7 +2820,7 @@ fn links_inside_or_the_owners_merge() {
 fn odd_targets_are_shown_escaped() {
     let (_t, cfg, protected) = m39();
     let target: &[u8] = b"/a\nb\x1b[2J\\x0a\xff";
-    let gh = linked(&cfg, &["x\ty"], &[("x\ty", target)], vec![]);
+    let gh = linked(&cfg, &[("x\ty", target)], vec![]);
     match run(&gh, &FakeClock::new(), &cfg, &protected) {
         GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
             assert!(
@@ -2786,7 +2832,7 @@ fn odd_targets_are_shown_escaped() {
         other => panic!("{other:?}"),
     }
     let long = format!("/{}", "a".repeat(400));
-    let gh = linked(&cfg, &["x"], &[("x", long.as_bytes())], vec![]);
+    let gh = linked(&cfg, &[("x", long.as_bytes())], vec![]);
     match run(&gh, &FakeClock::new(), &cfg, &protected) {
         GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
             assert!(d.contains(&format!("x -> /{}… (", "a".repeat(299))), "{d}");
@@ -2832,7 +2878,7 @@ fn link_reads_that_fail() {
         ),
     ] {
         // At both polls of the minute.
-        let gh = linked_after(&cfg, &["x"], &[("x", target)], vec![], &|gh| {
+        let gh = linked_after(&cfg, &[("x", target)], vec![], &|gh| {
             gh.on(Method::Get, &path, answer.clone());
             gh.on(Method::Get, &path, answer.clone());
         });
@@ -2850,7 +2896,7 @@ fn link_reads_that_fail() {
 
     // An outage that ends within check_minutes: the link is judged then.
     cfg.gate.check_minutes = 5;
-    let gh = linked_after(&cfg, &["x"], &[("x", target)], vec![], &|gh| {
+    let gh = linked_after(&cfg, &[("x", target)], vec![], &|gh| {
         gh.on(Method::Get, &blob, outage());
     });
     let clock = FakeClock::new();
@@ -2863,39 +2909,12 @@ fn link_reads_that_fail() {
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
 }
 
-/// A file list cut short stops (`short_file_list`) before any link is read (F10).
-#[test]
-fn short_file_list_stops_before_the_links() {
-    let (_t, cfg, protected) = m39();
-    let mut s = Script::good(&cfg);
-    s.files = Ok(json!([{"filename": "x"}]));
-    let mut gh = s.bare(&cfg);
-    trees(
-        &mut gh,
-        &cfg,
-        HEAD,
-        vec![],
-        vec![link("x", b"/etc")],
-        &[b"/etc"],
-    );
-    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
-    match &got {
-        GateOutcome::NeedsOwner(OwnerReason::ShortFileList, d) => {
-            assert!(d.contains("lists 1 of 2 files"), "{d}")
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(!gh.calls().iter().any(|(_, p, _)| p.contains("/git/")));
-}
-
 /// The links are checked before the pins (F2): a PR with a link out and a pin the gate cannot accept
 /// stops on the link.
 #[test]
 fn links_before_pins() {
     let (_t, cfg, protected) = m39();
-    let mut s = Script::good(&cfg);
-    s.files = Ok(json!([{"filename": "x"}, {"filename": AT}]));
-    let mut gh = s.bare(&cfg);
+    let mut gh = Script::good(&cfg).bare(&cfg);
     trees(
         &mut gh,
         &cfg,
@@ -2921,7 +2940,6 @@ fn a_file_turned_into_a_link_stops() {
     let target: &[u8] = b"/etc/passwd";
     let gh = linked(
         &cfg,
-        &["notes"],
         &[("notes", target)],
         vec![json!({"path": "notes", "mode": "100644", "type": "blob",
                     "sha": factoryctl::tamper::git_blob_sha(target)})],
@@ -3169,4 +3187,355 @@ fn a_commit_read_that_fails_never_merges() {
         }
         assert!(puts(&gh).is_empty());
     }
+}
+
+// ---- 0.5.0, #83: what a pull request changes, from the trees ----
+
+use std::collections::BTreeMap;
+
+/// How many times each tree was read.
+fn tree_reads(gh: &FakeGh) -> BTreeMap<String, usize> {
+    let mut reads = BTreeMap::new();
+    for (_, p, _) in gh.calls() {
+        if p.contains("/git/trees/") {
+            *reads.entry(p).or_default() += 1;
+        }
+    }
+    reads
+}
+
+/// The good script, with the merge base's tree `base` and the head's `at_head`, read by every
+/// check alike; nothing on the base branch.
+fn changing(cfg: &BuildConfig, base: Vec<Value>, at_head: Vec<Value>) -> FakeGh {
+    let mut gh = Script::good(cfg).bare(cfg);
+    trees(&mut gh, cfg, HEAD, base, at_head, &[]);
+    base_branch(&mut gh, cfg, vec![]);
+    gh
+}
+
+/// A protected path in the head's tree only is a change the gate finds from the trees alone.
+#[test]
+fn protected_change_found_from_trees() {
+    let (_t, cfg, protected) = m39();
+    let gh = changing(
+        &cfg,
+        vec![file("src/a.rs", b"a")],
+        vec![file("src/a.rs", b"a"), file(".github/x.yml", b"on: push")],
+    );
+    assert_eq!(
+        run(&gh, &FakeClock::new(), &cfg, &protected),
+        GateOutcome::NeedsOwner(
+            OwnerReason::ProtectedPath,
+            "PR #12 changes protected paths: .github/x.yml".to_string()
+        )
+    );
+    assert!(puts(&gh).is_empty());
+}
+
+/// The M39 rename, end to end with the trees: `CLAUDE.md` at the merge base, the same blob at
+/// `docs/claude.md` only at the head, is a change to `CLAUDE.md`.
+#[test]
+fn renamed_away_from_protected_stops() {
+    let (_t, cfg, protected) = m39();
+    let gh = changing(
+        &cfg,
+        vec![file("CLAUDE.md", b"rules")],
+        vec![file("docs/claude.md", b"rules")],
+    );
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::ProtectedPath, d) => {
+            assert!(
+                d.starts_with("PR #12 changes protected paths: CLAUDE.md"),
+                "{d}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(puts(&gh).is_empty());
+}
+
+/// With the integration branch merged into the area's branch, the merge base is the integration
+/// branch's newest commit: a protected file the integration branch gained, which the head holds
+/// too, is not the PR's change, and it merges.
+#[test]
+fn merge_base_after_integration_merged_in() {
+    use common::pins::INTEGRATION_HEAD;
+    let (_t, mut cfg, protected) = m39();
+    // With a squash the commits' check reads nothing.
+    cfg.gate.merge_method = MergeMethod::Squash;
+    let mut script = Script::good(&cfg);
+    script.merge_base = Ok(json!({"merge_base_commit": {"sha": INTEGRATION_HEAD}}));
+    let mut gh = script.bare(&cfg);
+    let integration = vec![file("src/a.rs", b"a"), file(".github/y.yml", b"on: push")];
+    let mut at_head = integration.clone();
+    at_head.push(file("src/b.rs", b"b"));
+    common::pins::tree(&mut gh, &cfg, INTEGRATION_HEAD, integration);
+    common::pins::tree(&mut gh, &cfg, HEAD, at_head);
+    // The pins' merge base is the same commit.
+    gh.on(
+        Method::Get,
+        &format!("{R}/compare/{}...{HEAD}?per_page=1", cfg.integration_branch),
+        Ok(json!({"merge_base_commit": {"sha": INTEGRATION_HEAD}})),
+    );
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(matches!(got, GateOutcome::Merged { .. }), "{got:?}");
+    assert_eq!(puts(&gh), [fields("squash", HEAD)]);
+}
+
+/// The trees are read once per commit, never again at a later poll: four polls read no more trees
+/// than one, and the merge base is read at every poll.
+#[test]
+fn trees_read_once_across_polls() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 5;
+    let once = good(&cfg);
+    assert!(matches!(
+        run(&once, &FakeClock::new(), &cfg, &protected),
+        GateOutcome::Merged { .. }
+    ));
+
+    let mut script = Script::good(&cfg);
+    script.runs = vec![
+        (runs_path(HEAD), Ok(pending())),
+        (runs_path(HEAD), Ok(pending())),
+        (runs_path(HEAD), Ok(pending())),
+        (runs_path(HEAD), Ok(green())),
+    ];
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    assert!(matches!(
+        run(&gh, &clock, &cfg, &protected),
+        GateOutcome::Merged { .. }
+    ));
+    assert_eq!(clock.sleeps().len(), 3);
+    assert_eq!(count(&gh, &gather_compare(HEAD)), 4);
+    assert_eq!(tree_reads(&gh), tree_reads(&once));
+    // Before the last poll's comparison, each tree was read once, at the first.
+    let calls = gh.calls();
+    let last = calls
+        .iter()
+        .rposition(|(_, p, _)| *p == gather_compare(HEAD))
+        .unwrap();
+    for tree in [PIN_BASE, HEAD] {
+        let path = format!("{R}/git/trees/tree-{tree}?recursive=1");
+        let before = calls
+            .get(..last)
+            .unwrap()
+            .iter()
+            .filter(|c| c.1 == path)
+            .count();
+        assert_eq!(before, 1, "{path}");
+    }
+}
+
+/// A head that moves between polls has its tree read once; the merge base's, already read, is not
+/// read again.
+#[test]
+fn new_head_reads_new_tree() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.details = vec![
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD2)),
+    ];
+    script.runs = vec![
+        (runs_path(HEAD), Ok(pending())),
+        (runs_path(HEAD2), Ok(green())),
+    ];
+    let moved = script.fake(&cfg);
+    let got = run(&moved, &FakeClock::new(), &cfg, &protected);
+    assert!(
+        matches!(&got, GateOutcome::Merged { head_sha, .. } if head_sha == HEAD2),
+        "{got:?}"
+    );
+
+    // The same merge of HEAD2 at the first poll: the moved run read HEAD's tree besides, once.
+    let mut script = Script::good(&cfg);
+    script.details = vec![Ok(detail(&cfg, HEAD2))];
+    script.runs = vec![(runs_path(HEAD2), Ok(green()))];
+    let direct = script.fake(&cfg);
+    assert!(matches!(
+        run(&direct, &FakeClock::new(), &cfg, &protected),
+        GateOutcome::Merged { .. }
+    ));
+    let mut want = tree_reads(&direct);
+    *want
+        .entry(format!("{R}/git/trees/tree-{HEAD}?recursive=1"))
+        .or_default() += 1;
+    assert_eq!(tree_reads(&moved), want);
+}
+
+/// A tree GitHub cut short, the head's or the merge base's, stops for the owner at once
+/// (`commit_list_short`), naming it; never read again until the time runs out.
+#[test]
+fn truncated_head_tree_stops() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 5;
+    let mut gh = Script::good(&cfg).bare(&cfg);
+    common::pins::tree(&mut gh, &cfg, PIN_BASE, vec![]);
+    gh.on(
+        Method::Get,
+        &format!("{R}/git/commits/{HEAD}"),
+        Ok(json!({"tree": {"sha": "t-head"}})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/git/trees/t-head?recursive=1"),
+        Ok(json!({"truncated": true, "tree": []})),
+    );
+    let clock = FakeClock::new();
+    match run(&gh, &clock, &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::CommitListShort, d) => {
+            assert!(d.contains(&format!("PR head {HEAD}")), "{d}");
+            assert!(d.contains("PR #12") && d.contains("truncated"), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(clock.sleeps().is_empty(), "{:?}", clock.sleeps());
+    assert!(puts(&gh).is_empty());
+}
+
+/// [`truncated_head_tree_stops`], for the merge base's tree.
+#[test]
+fn truncated_base_tree_stops() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 5;
+    let mut gh = Script::good(&cfg).bare(&cfg);
+    common::pins::tree(&mut gh, &cfg, HEAD, vec![]);
+    gh.on(
+        Method::Get,
+        &format!("{R}/git/commits/{PIN_BASE}"),
+        Ok(json!({"tree": {"sha": "t-base"}})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/git/trees/t-base?recursive=1"),
+        Ok(json!({"truncated": true, "tree": []})),
+    );
+    let clock = FakeClock::new();
+    match run(&gh, &clock, &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::CommitListShort, d) => {
+            assert!(
+                d.contains(&format!("the merge base {PIN_BASE} of PR #12")),
+                "{d}"
+            );
+            assert!(d.contains("truncated"), "{d}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(clock.sleeps().is_empty(), "{:?}", clock.sleeps());
+    assert!(puts(&gh).is_empty());
+}
+
+/// An outage on the comparison at every poll is waited out by the driver, never "nothing
+/// changed".
+#[test]
+fn compare_outage_waits() {
+    use factoryctl::github::GhErrorKind::Busy;
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 2;
+    let mut script = Script::good(&cfg);
+    script.merge_base = kinded(Some(502), "Bad Gateway", Busy);
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    match run(&gh, &clock, &cfg, &protected) {
+        GateOutcome::Unreachable(t) => {
+            assert!(t.contains("PR #12: reading the merge base of"), "{t}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(count(&gh, &gather_compare(HEAD)), 3);
+    assert!(puts(&gh).is_empty());
+    assert!(tree_reads(&gh).is_empty());
+}
+
+/// A comparison that names no merge base at the last poll needs the owner.
+#[test]
+fn compare_missing_merge_base_needs_owner() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.merge_base = Ok(json!({"status": "ahead"}));
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    github_error(&got, "merge_base_commit");
+    assert!(puts(&gh).is_empty());
+}
+
+/// The integration branch that cannot be read on an outage is waited out; nothing is compared.
+#[test]
+fn integration_branch_unreadable_waits() {
+    use factoryctl::github::GhErrorKind::Busy;
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 2;
+    let mut first = FakeGh::new();
+    let branch = format!("{R}/branches/{}", cfg.integration_branch);
+    for _ in 0..3 {
+        first.on(Method::Get, &branch, kinded(Some(502), "Bad Gateway", Busy));
+    }
+    let gh = Script::good(&cfg).bare_after(&cfg, first);
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::Unreachable(t) => assert!(
+            t.contains(&format!("reading branch {}", cfg.integration_branch)),
+            "{t}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(count(&gh, &gather_compare(HEAD)), 0);
+    assert!(puts(&gh).is_empty());
+}
+
+/// A whole merge reads no file list of the pull request (GitHub's stops at 3,000 files).
+#[test]
+fn no_files_endpoint_read() {
+    let (_t, cfg, protected) = m39();
+    let gh = good(&cfg);
+    assert!(matches!(
+        run(&gh, &FakeClock::new(), &cfg, &protected),
+        GateOutcome::Merged { .. }
+    ));
+    let files: Vec<String> = gh
+        .calls()
+        .into_iter()
+        .map(|c| c.1)
+        .filter(|p| p.contains("/files"))
+        .collect();
+    assert!(files.is_empty(), "{files:?}");
+}
+
+/// The links' check judges the head's tree the gate read for what the PR changes: a link under
+/// `src/` that leads out stops, and the head's tree was read once.
+#[test]
+fn links_use_shared_tree() {
+    let (_t, cfg, protected) = m39();
+    let gh = linked(&cfg, &[("src/l", b"../../out")], vec![]);
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::LinkOut, d) => {
+            assert!(d.contains("src/l -> ../../out"), "{d}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        count(&gh, &format!("{R}/git/trees/tree-{HEAD}?recursive=1")),
+        1
+    );
+}
+
+/// A link the PR deletes is a changed path the head's tree does not hold: its blob is not read,
+/// and the PR merges.
+#[test]
+fn deleted_link_not_read() {
+    let (_t, cfg, protected) = m39();
+    let gh = changing(
+        &cfg,
+        vec![file("src/a.rs", b"a"), link("src/old", b"/etc")],
+        vec![file("src/a.rs", b"a")],
+    );
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(matches!(got, GateOutcome::Merged { .. }), "{got:?}");
+    assert!(
+        !gh.calls().iter().any(|c| c.1.contains("/git/blobs/")),
+        "{:?}",
+        gh.calls()
+    );
 }

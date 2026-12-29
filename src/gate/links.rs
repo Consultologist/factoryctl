@@ -4,9 +4,10 @@
 //! The tamper check stops before a session on a symbolic link in the area's worktree that leads out
 //! of it, unless the base branch holds that same link; but once the gate has merged such a link it
 //! is in the integration branch's history, and in the base branch's after the final merge, where the
-//! tamper check takes it as the owner's. So the gate reads the pull request's added and changed
-//! entries of mode `120000` from GitHub's tree of its head, and each one's target, the blob's text,
-//! and stops for the owner (`link_out`) on one that leads out of the project.
+//! tamper check takes it as the owner's. So the gate looks at the pull request's added and changed
+//! entries of mode `120000` in GitHub's tree of its head, the one the gate read for what the pull
+//! request changes (0.5.0, #83), reads each one's target, the blob's text, and stops for the owner
+//! (`link_out`) on one that leads out of the project.
 //!
 //! The judgement from a link's text is the worktree's tamper check's, from one function
 //! ([`by_its_text`]), so the two cannot disagree: into a `.git` or a packages folder, to a protected
@@ -19,8 +20,8 @@
 //! and a link with a protected path under it, wherever it leads. A link the base branch's newest
 //! commit holds at the same path with the same target is the owner's and passes.
 //!
-//! Only the pull request's net files are read: a link added and removed in two of its commits is
-//! #100's. A read that fails is read again, and an outage waited out, as every read of the gate is;
+//! Only the pull request's net changes are read, its head's tree against its merge base's: a link
+//! added and removed in two of its commits is #100's; a link it deletes is not read. A read that fails is read again, and an outage waited out, as every read of the gate is;
 //! never "no link leads out". Paths and targets are names, not file content: they are shown
 //! escaped, at most 300 bytes each.
 
@@ -30,18 +31,15 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::commits::{CommitsProblem, tree_cut_short};
+use super::commits::CommitsProblem;
 use super::run::ReadFail;
 use crate::config::BuildConfig;
-use crate::github::area::PrFile;
 use crate::github::{Gh, Method, base64_decode, enc};
 use crate::protected::Protected;
 use crate::service::root_step::named;
 use crate::service::{escape_into, shown};
-use crate::tamper::TRUNCATED;
 use crate::tamper::{
-    Entry, LinkTarget, SYMLINK, above_protected, branch_tree_read, by_its_text, commit_tree,
-    git_blob_sha,
+    Entry, LinkTarget, SYMLINK, Tree, above_protected, branch_tree_read, by_its_text, git_blob_sha,
 };
 
 /// A link a pull request adds or changes that leads out of the project.
@@ -81,34 +79,27 @@ pub fn link_out_detail(n: u64, out: &[LinkOut]) -> String {
     )
 }
 
-/// Every link among the pull request's `files` that, at its head `head`, leads out of the project,
-/// in path order; empty when none does. The head's tree is read once; a link's blob only when the
-/// pull request lists it; the base branch only when a link leads out.
+/// Every link among the paths the pull request `changed` that, in `tree`, the tree of its head
+/// `head`, leads out of the project, in path order; empty when none does. No tree is read here: a
+/// changed path `tree` does not hold (one the pull request deleted, a rename's old name) is not a
+/// link it adds. A link's blob is read only when the pull request changes it; the base branch only
+/// when a link leads out.
 pub fn links_out(
     gh: &dyn Gh,
     cfg: &BuildConfig,
     protected: &Protected,
     head: &str,
-    files: &[PrFile],
+    tree: &Tree,
+    changed: &[String],
 ) -> Result<Vec<LinkOut>, CommitsProblem> {
     let repo = &cfg.repository;
-    let tree = commit_tree(gh, repo, head).map_err(|(text, waits)| {
-        if text.contains(TRUNCATED) {
-            tree_cut_short(&format!("PR head {head}, for the links it adds"))
-        } else {
-            CommitsProblem::Read(ReadFail {
-                text: format!("reading the links PR head {head} adds: {text}"),
-                waits,
-            })
-        }
-    })?;
     let mut out = Vec::new();
-    for path in files.iter().map(|f| f.filename.as_str()) {
+    for path in changed.iter().map(String::as_str) {
         let Some(entry) = tree.get(path).filter(|e| e.mode == SYMLINK) else {
             continue;
         };
         let target = target_of(gh, repo, path, entry, head)?;
-        if let Some(why) = leads_out(path, &target, &tree, protected) {
+        if let Some(why) = leads_out(path, &target, tree, protected) {
             out.push(LinkOut {
                 path: path.to_string(),
                 target,

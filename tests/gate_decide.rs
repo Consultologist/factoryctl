@@ -17,7 +17,6 @@ fn pr() -> PrDetail {
         draft: false,
         head_sha: HEAD.to_string(),
         labels: vec!["m39-area".to_string()],
-        changed_files: 2,
         base: "m39-integration".to_string(),
         head_ref: "m39/area-03".to_string(),
     }
@@ -62,7 +61,6 @@ fn good() -> GateFacts {
         pr: Some(pr()),
         changed: vec![file("src/a.rs"), file("src/b.rs")],
         head_tree: Tree::new(),
-        listed_files: 2,
         runs: vec![done(1, "test", "success"), done(2, "lint", "success")],
         runs_total: 2,
         rulings: Rulings::Read,
@@ -157,12 +155,6 @@ fn rows() -> Vec<Row> {
             Want::Owner(O::NeedsDecision),
             "PR #12 is labelled needs-decision",
             with_pr(|p| p.labels.push("Needs-Decision".to_string())),
-        ),
-        row(
-            "short_file_list",
-            Want::Owner(O::ShortFileList),
-            "PR #12 lists 2 of 3001 files",
-            with_pr(|p| p.changed_files = 3001),
         ),
         row(
             "protected_file",

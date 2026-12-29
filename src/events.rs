@@ -136,6 +136,8 @@ impl OwnerReason {
             OwnerReason::WrongBranches => {
                 "Look at the pull request, close or retarget it, then run the build again."
             }
+            // No longer written since 0.5.0 (#83): the gate compares trees; kept so older logs
+            // still read.
             OwnerReason::ShortFileList => {
                 "Look at the pull request on GitHub, then run the build again."
             }
