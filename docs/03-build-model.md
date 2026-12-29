@@ -338,7 +338,7 @@ see the two branches, and each compares something different:
 | **the update, then the tamper check of the checkout**, before every session; at `run`'s start the check alone (`driver::before_session`, `tamper::tamper_check`) | the checkout, first fast-forwarded to the base branch by the update, with the **base branch** on GitHub: its protected paths, and every symbolic link at any path ([06](06-safety.md#6-the-tamper-check-before-every-session)). A checkout only behind passes at `run`'s start, and before a session gets one more update | is not seen: the check never reads the integration branch. A change on the base branch is brought into the checkout by the next update |
 | **the tamper check of the area's worktree**, before every session (`tamper::check_worktree`) | the worktree's protected paths with the **integration branch** on GitHub: its newest commit, or the commit where the area's branch left it ([06](06-safety.md#6-the-tamper-check-before-every-session)) | is seen: the worktree of an area in progress is then behind, which passes ([below](#if-an-area-is-in-progress)) |
 | **the base branch's protected changes**, before an area's first session (`driver::base_change`) | the protected files that changed on the base branch since the commit where the two branches meet, and that differ now between them ([below](#a-protected-change-on-the-base-branch)) | ends what it reports: once merged, the integration branch has the changes |
-| **the gate's protected-path rule** (`gate::decide`, rule 5) | the file list of the area's pull request ([06](06-safety.md#3-the-gate-factoryctl)) | is not seen: GitHub shows a pull request's diff as a three-dot comparison, from the merge base, so the changes the base branch brings in after the area branch left are not the area's (GitHub's "About comparing branches in pull requests", read 2026-12-16). That the REST file list (`pulls/<n>/files`) follows the same comparison when the base moves is *to verify* |
+| **the gate's protected-path rule** (`gate::decide`, rule 4) | the tree of the pull request's head with the tree of its merge base with the integration branch (0.5.0, #83; [06](06-safety.md#3-the-gate-factoryctl)) | is not seen: the comparison starts at the merge base, so the changes the base branch brings into the integration branch after the area branch left it are not the area's |
 
 The root fingerprint step reads what git reads in the checkout and the worktrees (configuration,
 hooks; since 0.2.1 not a branch's upstream), never a branch's files, so a merge changes nothing it
@@ -469,8 +469,8 @@ Nothing else in factoryctl compares the area's branch with the integration branc
   then `run`.
 - **A protected path in the area's pull request:** if the area branch takes in the base branch's
   changes some other way than from the integration branch (merging `origin/<base>` directly, or
-  resolving a conflict in a protected file), its file list holds protected paths and the gate stops,
-  `protected_path` (`gate::decide`, rule 5). The update takes the integration branch once, when it
+  resolving a conflict in a protected file), its head's tree differs from the merge base's in protected
+  paths and the gate stops, `protected_path` (`gate::decide`, rule 4). The update takes the integration branch once, when it
   makes the worktree, and again only into a worktree with no work yet (on its branch, clean, no commit
   the integration branch lacks, its branch not on GitHub), since 0.4.0 (#121; until then the
   runbook's step did, `runbook`); whether a session brings it in again unasked is not settled.

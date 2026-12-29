@@ -1746,6 +1746,23 @@ tree_of() {
         git -c safe.directory='*' --git-dir=/home/git/example/m39.git rev-parse "$1^{tree}"
     else cat $F/tree-sha; fi
 }
+# The G rows (0.5.0, #83): while $F/rulings/many holds a word, the head is the made-up commit $A
+# with a tree of its own: the integration branch's, and 3001 new files under src/many/ (more than
+# GitHub's file list of a pull request gives), and, with the word protected, .github/x.yml.
+MT=cccccccccccccccccccccccccccccccccccccccc
+if [ -s $F/rulings/many ]; then
+    case "$m $p" in
+    "GET $R/git/commits/$A")
+        printf '{"sha":"%s","tree":{"sha":"%s"},"parents":[{"sha":"%s"}]}\n' "$A" "$MT" "$(build_head)"; exit 0 ;;
+    "GET $R/git/trees/$MT?recursive=1")
+        printf '%s' "$(sed 's/]}$//' $F/tree.json)"
+        seq 1 3001 | awk '{ printf ",{\"path\":\"src/many/f%s.txt\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"%040d\"}", $1, $1 }'
+        if [ "$(cat $F/rulings/many)" = protected ]; then
+            printf ',{"path":".github/x.yml","mode":"100644","type":"blob","sha":"%s"}' "$B"
+        fi
+        printf ']}\n'; exit 0 ;;
+    esac
+fi
 # The gate's reads of the made-up commits (0.3.0 plan 3: the links, the commits of a pull request,
 # the submodule pins, and the pins of a merge found afterwards; R17): the head is one commit on the
 # integration branch, with its tree; the merge has the branch and the head as its parents.
@@ -1778,8 +1795,7 @@ if [ -e $F/rulings/on ]; then
         exit 0 ;;
     "GET $R/pulls?state=open&base=m39-build&head=example%3Am39-area-00&per_page=100&page=1") echo '[{"number":12}]'; exit 0 ;;
     "GET $R/pulls?state=closed&base=m39-build&head=example%3Am39-area-00&per_page=100&page=1") echo '[]'; exit 0 ;;
-    "GET $R/pulls/12") printf '{"number":12,"draft":false,"head":{"sha":"%s","ref":"m39-area-00"},"base":{"ref":"m39-build"},"labels":[],"changed_files":1}\n' "$H"; exit 0 ;;
-    "GET $R/pulls/12/files?per_page=100&page=1") echo '[{"filename":"src/x.txt"}]'; exit 0 ;;
+    "GET $R/pulls/12") printf '{"number":12,"draft":false,"head":{"sha":"%s","ref":"m39-area-00"},"base":{"ref":"m39-build"},"labels":[]}\n' "$H"; exit 0 ;;
     "GET $R/commits/$H/check-runs?per_page=100&page=1") echo '{"total_count":1,"check_runs":[{"id":1,"name":"test","status":"completed","conclusion":"success"}]}'; exit 0 ;;
     "GET $R/git/ref/heads/m39-area-00") printf '{"object":{"sha":"%s"}}\n' "$H"; exit 0 ;;
     "PUT $R/pulls/12/merge") printf '{"merged":true,"sha":"%s"}\n' "$B"; exit 0 ;;
@@ -3142,6 +3158,27 @@ check "NS. the named stop acts: area 00 merged (area_built), then run_ended stop
     sh -c '[ "$1" = 0 ] && grep -q "\"event\":\"area_built\"" "$2" && grep "\"event\":\"run_ended\"" "$2" | grep "\"reason\":\"stop_area\"" | grep -q "\"after\":\"00\"" && ! grep "\"event\":\"session_started\"" "$2" | grep -q "\"area\":\"01\""' \
     _ "$R_RC" "$WORK/ns-log.out"
 check "NS. the stop file was removed" as_driver "! test -e $STATE/stop"
+
+# G1, G2 (0.5.0, #83): a pull request that changes 3001 files. The gate compares the head's tree
+# with the merge base's, so it has no file-count limit: with nothing protected it merges (area 01 has
+# no session left: exit 4); with .github/x.yml among them it stops for the owner, naming it. The
+# ruling is recorded as read, so no session is needed.
+g_many() { # g_many <name> <plain|protected>
+    r_reset 8
+    r_record true
+    r_comments 0 "[$RULING]" '[]'
+    as_root "echo $2 > /usr/local/lib/fake-gh/rulings/many && chmod 0644 /usr/local/lib/fake-gh/rulings/many"
+    r_run "$1"
+    as_root 'rm -f /usr/local/lib/fake-gh/rulings/many'
+}
+g_many g1 plain
+check "gate_3001_files_merges: a PR of 3001 new files, nothing protected: PR #12 merged, area_built, the head's tree read and no file list, no 404" \
+    sh -c '[ "$1" = 4 ] && grep -q "\"event\":\"area_built\"" "$2" && ! grep -q "\"event\":\"stopped_for_owner\"" "$2" && docker exec "$3" grep -q "^PUT repos/example/m39/pulls/12/merge" /tmp/fake-gh.log && docker exec "$3" grep -q "git/trees/cccccccccccccccccccccccccccccccccccccccc" /tmp/fake-gh.log && ! docker exec "$3" grep -qE "pulls/12/files|^MISS" /tmp/fake-gh.log' \
+    _ "$R_RC" "$WORK/g1-log.out" "$NAME"
+g_many g2 protected
+check "gate_3001_files_one_protected_stops: the same PR with .github/x.yml: stopped_for_owner protected_path naming it, exit 3, no merge call" \
+    sh -c '[ "$1" = 3 ] && grep "\"reason\":\"protected_path\"" "$2" | grep -qF ".github/x.yml" && ! docker exec "$3" grep -qE "^PUT|^MISS" /tmp/fake-gh.log' \
+    _ "$R_RC" "$WORK/g2-log.out" "$NAME"
 
 # R3: the owner's own edit of a read ruling does not stop the run: comments_updated, then the
 # gate holds it (no session left: exit 4).

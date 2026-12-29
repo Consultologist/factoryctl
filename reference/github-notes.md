@@ -24,7 +24,7 @@ with one fixed query (below, [Comments: edits and deletions](#comments-edits-and
 | the area issue | `GET repos/<repo>/issues?labels=<area-label>&state=all` (paginate), filter `pull_request == null`, title starts with the prefix |
 | the area's PR | `GET repos/<repo>/pulls?state=open&base=<integration>&head=<owner>:<area-branch>` |
 | a PR's labels | `GET repos/<repo>/issues/<pr>` (PRs are issues) |
-| a PR's files | `GET repos/<repo>/pulls/<pr>/files` (paginate); check `filename` **and** `previous_filename` (renames out of a protected path) |
+| a PR's files (the gate until 0.5.0; since then it compares trees, below) | `GET repos/<repo>/pulls/<pr>/files` (paginate, at most 3,000); check `filename` **and** `previous_filename` (renames out of a protected path) |
 | check runs on the head | `GET repos/<repo>/commits/<sha>/check-runs` (paginate): `name`, `status`, `conclusion` |
 | merge exactly what was checked | `PUT repos/<repo>/pulls/<pr>/merge` `merge_method=merge`, **`sha=<head sha>`** (GitHub refuses if the head moved) |
 | label and comment | `POST repos/<repo>/issues/<n>/labels` `labels[]=…`; `POST …/issues/<n>/comments` `body=…` |
@@ -239,8 +239,8 @@ refused login); that `allow_squash_merge` is in the driver token's answer; and t
 
 ## A pull request's merge base, 2026-12-29 (0.5.0, #83)
 
-From GitHub's REST docs, Compare two commits; checked 2026-12-29 against the docs as quoted in the
-0.5.0 plan, to verify against a live answer in the server test.
+From GitHub's REST docs, Compare two commits, as quoted in the 0.5.0 plan; the docs were not read
+for this change; to verify against a live answer in the server test.
 
 `GET compare/<base>...<head>` answers with `merge_base_commit`, whose `sha` is the commit where the
 two meet. `per_page` pages the commits, and the changed files (up to 300) appear on the first page

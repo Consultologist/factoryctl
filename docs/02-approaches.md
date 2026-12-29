@@ -71,8 +71,9 @@ record of who deleted one, and GraphQL's `userContentEdits` and `CommentDeletedE
 only GraphQL factoryctl sends: the `Gh` trait has `comments_page` for that query alone, never a
 general GraphQL call. Every other call stays REST. A call moves only when GraphQL gives a safety
 check something REST cannot, as here: GraphQL's `PullRequestChangedFile` has only the new path of a
-renamed file (gate rule 5 needs the old one too), it has no whole file tree with a `truncated` mark
-(the tamper check) and no field for the repository's Actions workflow permissions, and some of its
+renamed file (the protected-path rule needs the old one too; until 0.5.0 it read GitHub's file
+list), it has no whole file tree with a `truncated` mark (the tamper check and, since 0.5.0, the
+gate) and no field for the repository's Actions workflow permissions, and some of its
 failures come as HTTP 200, or as data and errors together (both seen), so each call would need new
 fail-closed rules. The query's answer is a failed read when it holds any `errors`, whatever else it
 holds and whatever `gh`'s exit code.
