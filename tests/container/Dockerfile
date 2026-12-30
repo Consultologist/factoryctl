@@ -1,5 +1,5 @@
 # The session service under systemd: an Ubuntu 26.04 container running systemd, with the real
-# factoryctl binary (built with the test-versions feature), root-owned configs for two builds kept
+# factoryctl binary (built with the test-versions and test-github features), root-owned configs for two builds kept
 # apart, m39 and par (0.4.0 plan 3: several builds installed), the units factoryctl renders for
 # each, the tools a session runs (git, ssh, gh, gpg) and root-owned stub claudes (each build's, and
 # the package's). An ssh server on localhost stands in for GitHub. Built and run by
@@ -15,7 +15,7 @@ FROM ubuntu:26.04
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
       systemd systemd-sysv dbus procps socat git ca-certificates gnupg openssh-client \
-      openssh-server gh sudo sudo-rs cron at acl adduser \
+      openssh-server gh sudo sudo-rs cron at acl adduser curl \
       polkitd libpam-systemd dbus-user-session >/dev/null \
  && rm -rf /var/lib/apt/lists/*
 

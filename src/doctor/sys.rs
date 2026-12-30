@@ -321,16 +321,34 @@ pub(crate) fn wait_group<T>(
     timeout: Duration,
     readers: Vec<mpsc::Receiver<T>>,
 ) -> std::io::Result<GroupEnd<T>> {
-    wait_group_with(child, start, timeout, readers, &kill_group)
+    wait_group_with(child, start, timeout, readers, &kill_group, &|| None)
 }
 
-/// [`wait_group`] with the group kill given (a test records when it is called).
+/// [`wait_group`] that also ends the group when `stop` says why (`init checkouts`'s signals,
+/// 0.5.0): `stop` is asked at every poll, while the child runs and while its pipes are read;
+/// when it gives a reason, the group is killed and the child reaped as at the deadline, and the
+/// result is an `Interrupted` error holding the reason.
+pub(crate) fn wait_group_until<T>(
+    child: &mut Child,
+    start: Instant,
+    timeout: Duration,
+    readers: Vec<mpsc::Receiver<T>>,
+    stop: &dyn Fn() -> Option<String>,
+) -> std::io::Result<GroupEnd<T>> {
+    wait_group_with(child, start, timeout, readers, &kill_group, stop)
+}
+
+/// How often a bounded wait looks again.
+const POLL: Duration = Duration::from_millis(10);
+
+/// [`wait_group_until`] with the group kill given (a test records when it is called).
 fn wait_group_with<T>(
     child: &mut Child,
     start: Instant,
     timeout: Duration,
     readers: Vec<mpsc::Receiver<T>>,
     kill: &dyn Fn(u32),
+    stop: &dyn Fn() -> Option<String>,
 ) -> std::io::Result<GroupEnd<T>> {
     let pid = child.id();
     // Kill the group (the leader is unreaped here), then the child, then reap it if it can be.
@@ -339,7 +357,14 @@ fn wait_group_with<T>(
         let _ = child.kill();
         let _ = reap(child, REAP_WAIT);
     };
+    let stopped = |child: &mut Child, why: String| {
+        kill_then_reap(child);
+        std::io::Error::new(std::io::ErrorKind::Interrupted, why)
+    };
     loop {
+        if let Some(why) = stop() {
+            return Err(stopped(child, why));
+        }
         match exited_unreaped(pid) {
             Ok(true) => break,
             Ok(false) => {}
@@ -352,22 +377,114 @@ fn wait_group_with<T>(
             kill_then_reap(child);
             return Ok(GroupEnd::TimedOut);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(POLL);
     }
     let mut got = Vec::with_capacity(readers.len());
     for rx in readers {
-        match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
-            Ok(v) => got.push(v),
-            Err(_) => {
-                // A grandchild still holds the pipe: the group is killed while its leader is
-                // still an unreaped zombie, then the leader is reaped.
-                kill_then_reap(child);
-                return Ok(GroupEnd::TimedOut);
+        loop {
+            if let Some(why) = stop() {
+                return Err(stopped(child, why));
+            }
+            let left = timeout.saturating_sub(start.elapsed());
+            match rx.recv_timeout(left.min(POLL)) {
+                Ok(v) => {
+                    got.push(v);
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if start.elapsed() < timeout => {}
+                Err(_) => {
+                    // A grandchild still holds the pipe: the group is killed while its leader
+                    // is still an unreaped zombie, then the leader is reaped.
+                    kill_then_reap(child);
+                    return Ok(GroupEnd::TimedOut);
+                }
             }
         }
     }
     let status = child.wait()?;
     Ok(GroupEnd::Done(status, got))
+}
+
+/// The signals that end `init checkouts` from outside while it acts (0.5.0): `SIGINT` (Ctrl-C),
+/// `SIGTERM` and `SIGHUP` (its terminal gone).
+pub(crate) fn interrupt_signals() -> nix::sys::signal::SigSet {
+    use nix::sys::signal::{SigSet, Signal};
+    let mut set = SigSet::empty();
+    for s in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+        set.add(s);
+    }
+    set
+}
+
+/// While it lives, [`interrupt_signals`] do not end the process: they are blocked on the
+/// calling thread (and on every thread it starts after, which inherits the mask) and read from a
+/// `signalfd`, so a step that is running can be ended and the temporary files removed before
+/// the command stops. A signal blocked before is left as it was. A child does not inherit the
+/// block: [`super::drop::drop_to`] and the bounded children's start unblock the three before
+/// exec. A thread started before this one exists keeps its own mask: production makes it on the
+/// main thread, before any other thread is started. `SIGKILL` still ends the process at once.
+pub(crate) struct Interrupts {
+    fd: nix::sys::signalfd::SignalFd,
+    blocked: nix::sys::signal::SigSet,
+    got: std::cell::Cell<Option<&'static str>>,
+}
+
+impl Interrupts {
+    /// Blocks the signals not already blocked, and opens the `signalfd` that reads them.
+    pub(crate) fn block() -> Result<Interrupts, String> {
+        use nix::sys::signal::SigSet;
+        use nix::sys::signalfd::{SfdFlags, SignalFd};
+        let before = SigSet::thread_get_mask()
+            .map_err(|e| format!("Cannot read the signal mask: {e}; nothing was done."))?;
+        let mut blocked = SigSet::empty();
+        for s in interrupt_signals().iter() {
+            if !before.contains(s) {
+                blocked.add(s);
+            }
+        }
+        blocked.thread_block().map_err(|e| {
+            format!("Cannot block SIGINT, SIGTERM and SIGHUP: {e}; nothing was done.")
+        })?;
+        match SignalFd::with_flags(&blocked, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC) {
+            Ok(fd) => Ok(Interrupts {
+                fd,
+                blocked,
+                got: std::cell::Cell::new(None),
+            }),
+            Err(e) => {
+                let _ = blocked.thread_unblock();
+                Err(format!(
+                    "Cannot read SIGINT, SIGTERM and SIGHUP (signalfd): {e}; nothing was done."
+                ))
+            }
+        }
+    }
+
+    /// The first of the signals that has arrived, by name (`SIGINT`), once one has: it stays
+    /// arrived. Any other waiting is read too, so none is delivered when the block ends.
+    pub(crate) fn arrived(&self) -> Option<String> {
+        // A read error is no signal: the read is tried again at the next look.
+        while let Ok(Some(info)) = self.fd.read_signal() {
+            let name = i32::try_from(info.ssi_signo)
+                .ok()
+                .and_then(|n| nix::sys::signal::Signal::try_from(n).ok())
+                .map_or("a signal", |s| s.as_str());
+            if self.got.get().is_none() {
+                self.got.set(Some(name));
+            }
+        }
+        self.got.get().map(str::to_string)
+    }
+}
+
+impl Drop for Interrupts {
+    /// Reads whatever arrived (so it is not delivered now), then unblocks what [`block`] blocked.
+    ///
+    /// [`block`]: Interrupts::block
+    fn drop(&mut self) {
+        let _ = self.arrived();
+        let _ = self.blocked.thread_unblock();
+    }
 }
 
 /// Ends `child`, a process group's leader: waits at most `wait` for it to exit (seen without
@@ -398,11 +515,14 @@ fn end_group_with(
 
 /// Has the kernel kill `cmd`'s child with `SIGKILL` when the process that starts it ends (#89),
 /// so a child whose parent is killed from outside is not left running with no limit of ours. The
-/// parent counts as the thread that spawns, which here waits for the child to its end.
+/// parent counts as the thread that spawns, which here waits for the child to its end. The
+/// child also unblocks `SIGINT`, `SIGTERM` and `SIGHUP`, so it does not inherit
+/// [`Interrupts`]' block.
 fn end_with_parent(cmd: &mut Command) {
     let parent = nix::unistd::getpid();
+    let interrupts = interrupt_signals();
     // SAFETY: the closure runs in the forked child before exec and calls only async-signal-safe
-    // functions (`prctl`, `getppid`, `_exit`), allocating nothing.
+    // functions (`prctl`, `getppid`, `_exit`, `pthread_sigmask`), allocating nothing.
     #[allow(unsafe_code)]
     unsafe {
         cmd.pre_exec(move || {
@@ -412,6 +532,7 @@ fn end_with_parent(cmd: &mut Command) {
             if nix::unistd::getppid() != parent {
                 nix::libc::_exit(1);
             }
+            interrupts.thread_unblock().map_err(std::io::Error::from)?;
             Ok(())
         });
     }
@@ -838,6 +959,7 @@ mod tests {
             Duration::from_millis(300),
             readers,
             &kill,
+            &|| None,
         )
         .unwrap();
         assert!(matches!(end, GroupEnd::TimedOut));
@@ -932,6 +1054,7 @@ mod tests {
             Duration::from_secs(10),
             readers,
             &kill,
+            &|| None,
         )
         .unwrap();
         match end {
@@ -942,5 +1065,154 @@ mod tests {
             GroupEnd::TimedOut => panic!("timed out"),
         }
         assert!(!*called.lock().unwrap());
+    }
+
+    /// A reason from `stop` while the child runs ends its group at once, well before the
+    /// deadline, reaps it, and is an `Interrupted` error naming the reason.
+    #[test]
+    fn a_stop_kills_the_group_and_is_an_error() {
+        let mut child = Command::new("/usr/bin/sh")
+            .args(["-c", "/usr/bin/sleep 30 & /usr/bin/sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let readers = vec![drain(child.stdout.take().unwrap(), 16)];
+        let asked = Mutex::new(0u32);
+        // The third poll says to stop: the child has been seen running first.
+        let stop = || {
+            let mut n = asked.lock().unwrap();
+            *n += 1;
+            (*n >= 3).then(|| "stopped by SIGINT".to_string())
+        };
+        let killed = Mutex::new(Vec::new());
+        let kill = |p: u32| {
+            killed.lock().unwrap().push(p);
+            kill_group(p);
+        };
+        let start = Instant::now();
+        let err = wait_group_with(
+            &mut child,
+            start,
+            Duration::from_secs(60),
+            readers,
+            &kill,
+            &stop,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "{err}");
+        assert!(err.to_string().contains("SIGINT"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(killed.into_inner().unwrap(), vec![pid]);
+        // Reaped.
+        assert!(child.try_wait().unwrap().is_some());
+        // The grandchild went with the group.
+        let group = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());
+        let gone = Instant::now();
+        while nix::sys::signal::killpg(group, None).is_ok() {
+            assert!(
+                gone.elapsed() < Duration::from_secs(10),
+                "the group lives on"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A stop while a grandchild holds the pipe (the leader gone) ends the group too.
+    #[test]
+    fn a_stop_while_the_pipes_are_read_kills_the_group() {
+        let mut child = Command::new("/usr/bin/sh")
+            .args(["-c", "/usr/bin/sleep 30 &"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let readers = vec![drain(child.stdout.take().unwrap(), 16)];
+        // Stop only at the second look after the leader has exited: the first lets the wait
+        // see the exit, so the stop comes while it waits on the pipe.
+        let seen = Mutex::new(0u32);
+        let stop = || {
+            if !exited_unreaped(pid).unwrap_or(true) {
+                return None;
+            }
+            let mut n = seen.lock().unwrap();
+            *n += 1;
+            (*n >= 2).then(|| "stopped by SIGTERM".to_string())
+        };
+        let killed = Mutex::new(Vec::new());
+        let kill = |p: u32| {
+            killed.lock().unwrap().push(p);
+            kill_group(p);
+        };
+        let err = wait_group_with(
+            &mut child,
+            Instant::now(),
+            Duration::from_secs(60),
+            readers,
+            &kill,
+            &stop,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "{err}");
+        assert_eq!(killed.into_inner().unwrap(), vec![pid]);
+    }
+
+    /// The signal mask a line of `/proc/self/status` shows (`SigBlk:`), as bits.
+    fn sig_blk(status: &str) -> u64 {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("SigBlk:"))
+            .map(|v| u64::from_str_radix(v.trim(), 16).unwrap())
+            .unwrap()
+    }
+
+    /// A signal sent to this thread while blocked is read, named, and stays arrived; when the
+    /// block ends, nothing is delivered and the mask is as before.
+    #[test]
+    fn interrupts_read_a_signal_and_restore_the_mask() {
+        use nix::sys::pthread::{pthread_kill, pthread_self};
+        use nix::sys::signal::{SigSet, Signal};
+        let before = SigSet::thread_get_mask().unwrap();
+        {
+            let i = Interrupts::block().unwrap();
+            let now = SigSet::thread_get_mask().unwrap();
+            for s in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+                assert!(now.contains(s), "{s} not blocked");
+            }
+            assert_eq!(i.arrived(), None);
+            pthread_kill(pthread_self(), Signal::SIGHUP).unwrap();
+            pthread_kill(pthread_self(), Signal::SIGTERM).unwrap();
+            assert_eq!(i.arrived().as_deref(), Some("SIGHUP"));
+            assert_eq!(i.arrived().as_deref(), Some("SIGHUP"));
+        }
+        assert_eq!(SigSet::thread_get_mask().unwrap(), before);
+    }
+
+    /// A child started while the signals are blocked starts with them unblocked.
+    #[test]
+    fn a_child_does_not_inherit_the_block() {
+        let i = Interrupts::block().unwrap();
+        let mine = sig_blk(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
+        let bits = (1u64 << (2 - 1)) | (1u64 << (15 - 1)) | (1u64 << (1 - 1));
+        assert_eq!(mine & bits, bits);
+        let ran = run_bounded(
+            Path::new("/usr/bin/cat"),
+            &["/proc/self/status".to_string()],
+            "cat",
+            ChildEnv::Clean,
+            Duration::from_secs(10),
+            1 << 16,
+        )
+        .unwrap();
+        assert_eq!(sig_blk(&ran.stdout) & bits, 0, "{}", ran.stdout);
+        drop(i);
     }
 }

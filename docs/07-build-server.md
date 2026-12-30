@@ -104,12 +104,19 @@ the driver half, and one line names the checks that need root
 It follows that no sudo rule is added for `doctor`: `<admin>`'s own sudo is used.
 
 **Read access for the driver:** the driver reads `<builder>`'s checkouts and worktrees for the
-tamper check, and never writes them. A POSIX ACL, set on the folder and as a default for new files:
+tamper check, and never writes them. A POSIX ACL, set on the folder and as a default for new files.
+Since 0.5.0 `sudo factoryctl init checkouts <build>` clones the repositories and sets these itself
+([04](04-commands.md#factoryctl-init-checkouts-build)). What it sets, shown for checkouts in
+`/home/<builder>/Projects`: search only (`x`) on the home and each folder above a checkout, then
+read, and read by default for new files, on each checkout itself (`<checkout>`: the build's own, the
+worktrees folder and each content repository's):
 
 ```bash
-sudo setfacl -m u:<driver>:x /home/<builder>
-sudo setfacl -R -m u:<driver>:rX /home/<builder>/Projects
-sudo setfacl -R -d -m u:<driver>:rX /home/<builder>/Projects
+sudo -u <builder> setfacl -P -m u:<driver>:x /home/<builder>
+sudo -u <builder> setfacl -P -m u:<driver>:x /home/<builder>/Projects
+# for each <checkout>:
+sudo -u <builder> setfacl -P -R -m u:<driver>:rX <checkout>
+sudo -u <builder> setfacl -P -R -d -m u:<driver>:rX <checkout>
 ```
 
 **Only the checkouts, not `~/.claude/` (checked 2026-11-21).** A file created with mode `0600`, or
@@ -250,7 +257,8 @@ kinds the wrapper knows, `claude-token`, `gh-token`, `signing-key` or `ssh-<host
 owner must not be root. One `LoadCredential=` line per file, with these ids, not systemd's folder
 form (which names each file `<id>_<file>`), so each credential is named explicitly.
 
-Then `sudo systemctl daemon-reload && sudo systemctl enable --now factoryctl-session-<build>.socket`.
+`init units` reloads systemd when it writes a unit (0.5.0, #145); then `sudo systemctl enable --now
+factoryctl-session-<build>.socket`.
 
 **The values are checked before rendering** (**Decided**, plan 3b build), since systemd reads `%`,
 `\`, quotes and whitespace in a unit file: the build name must be a valid build name; the build
@@ -388,7 +396,7 @@ so only root writes to it, and `StopWhenUnneeded=no`, so it stays open) and one 
 socket (`systemd-journald-varlink@factoryctl.socket.d/factoryctl.conf`: `SocketMode=0600`, 0.4.0,
 #130), and `sudo factoryctl init
 tool` ([04](04-commands.md#factoryctl-init-tool)) writes `/etc/systemd/journald@factoryctl.conf`,
-then prints `sudo systemctl daemon-reload` and `sudo systemctl enable --now
+reloads systemd (0.5.0, #145) and prints `sudo systemctl enable --now
 systemd-journald@factoryctl.socket` (and `sudo systemctl restart systemd-journald@factoryctl.service`
 when it already runs, since journald reads its settings when it starts). The journal is kept on
 disk (`Storage=persistent`, in `/var/log/journal/<machine-id>.factoryctl/`). A namespace does **not**
@@ -521,8 +529,10 @@ lists the files to put there, never writing a token; `init settings <build>` wri
 managed settings, before the units (0.2.0: the socket never opens before the settings exist);
 `init units` writes the units. `setup` (plan 4c) prints the rest, in order: the template's first
 `stage config` and `accept config`, the groups, the driver user's read access and lingering,
-`safe.bareRepository`, denying cron and `at`, the tokens, and `daemon-reload` with enabling the
-socket. **Decided (plan 4c build):** `factoryctl setup <build>` prints them, in order
+`safe.bareRepository`, denying cron and `at`, the tokens, and enabling the socket. **0.5.0:** the
+checkouts are one command (`init checkouts`, #143), `init units` and `init tool` reload systemd
+(#145), `stage config` seeds a new build's template (#144) and `setup` prints the rulesets (#146);
+the order is in [08](08-distribution.md#installing-a-build). **Decided (plan 4c build):** `factoryctl setup <build>` prints them, in order
 ([04](04-commands.md#factoryctl-setup-build)); the container test runs the printed commands for a
 fresh build:
 
@@ -740,18 +750,19 @@ To show running areas as herdr agents, a herdr adapter reads `factoryctl events`
 
 The M39 clone script (`clone-consultologist-repos.sh`) did the keys, aliases, rewriting and cloning
 for ten repositories, and printed the REST calls that register each key. `factoryctl setup <build>` prints the
-same steps (plan 4c, step 9 for the clones, step 8 for the keys and registering them, step 15 for the repository settings); the
-script stays the reference for what M39 did.
+same steps (plan 4c, step 9 for the clones, step 8 for the keys and registering them, step 15 for the repository settings, the
+rulesets as `gh api -X POST` commands since 0.5.0, #146); the script stays the reference for what M39 did. Since 0.5.0 (#143)
+step 9 is the one command `sudo factoryctl init checkouts <build>`, which clones, sets each origin and gives the driver its read access.
 
 **Each clone's origin uses its deploy-key alias** (**Decided (owner, 2026-12-15, 0.2.1)**, issue #46).
 `git clone git@github.com:<repo>.git` leaves the origin on `github.com`, but `doctor`'s `remote` row expects
-`git@<alias>:<repo>.git`. So the checkouts step prints, directly after each clone and before the temporary key is
-removed, `sudo -u <builder> git -C <checkout> remote set-url origin git@<alias>:<repo>.git`.
+`git@<alias>:<repo>.git`. So `init checkouts` (0.5.0; 0.4.0 printed the commands) runs, after each clone,
+`git -C <checkout> remote set-url origin git@<alias>:<repo>.git` as the build user.
 
 **The build's own checkout is cloned on `base_branch`** (**Decided (owner, 2026-12-16, 0.2.2)**, issue #53). A
 plain `git clone` leaves the checkout on the remote's default branch, which need not be the base branch. The checkout must be on the base branch
 because the tamper check compares it with the base branch on GitHub, and the update before each session (0.3.0; housekeeping
-until then) fast-forwards it only when it is on the base branch (a session branches from `origin/<integration>`, runbook step 3). So the checkouts step prints `git clone --branch <base_branch> git@github.com:<repo>.git <checkout>`
+until then) fast-forwards it only when it is on the base branch (a session branches from `origin/<integration>`, runbook step 3). So `init checkouts` runs `git clone --branch <base_branch> git@github.com:<repo>.git <checkout>`
 for the build's own repository (the content repositories are cloned as they are), and `doctor`'s `checkout branch`
 row reads `<checkout>/.git/HEAD` as data and fails when the checkout is on another branch or detached, naming
 `git -C <checkout> switch <base_branch>`.
@@ -887,7 +898,7 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   --version` inside the unit; any other version, a tested one too, is refused, naming
   `factoryctl setup <build>`. Two builds may run different versions, one at a time.
 - **Changing a build's version** is a config edit, the new version unpacked, then `sudo factoryctl
-  init units <build>` and `sudo systemctl daemon-reload`, **between runs, before the next `run`**
+  init units <build>` (which reloads systemd, 0.5.0), **between runs, before the next `run`**
   (between areas is best: each `session_started` names the version, so the logs show where it
   changed). A unit left for the old version is found by `doctor`'s `units` row, and by the
   wrapper's version check at the next session, which then counts as a failed session rather than

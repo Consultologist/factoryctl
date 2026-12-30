@@ -111,7 +111,8 @@ units: those are the admin's steps (`factoryctl init` and what `factoryctl setup
 not use cargo-deb's `systemd-units` table either, which would also enable and start units.
 
 **Depends:** `$auto` (the libraries the binary links, `libc6`), `git`, `gh` (the GitHub CLI package,
-from GitHub's own apt repository), `openssh-client`, `procps`, `systemd`, `debconf`.
+from GitHub's own apt repository), `openssh-client`, `procps`, `systemd`, `acl` (`init checkouts` sets ACLs),
+`curl` (`stage config` and `init checkouts` read GitHub's host keys; 0.5.0), `debconf`.
 **Recommends:** `jq` (only for people's own use; factoryctl parses JSON itself). Claude Code is not a
 Debian package; `doctor` checks for it instead.
 
@@ -245,6 +246,28 @@ Nothing here can be done by an agent: each needs the owner's account, key or wor
    the domain, so the option is not there before this first successful publish.
 8. **Install on the server** with `setup`'s first step, then run the server checks 1, 3, 4 and 5 of
    `TODO/2026-11-27-plan-4d-carried.md` (the `PrivateDevices=yes` session check first).
+
+## Installing a build
+
+The order on a server with the package installed; `factoryctl setup <build>` prints every step with
+its commands and checks ([04](04-commands.md#factoryctl-setup-build)). Since 0.5.0 it is shorter:
+one command clones the repositories, the units reload themselves, the template starts from a seed
+and the rulesets are printed.
+
+1. `sudo factoryctl init config ask <build>` (or `config file`), then `init accounts`.
+2. The admin's sudo, SSH, `safe.bareRepository` and Claude Code (`setup`'s steps 4 to 7).
+3. `sudo factoryctl init credentials <build>`, and the tokens and keys it lists.
+4. `sudo factoryctl init checkouts <build>`: the repositories cloned and the driver's read access
+   (0.5.0, #143).
+5. `sudo factoryctl init settings <build>`, then `sudo factoryctl init units <build>` (it reloads
+   systemd, 0.5.0, #145), then `sudo systemctl enable --now factoryctl-session-<build>.socket`.
+6. Once per server: `sudo factoryctl init tool` (it reloads systemd), then `sudo systemctl enable
+   --now systemd-journald@factoryctl.socket`.
+7. As the driver user, `factoryctl stage config <build>` (with no template it seeds the files,
+   0.5.0, #144); fill `<name>`, `<email>`, `<signing key>` and `<model>` in the staged copy, then
+   `factoryctl accept config <build>`.
+8. As the owner, the `gh api -X POST repos/<repo>/rulesets` commands `setup` prints (0.5.0, #146).
+9. `sudo factoryctl doctor <build>`, then `factoryctl run background <build>`.
 
 ## Upgrading during a build
 

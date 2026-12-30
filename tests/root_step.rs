@@ -12,8 +12,8 @@ use factoryctl::service::journal::{
 };
 use factoryctl::service::root_step::{
     Baseline, BaselineError, BaselineWriteError, RootDecision, RootEnv, RootInputs,
-    check_read_only_source, check_template_claude_file, decide, install_from, read_baseline,
-    render, root_step, write_baseline,
+    check_read_only_source, check_template_claude_file, check_template_gitconfig, decide,
+    install_from, read_baseline, render, root_step, write_baseline,
 };
 use factoryctl::service::{MAX_CONTROL_LINE, control_line};
 use factoryctl::session::{
@@ -1660,6 +1660,44 @@ fn template_model_placeholder() {
     }
 }
 
+/// A `.gitconfig` value still one of `stage config`'s placeholders (#144) is refused, each one
+/// named; any other path, and any other value, passes.
+#[test]
+fn template_gitconfig_placeholders() {
+    let all =
+        b"[user]\n\tname = <name>\n\temail = \"<email>\"\n\tsigningkey = <signing key> # fill\n";
+    let refused = check_template_gitconfig(".gitconfig", all).unwrap_err();
+    for p in ["<name>", "<email>", "<signing key>"] {
+        assert!(refused.contains(p), "{p}: {refused}");
+    }
+    let one = check_template_gitconfig(".gitconfig", b"[user]\nemail=<email>\n").unwrap_err();
+    assert!(one.contains("<email>"), "{one}");
+    assert!(
+        !one.contains("<name>") && !one.contains("<signing key>"),
+        "{one}"
+    );
+    for (path, text) in [
+        (".gitconfig", "[user]\n\tname = Example <builder>\n"),
+        (".gitconfig", "[user]\n\t# name = <name>\n\tname = n\n"),
+        (".config/git/config", "[user]\n\tname = <name>\n"),
+        ("notes.md", "<name>"),
+    ] {
+        assert_eq!(
+            check_template_gitconfig(path, text.as_bytes()),
+            Ok(()),
+            "{path} {text}"
+        );
+    }
+    assert!(check_template_gitconfig(".gitconfig", b"[user\n").is_err());
+}
+
+#[test]
+fn template_gitconfig_placeholder_stops_the_session() {
+    let w = World::new().accepted();
+    fs::write(w.template().join(".gitconfig"), "[user]\n\tname = <name>\n").unwrap();
+    assert_refused(&w.run(), "<name>");
+}
+
 #[test]
 fn instruction_file_above_refused() {
     let w = World::new().accepted();
@@ -2807,7 +2845,7 @@ fn accept_config_hash_matches_the_root_step() {
         server_lock: common::unused_server_lock(),
     };
     let template = w.template();
-    stage::config(&env, &template, &mut Vec::new()).unwrap();
+    stage::config(&env, &template, &|| Err("not read".into()), &mut Vec::new()).unwrap();
     fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     fs::write(w.staged().join(".claude/rules/new.md"), "rule").unwrap();
     // The driver user's umask left a group-writable file.

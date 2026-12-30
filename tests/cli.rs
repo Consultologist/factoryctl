@@ -303,6 +303,24 @@ fn init_alone_lists_its_subcommands() {
     assert!(text.contains("credentials"), "got {text:?}");
     assert!(text.contains("settings"), "got {text:?}");
     assert!(text.contains("tool"), "got {text:?}");
+    assert!(text.contains("checkouts"), "got {text:?}");
+}
+
+/// `init checkouts` (0.5.0, #143): its help says what it does and who runs it, and it takes
+/// exactly one build.
+#[test]
+fn init_checkouts_help() {
+    let (ok, help) = help_of(&["init".to_string(), "checkouts".to_string()]);
+    assert!(ok);
+    assert_eq!(
+        help.lines().next().unwrap_or(""),
+        "Clone the build's repositories as the build user with their deploy keys, and give the \
+         driver user read access; run as root, at a terminal"
+    );
+    for args in [&["init", "checkouts"][..], &["init", "checkouts", "a", "b"]] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
 }
 
 #[test]
@@ -562,6 +580,7 @@ fn who_may_run(name: &str) -> Option<&'static str> {
         | "add protected" => "(run as root)",
         "init tool" => "(run as root, at a terminal)",
         "init config ask" | "init config file" | "init accounts" => "run as root",
+        "init checkouts" => "run as root, at a terminal",
         "status" => "run as the driver user (the GitHub part needs only gh)",
         "rulings" => "run as the driver user (it needs only gh)",
         "events" => "run as the driver user",

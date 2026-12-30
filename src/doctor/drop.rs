@@ -82,7 +82,8 @@ pub fn clean_command(exe: &Path, driver: &UserInfo) -> Command {
 /// Installs, through `pre_exec`, in this order: setsid() (a new session with no controlling
 /// terminal, the child its process group's leader), setgroups(groups), setgid(gid),
 /// setuid(uid); then a check that setuid(0) and setgid(0) now fail, else the child exits 126
-/// before exec.
+/// before exec. Last, `SIGINT`, `SIGTERM` and `SIGHUP` are unblocked, so a child started while
+/// `init checkouts` blocks them ([`super::sys::Interrupts`]) does not inherit the block.
 /// `groups` is computed by the caller before the fork (getgrouplist allocates).
 pub fn drop_to(cmd: &mut Command, driver: &UserInfo, groups: &[u32]) {
     // Every value the child needs is built here, before the fork.
@@ -91,9 +92,10 @@ pub fn drop_to(cmd: &mut Command, driver: &UserInfo, groups: &[u32]) {
     let uid = Uid::from_raw(driver.uid);
     let root = Uid::from_raw(0);
     let root_gid = Gid::from_raw(0);
+    let interrupts = super::sys::interrupt_signals();
     // SAFETY: the closure runs in the forked child before exec. It calls only async-signal-safe
-    // functions (`setsid`, `setgroups`, `setgid`, `setuid`, `_exit`) on values built before the
-    // fork, and allocates nothing: an error becomes an `io::Error` from its raw errno, with no
+    // functions (`setsid`, `setgroups`, `setgid`, `setuid`, `_exit`, `pthread_sigmask`) on
+    // values built before the fork, and allocates nothing: an error becomes an `io::Error` from its raw errno, with no
     // allocation.
     #[allow(unsafe_code)]
     unsafe {
@@ -105,6 +107,7 @@ pub fn drop_to(cmd: &mut Command, driver: &UserInfo, groups: &[u32]) {
             if nix::unistd::setuid(root).is_ok() || nix::unistd::setgid(root_gid).is_ok() {
                 nix::libc::_exit(STILL_ROOT);
             }
+            interrupts.thread_unblock().map_err(io::Error::from)?;
             Ok(())
         });
     }

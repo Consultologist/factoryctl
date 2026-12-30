@@ -1,0 +1,1 @@
+{"bypass_actors":[],"conditions":{"ref_name":{"exclude":[],"include":["refs/heads/fctest2-area-*"]}},"enforcement":"active","name":"fctest2: area branches, no force push","rules":[{"type":"non_fast_forward"}],"target":"branch"}

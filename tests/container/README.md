@@ -26,11 +26,16 @@ settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 
 and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E10, plan 2's rows, K1 to K5, PL0
 to PL4, IM and BC, and plan 3's, J1 to J6, PN1 to PN4, E11 to E13, SK, US, LG and TC, or 0.4.0
 plan 2's, J7, WT and NS, or 0.4.0 plan 3's, SL1 to SL4, CV1 to CV5, and the two builds' O1 and B0
-to B5, or 0.4.0 plan 4's, SL5, the server lock's modes, or 0.5.0's, `gate_3001_files_merges`
-and `gate_3001_files_one_protected_stops`), and every
+to B5, or 0.4.0 plan 4's, SL5, the server lock's modes, or 0.5.0's, `gate_3001_files_merges`,
+`gate_3001_files_one_protected_stops`, `init_checkouts_clones`, `init_checkouts_again_matches`,
+`init_checkouts_https_differs`, `init_units_reloads` and
+`stage_seeds_then_accept_refuses_until_filled`), and every
 connection prints the raw lines it received (indented, after `|`).
 
-**Last run: 2026-12-29, on `build-0.5.0-plan-1` (0.5.0 plan 1, #83: `gate_3001_files_merges` and
+**Last run: 2026-12-29, on `build-0.5.0-plan-2` (0.5.0 plan 2, #143 to #146: the `init_checkouts_*`,
+`init_units_reloads` and `stage_seeds_then_accept_refuses_until_filled` rows), 596 rows pass and 1
+skipped (X5's Node; row 13 not run), on Ubuntu 26.04.1 with systemd 259.9. Before it: 2026-12-29, on
+`build-0.5.0-plan-1` (0.5.0 plan 1, #83: `gate_3001_files_merges` and
 `gate_3001_files_one_protected_stops`), 582 rows pass and 1 skipped (X5's Node; row 13 not run).
 Before it: 2026-12-26, on `build-0.4.0-release` (0.4.0 plan 4's final review: SL5's refusals
 name the group's modes), 580 rows pass and 1 skipped (X5's Node; row 13 not run), on Ubuntu
@@ -297,12 +302,18 @@ lines indented six spaces), `<builder>` and `<driver>` filled in, and run as roo
 `m41` is `m39`'s config with the two users replaced and, since 0.4.0, its repositories renamed
 (`example/m41`, `example/Repo41.x`), so it is apart from `m39` and `par`, which stay installed;
 installed by `init config file`. The image
-gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
+gains `acl` (for `setfacl` and `getfacl`), `adduser` and (0.5.0) `curl`. **Since 0.5.0** the binary
+is built with `test-github` as well, which reads GitHub's meta from the file
+`FACTORYCTL_TEST_GITHUB_META` names. The section adds an `/etc/hosts` line for `github.com`
+(removed after), bare repositories `example/m41.git` and `example/Repo41.x.git` on the container's
+ssh server, a meta file holding its host key, and, for `doctor`'s `tamper` row, the stand-in `gh`
+(the P rows' switch) with the driver user's read access to `/home/git/example/m41.git`, all put
+back after.
 
 - **S1** `setup` and `setup m41` exit 0, and every step run exits 0: the placeholder git step; then,
-  filled, the credentials step's first line (`init credentials`), the checkouts step's `setfacl`
-  lines (the checkouts' folders are made by hand first), the managed settings step (`init settings
-  m41`), then the units step (the socket enabled), in `setup`'s order (0.2.0).
+  filled, the credentials step's first line (`init credentials`), the managed settings step (`init
+  settings m41`), then the units step (the socket enabled), in `setup`'s order (0.2.0); the
+  checkouts step's one command is run by `init_checkouts_clones`.
 - **S2** `doctor m41` as root prints `✓` for `git
   system config`, `units`, `socket`, `managed settings`, `settings folder`, `old settings` and
   `runtime folder`.
@@ -316,11 +327,26 @@ gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
 - **A2** a second run exits 0 and says `nothing to change`.
 - **A3** `doctor m41` prints `✓` for `users`, `passwords`, `groups`, `lingering` and `cron and at`.
 - **A4** with `b4c` and `d4c` both in a group `shared4c`, `init accounts m41` exits 1 naming it.
+- **init_checkouts_clones** (0.5.0, #143) step 9 of `setup m41` is `sudo factoryctl init checkouts
+  m41`; run at a pseudo-terminal (`y`) it exits 0, clones both repositories as `b4c` (the build's own
+  on `main`), sets each origin to its key's alias, makes the worktrees folder and leaves no key or
+  `known_hosts` in `b4c`'s `~/.ssh`; its plan has `b4c` set every ACL; then `doctor m41` shows `✓` for `checkout`, `checkout paths`,
+  `checkout branch`, `remote` and `tamper`.
+- **init_checkouts_again_matches** a second run says both are already cloned and match, clones
+  nothing and exits 0.
+- **init_checkouts_https_differs** with the checkout's origin set to `https://github.com/…`, it
+  exits 1 naming `remote`, asks nothing and changes nothing.
 - **S3** `getfacl -p` on each checkout holds `user:d4c:r-x` and `default:user:d4c:r-x`; the home
-  holds `user:d4c:--x`.
+  holds `user:d4c:--x`. No row reaches `init checkouts`'s `setfacl` run by root: a valid config keeps
+  every checkout inside `home.binds`, folders directly in the build user's home, so no folder above
+  a checkout has a root-only path (the unit tests of `setter` cover it).
+- **stage_seeds_then_accept_refuses_until_filled** (0.5.0, #144) `m41` has no template: `stage
+  config m41` stages the six seed files with their placeholders and the meta's host key; `accept
+  config` exits 1 naming the three `.gitconfig` placeholders and saying the model is one and writes no request; with them filled, `accept
+  config` answered `y` exits 0 and writes it.
 - **S4** the output names the steps not run, and the row checks the list: every step `setup m41`
   prints is one the script ran (whole or in part), made another way (the config, the accounts) or
-  on the not-run list (the admin's sudo, Claude Code, the caches, the template, GitHub,
+  on the not-run list (the admin's sudo, Claude Code, the caches, GitHub,
   notifications, the runbook, the first run), and nothing on that list is missing from the output.
   The SSH step's new-server branch is run in S6, for `m39`.
 - **S5** after the cleanup (the socket disabled, the units, config and credentials folder removed,
@@ -461,9 +487,12 @@ it. The stub's actions print what the session sees of `/etc/claude-code`.
   row is, names the missing source and `init settings m39`, and starts no session.
 - **M3** a 0.1.0 unit (the rendered unit without the mount lines) with a valid file in the server's
   `/etc/claude-code`: the session is refused by the wrapper's same-file check, naming a stale unit,
-  `init units m39` and `daemon-reload`; `claude` never runs; `doctor m39` shows `✗ units` and
-  `! old settings`. After `init units m39` at a pseudo-terminal (`y`) and `daemon-reload`, the unit
-  is the one rendered before, and the session runs.
+  `init units m39` (and `daemon-reload` if it says unchanged); `claude` never runs; `doctor m39`
+  shows `✗ units` and `! old settings`. After `init units m39` at a pseudo-terminal (`y`), which
+  says it reloaded systemd, the unit is the one rendered before, and the session runs.
+- **init_units_reloads** (0.5.0, #145) after M3: a line added to the loaded
+  `factoryctl-session-m39.socket` without a reload makes `systemctl show -p NeedDaemonReload` say
+  `yes` (the control); `init units m39` (`y`) writes it back and reloads, and then says `no`.
 - **M4** a plugin added to `m39`'s config, then `init settings m39` (`y`): the next session sees the
   new file. Both are put back.
 - **W** the other ways out of the unit (docs/06), each tried from a session: `crontab`, `at`, `ssh`

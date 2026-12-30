@@ -1,5 +1,7 @@
 //! `setup` as a process. Relies on no such build being installed on the machine.
 
+mod common;
+
 use std::process::Command;
 
 fn run(args: &[&str]) -> std::process::Output {
@@ -75,5 +77,74 @@ fn setup_without_build_lists_all_titles() {
     for (i, title) in titles.iter().enumerate() {
         let want = format!("{}. {title}", i + 1);
         assert!(lines.any(|l| l == want), "{want}");
+    }
+}
+
+/// The rulesets are printed as commands, each here-document ended at the first column so that a
+/// pasted block ends (#146).
+#[test]
+fn setup_prints_the_ruleset_commands() {
+    let out = run(&[]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let posts = text
+        .lines()
+        .filter(|l| {
+            l.trim_start() == "gh api -X POST repos/<owner>/<repo>/rulesets --input - <<'EOF'"
+        })
+        .count();
+    assert_eq!(posts, 3, "{text}");
+    assert_eq!(text.lines().filter(|l| *l == "EOF").count(), 3, "{text}");
+}
+
+/// The deploy keys moved to the config (0.5.0): the same ones, in the same order.
+#[test]
+fn deploy_keys_order_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build_declared(tmp.path());
+    let values = factoryctl::setup::Values::from_config(&cfg);
+    assert_eq!(values.deploy_keys, factoryctl::config::deploy_keys(&cfg));
+    let aliases: Vec<&str> = values
+        .deploy_keys
+        .iter()
+        .map(|k| k.alias.as_str())
+        .collect();
+    assert_eq!(
+        aliases,
+        ["blazor", "agents", "package-format", "provenance"]
+    );
+}
+
+/// Step 9 is one command (0.5.0, #143): `init checkouts`, no clone, key or ACL line of its own.
+#[test]
+fn checkouts_step_is_one_command() {
+    let out = run(&[]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let step: Vec<&str> = text
+        .lines()
+        .skip_while(|l| *l != "9. The checkouts, and the driver user's read access")
+        .take_while(|l| !l.starts_with("10. "))
+        .collect();
+    assert!(!step.is_empty(), "{text}");
+    let commands: Vec<&str> = step
+        .iter()
+        .filter(|l| l.starts_with("      "))
+        .map(|l| l.trim())
+        .collect();
+    assert_eq!(
+        commands,
+        ["sudo factoryctl init checkouts <build>"],
+        "{step:?}"
+    );
+    let all = step.join("\n");
+    assert!(
+        all.contains("never trusts a host key on first use"),
+        "{all}"
+    );
+    assert!(
+        all.contains("checkout, checkout paths, checkout branch, remote, tamper."),
+        "{all}"
+    );
+    for gone in ["git clone", "setfacl", "known_hosts", "mktemp"] {
+        assert!(!all.contains(gone), "{gone}: {all}");
     }
 }

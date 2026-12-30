@@ -86,6 +86,8 @@ pub const TEMPLATE_CLAUDE_FILES: &[&str] = &[".claude/settings.json", ".claude.j
 /// Folders of the template that hold a login of another tool's own and are refused whatever
 /// they hold (Claude Code's stored login, `.credentials.json`, is refused by name anywhere).
 pub const TEMPLATE_CREDENTIAL_FOLDERS: &[&str] = &[".config/anthropic"];
+/// The values `stage config` seeds `.gitconfig` with, for the owner to fill.
+const GITCONFIG_PLACEHOLDERS: &[&str] = &["<name>", "<email>", "<signing key>"];
 /// The most characters of a key's name shown in a refusal.
 const MAX_KEY_SHOWN: usize = 64;
 
@@ -228,6 +230,30 @@ pub fn check_template_claude_file(path: &str, bytes: &[u8]) -> Result<(), String
         "~/{path}: holds keys factoryctl has not reviewed, or of the wrong type: {} (allowed: \
          {allowed}); {fix}{also}",
         named(&refused, ", ")
+    ))
+}
+
+/// The template's git config at `path` (relative to the template) holding `bytes`: for
+/// `.gitconfig`, whether no value is still one of `stage config`'s placeholders (#144), each one
+/// found named. Read as git reads it, so a quoted placeholder counts and a comment does not. Any
+/// other path passes. What a git config may set at all is the fingerprint's own check.
+pub fn check_template_gitconfig(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if path != ".gitconfig" {
+        return Ok(());
+    }
+    let keys = fingerprint::parse_git_config(bytes).map_err(|e| format!("~/{path}: {e}"))?;
+    let found: Vec<&str> = GITCONFIG_PLACEHOLDERS
+        .iter()
+        .copied()
+        .filter(|p| keys.iter().any(|k| k.value == p.as_bytes()))
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "~/{path}: still holds the placeholder(s) {}; fill each in, in the staged copy \
+         (factoryctl stage config, then accept config)",
+        found.join(", ")
     ))
 }
 

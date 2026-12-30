@@ -160,6 +160,40 @@ pub struct BuildConfig {
     pub state: PathBuf,
 }
 
+/// One repository's deploy key: its SSH host alias and the checkout that uses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployKey {
+    pub repository: String,
+    pub alias: String,
+    pub checkout: String,
+}
+
+/// The build's deploy keys, each with its repository's checkout: `[build] repository` first,
+/// then the content repositories by name.
+pub fn deploy_keys(cfg: &BuildConfig) -> Vec<DeployKey> {
+    let checkout_of = |repo: &str| -> String {
+        let path = if repo == cfg.repository {
+            Some(&cfg.checkout)
+        } else {
+            cfg.content_repositories
+                .iter()
+                .find(|(r, _)| r == repo)
+                .map(|(_, p)| p)
+        };
+        path.map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    cfg.home
+        .deploy_keys
+        .iter()
+        .map(|(repository, alias)| DeployKey {
+            repository: repository.clone(),
+            alias: alias.clone(),
+            checkout: checkout_of(repository),
+        })
+        .collect()
+}
+
 /// What a session's home keeps: everything else in it is thrown away with the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Home {

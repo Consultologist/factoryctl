@@ -14,6 +14,7 @@ pub mod list;
 pub mod log;
 pub mod rulings;
 pub mod run;
+pub mod seed;
 pub mod stage;
 pub mod status;
 pub mod stop;

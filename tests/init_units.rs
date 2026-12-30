@@ -1,6 +1,6 @@
 mod common;
 
-use common::{FIXTURE, FakeUsers, healthy_users};
+use common::{FIXTURE, FakeUsers, ScriptedRunner, healthy_users};
 use factoryctl::init::install::{Confirm, Target};
 use factoryctl::init::units::{init_units, init_units_installed};
 use factoryctl::units::{render_service, render_socket};
@@ -46,8 +46,27 @@ fn service(base: &Path) -> PathBuf {
     base.join("etc/systemd/system/factoryctl-session-m39@.service")
 }
 
+const RELOAD: &str = "/usr/bin/systemctl daemon-reload";
+const RELOADED: &str = "Reloaded systemd (systemctl daemon-reload).";
+
+/// A runner whose `daemon-reload` succeeds.
+fn systemd() -> ScriptedRunner {
+    let mut r = ScriptedRunner::new();
+    r.answer(RELOAD, 0, "");
+    r
+}
+
 fn run(
     _env: &Env,
+    base: &Path,
+    users: &FakeUsers,
+    answers: Option<&str>,
+) -> (Result<(), String>, String) {
+    run_with(&systemd(), base, users, answers)
+}
+
+fn run_with(
+    runner: &ScriptedRunner,
     base: &Path,
     users: &FakeUsers,
     answers: Option<&str>,
@@ -57,9 +76,16 @@ fn run(
     let r = match answers {
         Some(a) => {
             let mut cur = Cursor::new(a.as_bytes().to_vec());
-            init_units_installed(&t, users, "m39", &mut Confirm::Ask(&mut cur), &mut out)
+            init_units_installed(
+                &t,
+                users,
+                "m39",
+                runner,
+                &mut Confirm::Ask(&mut cur),
+                &mut out,
+            )
         }
-        None => init_units_installed(&t, users, "m39", &mut Confirm::NoTerminal, &mut out),
+        None => init_units_installed(&t, users, "m39", runner, &mut Confirm::NoTerminal, &mut out),
     };
     (r, String::from_utf8(out).unwrap())
 }
@@ -89,9 +115,8 @@ fn both_written_and_equal_to_doctors_rendering() {
         let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o644);
     }
-    assert!(out.contains("Next: sudo systemctl daemon-reload"), "{out}");
     assert!(
-        out.contains("sudo systemctl enable --now factoryctl-session-m39.socket"),
+        out.contains("Next: sudo systemctl enable --now factoryctl-session-m39.socket"),
         "{out}"
     );
 }
@@ -241,7 +266,7 @@ fn socket_written_then_service_refused_names_both_and_prints_next() {
     assert!(!e.contains("Nothing was written"), "{e}");
     assert!(socket(&base).exists());
     assert_eq!(fs::read_to_string(service(&base)).unwrap(), old);
-    assert!(out.contains("Next: sudo systemctl daemon-reload"), "{out}");
+    assert!(out.contains("Next: sudo systemctl enable --now"), "{out}");
 }
 
 #[test]
@@ -256,7 +281,7 @@ fn service_written_after_socket_refused_names_both_and_prints_next() {
     assert!(e.contains(&format!("{SERVICE_NAME} was written")), "{e}");
     assert!(service(&base).exists());
     assert_eq!(fs::read_to_string(socket(&base)).unwrap(), old);
-    assert!(out.contains("Next: sudo systemctl daemon-reload"), "{out}");
+    assert!(out.contains("Next: sudo systemctl enable --now"), "{out}");
 }
 
 #[test]
@@ -319,6 +344,7 @@ fn init_units_takes_a_loaded_config() {
         "m39",
         &cfg,
         &healthy_users(),
+        &systemd(),
         &mut Confirm::NoTerminal,
         &mut out,
     )
@@ -344,8 +370,15 @@ fn two_builds_give_two_next_lines() {
         owner: uid(),
     };
     for build in ["m39", "m40"] {
-        let e = init_units_installed(&t, &users, build, &mut Confirm::NoTerminal, &mut Vec::new())
-            .unwrap_err();
+        let e = init_units_installed(
+            &t,
+            &users,
+            build,
+            &systemd(),
+            &mut Confirm::NoTerminal,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
         assert!(
             e.contains("the configs") && e.contains("m39.toml") && e.contains("m40.toml"),
             "{build}: {e}"
@@ -361,7 +394,15 @@ fn two_builds_give_two_next_lines() {
     let mut all = String::new();
     for build in ["m39", "m40"] {
         let mut out = Vec::new();
-        init_units_installed(&t, &users, build, &mut Confirm::NoTerminal, &mut out).unwrap();
+        init_units_installed(
+            &t,
+            &users,
+            build,
+            &systemd(),
+            &mut Confirm::NoTerminal,
+            &mut out,
+        )
+        .unwrap();
         let out = String::from_utf8(out).unwrap();
         let next: Vec<&str> = out.lines().filter(|l| l.starts_with("Next:")).collect();
         assert_eq!(next.len(), 1, "{build}: {out}");
@@ -380,4 +421,129 @@ fn two_builds_give_two_next_lines() {
     ] {
         assert!(base.join("etc/systemd/system").join(f).is_file(), "{f}");
     }
+}
+
+// ---- systemd reloaded after a unit is written (0.5.0, #145) ----
+
+#[test]
+fn reloads_after_writing() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    let runner = systemd();
+    let (r, out) = run_with(&runner, &base, &healthy_users(), None);
+    r.unwrap();
+    assert_eq!(runner.calls(), [RELOAD]);
+    assert!(
+        out.contains(&format!(
+            "{RELOADED}\nNext: sudo systemctl enable --now {SOCKET_NAME}\n"
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("sudo systemctl daemon-reload"), "{out}");
+}
+
+#[test]
+fn no_reload_when_unchanged() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    run(&env, &base, &healthy_users(), None).0.unwrap();
+    let runner = systemd();
+    let (r, out) = run_with(&runner, &base, &healthy_users(), None);
+    r.unwrap();
+    assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+    assert!(!out.contains("Next:"), "{out}");
+    assert!(!out.contains(RELOADED), "{out}");
+}
+
+#[test]
+fn no_reload_when_declined() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    let runner = systemd();
+    let (r, out) = run_with(&runner, &base, &healthy_users(), Some("n\nn\n"));
+    let e = r.unwrap_err();
+    assert_eq!(
+        e,
+        format!("{SOCKET_NAME} was not written. {SERVICE_NAME} was not written.")
+    );
+    assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+    assert!(!out.contains(RELOADED), "{out}");
+}
+
+#[test]
+fn reload_after_one_written_one_declined() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    let runner = systemd();
+    let (r, out) = run_with(&runner, &base, &healthy_users(), Some("y\nn\n"));
+    let e = r.unwrap_err();
+    assert!(
+        e.contains(&format!("{SERVICE_NAME} was not written")),
+        "{e}"
+    );
+    assert_eq!(runner.calls(), [RELOAD]);
+    assert!(out.contains(RELOADED), "{out}");
+}
+
+#[test]
+fn reload_failure_reported() {
+    let failed = [
+        (
+            Ok((Some(1), "boom\n")),
+            "systemctl daemon-reload failed: boom;",
+        ),
+        (
+            Ok((Some(1), "")),
+            "systemctl daemon-reload failed: it exited 1;",
+        ),
+        (
+            Ok((None, "")),
+            "systemctl daemon-reload failed: it was killed;",
+        ),
+        (
+            Err("cannot start"),
+            "systemctl daemon-reload failed: cannot start;",
+        ),
+    ];
+    for (answer, want) in failed {
+        let env = Env::new();
+        let base = env.base();
+        env.with_config(&base);
+        let mut runner = ScriptedRunner::new();
+        match answer {
+            Ok((code, stderr)) => runner.ran(RELOAD, code, stderr),
+            Err(e) => runner.error(RELOAD, e),
+        }
+        let (r, out) = run_with(&runner, &base, &healthy_users(), None);
+        let e = r.unwrap_err();
+        assert!(e.contains(want), "{e}");
+        assert!(
+            e.ends_with("the unit files are written, so run it yourself."),
+            "{e}"
+        );
+        assert!(socket(&base).exists() && service(&base).exists());
+        assert!(!out.contains(RELOADED), "{out}");
+        assert!(out.contains("Next: sudo systemctl enable --now"), "{out}");
+    }
+}
+
+/// A unit not written and a failed reload: the one error names both.
+#[test]
+fn reload_failure_keeps_the_declined_unit() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    let mut runner = ScriptedRunner::new();
+    runner.ran(RELOAD, Some(1), "boom");
+    let (r, _) = run_with(&runner, &base, &healthy_users(), Some("y\nn\n"));
+    let e = r.unwrap_err();
+    assert!(
+        e.contains(&format!("{SERVICE_NAME} was not written")),
+        "{e}"
+    );
+    assert!(e.contains("boom"), "{e}");
 }

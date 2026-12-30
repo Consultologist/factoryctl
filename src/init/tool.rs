@@ -198,7 +198,8 @@ pub fn ask(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<ToolConfig, S
 
 /// `init tool` under `t`: the server's limits read through `runner`, the questions on `out` with
 /// the answers from `input` (which answers the `[y/N]` too), then the tool's file and the
-/// namespace's, each shown and written on a yes. A no to the first writes neither.
+/// namespace's, each shown and written on a yes. A no to the first writes neither. When the
+/// namespace's file was written, systemd is reloaded through `runner`.
 pub fn init_tool(
     t: &Target,
     runner: &dyn Runner,
@@ -235,14 +236,18 @@ pub fn init_tool(
             "{shown} was not written: the journal keeps its old limits."
         )),
         Installed::Unchanged => Ok(()),
-        Installed::Written => say(
-            out,
-            &format!(
-                "Next: sudo systemctl daemon-reload, then sudo systemctl enable --now \
+        Installed::Written => {
+            let reloaded = super::reload(runner, out);
+            say(
+                out,
+                &format!(
+                    "Next: sudo systemctl enable --now \
                  {SOCKET_UNIT}; if {SERVICE_UNIT} already runs, sudo systemctl restart \
                  {SERVICE_UNIT}, so it reads its new limits. Then sudo factoryctl doctor <build> \
                  checks them.\n"
-            ),
-        ),
+                ),
+            )?;
+            reloaded
+        }
     }
 }

@@ -186,6 +186,8 @@ pub enum InitCommand {
     Accounts(BuildArg),
     /// Make the build's credential folders and list the files still missing; it never writes a token (run as root)
     Credentials(BuildArg),
+    /// Clone the build's repositories as the build user with their deploy keys, and give the driver user read access; run as root, at a terminal
+    Checkouts(BuildArg),
     /// Write the build's own Claude Code managed settings, which its sessions alone see, after showing the change and asking; sessions started afterwards use them (run as root)
     Settings(BuildArg),
     /// Write factoryctl's own settings, /etc/factoryctl/factoryctl.toml, and its journal's, /etc/systemd/journald@factoryctl.conf, asking for each value and showing each file before writing it (run as root, at a terminal)
@@ -303,7 +305,7 @@ pub enum GrantMode {
 
 #[derive(Subcommand)]
 pub enum StageMode {
-    /// Copy the template of the build user's configuration into the state folder's home-next for editing; nothing is accepted until `accept config` (run as the driver user)
+    /// Copy the template of the build user's configuration into the state folder's home-next for editing (with no template yet, write the files of the build's config there, with placeholders to fill); nothing is accepted until `accept config` (run as the driver user)
     Config(BuildArg),
 }
 

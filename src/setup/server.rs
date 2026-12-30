@@ -232,9 +232,8 @@ pub fn tool_step() -> Step {
             )),
             cmd(INIT_TOOL.to_string()),
             text(&format!(
-                "Then, as it says: the package's drop-in for the namespace's socket is read, and the socket is started. If {SERVICE_UNIT} already runs, sudo systemctl restart {SERVICE_UNIT}, so it reads the new limits."
+                "It reloads systemd when it writes {NAMESPACE_CONF}, so the package's drop-in for the namespace's socket is read. Then, as it says, the socket is started. If {SERVICE_UNIT} already runs, sudo systemctl restart {SERVICE_UNIT}, so it reads the new limits."
             )),
-            cmd("sudo systemctl daemon-reload".to_string()),
             cmd(format!("sudo systemctl enable --now {SOCKET_UNIT}")),
             text(&format!(
                 "The decisions are read with sudo journalctl --namespace=factoryctl; a plain journalctl does not show them ({}, \"The root step's record\").",
@@ -441,7 +440,7 @@ fn unpack_lines(v: &Values) -> Vec<Line> {
         lines.push(cmd("cd / && rm -rf \"$w\"".to_string()));
     }
     lines.push(text(
-        "To change a build's version, between runs (not during an area): set [sessions] claude_version in its config, unpack that version as above, then sudo factoryctl init units <build> and sudo systemctl daemon-reload. Each session started line names the version, so the log shows when it changed.",
+        "To change a build's version, between runs (not during an area): set [sessions] claude_version in its config, unpack that version as above, then sudo factoryctl init units <build>, which reloads systemd. Each session started line names the version, so the log shows when it changed.",
     ));
     lines.push(text(&format!(
         "An account you use yourself, such as a planning account for attended sessions, is not managed by factoryctl, and the tested-versions rule does not apply to it: it keeps the package's {CLAUDE}, or runs an unpacked version by its full path, {root}/<version>/usr/bin/claude (an alias in its own shell profile, say)."
@@ -1154,7 +1153,7 @@ mod tests {
         }
         assert!(
             t.iter().any(|l| l.contains("init units")
-                && l.contains("daemon-reload")
+                && !l.contains("daemon-reload")
                 && l.contains("between runs")),
             "{t:?}"
         );
@@ -1415,7 +1414,6 @@ mod tests {
             commands(&s),
             [
                 "sudo factoryctl init tool",
-                "sudo systemctl daemon-reload",
                 "sudo systemctl enable --now systemd-journald@factoryctl.socket",
             ]
         );

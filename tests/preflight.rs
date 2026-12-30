@@ -998,7 +998,14 @@ fn checkout_missing() {
     let w = World::new();
     std::fs::remove_dir_all(&w.cfg.checkout).unwrap();
     let (errs, _) = w.refused();
-    named(&errs, &["checkout", &w.cfg.checkout.display().to_string()]);
+    named(
+        &errs,
+        &[
+            "checkout",
+            &w.cfg.checkout.display().to_string(),
+            &format!("sudo factoryctl init checkouts {}", w.cfg.name),
+        ],
+    );
 }
 
 #[test]

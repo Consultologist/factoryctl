@@ -1637,6 +1637,22 @@ files the build user, the driver user, or any session controls:
   refusal. `PLAYWRIGHT_BROWSERS_PATH` is not in the template: **Decided** (the owner, 2026-12-02), it is set in the
   session's unit from `[home] playwright_browsers_path` ([05](05-configuration.md#home)), and
   `TEMPLATE_ALLOWED_ENV` stays empty.
+  `projects.<worktrees>.hasTrustDialogAccepted` may stay in `.claude.json`; the area's worktree,
+  where each session starts, needs no trust entry (a `-p` session ran there with none, the 0.4.0
+  server test).
+- **No placeholder is left in the template** (0.5.0, #144). `stage config`, for a build with no
+  template, seeds `.gitconfig` with `<name>`, `<email>` and `<signing key>`, and
+  `.claude/settings.json` with the model `<model>`
+  ([04](04-commands.md#factoryctl-stage-config-build)). A `.gitconfig` whose value is still one of
+  the three, read as git reads it (a quoted one counts, a comment does not), is refused naming each;
+  a model left as `<model>` was refused already. `accept config`, the root step and `doctor`'s
+  `template` row (which runs the whole fingerprint walk) apply it.
+- **Host keys are never trusted on first use** (0.5.0, #143, #144). GitHub's SSH host keys are read
+  from `https://api.github.com/meta` over HTTPS (`curl --disable` first, so no `.curlrc` changes
+  where they come from, and no token), and only `ssh-ed25519`, `ecdsa-sha2-nistp256` and `ssh-rsa`
+  keys in standard base64 are taken; anything else refuses the whole answer. `stage config` writes
+  them into the seeded `.ssh/known_hosts`, and `init checkouts` clones with
+  `StrictHostKeyChecking=yes` against them.
 - **Secret-looking files are refused** (the template must never hold one), naming the file, never
   showing it. The patterns are kept narrow: a line holding `-----BEGIN` and then `PRIVATE
   KEY-----` (a PEM private key of any kind); `-----BEGIN PGP PRIVATE KEY BLOCK-----` anywhere; a

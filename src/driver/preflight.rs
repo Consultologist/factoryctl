@@ -923,9 +923,10 @@ fn checkout(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut
     let dir = cfg.checkout.display();
     if let Err(e) = std::fs::read_dir(&cfg.checkout) {
         problems.push(format!(
-            "The checkout {dir} cannot be read by the driver user: {e}. Clone {} there as the \
-             build user (build.checkout), and let the driver user read it.",
-            cfg.repository
+            "The checkout {dir} cannot be read by the driver user: {e}. Run sudo factoryctl \
+             init checkouts {}: it clones {} there as the build user (build.checkout), and lets \
+             the driver user read it.",
+            cfg.name, cfg.repository
         ));
         return;
     }

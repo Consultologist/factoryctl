@@ -22,7 +22,8 @@ pub const SETTINGS_ROW: &str = "journal settings";
 /// (#130).
 pub fn socket_row(sys: &Sys, r: &mut Report) {
     let start = format!(
-        "Run: sudo systemctl daemon-reload, then sudo systemctl enable --now {SOCKET_UNIT}"
+        "Run: sudo factoryctl init tool if its journal drop-in is missing, otherwise sudo \
+         systemctl daemon-reload; then sudo systemctl enable --now {SOCKET_UNIT}"
     );
     let mut problems = Vec::new();
     match std::fs::symlink_metadata(sys.at(SOCKET_DIR)) {

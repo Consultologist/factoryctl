@@ -15,6 +15,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
+pub use crate::config::DeployKey;
 pub use shell::shell_quote;
 
 /// Where a build's notices go.
@@ -23,13 +24,6 @@ pub enum Notice {
     Ntfy { server: String, topic: String },
     None,
     Placeholder,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeployKey {
-    pub repository: String,
-    pub alias: String,
-    pub checkout: String,
 }
 
 /// One Claude Code version to unpack under `/opt/factoryctl/claude` (0.4.0, #86), with the builds
@@ -216,27 +210,7 @@ impl Values {
     pub fn from_config(cfg: &BuildConfig) -> Values {
         let mut repositories = vec![cfg.repository.clone()];
         repositories.extend(cfg.content_repositories.iter().map(|(r, _)| r.clone()));
-        let checkout_of = |repo: &str| -> String {
-            if repo == cfg.repository {
-                path_text(&cfg.checkout)
-            } else {
-                cfg.content_repositories
-                    .iter()
-                    .find(|(r, _)| r == repo)
-                    .map(|(_, p)| path_text(p))
-                    .unwrap_or_default()
-            }
-        };
-        let deploy_keys = cfg
-            .home
-            .deploy_keys
-            .iter()
-            .map(|(repository, alias)| DeployKey {
-                repository: repository.clone(),
-                alias: alias.clone(),
-                checkout: checkout_of(repository),
-            })
-            .collect();
+        let deploy_keys = config::deploy_keys(cfg);
         let mut checkouts = vec![path_text(&cfg.checkout), path_text(&cfg.worktrees)];
         checkouts.extend(cfg.content_repositories.iter().map(|(_, p)| path_text(p)));
         Values {
@@ -343,7 +317,9 @@ pub fn render(v: &Values, steps: &[Step], out: &mut dyn Write) -> std::io::Resul
                         text.push('\n');
                         in_block = true;
                     }
-                    text.push_str(&format!("      {c}\n"));
+                    // A here-document's end is found only at the first column (#146).
+                    let indent = if c == "EOF" { "" } else { "      " };
+                    text.push_str(&format!("{indent}{c}\n"));
                 }
             }
         }
@@ -832,8 +808,9 @@ mod tests {
         }
         // A placeholder: every `<…>` in the placeholders' form; in a filled-in one, only the
         // ones the admin is told to replace (`<admin>`, `<your address>`, `<file>`).
+        // No `<` or quote inside, so that a here-document's `<<'EOF'` is left as it is.
         let re = regex::Regex::new(if placeholder {
-            "<[^>]*>"
+            "<[^<>'\\n]*>"
         } else {
             "<[A-Za-z][A-Za-z -]*>"
         })
@@ -894,6 +871,8 @@ mod tests {
                 let mut named = false;
                 let mut last_as: Option<&str> = None;
                 let mut last_text = "";
+                // A here-document's lines are a command's input, not commands.
+                let mut in_document = false;
                 for l in &step.lines {
                     match l {
                         Line::Text(t) => {
@@ -903,7 +882,9 @@ mod tests {
                                 last_as = Some(t);
                             }
                         }
+                        Line::Command(c) if in_document => in_document = c != "EOF",
                         Line::Command(c) => {
+                            in_document = c.ends_with("<<'EOF'");
                             assert!(
                                 named || PREFIXES.iter().any(|p| c.starts_with(p)),
                                 "{}: {c}",

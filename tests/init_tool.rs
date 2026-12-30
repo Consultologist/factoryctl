@@ -361,6 +361,8 @@ struct World {
     runner: ScriptedRunner,
 }
 
+const RELOAD: &str = "/usr/bin/systemctl daemon-reload";
+const RELOADED: &str = "Reloaded systemd (systemctl daemon-reload).";
 const ANALYZE: &str = "/usr/bin/systemd-analyze --no-pager cat-config systemd/journald.conf";
 
 impl World {
@@ -377,6 +379,7 @@ impl World {
         fs::set_permissions(&analyze, fs::Permissions::from_mode(0o755)).unwrap();
         let mut runner = ScriptedRunner::new();
         runner.answer(ANALYZE, 0, CAT);
+        runner.answer(RELOAD, 0, "");
         World {
             _tmp: tmp,
             base,
@@ -401,6 +404,9 @@ impl World {
         let mut out = Vec::new();
         let r = init_tool(&t, &self.runner, &mut input, &mut out);
         (r, String::from_utf8(out).unwrap())
+    }
+    fn reloads(&self) -> usize {
+        self.runner.calls().iter().filter(|c| *c == RELOAD).count()
     }
     fn nothing_written(&self) {
         assert!(!self.tool_file().exists());
@@ -664,4 +670,67 @@ fn the_effort_level_is_asked_and_may_be_left_out() {
     r.unwrap();
     let text = fs::read_to_string(w.tool_file()).unwrap();
     assert!(!text.contains("[sessions]"), "{text}");
+}
+
+// ---- systemd reloaded after the drop-in is written (0.5.0, #145) ----
+
+#[test]
+fn reloads_after_writing() {
+    let w = World::new();
+    let (r, out) = w.run(EXAMPLE);
+    r.unwrap();
+    assert_eq!(w.reloads(), 1);
+    assert!(
+        out.contains(&format!(
+            "{RELOADED}\nNext: sudo systemctl enable --now systemd-journald@factoryctl.socket; if \
+             systemd-journald@factoryctl.service already runs, sudo systemctl restart \
+             systemd-journald@factoryctl.service, so it reads its new limits."
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("sudo systemctl daemon-reload"), "{out}");
+}
+
+#[test]
+fn no_reload_when_unchanged() {
+    let w = World::new();
+    w.run(EXAMPLE).0.unwrap();
+    let (r, out) = w.run(EXAMPLE);
+    r.unwrap();
+    assert_eq!(w.reloads(), 1, "the first run's only");
+    assert!(!out.contains("Next:"), "{out}");
+    assert!(!out.contains(RELOADED), "{out}");
+}
+
+#[test]
+fn no_reload_when_declined() {
+    let w = World::new();
+    let (r, out) = w.run("90\n1024\n365\n64\nno\n\nn\n");
+    assert!(r.unwrap_err().contains("not written"));
+    assert_eq!(w.reloads(), 0);
+    assert!(!out.contains(RELOADED), "{out}");
+}
+
+/// The tool's config is no unit or drop-in: written alone, there is nothing to reload for.
+#[test]
+fn no_reload_when_only_the_tool_config_is_written() {
+    let w = World::new();
+    let (r, out) = w.run("90\n1024\n365\n64\nno\n\ny\nn\n");
+    assert!(r.unwrap_err().contains("journald@factoryctl.conf"));
+    assert!(w.tool_file().exists());
+    assert_eq!(w.reloads(), 0);
+    assert!(!out.contains(RELOADED), "{out}");
+}
+
+#[test]
+fn reload_failure_reported() {
+    let mut w = World::new();
+    w.runner.ran(RELOAD, Some(1), "boom\n");
+    let (r, out) = w.run(EXAMPLE);
+    let e = r.unwrap_err();
+    assert!(e.contains("boom"), "{e}");
+    assert!(e.contains("the unit files are written"), "{e}");
+    assert!(w.tool_file().exists() && w.journal_file().exists());
+    assert!(!out.contains(RELOADED), "{out}");
+    assert!(out.contains("Next: sudo systemctl enable --now"), "{out}");
 }

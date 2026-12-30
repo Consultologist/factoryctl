@@ -127,7 +127,7 @@ fn deb_metadata() {
     for (k, v) in [
         (
             "depends",
-            "$auto, git, gh, openssh-client, procps, systemd, debconf (>= 0.5) | debconf-2.0",
+            "$auto, git, gh, openssh-client, procps, systemd, acl, curl, debconf (>= 0.5) | debconf-2.0",
         ),
         ("recommends", "jq"),
         ("section", "admin"),

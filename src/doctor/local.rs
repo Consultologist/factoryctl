@@ -613,7 +613,7 @@ fn automatic_reboot(sys: &Sys, r: &mut Report) {
 
 /// Whether `url` is `git@<alias>:<repository>` or the same with `.git`, the alias and the
 /// repository compared with case ignored.
-fn remote_matches(url: &str, alias: &str, repository: &str) -> bool {
+pub(crate) fn remote_matches(url: &str, alias: &str, repository: &str) -> bool {
     let Some(rest) = url.strip_prefix("git@") else {
         return false;
     };
@@ -631,7 +631,7 @@ const MAX_GIT_CONFIG: u64 = 1024 * 1024;
 /// are looked at without being followed, it is a regular file read with `O_NOFOLLOW`, and it is
 /// parsed by the strict parser the fingerprint uses. Nothing is executed, and git is never run
 /// in a repository the build user controls. An error says why the url cannot be known.
-fn origin_url(real: &Path, shown: &str) -> Result<String, String> {
+pub(crate) fn origin_url(real: &Path, shown: &str) -> Result<String, String> {
     use nix::errno::Errno;
     let git_dir = real.parent().unwrap_or(real);
     // `.git` opened as a folder without following a link, then `config` in it: what is read is
@@ -643,7 +643,13 @@ fn origin_url(real: &Path, shown: &str) -> Result<String, String> {
         Errno::ENOENT => format!("{shown} does not exist."),
         e => format!("{shown} cannot be read: {e}."),
     })?;
-    let bytes = crate::fingerprint::read_regular_in(&dir, "config", MAX_GIT_CONFIG).map_err(|e| {
+    origin_url_in(&dir, shown)
+}
+
+/// [`origin_url`] of the `.git` folder already opened as `dir` (opened without following a
+/// link): its `config` read relative to it, so no swap of a path can redirect the read.
+pub(crate) fn origin_url_in(dir: &std::os::fd::OwnedFd, shown: &str) -> Result<String, String> {
+    let bytes = crate::fingerprint::read_regular_in(dir, "config", MAX_GIT_CONFIG).map_err(|e| {
         if e.contains("ENOENT") || e.contains("No such file") {
             format!("{shown} does not exist.")
         } else if e.contains("ELOOP") || e.contains("symbolic links") {
@@ -738,7 +744,7 @@ fn remotes(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
 /// The branch the checkout's `.git/HEAD` names, read as data: `.git` opened without following a
 /// link, `HEAD` a regular file read with `O_NOFOLLOW`, never git. `Ok(Err(sha))` is a detached
 /// head; the outer `Err` is the text of a check that could not be made.
-fn head_branch(real: &Path, shown: &str) -> Result<Result<String, String>, String> {
+pub(crate) fn head_branch(real: &Path, shown: &str) -> Result<Result<String, String>, String> {
     use nix::errno::Errno;
     let git_dir = real.parent().unwrap_or(real);
     let dir = crate::fingerprint::open_source(git_dir).map_err(|e| match e {
@@ -748,7 +754,16 @@ fn head_branch(real: &Path, shown: &str) -> Result<Result<String, String>, Strin
         Errno::ENOENT => format!("{shown} does not exist."),
         e => format!("{shown} cannot be read: {e}."),
     })?;
-    let bytes = crate::fingerprint::read_regular_in(&dir, "HEAD", 4096).map_err(|e| {
+    head_branch_in(&dir, shown)
+}
+
+/// [`head_branch`] of the `.git` folder already opened as `dir` (opened without following a
+/// link): its `HEAD` read relative to it.
+pub(crate) fn head_branch_in(
+    dir: &std::os::fd::OwnedFd,
+    shown: &str,
+) -> Result<Result<String, String>, String> {
+    let bytes = crate::fingerprint::read_regular_in(dir, "HEAD", 4096).map_err(|e| {
         if e.contains("ENOENT") || e.contains("No such file") {
             format!("{shown} does not exist.")
         } else if e.contains("ELOOP") || e.contains("symbolic links") {
@@ -773,9 +788,9 @@ fn head_branch(real: &Path, shown: &str) -> Result<Result<String, String>, Strin
 }
 
 /// The build's own checkout is on `base_branch`: the tamper check compares it with the base
-/// branch on GitHub, the update before a session fast-forwards it only there, and `setup` clones
-/// it there. Read from `.git/HEAD` as data (see [`head_branch`]). The content repositories are
-/// not checked.
+/// branch on GitHub, the update before a session fast-forwards it only there, and `init
+/// checkouts` clones it there. Read from `.git/HEAD` as data (see [`head_branch`]). The content
+/// repositories are not checked.
 fn checkout_branch(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     const NAME: &str = "checkout branch";
     let shown = cfg.checkout.join(".git/HEAD").display().to_string();
