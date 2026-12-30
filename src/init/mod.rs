@@ -12,6 +12,8 @@ pub mod units;
 
 use crate::commands::{ColorChoice, Style};
 use crate::config;
+use crate::doctor::probe::SYSTEMCTL;
+use crate::doctor::sys::{CHILD_TIMEOUT, Ran, Runner, SystemRunner};
 use install::{Confirm, Installed, Target, install_file, read_input, read_installed};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -27,6 +29,25 @@ pub enum InitCommand {
     Settings { build: String },
     // `init tool` (0.3.0, #94): the tool's own config and its journal's settings; no build.
     Tool,
+}
+
+/// Reload systemd once a unit or a drop-in was written (0.5.0, #145), and say so.
+fn reload(runner: &dyn Runner, out: &mut dyn Write) -> Result<(), String> {
+    let why = match runner.run(&[SYSTEMCTL, "daemon-reload"]) {
+        Ok(Ran { code: Some(0), .. }) => {
+            return writeln!(out, "Reloaded systemd (systemctl daemon-reload).")
+                .map_err(|e| format!("Cannot write to the terminal: {e}."));
+        }
+        Ok(Ran { code, stderr, .. }) => match (stderr.trim(), code) {
+            ("", Some(code)) => format!("it exited {code}"),
+            ("", None) => "it was killed".to_string(),
+            (said, _) => said.to_string(),
+        },
+        Err(e) => e,
+    };
+    Err(format!(
+        "systemctl daemon-reload failed: {why}; the unit files are written, so run it yourself."
+    ))
 }
 
 /// `init config file <build> <file>`: check the file with the loader `run` uses, then install it
@@ -208,8 +229,8 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
             base: Path::new("/"),
             owner: 0,
         };
-        let runner = crate::doctor::sys::SystemRunner {
-            timeout: crate::doctor::sys::CHILD_TIMEOUT,
+        let runner = SystemRunner {
+            timeout: CHILD_TIMEOUT,
         };
         return match tool::init_tool(&t, &runner, &mut stdin.lock(), &mut std::io::stdout()) {
             Ok(()) => ExitCode::SUCCESS,
@@ -298,6 +319,9 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
                 &t,
                 &crate::doctor::sys::SystemUsers,
                 &build,
+                &SystemRunner {
+                    timeout: CHILD_TIMEOUT,
+                },
                 &mut confirm,
                 &mut std::io::stdout(),
             ) {

@@ -21,9 +21,8 @@ pub const SETTINGS_ROW: &str = "journal settings";
 /// else. The varlink socket may be absent: it is made when the namespace's journald first starts
 /// (#130).
 pub fn socket_row(sys: &Sys, r: &mut Report) {
-    let start = format!(
-        "Run: sudo systemctl daemon-reload, then sudo systemctl enable --now {SOCKET_UNIT}"
-    );
+    let start =
+        format!("Run: sudo factoryctl init tool, or sudo systemctl enable --now {SOCKET_UNIT}");
     let mut problems = Vec::new();
     match std::fs::symlink_metadata(sys.at(SOCKET_DIR)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

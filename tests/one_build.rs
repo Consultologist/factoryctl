@@ -388,6 +388,8 @@ fn init_refuses_beside_a_config_that_cannot_be_read() {
                 t,
                 &common::healthy_users(),
                 "m39",
+                // Refused before anything is run: nothing is scripted.
+                &common::ScriptedRunner::new(),
                 &mut Confirm::NoTerminal,
                 &mut Vec::new(),
             )

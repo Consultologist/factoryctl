@@ -2235,8 +2235,7 @@ fn check_session_settings(env: &WrapperEnv, cfg: &BuildConfig, build: &str) -> R
     let stale = |why: String| {
         one_line(format!(
             "{} is not {build}'s own managed settings ({}/{SETTINGS_FILE}), so the session unit \
-             is stale or mounts another folder: {why} Run sudo factoryctl init units {build}, \
-             then sudo systemctl daemon-reload.",
+             is stale or mounts another folder: {why} Run sudo factoryctl init units {build}.",
             env.session_settings.join(SETTINGS_FILE).display(),
             own_dir.display()
         ))
@@ -2440,7 +2439,7 @@ fn claude_is_the_builds(r: &dyn Runner, claude: &str, cfg: &BuildConfig) -> Resu
     let fix = format!(
         "The session unit binds the build's own Claude Code, {}, over /usr/bin/claude: unpack \
          Claude Code {want} there (factoryctl setup {build} prints how), or, if the unit is \
-         stale, run sudo factoryctl init units {build}, then sudo systemctl daemon-reload",
+         stale, run sudo factoryctl init units {build}",
         crate::claude_version::claude_program(want).display()
     );
     let home = temp_folder()

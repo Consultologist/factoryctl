@@ -474,6 +474,18 @@ impl ScriptedRunner {
         );
     }
 
+    /// From now on `argv` ends with `code` (none: killed), having printed `stderr`.
+    pub fn ran(&mut self, argv: &str, code: Option<i32>, stderr: &str) {
+        self.set(
+            argv,
+            Ok(factoryctl::doctor::sys::Ran {
+                code,
+                stdout: String::new(),
+                stderr: stderr.to_string(),
+            }),
+        );
+    }
+
     /// From now on `argv` cannot be run: the runner's `Err` is `err`.
     pub fn error(&mut self, argv: &str, err: &str) {
         self.set(argv, Err(err.to_string()));

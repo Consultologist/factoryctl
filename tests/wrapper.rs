@@ -2594,7 +2594,7 @@ fn refusals_run_nothing() {
 /// placed: each kind of check failure of the build's own folder (the session's view is that
 /// folder here, as the unit mounts it), naming `init settings`; and a session's view that is not
 /// the build's own (a stale unit with no mount, the server's file, or another build's folder),
-/// naming `init units` and `daemon-reload`.
+/// naming `init units`.
 #[test]
 fn refused_without_the_builds_own_settings() {
     type Spoil = fn(&Path);
@@ -2718,7 +2718,7 @@ fn refused_without_the_builds_own_settings() {
                 )
                 .unwrap();
             },
-            "sudo factoryctl init units m39, then sudo systemctl daemon-reload",
+            "sudo factoryctl init units m39.",
         ),
         (
             "another build's valid file",
@@ -2734,7 +2734,7 @@ fn refused_without_the_builds_own_settings() {
                 )
                 .unwrap();
             },
-            "sudo factoryctl init units m39, then sudo systemctl daemon-reload",
+            "sudo factoryctl init units m39.",
         ),
         (
             "a stale unit: no /etc/claude-code at all",
@@ -2745,7 +2745,7 @@ fn refused_without_the_builds_own_settings() {
                 )
                 .unwrap()
             },
-            "sudo factoryctl init units m39, then sudo systemctl daemon-reload",
+            "sudo factoryctl init units m39.",
         ),
         (
             "a stale unit: the server's file without the hook",
@@ -2761,7 +2761,7 @@ fn refused_without_the_builds_own_settings() {
                 )
                 .unwrap();
             },
-            "sudo factoryctl init units m39, then sudo systemctl daemon-reload",
+            "sudo factoryctl init units m39.",
         ),
         (
             "the build's own folder cannot be checked",

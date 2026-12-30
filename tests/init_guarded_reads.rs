@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{FIXTURE, FakeUsers, healthy_users};
+use common::{FIXTURE, FakeUsers, ScriptedRunner, healthy_users};
 use factoryctl::init::init_credentials_installed;
 use factoryctl::init::install::{Confirm, Target};
 use factoryctl::init::settings::init_settings;
@@ -53,7 +53,14 @@ fn all_three(base: &Path) -> Vec<(&'static str, Result<(), String>)> {
     vec![
         (
             "units",
-            init_units_installed(&t, &users, "m39", &mut Confirm::NoTerminal, &mut out),
+            init_units_installed(
+                &t,
+                &users,
+                "m39",
+                &ScriptedRunner::new(),
+                &mut Confirm::NoTerminal,
+                &mut out,
+            ),
         ),
         (
             "credentials",
@@ -127,6 +134,7 @@ fn not_installed_is_told_from_invalid() {
         &t,
         &healthy_users(),
         "m39",
+        &ScriptedRunner::new(),
         &mut Confirm::NoTerminal,
         &mut out,
     )

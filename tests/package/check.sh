@@ -434,7 +434,17 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
             # doctor_after_init: once init writes them (the old files removed, so no terminal is
             # needed), doctor passes both rows.
             rm -f "$ms" "$u.socket" "$u@.service"
-            iout=$(factoryctl init settings m39 </dev/null 2>&1 && factoryctl init units m39 </dev/null 2>&1); irc=$?
+            # init units reloads systemd (#145). None runs in this container, so it may instead
+            # exit 1 saying the reload failed, with the units written.
+            iout=$(factoryctl init settings m39 </dev/null 2>&1); irc=$?
+            if [ $irc -eq 0 ]; then
+                uout=$(factoryctl init units m39 </dev/null 2>&1); urc=$?
+                if ! { [ $urc -eq 0 ] && has "$uout" "Reloaded systemd"; } \
+                    && ! { [ $urc -eq 1 ] && has "$uout" "the unit files are written"; }; then
+                    irc=1
+                fi
+                iout+=$'\n'"$uout"
+            fi
             dout=$(timeout 300 factoryctl doctor m39 2>&1)
             msl=$(grep -E '^[^ ]+ managed settings(:|$)' <<<"$dout"); ul=$(grep -E '^[^ ]+ units(:|$)' <<<"$dout")
             if [ $irc -eq 0 ] && has "$msl" "✓" && has "$ul" "✓" && grep -qxF "$bind" "$u@.service" \

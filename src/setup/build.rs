@@ -334,9 +334,10 @@ fn units_step(v: &Values) -> Step {
             text(
                 "`= 1` is what is expected, not proof: the restriction can be bypassed where AppArmor allows user namespaces (a profile run with aa-exec, or a container manager such as LXD; to verify against Ubuntu's own wording). Ubuntu's announcement (https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces, 9 October 2023, read 2026-12-02) says: \"unprivileged processes will only be able to create user namespaces if they are confined\". The server is not protected by this line alone.",
             ),
-            text("The units are written from the config, then the socket is started."),
+            text(
+                "The units are written from the config, systemd reloading them, then the socket is started.",
+            ),
             cmd(format!("sudo factoryctl init units {n}")),
-            cmd("sudo systemctl daemon-reload".to_string()),
             cmd(format!(
                 "sudo systemctl enable --now {}",
                 v.q(&socket_unit(&v.build))
@@ -609,6 +610,20 @@ mod tests {
         }
     }
 
+    /// `init units` reloads systemd itself (0.5.0, #145): the step prints no reload.
+    #[test]
+    fn units_lines_have_no_reload() {
+        for v in [fixture_values(), Values::placeholders()] {
+            let s = before_caches(&v).remove(3);
+            assert_eq!(s.title, "The session units");
+            assert!(
+                commands(&s).iter().all(|c| !c.contains("daemon-reload")),
+                "{:?}",
+                commands(&s)
+            );
+        }
+    }
+
     #[test]
     fn units_lines() {
         let s = before_caches(&fixture_values()).remove(3);
@@ -620,7 +635,6 @@ mod tests {
             cmds,
             [
                 "sudo factoryctl init units m39",
-                "sudo systemctl daemon-reload",
                 "sudo systemctl enable --now factoryctl-session-m39.socket"
             ]
         );

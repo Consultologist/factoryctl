@@ -2345,8 +2345,8 @@ as_root "cp '$UNIT' /root/unit.saved
     systemctl daemon-reload"
 r0=$(runs)
 session m3-stale
-check "M3. a 0.1.0 unit and a valid server file: refused, naming a stale unit, init units m39 and daemon-reload" \
-    sh -c 'grep -q "^factoryctl: refused .*stale.*sudo factoryctl init units m39, then sudo systemctl daemon-reload" "$1"' _ "$WORK/m3-stale.out"
+check "M3. a 0.1.0 unit and a valid server file: refused, naming a stale unit and init units m39" \
+    sh -c 'grep -q "^factoryctl: refused .*stale.*sudo factoryctl init units m39\." "$1"' _ "$WORK/m3-stale.out"
 check "M3. claude never ran" [ "$(runs)" = "$r0" ]
 as_root 'factoryctl doctor m39 2>&1' >"$WORK/m3-doctor.out" || true
 grep -E '^. (units|old settings|managed settings|settings folder)' "$WORK/m3-doctor.out" | sed 's/^/   | /'

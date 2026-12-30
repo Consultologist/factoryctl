@@ -1787,7 +1787,8 @@ fn journal_socket_rows() {
         (
             "the folder missing",
             |w| fs::remove_dir_all(w.at(SOCKET_DIR)).unwrap(),
-            "sudo systemctl enable --now systemd-journald@factoryctl.socket",
+            "Run: sudo factoryctl init tool, or sudo systemctl enable --now \
+             systemd-journald@factoryctl.socket",
         ),
         (
             "others may write",
