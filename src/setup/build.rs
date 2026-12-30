@@ -335,7 +335,7 @@ fn units_step(v: &Values) -> Step {
                 "`= 1` is what is expected, not proof: the restriction can be bypassed where AppArmor allows user namespaces (a profile run with aa-exec, or a container manager such as LXD; to verify against Ubuntu's own wording). Ubuntu's announcement (https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces, 9 October 2023, read 2026-12-02) says: \"unprivileged processes will only be able to create user namespaces if they are confined\". The server is not protected by this line alone.",
             ),
             text(
-                "The units are written from the config, systemd reloading them, then the socket is started.",
+                "The units are written from the config and systemd reloaded; then the socket is started.",
             ),
             cmd(format!("sudo factoryctl init units {n}")),
             cmd(format!(

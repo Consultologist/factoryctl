@@ -2218,8 +2218,8 @@ pub fn write_body_file(dir: &Path, body: &Body) -> io::Result<PathBuf> {
 /// Then on `session_settings` (what Claude Code reads): it must pass and be the same file
 /// (device and inode). Otherwise the unit shows something else over `/etc/claude-code` (a stale
 /// unit without the mount, the server's own file, another build's folder), even a valid file,
-/// and the fix is the unit (`init units`, then `daemon-reload`). `owner` and `stop` are the
-/// tools'.
+/// and the fix is the unit (`init units`, which reloads systemd when it writes one; if it finds
+/// them unchanged, `daemon-reload` by hand). `owner` and `stop` are the tools'.
 fn check_session_settings(env: &WrapperEnv, cfg: &BuildConfig, build: &str) -> Result<(), String> {
     let owner = env.tools.owner;
     let stop = Path::new(env.tools.stop);
@@ -2235,7 +2235,8 @@ fn check_session_settings(env: &WrapperEnv, cfg: &BuildConfig, build: &str) -> R
     let stale = |why: String| {
         one_line(format!(
             "{} is not {build}'s own managed settings ({}/{SETTINGS_FILE}), so the session unit \
-             is stale or mounts another folder: {why} Run sudo factoryctl init units {build}.",
+             is stale or mounts another folder: {why} Run sudo factoryctl init units {build}; \
+             if it says the units are unchanged, sudo systemctl daemon-reload.",
             env.session_settings.join(SETTINGS_FILE).display(),
             own_dir.display()
         ))
@@ -2439,7 +2440,8 @@ fn claude_is_the_builds(r: &dyn Runner, claude: &str, cfg: &BuildConfig) -> Resu
     let fix = format!(
         "The session unit binds the build's own Claude Code, {}, over /usr/bin/claude: unpack \
          Claude Code {want} there (factoryctl setup {build} prints how), or, if the unit is \
-         stale, run sudo factoryctl init units {build}",
+         stale, run sudo factoryctl init units {build}; if it says the units are unchanged, \
+         sudo systemctl daemon-reload",
         crate::claude_version::claude_program(want).display()
     );
     let home = temp_folder()

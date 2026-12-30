@@ -2346,7 +2346,7 @@ as_root "cp '$UNIT' /root/unit.saved
 r0=$(runs)
 session m3-stale
 check "M3. a 0.1.0 unit and a valid server file: refused, naming a stale unit and init units m39" \
-    sh -c 'grep -q "^factoryctl: refused .*stale.*sudo factoryctl init units m39\." "$1"' _ "$WORK/m3-stale.out"
+    sh -c 'grep -q "^factoryctl: refused .*stale.*sudo factoryctl init units m39; if it says the units are unchanged, sudo systemctl daemon-reload\." "$1"' _ "$WORK/m3-stale.out"
 check "M3. claude never ran" [ "$(runs)" = "$r0" ]
 as_root 'factoryctl doctor m39 2>&1' >"$WORK/m3-doctor.out" || true
 grep -E '^. (units|old settings|managed settings|settings folder)' "$WORK/m3-doctor.out" | sed 's/^/   | /'
@@ -2354,11 +2354,10 @@ check "M3. doctor m39: ✗ units naming the service, and ! old settings for the 
     sh -c 'grep -q "^✗ units: factoryctl-session-m39@.service" "$1" && grep -q "^! old settings: /etc/claude-code/managed-settings.json still has the guard" "$1"' _ "$WORK/m3-doctor.out"
 INIT_RC=0
 docker exec -i -w / "$NAME" script -qec 'factoryctl init units m39' /dev/null <<<"y" >"$WORK/m3-init-units.out" 2>&1 || INIT_RC=$?
-as_root 'systemctl daemon-reload'
-check "M3. init units m39 at a terminal, y: exit 0, and the unit is the one rendered before" \
-    sh -c '[ "$1" = 0 ] && docker exec "$2" cmp -s /root/unit.saved "$3"' _ "$INIT_RC" "$NAME" "$UNIT"
+check "M3. init units m39 at a terminal, y: exit 0, the unit is the one rendered before, and it reloaded systemd" \
+    sh -c '[ "$1" = 0 ] && docker exec "$2" cmp -s /root/unit.saved "$3" && grep -qF "Reloaded systemd (systemctl daemon-reload)." "$4"' _ "$INIT_RC" "$NAME" "$UNIT" "$WORK/m3-init-units.out"
 session m3-fixed
-check "M3. after init units and daemon-reload: the session runs (ready, claude ran once)" \
+check "M3. after init units: the session runs (ready, claude ran once)" \
     sh -c '[ "$1" = "factoryctl: ready" ] && [ "$2" = "$(($3 + 1))" ]' _ "$(first m3-fixed)" "$(runs)" "$r0"
 as_root 'rm -f /root/unit.saved'
 

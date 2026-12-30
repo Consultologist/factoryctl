@@ -461,9 +461,9 @@ it. The stub's actions print what the session sees of `/etc/claude-code`.
   row is, names the missing source and `init settings m39`, and starts no session.
 - **M3** a 0.1.0 unit (the rendered unit without the mount lines) with a valid file in the server's
   `/etc/claude-code`: the session is refused by the wrapper's same-file check, naming a stale unit,
-  `init units m39` and `daemon-reload`; `claude` never runs; `doctor m39` shows `✗ units` and
-  `! old settings`. After `init units m39` at a pseudo-terminal (`y`) and `daemon-reload`, the unit
-  is the one rendered before, and the session runs.
+  `init units m39` (and `daemon-reload` if it says unchanged); `claude` never runs; `doctor m39`
+  shows `✗ units` and `! old settings`. After `init units m39` at a pseudo-terminal (`y`), which
+  says it reloaded systemd, the unit is the one rendered before, and the session runs.
 - **M4** a plugin added to `m39`'s config, then `init settings m39` (`y`): the next session sees the
   new file. Both are put back.
 - **W** the other ways out of the unit (docs/06), each tried from a session: `crontab`, `at`, `ssh`
