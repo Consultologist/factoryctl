@@ -3,35 +3,49 @@
 //! use), its `origin` then set to the key's host alias; the folders no key clones made; and the
 //! driver user given read access to the checkouts, as setup's step 9 printed it in 0.4.0.
 //!
-//! Root never runs git: an existing checkout is read as data (doctor's readers), and git runs
-//! as the build user only, through doctor's privilege drop. A checkout is never replaced: one
-//! that differs stops everything before any change.
+//! Root never runs git: an existing checkout is read as data (doctor's readers, relative to a
+//! folder opened without following a link), and git runs as the build user only, through
+//! doctor's privilege drop. Root never sets an ACL inside a tree the build user can write
+//! either: each `setfacl` on a folder of the build user's runs as the build user (an owner may
+//! set its own files' ACLs, so a link swapped in gains it nothing), and root's only on a folder
+//! whose whole path is root's. A checkout is never replaced: one that differs, or a folder of
+//! another owner, stops everything before any change.
 
 use super::install::{Confirm, Target};
 use crate::config::{BuildConfig, DeployKey, check_accounts, deploy_keys};
 use crate::doctor::drop::drop_to;
-use crate::doctor::local::{head_branch, origin_url, remote_matches};
+use crate::doctor::local::{head_branch_in, origin_url_in, remote_matches};
 use crate::doctor::sys::{
     GroupEnd, Ran, Runner, SpawnFail, UserInfo, Users, UsersHomes, drain, spawn_within, wait_group,
 };
-use crate::fingerprint::{open_canonical_dir, read_regular_in, without_userinfo};
+use crate::fingerprint::{open_canonical_dir, open_dir, read_regular_in, without_userinfo};
+use crate::service::escape_controls;
 use crate::setup::shell::shell_quote;
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::{Mode, fchmod, fstat};
 use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, unlinkat};
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How long one command of the build user's (a clone) or of root's (a recursive `setfacl`) may
-/// take before it is killed.
+/// How long one command of the build user's (a clone, or a recursive `setfacl` on a checkout)
+/// may take before it is killed.
 pub const CLONE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long one of root's `setfacl` commands (search access on a root-owned folder) may take.
+pub const ROOT_SETFACL_TIMEOUT: Duration = Duration::from_secs(60);
 
 const GIT: &str = "/usr/bin/git";
 const MKDIR: &str = "/usr/bin/mkdir";
 const SETFACL: &str = "/usr/bin/setfacl";
+/// The clone's and `remote set-url`'s git reads no config but the repository's own: not the
+/// build user's `~/.gitconfig`, nor the system's.
+const NO_GIT_CONFIG: [(&str, &str); 2] = [
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+];
 /// The temporary `known_hosts` the clones use, in the build user's `~/.ssh`.
 const KNOWN_HOSTS: &str = "known_hosts.factoryctl-init";
 /// The most a deploy key's file may hold.
@@ -45,8 +59,31 @@ pub enum Existing {
     Missing,
     Matches,
     /// The text names the `doctor` row (`remote`, `checkout branch` or `checkout paths`) and
-    /// what was found.
+    /// what was found, every control character escaped.
     Differs(String),
+}
+
+/// [`Existing::Differs`] with its text's control characters escaped: a branch, a URL or a
+/// reader's error from a checkout reaches the terminal only escaped.
+fn differs(text: String) -> Existing {
+    Existing::Differs(escape_controls(&text))
+}
+
+/// Who runs a `setfacl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setter {
+    /// The folder is the build user's (or is made by it): the build user sets it.
+    BuildUser,
+    /// The folder and every folder above it are root's, and no one else can write them.
+    Root,
+}
+
+/// One `setfacl`: the folder it is on, its words, and who runs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acl {
+    pub path: PathBuf,
+    pub argv: Vec<String>,
+    pub by: Setter,
 }
 
 /// A command run as another user: production drops root's privileges ([`SystemAsUser`]),
@@ -156,20 +193,18 @@ fn walk(base: &Path, path: &Path) -> Option<Existing> {
         match std::fs::symlink_metadata(under(base, &so_far)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Existing::Missing),
             Err(e) => {
-                return Some(Existing::Differs(format!(
+                return Some(differs(format!(
                     "checkout paths: {shown} cannot be read: {e}."
                 )));
             }
             Ok(m) if m.file_type().is_symlink() => {
-                return Some(Existing::Differs(format!(
+                return Some(differs(format!(
                     "checkout paths: {shown} is a link, and a link is never followed. Use the \
                      real path in the config."
                 )));
             }
             Ok(m) if !m.is_dir() => {
-                return Some(Existing::Differs(format!(
-                    "checkout paths: {shown} is not a folder."
-                )));
+                return Some(differs(format!("checkout paths: {shown} is not a folder.")));
             }
             Ok(_) => {}
         }
@@ -178,9 +213,11 @@ fn walk(base: &Path, path: &Path) -> Option<Existing> {
 }
 
 /// What is at `checkout` (an absolute path, read under `base`), for the repository `repo`
-/// whose deploy key's host alias is `alias`: its `.git/config` and `.git/HEAD` read as data
-/// with doctor's readers, never with git, and no link followed. `branch` is `Some(base
-/// branch)` for the build's own checkout only, as doctor checks it.
+/// whose deploy key's host alias is `alias`. The checkout is opened with no link anywhere on its
+/// path, then its `.git` without following a link, and `config` and `HEAD` are read relative
+/// to that folder as data with doctor's readers: never with git, and no swap of a path between
+/// the look and the reads can redirect them. `branch` is `Some(base branch)` for the build's own
+/// checkout only, as doctor checks it. Every text read is escaped.
 pub fn existing(
     base: &Path,
     checkout: &Path,
@@ -188,22 +225,46 @@ pub fn existing(
     repo: &str,
     branch: Option<&str>,
 ) -> Existing {
+    use nix::errno::Errno;
     if let Some(found) = walk(base, checkout) {
         return found;
     }
     let expected = format!("git@{alias}:{repo}.git");
-    let config = checkout.join(".git/config");
-    let shown = config.display().to_string();
-    let url = match origin_url(&under(base, &config), &shown) {
+    let shown_git = checkout.join(".git").display().to_string();
+    let git = open_canonical_dir(&under(base, checkout))
+        .map_err(|e| {
+            format!(
+                "checkout paths: {} cannot be opened without following a link ({e}).",
+                checkout.display()
+            )
+        })
+        .and_then(|dir| {
+            open_dir(&dir, ".git").map_err(|e| match e {
+                Errno::ELOOP | Errno::ENOTDIR => format!(
+                    "remote: {shown_git} is a link or not a folder, and a link is never followed. \
+                     Expected remote.origin.url {expected}."
+                ),
+                Errno::ENOENT => format!(
+                    "remote: {shown_git} does not exist. Expected remote.origin.url {expected}."
+                ),
+                e => format!("remote: {shown_git} cannot be read: {e}."),
+            })
+        });
+    let git = match git {
+        Ok(fd) => fd,
+        Err(e) => return differs(e),
+    };
+    let shown = checkout.join(".git/config").display().to_string();
+    let url = match origin_url_in(&git, &shown) {
         Ok(u) => u,
         Err(e) => {
-            return Existing::Differs(format!(
+            return differs(format!(
                 "remote: {e} Expected remote.origin.url {expected}."
             ));
         }
     };
     if !remote_matches(&url, alias, repo) {
-        return Existing::Differs(format!(
+        return differs(format!(
             "remote: remote.origin.url in {shown} is {}, not {expected}.",
             without_userinfo(&url)
         ));
@@ -211,19 +272,18 @@ pub fn existing(
     let Some(want) = branch else {
         return Existing::Matches;
     };
-    let head = checkout.join(".git/HEAD");
-    let shown = head.display().to_string();
-    match head_branch(&under(base, &head), &shown) {
+    let shown = checkout.join(".git/HEAD").display().to_string();
+    match head_branch_in(&git, &shown) {
         Ok(Ok(b)) if b == want => Existing::Matches,
-        Ok(Ok(b)) => Existing::Differs(format!(
+        Ok(Ok(b)) => differs(format!(
             "checkout branch: {} is on {b}, not {want}.",
             checkout.display()
         )),
-        Ok(Err(sha)) => Existing::Differs(format!(
+        Ok(Err(sha)) => differs(format!(
             "checkout branch: {} is detached at {sha}, not on {want}.",
             checkout.display()
         )),
-        Err(e) => Existing::Differs(format!("checkout branch: {e} Expected the branch {want}.")),
+        Err(e) => differs(format!("checkout branch: {e} Expected the branch {want}.")),
     }
 }
 
@@ -276,10 +336,12 @@ fn branch_of<'a>(cfg: &'a BuildConfig, k: &DeployKey) -> Option<&'a str> {
     (k.repository == cfg.repository).then_some(cfg.base_branch.as_str())
 }
 
-/// Root's `setfacl` commands, in order: search on each of [`acl_folders`], then read on each
-/// checkout, now and for new files. `-P`: a link given as an argument is skipped, never
-/// followed (each path is also checked just before).
-fn acl_commands(cfg: &BuildConfig) -> Vec<(PathBuf, Vec<String>)> {
+/// The `setfacl` commands, in order: search on each of [`acl_folders`], then read on each
+/// checkout, now and for new files; with `true` for a checkout's (recursive) ones. `-P` keeps
+/// `setfacl` from following a link that is the argument itself, or one met inside the walk;
+/// it does nothing for a link in a folder above, which is why who runs each one matters
+/// ([`setter`]).
+fn acl_words(cfg: &BuildConfig) -> Vec<(PathBuf, bool, Vec<String>)> {
     let all = checkouts(cfg);
     let x = format!("u:{}:x", cfg.driver_user);
     let rx = format!("u:{}:rX", cfg.driver_user);
@@ -288,36 +350,100 @@ fn acl_commands(cfg: &BuildConfig) -> Vec<(PathBuf, Vec<String>)> {
         let p = f.to_string_lossy().into_owned();
         cmds.push((
             f,
+            false,
             vec![SETFACL.into(), "-P".into(), "-m".into(), x.clone(), p],
         ));
     }
     for c in all {
         let p = c.to_string_lossy().into_owned();
-        cmds.push((
-            c.clone(),
-            vec![
-                SETFACL.into(),
-                "-P".into(),
-                "-R".into(),
-                "-m".into(),
-                rx.clone(),
-                p.clone(),
-            ],
-        ));
-        cmds.push((
-            c,
-            vec![
-                SETFACL.into(),
-                "-P".into(),
-                "-R".into(),
-                "-d".into(),
-                "-m".into(),
-                rx.clone(),
-                p,
-            ],
-        ));
+        for extra in [&[][..], &["-d"][..]] {
+            let mut argv: Vec<String> = vec![SETFACL.into(), "-P".into(), "-R".into()];
+            argv.extend(extra.iter().map(|w| w.to_string()));
+            argv.extend(["-m".to_string(), rx.clone(), p.clone()]);
+            cmds.push((c.clone(), true, argv));
+        }
     }
     cmds
+}
+
+/// Who may set the ACL on `path` (absolute, looked at under `t.base`): `Ok(None)` when it does
+/// not exist yet (the build user makes it, by a clone or `mkdir`). A folder of the build user's
+/// (`builder` is its uid) is the build user's to set. Only a folder that is not a checkout
+/// (`recursive` false) may be root's to set, and only when it opens with no link anywhere on its
+/// path and it and every folder above it are root's (`t.owner`) and not writable by group or
+/// others. Any other owner is refused with what was found.
+pub fn setter(
+    t: &Target,
+    builder: u32,
+    path: &Path,
+    recursive: bool,
+) -> Result<Option<Setter>, String> {
+    let shown = path.display();
+    match walk(t.base, path) {
+        Some(Existing::Missing) => return Ok(None),
+        Some(Existing::Differs(why)) => return Err(why),
+        Some(Existing::Matches) | None => {}
+    }
+    let uid = std::fs::symlink_metadata(under(t.base, path))
+        .map_err(|e| format!("checkout paths: {shown} cannot be read: {e}."))?
+        .uid();
+    if uid == builder {
+        return Ok(Some(Setter::BuildUser));
+    }
+    let not_ours = |why: &str| {
+        escape_controls(&format!(
+            "checkout paths: {shown} belongs to uid {uid}, not the build user's ({builder}){why}: \
+             its ACL is set neither as the build user nor as root. Make it the build user's, or \
+             move the checkouts."
+        ))
+    };
+    if recursive || uid != t.owner {
+        return Err(not_ours(""));
+    }
+    open_canonical_dir(&under(t.base, path))
+        .map_err(|e| not_ours(&format!(", and it cannot be opened without a link ({e})")))?;
+    let mut so_far = PathBuf::from("/");
+    for c in path.components() {
+        let Component::Normal(part) = c else { continue };
+        so_far.push(part);
+        let m = std::fs::symlink_metadata(under(t.base, &so_far))
+            .map_err(|e| format!("checkout paths: {} cannot be read: {e}.", so_far.display()))?;
+        if m.uid() != t.owner || m.mode() & 0o022 != 0 {
+            return Err(not_ours(&format!(
+                ", and {} above it is uid {}'s or writable by others (mode {:04o})",
+                so_far.display(),
+                m.uid(),
+                m.mode() & 0o7777
+            )));
+        }
+    }
+    Ok(Some(Setter::Root))
+}
+
+/// Every `setfacl` with who runs it, as the look finds them; a folder not there yet is the
+/// build user's to make and to set. `Err` lists every folder refused.
+pub fn acls(t: &Target, cfg: &BuildConfig, builder: u32) -> Result<Vec<Acl>, Vec<String>> {
+    let mut found = Vec::new();
+    let mut refused = Vec::new();
+    for (path, recursive, argv) in acl_words(cfg) {
+        match setter(t, builder, &path, recursive) {
+            Ok(by) => found.push(Acl {
+                path,
+                argv,
+                by: by.unwrap_or(Setter::BuildUser),
+            }),
+            Err(why) => {
+                if !refused.contains(&why) {
+                    refused.push(why);
+                }
+            }
+        }
+    }
+    if refused.is_empty() {
+        Ok(found)
+    } else {
+        Err(refused)
+    }
 }
 
 /// A command as the plan shows it: `setfacl …`, each word quoted for a shell when it needs it.
@@ -338,17 +464,28 @@ fn shown_command(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// The lines shown before asking: what is done with each checkout, then root's ACL commands.
-pub fn plan(cfg: &BuildConfig, found: &[(PathBuf, Existing)]) -> Vec<String> {
+/// The lines shown before asking: what is done with each checkout, then each ACL command
+/// with who runs it.
+pub fn plan(cfg: &BuildConfig, found: &[(PathBuf, Existing)], acls: &[Acl]) -> Vec<String> {
     let b = &cfg.build_user;
     let mut lines = vec![format!("init checkouts {} will:", cfg.name)];
-    let mut clones = false;
+    let clones = found
+        .iter()
+        .any(|(p, s)| *s == Existing::Missing && key_of(cfg, p).is_some());
+    let ssh = cfg.build_home.join(".ssh");
+    if clones {
+        lines.push(format!(
+            "  as {b}: mkdir -p -m 0700 {}; root then writes GitHub's host keys to the \
+             temporary {} ({b}'s, 0600), removed after the clones",
+            ssh.display(),
+            ssh.join(KNOWN_HOSTS).display()
+        ));
+    }
     for (path, state) in found {
         let p = path.display();
         let key = key_of(cfg, path);
         lines.push(match (state, &key) {
             (Existing::Missing, Some(k)) => {
-                clones = true;
                 let on = branch_of(cfg, k)
                     .map(|br| format!(" on the branch {br}"))
                     .unwrap_or_default();
@@ -367,20 +504,24 @@ pub fn plan(cfg: &BuildConfig, found: &[(PathBuf, Existing)]) -> Vec<String> {
         });
     }
     lines.push(format!(
-        "  as root, give {} search access to the folders above the checkouts, and read access \
-         to the checkouts, now and for new files:",
+        "  give {} search access to the folders above the checkouts, and read access to the \
+         checkouts, now and for new files, each folder's ACL set by its owner:",
         cfg.driver_user
     ));
-    for (_, argv) in acl_commands(cfg) {
-        lines.push(format!("    {}", shown_command(&argv)));
+    for acl in acls {
+        let who = match acl.by {
+            Setter::BuildUser => b.as_str(),
+            Setter::Root => "root",
+        };
+        lines.push(format!("    as {who}: {}", shown_command(&acl.argv)));
     }
     if clones {
         lines.push(format!(
             "GitHub's host keys are read from https://api.github.com/meta, never trusted on \
-             first use. Each deploy key is copied from {} to a 0600 file of {b}'s in {}/.ssh \
-             for its clone, and removed after it.",
+             first use. Each deploy key is copied from {} to a 0600 file of {b}'s in {} for \
+             its clone, and removed after it.",
             cfg.credentials_dir().join("ssh").display(),
-            cfg.build_home.display()
+            ssh.display()
         ));
     }
     lines
@@ -568,8 +709,8 @@ fn build_account(cfg: &BuildConfig, users: &dyn Users) -> Result<(UserInfo, Vec<
 }
 
 /// Load the installed config of `build`, then [`init_checkouts`] on the real system: the
-/// accounts, GitHub's meta by `curl`, git as the build user and `setfacl` as root, each bounded
-/// by [`CLONE_TIMEOUT`].
+/// accounts, GitHub's meta by `curl`, git and the build user's `setfacl` bounded by
+/// [`CLONE_TIMEOUT`], root's `setfacl` by [`ROOT_SETFACL_TIMEOUT`].
 pub fn init_checkouts_installed(
     t: &Target,
     build: &str,
@@ -586,7 +727,7 @@ pub fn init_checkouts_installed(
             timeout: CLONE_TIMEOUT,
         },
         &crate::doctor::sys::SystemRunner {
-            timeout: CLONE_TIMEOUT,
+            timeout: ROOT_SETFACL_TIMEOUT,
         },
         confirm,
         out,
@@ -613,21 +754,33 @@ pub fn init_checkouts(
     check_accounts(cfg, &UsersHomes(users)).map_err(|e| format!("{e}; nothing was done."))?;
     let (b, groups) = build_account(cfg, users)?;
     let found = look(t.base, cfg);
-    let differs: Vec<String> = found
+    let mut problems: Vec<String> = found
         .iter()
         .filter_map(|(p, s)| match s {
             Existing::Differs(why) => Some(format!("{}: {why}", p.display())),
             _ => None,
         })
         .collect();
-    if !differs.is_empty() {
+    let acl_list = match acls(t, cfg, b.uid) {
+        Ok(list) => list,
+        Err(refused) => {
+            for r in refused {
+                // A checkout's own path problem is already named once.
+                if !problems.iter().any(|d| d.ends_with(r.as_str())) {
+                    problems.push(r);
+                }
+            }
+            Vec::new()
+        }
+    };
+    if !problems.is_empty() {
         return Err(format!(
             "{}\nA checkout is never replaced: correct it, or move it away, then run this again; \
              nothing was done.",
-            differs.join("\n")
+            problems.join("\n")
         ));
     }
-    for l in plan(cfg, &found) {
+    for l in plan(cfg, &found, &acl_list) {
         writeln!(out, "{l}").map_err(werr)?;
     }
     match confirm {
@@ -653,7 +806,7 @@ pub fn init_checkouts(
         }
     }
     // The question may have waited for hours: the checkouts must still be as shown.
-    if look(t.base, cfg) != found {
+    if look(t.base, cfg) != found || acls(t, cfg, b.uid).ok() != Some(acl_list.clone()) {
         return Err(
             "a checkout changed while the question waited: run this again; nothing was done."
                 .to_string(),
@@ -663,7 +816,9 @@ pub fn init_checkouts(
         dir: None,
         names: Vec::new(),
     };
-    let result = act(t, cfg, &b, &groups, &found, meta, as_user, root, &mut left);
+    let result = act(
+        t, cfg, &b, &groups, &found, &acl_list, meta, as_user, root, &mut left,
+    );
     let not_removed = left.remove();
     let result = match (result, not_removed.is_empty()) {
         (r, true) => r,
@@ -683,6 +838,7 @@ fn act(
     b: &UserInfo,
     groups: &[u32],
     found: &[(PathBuf, Existing)],
+    acl_list: &[Acl],
     meta: &dyn Fn() -> Result<String, String>,
     as_user: &dyn AsUser,
     root: &dyn Runner,
@@ -695,7 +851,8 @@ fn act(
         .collect();
     if !clones.is_empty() {
         let text = meta().map_err(|e| format!("{e}; nothing was done."))?;
-        let known = crate::github::meta::known_hosts(&text)?;
+        let known = crate::github::meta::known_hosts(&text)
+            .map_err(|e| format!("{e}; nothing was done."))?;
         let mut keys = Vec::new();
         for k in &clones {
             keys.push(
@@ -716,7 +873,7 @@ fn act(
             let name = format!("factoryctl-init-{}-{}", k.alias, random_hex()?);
             write_private(left, &name, key, b)?;
             let ssh_command = format!(
-                "ssh -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o \
+                "ssh -F /dev/null -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o \
                  UserKnownHostsFile={} -o ConnectTimeout=30",
                 shell_quote(&ssh.join(&name).to_string_lossy()),
                 shell_quote(&known_path.to_string_lossy())
@@ -727,13 +884,17 @@ fn act(
                 argv.extend(["--branch", br]);
             }
             argv.extend([url.as_str(), k.checkout.as_str()]);
-            let cloned = as_user.run(b, groups, &[("GIT_SSH_COMMAND", &ssh_command)], &argv);
+            let mut env = vec![("GIT_SSH_COMMAND", ssh_command.as_str())];
+            env.extend(NO_GIT_CONFIG);
+            let cloned = as_user.run(b, groups, &env, &argv);
             // The key is removed as soon as its clone ends.
             let removed = left.remove_one(&name);
             if let Some(why) = failure(cloned) {
                 let mut e = format!(
-                    "The clone of {} into {} as {} {why}. Nothing after it was done.",
-                    k.repository, k.checkout, b.name
+                    "The clone of {} into {} as {} {why}. Nothing after it was done. If {} \
+                     exists now, it holds a partial clone (a clone killed at the timeout leaves \
+                     one): remove it before running this again.",
+                    k.repository, k.checkout, b.name, k.checkout
                 );
                 if let Err(r) = removed {
                     e.push('\n');
@@ -752,7 +913,7 @@ fn act(
                 "origin",
                 origin.as_str(),
             ];
-            if let Some(why) = failure(as_user.run(b, groups, &[], &set)) {
+            if let Some(why) = failure(as_user.run(b, groups, &NO_GIT_CONFIG, &set)) {
                 return Err(format!(
                     "git -C {} remote set-url origin {origin} as {} {why}. Run it yourself as \
                      {}; nothing after it was done.",
@@ -771,24 +932,31 @@ fn act(
             return Err(format!("mkdir -p {ps} as {} {why}.", b.name));
         }
     }
-    for (path, argv) in acl_commands(cfg) {
-        // A link is never given to root's setfacl (`-P` skips one swapped in after this look).
-        let refused = match walk(t.base, &path) {
-            None | Some(Existing::Matches) => None,
-            Some(Existing::Missing) => Some(format!(
-                "checkout paths: {} does not exist.",
-                path.display()
-            )),
-            Some(Existing::Differs(why)) => Some(why),
-        };
-        if let Some(why) = refused {
-            return Err(format!("{why} The ACLs from it on were not set."));
+    for acl in acl_list {
+        // Looked at again just before: still there, and still the same owner's to set.
+        let recursive = acl.argv.iter().any(|w| w == "-R");
+        let now = setter(t, b.uid, &acl.path, recursive).and_then(|by| {
+            by.ok_or_else(|| format!("checkout paths: {} does not exist.", acl.path.display()))
+        });
+        match now {
+            Ok(by) if by == acl.by => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{} changed owner since it was looked at. The ACLs from it on were not set.",
+                    acl.path.display()
+                ));
+            }
+            Err(why) => return Err(format!("{why} The ACLs from it on were not set.")),
         }
-        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-        if let Some(why) = failure(root.run(&words)) {
+        let words: Vec<&str> = acl.argv.iter().map(String::as_str).collect();
+        let ran = match acl.by {
+            Setter::BuildUser => as_user.run(b, groups, &[], &words),
+            Setter::Root => root.run(&words),
+        };
+        if let Some(why) = failure(ran) {
             return Err(format!(
                 "{} {why}. The ACLs from it on were not set.",
-                shown_command(&argv)
+                shown_command(&acl.argv)
             ));
         }
     }

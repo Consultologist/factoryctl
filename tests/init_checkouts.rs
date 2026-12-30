@@ -9,7 +9,7 @@ use common::FakeUsers;
 use factoryctl::config::BuildConfig;
 use factoryctl::doctor::sys::{Ran, Runner, UserInfo};
 use factoryctl::init::checkouts::{
-    AsUser, Existing, acl_folders, child_env, existing, init_checkouts, plan,
+    AsUser, Existing, Setter, acl_folders, acls, child_env, existing, init_checkouts, plan, setter,
 };
 use factoryctl::init::install::{Confirm, Target};
 use std::cell::RefCell;
@@ -137,7 +137,8 @@ impl AsUser for FakeAs {
                     .map(|(_, v)| v.to_string())
                     .unwrap_or_default();
                 let words: Vec<&str> = ssh.split(' ').collect();
-                let key = words[2];
+                let at = words.iter().position(|w| *w == "-i").unwrap();
+                let key = words[at + 1];
                 let p = under(&self.base, key);
                 let text = fs::read_to_string(&p).unwrap_or_default();
                 let mode = fs::metadata(&p).map(|m| m.mode() & 0o7777).unwrap_or(0);
@@ -158,7 +159,7 @@ impl AsUser for FakeAs {
                 fs::create_dir_all(under(&self.base, checkout).join(".git")).unwrap();
                 ok(0, "")
             }
-            ["/usr/bin/git", "-C", ..] => ok(0, ""),
+            ["/usr/bin/git", "-C", ..] | ["/usr/bin/setfacl", ..] => ok(0, ""),
             _ => Err(format!("FakeAs: nothing scripted for {argv:?}")),
         }
     }
@@ -240,9 +241,22 @@ fn run_with(
     as_user: &FakeAs,
     root: &FakeRoot,
 ) -> Outcome {
+    run_as_owner(f, me().0, users, meta, answer, as_user, root)
+}
+
+/// [`run_with`], with root's uid (`Target::owner`) given.
+fn run_as_owner(
+    f: &Fx,
+    owner: u32,
+    users: &FakeUsers,
+    meta: Result<&str, &str>,
+    answer: Option<&str>,
+    as_user: &FakeAs,
+    root: &FakeRoot,
+) -> Outcome {
     let t = Target {
         base: &f.base,
-        owner: me().0,
+        owner,
     };
     let count = RefCell::new(0usize);
     let meta_fn = || {
@@ -374,7 +388,13 @@ fn plan_lists_clones_mkdirs_acls() {
         (PathBuf::from(CHECKOUT), Existing::Missing),
         (PathBuf::from(WORKTREES), Existing::Missing),
     ];
-    let lines = plan(&f.cfg, &found);
+    let t = Target {
+        base: &f.base,
+        owner: me().0,
+    };
+    let list = acls(&t, &f.cfg, me().0).unwrap();
+    assert!(list.iter().all(|a| a.by == Setter::BuildUser), "{list:?}");
+    let lines = plan(&f.cfg, &found, &list);
     let text = lines.join("\n");
     let clones: Vec<&String> = lines.iter().filter(|l| l.contains("clone ")).collect();
     assert_eq!(clones.len(), 1, "{text}");
@@ -393,17 +413,25 @@ fn plan_lists_clones_mkdirs_acls() {
         "{text}"
     );
     for l in [
-        "setfacl -P -m u:driver:x /home/builder",
-        "setfacl -P -m u:driver:x /home/builder/Projects",
-        &format!("setfacl -P -R -m u:driver:rX {CHECKOUT}"),
-        &format!("setfacl -P -R -d -m u:driver:rX {CHECKOUT}"),
-        &format!("setfacl -P -R -m u:driver:rX {WORKTREES}"),
-        &format!("setfacl -P -R -d -m u:driver:rX {WORKTREES}"),
+        "as builder: setfacl -P -m u:driver:x /home/builder",
+        "as builder: setfacl -P -m u:driver:x /home/builder/Projects",
+        &format!("as builder: setfacl -P -R -m u:driver:rX {CHECKOUT}"),
+        &format!("as builder: setfacl -P -R -d -m u:driver:rX {CHECKOUT}"),
+        &format!("as builder: setfacl -P -R -m u:driver:rX {WORKTREES}"),
+        &format!("as builder: setfacl -P -R -d -m u:driver:rX {WORKTREES}"),
     ] {
         assert!(lines.iter().any(|x| x.trim() == l), "{l}: {text}");
     }
     assert!(text.contains("https://api.github.com/meta"), "{text}");
     assert!(text.contains("never trusted on first use"), "{text}");
+    assert!(
+        text.contains("as builder: mkdir -p -m 0700 /home/builder/.ssh"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/home/builder/.ssh/known_hosts.factoryctl-init"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -465,10 +493,11 @@ fn clone_as_build_user_with_its_key() {
             CHECKOUT
         ]
     );
-    assert_eq!(clone.env.len(), 1, "{:?}", clone.env);
+    assert_eq!(clone.env.len(), 3, "{:?}", clone.env);
     assert_eq!(clone.env[0].0, "GIT_SSH_COMMAND");
+    assert_eq!(clone.env[1..], no_git_config());
     let re = regex::Regex::new(
-        r"^ssh -i /home/builder/\.ssh/factoryctl-init-fctest2-[0-9a-f]{16} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/builder/\.ssh/known_hosts\.factoryctl-init -o ConnectTimeout=30$",
+        r"^ssh -F /dev/null -i /home/builder/\.ssh/factoryctl-init-fctest2-[0-9a-f]{16} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/builder/\.ssh/known_hosts\.factoryctl-init -o ConnectTimeout=30$",
     )
     .unwrap();
     assert!(re.is_match(&clone.env[0].1), "{}", clone.env[0].1);
@@ -499,7 +528,7 @@ fn clone_as_build_user_with_its_key() {
             "git@fctest2:Consultologist/fctest2-sandbox.git"
         ]
     );
-    assert!(calls[set_url].env.is_empty());
+    assert_eq!(calls[set_url].env, no_git_config());
 }
 
 #[test]
@@ -560,9 +589,12 @@ fn key_file_removed_on_failure() {
     assert!(e.contains("Could not read from remote repository"), "{e}");
     assert_eq!(a.keys.borrow().len(), 1);
     assert!(ssh_entries(&f).is_empty(), "{:?}", ssh_entries(&f));
+    assert!(e.contains("partial clone"), "{e}");
+    assert!(e.contains(&format!("If {CHECKOUT} exists now")), "{e}");
     // Nothing after the failed clone: no set-url, no folder made, no ACL.
     assert!(!a.argvs().iter().any(|c| c.contains("set-url")));
     assert!(!a.argvs().iter().any(|c| c.ends_with(WORKTREES)));
+    assert!(!a.argvs().iter().any(|c| c.contains("setfacl")));
     assert!(root.calls.borrow().is_empty());
 }
 
@@ -592,7 +624,9 @@ fn existing_matching_checkout_skipped() {
     );
     // No clone, so neither the meta nor a key is needed.
     assert_eq!(o.meta_calls, 0);
-    let calls = root.calls.borrow();
+    // The checkout is the build user's, so the build user sets its ACLs.
+    assert!(root.calls.borrow().is_empty());
+    let calls = a.argvs();
     assert!(
         calls.contains(&format!("/usr/bin/setfacl -P -R -m u:driver:rX {CHECKOUT}")),
         "{calls:?}"
@@ -726,15 +760,17 @@ fn checkout_without_key_made_by_mkdir() {
         "{argvs:?}"
     );
     // Made after the clone, and only once.
-    let mk = argvs.iter().position(|c| c.ends_with(WORKTREES)).unwrap();
+    let mkdir = |c: &&String| c.starts_with("/usr/bin/mkdir") && c.ends_with(WORKTREES);
+    let mk = argvs.iter().position(|c| mkdir(&c)).unwrap();
     let clone = argvs.iter().position(|c| c.contains(" clone ")).unwrap();
     assert!(clone < mk);
-    assert_eq!(argvs.iter().filter(|c| c.ends_with(WORKTREES)).count(), 1);
+    assert_eq!(argvs.iter().filter(mkdir).count(), 1);
 }
 
 /// What 0.4.0's `setup fctest2` printed in step 9 for the ACLs, kept before `acl_folders`
-/// moved: the same folders and `setfacl` arguments, with `-P` added on purpose (a link given
-/// as an argument is skipped, never followed by root) and the absolute path the runner needs.
+/// moved: the same folders and `setfacl` arguments, with `-P` added on purpose and the absolute
+/// path the runner needs. Only who runs them changed (R9): every folder is the build user's, so
+/// the build user sets each one and root none.
 #[test]
 fn acls_as_0_4_0_setup_printed() {
     const PRINTED_0_4_0: [&str; 6] = [
@@ -753,7 +789,17 @@ fn acls_as_0_4_0_setup_printed() {
         .iter()
         .map(|l| l.replacen("sudo setfacl ", "/usr/bin/setfacl -P ", 1))
         .collect();
-    assert_eq!(*root.calls.borrow(), want);
+    let set: Vec<Call> = a
+        .calls()
+        .into_iter()
+        .filter(|c| c.argv[0] == "/usr/bin/setfacl")
+        .collect();
+    assert_eq!(
+        set.iter().map(|c| c.argv.join(" ")).collect::<Vec<_>>(),
+        want
+    );
+    assert!(set.iter().all(|c| c.user == "builder" && c.env.is_empty()));
+    assert!(root.calls.borrow().is_empty());
     assert_eq!(
         acl_folders(
             Path::new("/home/builder"),
@@ -885,4 +931,109 @@ fn child_env_is_the_build_users_only() {
             ("GIT_SSH_COMMAND".to_string(), "ssh -i k".to_string()),
         ]
     );
+}
+
+fn no_git_config() -> Vec<(String, String)> {
+    vec![
+        ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+        ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+    ]
+}
+
+/// R9: a folder above the checkout that is neither the build user's nor (with its whole path)
+/// root's is refused, named, before any change. Here root is uid 0 and the build user another
+/// uid, so the test's own folders belong to a third user.
+#[test]
+fn folder_of_a_third_user_refused() {
+    let f = fx(true);
+    let mut u = users();
+    u.users[0].uid = 4343;
+    let a = FakeAs::new(&f.base);
+    let root = FakeRoot::default();
+    let o = run_as_owner(&f, 0, &u, Ok(META), Some("y\n"), &a, &root);
+    let e = o.result.unwrap_err();
+    assert!(e.contains("/home/builder/Projects belongs to uid"), "{e}");
+    assert!(e.contains("/home/builder belongs to uid"), "{e}");
+    assert!(e.contains("nothing was done"), "{e}");
+    assert!(!o.out.contains("[y/N]"), "{}", o.out);
+    assert!(a.calls().is_empty() && root.calls.borrow().is_empty());
+    assert_eq!(o.meta_calls, 0);
+    assert!(ssh_entries(&f).is_empty());
+}
+
+/// Who sets each ACL: the build user on its own folders; root only on a folder (not a checkout)
+/// whose whole path is root's and not writable by others; anyone else refused.
+#[test]
+fn setter_by_owner() {
+    let f = fx(true);
+    let dir = Path::new("/home/builder/Projects");
+    let mine = me().0;
+    let t = |owner| Target {
+        base: &f.base,
+        owner,
+    };
+    // Whatever this machine's umask made them.
+    for d in ["/home", "/home/builder", "/home/builder/Projects"] {
+        fs::set_permissions(under(&f.base, d), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The build user's.
+    assert_eq!(
+        setter(&t(0), mine, dir, false).unwrap(),
+        Some(Setter::BuildUser)
+    );
+    // Root's whole path (root here being this test's uid), the build user another.
+    assert_eq!(
+        setter(&t(mine), 4343, dir, false).unwrap(),
+        Some(Setter::Root)
+    );
+    // A checkout is never root's to set.
+    assert!(setter(&t(mine), 4343, dir, true).is_err());
+    // A folder above writable by others is refused.
+    let home = under(&f.base, "/home/builder");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
+    let e = setter(&t(mine), 4343, dir, false).unwrap_err();
+    assert!(e.contains("writable by others"), "{e}");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    // Not there yet: the build user makes it.
+    assert_eq!(
+        setter(
+            &t(mine),
+            4343,
+            Path::new("/home/builder/Projects/new"),
+            true
+        )
+        .unwrap(),
+        None
+    );
+    // A link is refused whoever owns it.
+    std::os::unix::fs::symlink(&home, under(&f.base, "/home/builder/Projects/l")).unwrap();
+    let e = setter(&t(mine), mine, Path::new("/home/builder/Projects/l"), false).unwrap_err();
+    assert!(e.contains("link"), "{e}");
+}
+
+/// Values read from a checkout reach the terminal escaped.
+#[test]
+fn differs_text_is_escaped() {
+    let f = fx(true);
+    make_checkout(
+        &f.base,
+        CHECKOUT,
+        &format!("git@fctest2:{FCTEST2}.git"),
+        "evil\x1b[2Jbranch",
+    );
+    let Existing::Differs(why) = existing(
+        &f.base,
+        Path::new(CHECKOUT),
+        "fctest2",
+        FCTEST2,
+        Some("main"),
+    ) else {
+        panic!("not differs")
+    };
+    assert!(!why.contains('\x1b'), "{why:?}");
+    assert!(why.contains("evil\\x1b[2Jbranch"), "{why}");
+    let a = FakeAs::new(&f.base);
+    let root = FakeRoot::default();
+    let e = run_yes(&f, &a, &root).result.unwrap_err();
+    assert!(!e.contains('\x1b'), "{e:?}");
 }
