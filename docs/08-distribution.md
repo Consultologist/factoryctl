@@ -60,7 +60,9 @@ signing key: a project holds no key and no write access to it.
   format-3 baseline, managed settings and session units come through unchanged; then that `doctor`
   names the config's conversion, and once the config is converted, `init tool`; and that 0.3.0's
   `init units` and `init settings` find the units and the managed settings unchanged
-  ([below](#upgrading-from-022-to-030)). `tests/package/README.md` lists every row.
+  ([below](#upgrading-from-022-to-030)). A seventh installs 0.3.0 and an eighth 0.4.0, each with
+  the same refusal and its server's files coming through unchanged, then what that upgrade asks
+  for ([below](#upgrading-from-040-to-050)). `tests/package/README.md` lists every row.
 
 ## Releases
 
@@ -763,3 +765,31 @@ guard` alone, so `init settings` again), a stop file holding `session after <are
   runs it). `list` ends with the build running on the server and lists a config it cannot read as
   a row of its own; `status` names another build running; both carry `server_lock_held_by` in
   JSON. `info <build>` names the build's Claude Code version and its program.
+
+### Upgrading from 0.4.0 to 0.5.0
+
+The config's format stays 3 and the tool's 1. **No config, unit, settings or template change is
+needed.** With **no build running** ([stop every build](#upgrading-stop-every-build-first)):
+
+1. `sudo apt update && sudo apt install factoryctl`. apt brings two new dependencies, `acl` (`init
+   checkouts` sets ACLs) and `curl` (`stage config` and `init checkouts` read GitHub's host keys).
+2. `sudo factoryctl doctor <build>`, for every installed build: every row passes. The `template`
+   row now reads the template's files, as the root step does at each session; a file the driver
+   user cannot read fails it.
+
+The package test's `upgrade_from_0_4_0` checks that the server's files come through unchanged, that
+`acl` and `curl` are installed, and that `init settings` and `init units` find nothing to write.
+
+**An existing template is untouched.** Only a new build's `stage config`, one with no template yet,
+seeds the files ([04](04-commands.md), #144); a build that has one gets it copied as before. An
+installed build's checkouts are left as they are: `init checkouts` (#143) is for installing a build.
+
+#### What changes, nothing to do
+
+- **The gate** (#83) finds a pull request's changed files by comparing the trees of its head and
+  its merge base, with no limit of 3,000 files: a larger pull request, which 0.4.0 left to the
+  owner (`short_file_list`, no longer written), can now merge when every rule holds. A tree GitHub
+  cuts short stops as `commit_list_short`.
+- **`init units` and `init tool`** (#145) reload systemd after writing a unit or drop-in.
+- **`setup`** (#143, #144, #146) prints shorter steps, and the rulesets as `gh api` commands for
+  the owner to run ([installing a build](#installing-a-build)).

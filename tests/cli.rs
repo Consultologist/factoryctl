@@ -10,7 +10,7 @@ fn version_prints_name_and_version() {
     let out = bin().arg("version").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.starts_with("factoryctl 0.4.0"), "got {stdout:?}");
+    assert!(stdout.starts_with("factoryctl 0.5.0"), "got {stdout:?}");
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn version_line_shape() {
     assert!(out.status.success());
     let line = String::from_utf8(out.stdout).unwrap();
     let re = regex::Regex::new(
-        r"^factoryctl 0\.4\.0 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code (0\.0\.0-test, )?\d+\.\d+\.\d+(, \d+\.\d+\.\d+)*\)\n$",
+        r"^factoryctl 0\.5\.0 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code (0\.0\.0-test, )?\d+\.\d+\.\d+(, \d+\.\d+\.\d+)*\)\n$",
     )
     .unwrap();
     assert!(re.is_match(&line), "got {line:?}");
@@ -122,7 +122,7 @@ fn version_json_has_formats() {
     let out = bin().args(["version", "--json"]).output().unwrap();
     assert!(out.status.success());
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["version"], "0.4.0");
+    assert_eq!(v["version"], "0.5.0");
     assert!(v["commit"].is_string() && v["date"].is_string());
     assert!(v["tested_claude_code"].is_string());
     assert_eq!(v["config_format"], 3);
@@ -283,7 +283,7 @@ fn info_json_runs() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["factoryctl"]["version"], "0.4.0");
+    assert_eq!(v["factoryctl"]["version"], "0.5.0");
 }
 
 #[test]
