@@ -2,7 +2,7 @@
 # Runs inside a fresh ubuntu:26.04 container, as root: check.sh <deb> main|rmfail, or
 # check.sh <deb> upgrade <0.1.0-deb>, or check.sh <deb> upgrade-0.2.0 <0.2.0-deb>,
 # or check.sh <deb> upgrade-0.2.1 <0.2.1-deb>, or check.sh <deb> upgrade-0.2.2 <0.2.2-deb>,
-# or check.sh <deb> upgrade-0.3.0 <0.3.0-deb>
+# or check.sh <deb> upgrade-0.3.0 <0.3.0-deb>, or check.sh <deb> upgrade-0.4.0 <0.4.0-deb>
 # Prints "PASS <row>" or "FAIL <row>: <why>"; exits 1 if any row failed.
 set -u
 deb=$(readlink -f "$1")
@@ -11,7 +11,7 @@ src=$(cd "$(dirname "$0")/../.." && pwd)
 export DEBIAN_FRONTEND=noninteractive
 fails=0
 # The version the upgrade rows expect the new package to be.
-newv=0.4.0
+newv=0.5.0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1: $2"; fails=$((fails + 1)); }
 # row <name> <why-on-failure> <command...>
@@ -79,10 +79,11 @@ if [ "$mode" = rmfail ]; then
 fi
 
 if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0.2.1 ] \
-    || [ "$mode" = upgrade-0.2.2 ] || [ "$mode" = upgrade-0.3.0 ]; then
+    || [ "$mode" = upgrade-0.2.2 ] || [ "$mode" = upgrade-0.3.0 ] || [ "$mode" = upgrade-0.4.0 ]; then
     # check.sh <deb> upgrade <0.1.0-deb>, check.sh <deb> upgrade-0.2.0 <0.2.0-deb>,
-    # check.sh <deb> upgrade-0.2.1 <0.2.1-deb>, check.sh <deb> upgrade-0.2.2 <0.2.2-deb> and
-    # check.sh <deb> upgrade-0.3.0 <0.3.0-deb> (all five modes run this block): the new preinst
+    # check.sh <deb> upgrade-0.2.1 <0.2.1-deb>, check.sh <deb> upgrade-0.2.2 <0.2.2-deb>,
+    # check.sh <deb> upgrade-0.3.0 <0.3.0-deb> and check.sh <deb> upgrade-0.4.0 <0.4.0-deb>
+    # (all six modes run this block): the new preinst
     # refuses an upgrade while a factoryctl driver or session runs. The fake driver is 0.1.0's own binary, blocked reading its config
     # (a FIFO); the other fakes are a copied bash running a script named after their first
     # argument, started from a /usr/bin/factoryctl that is then put back, so their executable
@@ -91,7 +92,7 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
     oldver=$(dpkg-deb -f "$old" Version)
     newver=$(dpkg-deb -f "$deb" Version)
     # The version, the status and the installed binary's hash (the hash tells two builds of
-    # one version apart, as when this branch's version was still 0.1.0).
+    # one version apart).
     binsum() { dpkg-deb --fsys-tarfile "$1" | tar -xO ./usr/bin/factoryctl | sha256sum | cut -c1-64; }
     want_old="$oldver ii  $(binsum "$old")"
     want_new="$newver ii  $(binsum "$deb")"
@@ -132,7 +133,7 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
     refused_naming() {
         local pid=$1 sub=$2 b=$3 adv out msg rc=0
         adv=$b; [ "$b" = '?' ] && adv='<build>'
-        out=$(apt-get install -y --reinstall "$deb" 2>&1) || rc=$?
+        out=$(apt-get install -y "$deb" 2>&1) || rc=$?
         [ "$rc" -ne 0 ] || { echo "the upgrade worked: $out"; return 1; }
         [ "$(installed)" = "$want_old" ] || { echo "installed: $(installed)"; return 1; }
         dpkg --verify factoryctl || { echo "0.1.0's files changed"; return 1; }
@@ -162,6 +163,7 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
     oldlabel=0.1.0; [ "$mode" = upgrade-0.2.0 ] && oldlabel=0.2.0; [ "$mode" = upgrade-0.2.1 ] && oldlabel=0.2.1
     [ "$mode" = upgrade-0.2.2 ] && oldlabel=0.2.2
     [ "$mode" = upgrade-0.3.0 ] && oldlabel=0.3.0
+    [ "$mode" = upgrade-0.4.0 ] && oldlabel=0.4.0
     if out=$(apt-get install -y "$old" 2>&1) && [ "$(installed)" = "$want_old" ]; then pass "installs_$oldlabel"
     else fail "installs_$oldlabel" "$out"; exit 1; fi
     if [ "$mode" = upgrade-0.2.0 ]; then
@@ -451,6 +453,90 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
                 && grep -qF '"/usr/bin/factoryctl guard m39"' "$ms"; then
                 pass doctor_after_init
             else fail doctor_after_init "init $irc: $iout / $msl / $ul"; fi
+        fi
+        reset
+        userdel -r builder >/dev/null 2>&1; userdel -r driver >/dev/null 2>&1
+        rm -f "$u.socket" "$u@.service"
+        echo "rows failed: $fails"
+        [ "$fails" -eq 0 ]
+        exit
+    fi
+    if [ "$mode" = upgrade-0.4.0 ]; then
+        # The 0.4.0 driver (blocked reading its config) stops the upgrade to the new version.
+        upgrade_case refuses_upgrade_while_driver_runs run run t run foreground t
+        # upgrade_from_0_4_0: a 0.4.0 server's files come through unchanged (contents, owners,
+        # modes): its build config (tests/fixtures/m39.toml, which is v0.4.0's fixture), the
+        # accounts, a credentials folder, a format-3 baseline, a template, and the managed
+        # settings and session units 0.4.0's own init wrote. 0.5.0 also depends on acl and curl,
+        # which the upgrade installs (docs/08, "Upgrading from 0.4.0 to 0.5.0").
+        reset
+        u=/etc/systemd/system/factoryctl-session-m39
+        ms=/etc/factoryctl/claude-code/m39/managed-settings.json
+        cfg=/etc/factoryctl/builds/m39.toml
+        tpl=/etc/factoryctl/templates/m39
+        if ! out=$(apt-get install -y "$old" 2>&1) || [ "$(installed)" != "$want_old" ]; then
+            fail upgrade_from_0_4_0 "0.4.0 did not install: $out"
+        else
+            for a in builder driver; do id "$a" >/dev/null 2>&1 || useradd -m -U "$a"; done
+            usermod -aG factoryctl-drivers driver
+            mkdir -p /etc/factoryctl/credentials/m39 /var/lib/factoryctl/m39 /etc/systemd/system "$tpl/.claude"
+            rm -f "$u.socket" "$u@.service"
+            cp "$src/tests/fixtures/m39.toml" "$cfg" && chmod 0644 "$cfg"
+            chown root:factoryctl-drivers /etc/factoryctl/credentials/m39 && chmod 0710 /etc/factoryctl/credentials/m39
+            printf 'not-a-real-token\n' >/etc/factoryctl/credentials/m39/claude-token
+            chmod 0600 /etc/factoryctl/credentials/m39/claude-token
+            printf '{"format":3,"fingerprint":"x","nonce":"00"}\n' >/var/lib/factoryctl/m39/baseline.json
+            printf '{"model":"a-model"}\n' >"$tpl/.claude/settings.json" && chmod 0644 "$tpl/.claude/settings.json"
+            # 0.4.0's own init writes the units and the managed settings (new files, so no terminal
+            # is needed).
+            iout=$(factoryctl init settings m39 </dev/null 2>&1 && factoryctl init units m39 </dev/null 2>&1); irc=$?
+            # acl and curl are new dependencies: taken out first where nothing else needs them
+            # (dpkg refuses otherwise), so that the upgrade has to bring them.
+            for p in acl curl; do
+                dpkg -r "$p" >/dev/null 2>&1
+                if [ "$(dpkg-query -W -f '${db:Status-Abbrev}' "$p" 2>/dev/null)" = "ii " ]; then
+                    echo "  note: $p was installed before the upgrade"
+                fi
+            done
+            files="$cfg /etc/factoryctl/credentials/m39/claude-token
+                /var/lib/factoryctl/m39/baseline.json $tpl/.claude/settings.json $ms $u.socket $u@.service"
+            dirs="/etc/factoryctl /etc/factoryctl/builds /etc/factoryctl/credentials
+                /etc/factoryctl/credentials/m39 /var/lib/factoryctl /var/lib/factoryctl/m39
+                /etc/factoryctl/templates $tpl $tpl/.claude
+                /etc/factoryctl/claude-code /etc/factoryctl/claude-code/m39"
+            snap() {
+                # shellcheck disable=SC2086
+                { sha256sum $files; for f in $files $dirs; do echo "$f $(mode_of "$f")"; done
+                  getent group factoryctl-drivers; } 2>&1
+            }
+            before=$(snap)
+            out=$(apt-get install -y "$deb" 2>&1); rc=$?
+            after=$(snap)
+            if [ $irc -ne 0 ]; then
+                fail upgrade_from_0_4_0 "0.4.0's init settings or init units failed: $iout"
+            elif [ $rc -ne 0 ] || [ "$(installed)" != "$want_new" ]; then
+                fail upgrade_from_0_4_0 "the upgrade failed (status $rc, installed $(installed)): $out"
+            elif [ "${newver%%-*}" != "$newv" ] || ! has "$(factoryctl version 2>&1)" "factoryctl $newv "; then
+                fail upgrade_from_0_4_0 "version $newver, '$(factoryctl version 2>&1)'"
+            elif [ "$before" != "$after" ] || ! has "$before" ":driver"; then
+                fail upgrade_from_0_4_0 "changed: $before / $after"
+            else pass upgrade_from_0_4_0; fi
+
+            # acl_curl_after_upgrade: the upgrade installed, or kept, acl and curl (0.5.0).
+            pk=$(dpkg-query -W -f '${Package} ${db:Status-Abbrev}\n' acl curl 2>&1)
+            if grep -qx 'acl ii ' <<<"$pk" && grep -qx 'curl ii ' <<<"$pk"; then
+                pass acl_curl_after_upgrade
+            else fail acl_curl_after_upgrade "$pk"; fi
+
+            # units_and_settings_unchanged: 0.5.0 renders what 0.4.0 wrote, so init writes nothing
+            # (and reloads nothing) and needs no terminal: no unit or settings change is asked for.
+            sout=$(factoryctl init settings m39 </dev/null 2>&1); src_rc=$?
+            uout=$(factoryctl init units m39 </dev/null 2>&1); urc=$?
+            if [ $src_rc -eq 0 ] && [ $urc -eq 0 ] && has "$sout" "$ms is unchanged." \
+                && has "$uout" "$u.socket is unchanged." && has "$uout" "$u@.service is unchanged." \
+                && [ "$before" = "$(snap)" ]; then
+                pass units_and_settings_unchanged
+            else fail units_and_settings_unchanged "settings $src_rc: $sout / units $urc: $uout"; fi
         fi
         reset
         userdel -r builder >/dev/null 2>&1; userdel -r driver >/dev/null 2>&1

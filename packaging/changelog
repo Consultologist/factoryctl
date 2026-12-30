@@ -1,3 +1,31 @@
+factoryctl (0.5.0-1) unstable; urgency=medium
+
+  * Built in two plans (milestone 0.5.0). No config, unit, settings or
+    template change: see "Upgrading from 0.4.0 to 0.5.0" in
+    /usr/share/doc/factoryctl/docs/08-distribution.md. The tested Claude Code
+    version is unchanged: 2.1.330.
+  * Upgrade, with no build running: sudo apt update && sudo apt install
+    factoryctl, then sudo factoryctl doctor <build> for every installed build.
+    apt brings two new dependencies, acl and curl.
+  * The gate (#83): a pull request's changed files are found by comparing the
+    trees of its head and its merge base, no longer from GitHub's list of them,
+    so there is no 3,000-file limit. short_file_list is no longer written; a
+    tree GitHub cuts short stops as commit_list_short.
+  * init checkouts (#143): root clones a build's repositories as its build user,
+    over SSH with GitHub's host keys from its API, and gives the driver user
+    read access with ACLs; it shows its plan and asks once, and never replaces a
+    checkout. setup's clone and ACL commands become this one command.
+  * stage config (#144): with no template, a new build's is seeded from its
+    config; <name>, <email>, <signing key> and <model> are refused until filled.
+    An existing template is copied as before. doctor's template row now reads
+    the template's files.
+  * init units and init tool (#145) run systemctl daemon-reload after writing a
+    unit or drop-in; a failed reload exits 1.
+  * setup prints the rulesets as gh api commands for the owner to run (#146);
+    factoryctl runs none of them.
+
+ -- Consultologist <noreply@consultologist.ai>  Wed, 30 Dec 2026 00:00:00 +0000
+
 factoryctl (0.4.0-1) unstable; urgency=medium
 
   * Breaking release, built in three plans (milestone 0.4.0): every build's

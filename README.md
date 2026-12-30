@@ -29,7 +29,9 @@ several builds be installed, one running at a time, each with its own users and 
 version:** every build's config gains `[sessions] claude_version`, that version is unpacked under
 `/opt/factoryctl/claude/` (`factoryctl setup <build>` prints how), and `sudo factoryctl init
 settings <build>` and `init units <build>` run again before its first session ([Upgrading from 0.3.0
-to 0.4.0](docs/08-distribution.md#upgrading-from-030-to-040)).
+to 0.4.0](docs/08-distribution.md#upgrading-from-030-to-040)). **0.5.0 changes no config, unit,
+settings or template:** upgrade, then run `sudo factoryctl doctor <build>` for every build
+([Upgrading from 0.4.0 to 0.5.0](docs/08-distribution.md#upgrading-from-040-to-050)).
 
 ## Licence
 
