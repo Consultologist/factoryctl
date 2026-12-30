@@ -95,9 +95,10 @@ subcommand has no page. The `.deb` installs them ([08](08-distribution.md)).
 | `factoryctl init config ask <build>` | root (`sudo`); needs a terminal | `/etc/factoryctl/builds/<build>.toml` |
 | `factoryctl init config file <build> <file>` | root (`sudo`) | the same, from a finished config |
 | `factoryctl init accounts <build>` | root (`sudo`) | the accounts the installed config declares, the `factoryctl-drivers` group, lingering, `/etc/cron.deny` and `/etc/at.deny` |
-| `factoryctl init units <build>` | root (`sudo`) | the build's socket and service units in `/etc/systemd/system/` |
+| `factoryctl init units <build>` | root (`sudo`) | the build's socket and service units in `/etc/systemd/system/`, then `systemctl daemon-reload` (0.5.0, #145) |
 | `factoryctl init credentials <build>` | root (`sudo`) | the credentials folders, never a token |
 | `factoryctl init settings <build>` | root (`sudo`) | the build's own managed settings, `/etc/factoryctl/claude-code/<build>/managed-settings.json`, which only its sessions see |
+| `factoryctl init checkouts <build>` | root (`sudo`); needs a terminal | the build's checkouts, cloned as the build user, the folders no key clones, and the driver user's read ACLs on them (0.5.0, #143, [below](#factoryctl-init-checkouts-build)) |
 | `factoryctl init tool` | root (`sudo`); needs a terminal | factoryctl's own settings, `/etc/factoryctl/factoryctl.toml`, and its journal's, `/etc/systemd/journald@factoryctl.conf` (0.3.0, #94) |
 | `factoryctl add area <build> <id>` | root | `[areas] ids` of the installed config, one id at the end, on confirmation (0.3.0) |
 | `factoryctl add plan <build> <area> <path>` | root | the area's entry in `[areas.plans]`, read from the base branch, on confirmation (0.3.0) |
@@ -678,8 +679,24 @@ a pane the adapter opened with a command, and that herdr's socket is readable on
 template every session's home is filled from ([06](06-safety.md#the-template-and-its-checks)).
 Run as the driver user, it copies the template (`/etc/factoryctl/templates/<build>/`) into
 `<state>/<build>/home-next/` (the driver user's, `0700`) for the owner to edit: links copied as
-links, never followed; files keep their modes. With no template yet, the staged copy is empty, and
-it says so. It refuses, changing nothing, when a staged copy already exists (it may hold the
+links, never followed; files keep their modes.
+
+**With no template yet (0.5.0, #144)** the staged copy holds the files a template needs, written from
+the build's config, so the owner fills in only what factoryctl cannot know:
+
+| File | Holds |
+|---|---|
+| `.gitconfig` | `[user] name`, `email` and `signingkey` as the placeholders `<name>`, `<email>` and `<signing key>`, commit signing, and an `insteadOf` for each deploy key |
+| `.ssh/config` | a `Host` per deploy key alias, for `github.com` with that key |
+| `.ssh/known_hosts` | GitHub's host keys, from `https://api.github.com/meta` (never trusted on first use) |
+| `.config/gh/config.yml` | `git_protocol: ssh` |
+| `.claude.json` | the onboarding done and the checkout trusted |
+| `.claude/settings.json` | `model`, as the placeholder `<model>` |
+
+The meta is read first, so a failed read leaves nothing made; with a template it is not read. It
+names what is left to fill, and the plugins `[guard] plugins` asks to install (no seed file holds
+them). `accept config`, the root step and `doctor`'s `template` row refuse a copy or a template that
+still holds a placeholder. It refuses, changing nothing, when a staged copy already exists (it may hold the
 owner's edits): edit it or remove it. The copy is made under a temporary name and renamed into
 place only when complete. The owner then edits the staged copy (a plugin update, a new skill, a
 setting) and runs `accept config`. The driver removes the staged copy once the root step has
@@ -1465,7 +1482,7 @@ Its rules are in
 [06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook). Must be fast and must never fail
 open: every error, and a panic, exits 2.
 
-## `factoryctl init config ask|file`, `units`, `credentials`, `settings`
+## `factoryctl init config ask|file`, `units`, `credentials`, `settings`, `checkouts`
 
 **Decided (2026-11-22):** a guided wizard writes the config, so a build doesn't start from a blank
 file. **Decided (the owner, 2026-11-26, plan 4b; replaces "`init` writes only the config" of
@@ -1478,9 +1495,10 @@ usage errors (exit 2) that list the subcommands. Built in plan 4b (`src/init/`):
 | `init config ask <build>` | `/etc/factoryctl/builds/<build>.toml`, from answers |
 | `init config file <build> <file>` | the same, from a finished config (for scripting) |
 | `init accounts <build>` | the `factoryctl-drivers` group when missing, each account the config's `[accounts]` declares when missing (`useradd --create-home --home-dir <home> --shell /bin/bash --user-group`, not `adduser`, which adds a user to the group `users`: [reference/debian-notes.md](../reference/debian-notes.md)), both passwords locked, the driver user in the group, lingering on for the driver user and off for the build user, the build user in `/etc/cron.deny` (made when missing) and in `/etc/at.deny` (only when it exists: with neither `at` file only root may use `at`, and a new file would open it) |
-| `init units <build>` | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` |
+| `init units <build>` | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service`; reloads systemd when it wrote one (0.5.0, #145) |
 | `init credentials <build>` | the folders `/etc/factoryctl/credentials/`, `…/<build>/` and, when the config lists an ssh key, `…/<build>/ssh/`, all root `0710`, group `factoryctl-drivers` (D10; needs the group, made by `init accounts`). An existing folder with another mode or group is changed only after one `[y/N]` naming them, and refused without a terminal. Never a token: it prints which files to put there |
 | `init settings <build>` | `/etc/factoryctl/claude-code/<build>/managed-settings.json`, the build's own managed settings, from that build's config alone (0.2.0) |
+| `init checkouts <build>` | the build's repositories, cloned as the build user with its deploy keys; the folders no key clones; the driver user's read access (0.5.0, #143, [below](#factoryctl-init-checkouts-build)) |
 | `init tool` | factoryctl's own settings, `/etc/factoryctl/factoryctl.toml`, and the journal namespace's, `/etc/systemd/journald@factoryctl.conf`; the same for every build, so it takes no build name (0.3.0, #94, [below](#factoryctl-init-tool)) |
 
 **Root only (Decided (plan 4b build, 2026-11-26), ruling R1).** Every subcommand runs as uid 0.
@@ -1490,7 +1508,7 @@ checked first (`config::valid_name`), so a name like `../x` is refused.
 
 **Several builds, kept apart (Decided (the owner, 2026-12-22), 0.4.0, choice 8; 0.2.0 to 0.3.0
 refused any second config, review R4-4).** `init config ask|file`, `init accounts`, `init units`,
-`init credentials` and `init settings` for a build read every other config in
+`init credentials`, `init settings` and `init checkouts` for a build read every other config in
 `/etc/factoryctl/builds` first: one that cannot be read is refused, naming it, with nothing written
 (`init config ask` before its first question, so the admin is stopped at the mistake). `init config
 ask|file` then refuses a config that clashes with another build's, and the other subcommands an
@@ -1617,9 +1635,12 @@ nothing for that tool.
 as `doctor`'s `units` row renders them (the service's `LoadCredential=` lines come from the
 credentials worked out from the config's deploy keys, in the order [05](05-configuration.md#home)
 gives: `claude-token`, `gh-token`, `signing-key`, then each repository's `ssh-<alias>`), and installs
-each through the confirm rule. When a file was written it
-prints `Next: sudo systemctl daemon-reload, then sudo systemctl enable --now
-factoryctl-session-<build>.socket`; it never runs `systemctl`.
+each through the confirm rule. **When a file was written it runs `/usr/bin/systemctl
+daemon-reload`** (0.5.0, #145; `Reloaded systemd (systemctl daemon-reload).`), then prints `Next:
+sudo systemctl enable --now factoryctl-session-<build>.socket`. A failed reload exits 1, with the
+unit files left written and the message saying to run it. Run again with the files unchanged, it
+writes nothing and does not reload: run `sudo systemctl daemon-reload` yourself. It never enables or
+starts anything.
 
 **`init credentials <build>` (ruling R9).** It asks nothing, and only makes missing empty folders,
 so nothing is replaced. An existing folder that is root's, not a link, and exactly `0700` is
@@ -1692,25 +1713,53 @@ and the root step refuses every request (`tool_config`), each naming `sudo facto
   above); then shows each pair of limits and the stricter it takes, and writes
   `journald@factoryctl.conf` the same way ([07](07-build-server.md#the-root-steps-record)). A no
   to the first writes neither;
-- ends with `Next: sudo systemctl daemon-reload, then sudo systemctl enable --now
+- when it wrote the journal's settings, runs `systemctl daemon-reload` (0.5.0, #145; a failed
+  reload exits 1, the files left written) and ends with `Next: sudo systemctl enable --now
   systemd-journald@factoryctl.socket; if systemd-journald@factoryctl.service already runs, sudo
   systemctl restart systemd-journald@factoryctl.service, so it reads its new limits. Then sudo
   factoryctl doctor <build> checks them.`
 
 Run it again when the server's journal limits change (`doctor`'s `journal settings` row warns).
 
-**The last lines (Decided (plan 4b build), ruling R4).** Each subcommand ends by printing the next
-step; none runs `doctor` or `systemctl`. This replaces "Ends by running `factoryctl doctor
+**The last lines (Decided (plan 4b build), ruling R4; `daemon-reload` since 0.5.0, #145).** Each
+subcommand ends by printing the next step; none runs `doctor`, and only `init units` and `init tool`
+run `systemctl`, and only `daemon-reload`. This replaces "Ends by running `factoryctl doctor
 <build>`". `init config …` prints `Next: factoryctl setup <build> prints the steps that remain; then
 sudo factoryctl doctor <build> checks them.`
 
 **Not `init`'s, printed by `setup` (plan 4c) for the admin to run (Decided, the owner,
-2026-11-26):** the template (`stage config`, empty when there is no template yet, then `accept
-config`, whose checks and first baseline plan 3c built); the admin's sudo, the driver
-user's read access; `/etc/gitconfig`; the tokens and keys;
-`daemon-reload` and enabling the socket; and the runbook (step 17, which names `factoryctl runbook`). `setup` is built
+2026-11-26):** the template (`stage config`, seeded from the config when there is no template yet,
+then `accept config`, whose checks and first baseline plan 3c built); the admin's sudo, the driver
+user's read access (step 9, which is now `init checkouts`); `/etc/gitconfig`; the tokens and keys;
+enabling the socket; and the runbook (step 17, which names `factoryctl runbook`). `setup` is built
 ([`factoryctl setup`](#factoryctl-setup-build)); the runbook skeleton is printed by
 [`factoryctl runbook`](#factoryctl-runbook-build) (**Decided**, [10](10-open-questions.md), question 4).
+
+### `factoryctl init checkouts <build>`
+
+**Decided (0.5.0, #143),** replacing the clone and ACL commands `setup`'s step 9 printed. Root, at a
+terminal. It loads the installed config (refusing a clash, like the other subcommands), then:
+
+1. **Looks at every checkout** (the build's own, the worktrees folder, each content repository),
+   reading `.git` as data, never with git and never following a link. A checkout that matches (its
+   origin is the deploy key's alias, the build's own on `base_branch`) is left as it is. One that
+   differs stops everything before anything is done, naming the `doctor` row (`remote`, `checkout
+   branch`, `checkout paths`): a checkout is never replaced. So does a folder above a checkout that
+   belongs to anyone but root or the build user.
+2. **Shows the plan and asks once** (`Go ahead? [y/N]`): each clone, each folder it makes, and every
+   `setfacl` with who runs it. It looks again after the answer; a change stops it.
+3. **Clones each missing repository as the build user** with its deploy key (copied to a `0600` file
+   in the build user's `~/.ssh`, removed on every path), over SSH with GitHub's host keys from its
+   API (never trusted on first use; `StrictHostKeyChecking=yes`), the build's own with `--branch
+   <base_branch>`, then `git remote set-url origin git@<alias>:<repo>.git`. No git config of the
+   build user's or the system's is read, and root never runs git.
+4. **Makes the folders no key clones** (the worktrees), as the build user.
+5. **Gives the driver user read access:** `setfacl -P -m u:<driver>:x` on the folders above the
+   checkouts, and `setfacl -P -R -m` and `-R -d -m u:<driver>:rX` on each checkout. Every `setfacl`
+   on a folder of the build user's runs **as the build user**, so a link swapped in gains it
+   nothing; root runs only `-m u:<driver>:x` on a folder whose whole path is root's.
+6. Ends with `Next: sudo factoryctl doctor <build>`. A clone or `setfacl` that fails stops there,
+   naming what was not done; a clone that fails or is killed may leave a partial folder to remove.
 
 ## `factoryctl add area|plan|protected <build>`
 
@@ -2109,16 +2158,33 @@ signing key); a test pins that every such block has one.
 | 6 | Git ignores bare repositories | `git system config` |
 | 7 | Claude Code, from Anthropic's apt package (a look for a line already there first; the key installed only if it is Anthropic's one key; the stable channel's line; the newest tested version pinned with `=<version>` and held; never named in `apt install` or `apt upgrade` without `=<version>`; `/usr/bin/claude` stays and must be there, since each build's unit binds its own version over it). Since 0.4.0 (#86) it then prints `sudo install -d -m 0755 -o root -g root /opt/factoryctl /opt/factoryctl/claude` and **one block per Claude Code version, naming the builds that use it** (the build's own, then every other installed build's), not one per build: `apt-get download claude-code=<apt version>` in a new temporary folder (it checks the repository's signature as `apt install` does), `dpkg-deb -x claude-code_<apt version>_*.deb unpacked`, a copy into `/opt/factoryctl/claude/<version>/`, `chown -R root:root`, `chmod -R go-w` and the program `0755`, then the temporary folder removed; how to change a build's version between runs (the config, the unpack, `init units`, `daemon-reload`); and a note that an account the admin uses by hand, such as a planning account, is not managed by factoryctl and may run an unpacked version by its full path | `tools`, `claude version` |
 | 8 | The credentials: tokens and keys | `credentials folder`, `credential files`, `credentials`, `claude token age`, `signing key`, `driver token`, `token owner` |
-| 9 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `checkout branch`, `tamper` |
+| 9 | The checkouts, and the driver user's read access (0.5.0, #143: one command, `sudo factoryctl init checkouts <build>`) | `checkout`, `checkout paths`, `checkout branch`, `remote`, `tamper` |
 | 10 | The managed settings (before the units, so the socket never opens before the build's settings exist) | `managed settings`, `settings folder`, `session settings` |
-| 11 | The session units (it starts with the read-only check `sysctl kernel.apparmor_restrict_unprivileged_userns`: `= 1` is expected, not proof; no `doctor` row checks it; it never prints a command that changes the setting; [07](07-build-server.md#user-namespaces-stay-restricted)) | `units`, `socket` |
-| 12 | factoryctl's own settings, and its journal (0.3.0, #94: prints `sudo factoryctl init tool`, then `sudo systemctl daemon-reload` and `sudo systemctl enable --now systemd-journald@factoryctl.socket`; the same for every build, and before the template, since without `/etc/factoryctl/factoryctl.toml` the root step refuses every request and `run` refuses to start) | `tool config`, `journal socket`, `journal settings` |
+| 11 | The session units (`sudo factoryctl init units <build>`, which reloads systemd (0.5.0, #145), then `sudo systemctl enable --now` of the socket; it starts with the read-only check `sysctl kernel.apparmor_restrict_unprivileged_userns`: `= 1` is expected, not proof; no `doctor` row checks it; it never prints a command that changes the setting; [07](07-build-server.md#user-namespaces-stay-restricted)) | `units`, `socket` |
+| 12 | factoryctl's own settings, and its journal (0.3.0, #94: prints `sudo factoryctl init tool`, which reloads systemd (0.5.0, #145), then `sudo systemctl enable --now systemd-journald@factoryctl.socket`; the same for every build, and before the template, since without `/etc/factoryctl/factoryctl.toml` the root step refuses every request and `run` refuses to start) | `tool config`, `journal socket`, `journal settings` |
 | 13 | Caches and toolchains, root-owned (left out in the filled form when `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |
-| 14 | The template, and its first baseline | `template`, `session service` |
-| 15 | GitHub: `<owner>/<repo>` (one per repository) | `rulesets`, `tag ruleset`, `approving reviews`, `secrets`, `environments`, `interaction limits`, `workflow permissions`, `checks: write`, `integration branch`, `labels`; for the build's repository also `workflow writes` (0.4.0, #131: the step says which workflows may hold a write grant), `area branches` (0.3.0, #96: the step prints the area branches' ruleset, `refs/heads/` and `[areas] branch` with `{area}` as `*`, force pushes only) and `squash merges` (0.3.0, #100: the step prints `gh api -X PATCH repos/<owner>/<repo> -F allow_squash_merge=true`, and says to keep squash among a ruleset's allowed merge methods on the integration branch) |
+| 14 | The template, and its first baseline (0.5.0, #144: `stage config` seeds the files; the owner fills `<name>`, `<email>`, `<signing key>` and `<model>`) | `template`, `session service` |
+| 15 | GitHub: `<owner>/<repo>` (one per repository; 0.5.0, #146: it prints the rulesets as `gh api -X POST` commands, [below](#the-printed-rulesets)) | `rulesets`, `tag ruleset`, `approving reviews`, `secrets`, `environments`, `interaction limits`, `workflow permissions`, `checks: write`, `integration branch`, `labels`; for the build's repository also `workflow writes` (0.4.0, #131: the step says which workflows may hold a write grant), `area branches` (0.3.0, #96: the step prints the area branches' ruleset, `refs/heads/` and `[areas] branch` with `{area}` as `*`, force pushes only) and `squash merges` (0.3.0, #100: the step prints `gh api -X PATCH repos/<owner>/<repo> -F allow_squash_merge=true`, and says to keep squash among a ruleset's allowed merge methods on the integration branch) |
 | 16 | Notifications | not checked: `doctor` cannot see a phone |
 | 17 | The runbook | not checked: the runbook is the owner's text |
 | 18 | The full check, then the first run | this is the check |
+
+<a id="the-printed-rulesets"></a>
+**The printed rulesets (0.5.0, #146).** Step 15 prints each ruleset as a command for the owner,
+never run by factoryctl:
+
+```sh
+gh api -X POST repos/<owner>/<repo>/rulesets --input - <<'EOF'
+{…one line of JSON…}
+EOF
+```
+
+The closing `EOF` is at the first column. On every repository: `<build>: main and integration
+branch` (pull request, the required checks with `integration_id` 15368, which is GitHub Actions; no
+force push; no deletion) and `<build>: tags, no bypass` (no creation, update or deletion of any
+tag); on the build's own repository also `<build>: area branches, no force push`. Each has an empty
+bypass list and enforcement `active`. A command fails when a ruleset of that name exists, and a
+private repository on GitHub's Free plan refuses rulesets. The step says so.
 
 **What the steps settle, decided with the owner (2026-11-26).**
 - **The reminder (decision 3)** that neither token may write Administration, Workflows, Secrets,
@@ -2131,13 +2197,12 @@ signing key); a test pins that every such block has one.
   prose says to give the admin a password (`sudo passwd <admin>`) and check the admin's group
   (`groups <admin>`); after `visudo -c`, to test `sudo -k; sudo true` in a new login. They are prose,
   not commands, so the container test's unattended run is unchanged.
-- **The first clone (decision 6, step 9)** uses a temporary copy of the repository's deploy key. The
-  build user makes it with `mktemp` (`0600`), `sudo cat` fills it, and it is removed after the clone.
-  No new exposure: every session already gets the same key, and a running session has its own
-  `/tmp`. GitHub's host keys come from `gh api meta`, never trusted on first use: the clone's
-  `GIT_SSH_COMMAND` carries `-o StrictHostKeyChecking=yes`, and `sudo -u <builder> test -s` on the
-  known-hosts file follows the `gh api meta` line, so an empty file (a failed `gh api meta`) stops
-  there instead of ending in a yes/no prompt.
+- **The first clone (decision 6, step 9)** uses a temporary copy of the repository's deploy key in
+  the build user's `~/.ssh`, removed after the clone. No new exposure: every session already gets
+  the same key, and a running session has its own `/tmp`. Since 0.5.0 (#143) [`init
+  checkouts`](#factoryctl-init-checkouts-build) does it; 0.4.0 printed the commands. GitHub's host
+  keys come from `https://api.github.com/meta`, never trusted on first use, and the clone's
+  `GIT_SSH_COMMAND` carries `-o StrictHostKeyChecking=yes`.
 - **The runbook (decision 7, step 17)**: `setup` prints the names the runbook must use (the base,
   integration and area branches, the issue title prefix, the four labels, and the rule that only the
   owner's comments are followed). A skeleton printed by `setup` is a later plan
@@ -2148,11 +2213,11 @@ signing key); a test pins that every such block has one.
   (`tests/container/README.md`).
 
 **Rulings made during the build (Decided, plan 4c build).**
-- **R4, the worktrees (step 9):** no deploy key clones the worktrees folder, so the step prints
-  `sudo -u <builder> mkdir -p <path>` for every checkout no deploy key clones, before the ACL lines,
-  since the default ACL needs an existing folder.
-- **R5, the owner's `gh` login (steps 8 and 9; **Decided**, the owner, 2026-11-26):** the owner's
-  REST calls and `gh api meta` need `gh` logged in as the owner in the admin's shell on the server
+- **R4, the worktrees (step 9):** no deploy key clones the worktrees folder, so it is made (`mkdir
+  -p` as the build user, since 0.5.0 by `init checkouts`) before the ACL commands, since the default
+  ACL needs an existing folder.
+- **R5, the owner's `gh` login (step 8, and step 9 until 0.4.0; **Decided**, the owner, 2026-11-26):** the owner's
+  REST calls need `gh` logged in as the owner in the admin's shell on the server
   (`gh auth login`), and the login stays there during setup, from step 8 to the last GitHub step,
   which ends with `gh auth logout --hostname github.com --user <owner-login>` (`--user` exists in
   the installed gh, checked 2026-11-26 with `gh auth logout --help`; it ends only the owner's login,
