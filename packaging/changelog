@@ -2,7 +2,8 @@ factoryctl (0.5.0-1) unstable; urgency=medium
 
   * Built in two plans (milestone 0.5.0). No config, unit, settings or
     template change: see "Upgrading from 0.4.0 to 0.5.0" in
-    /usr/share/doc/factoryctl/docs/08-distribution.md.
+    /usr/share/doc/factoryctl/docs/08-distribution.md. The tested Claude Code
+    version is unchanged: 2.1.330.
   * Upgrade, with no build running: sudo apt update && sudo apt install
     factoryctl, then sudo factoryctl doctor <build> for every installed build.
     apt brings two new dependencies, acl and curl.

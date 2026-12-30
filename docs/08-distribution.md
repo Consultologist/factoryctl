@@ -62,7 +62,8 @@ signing key: a project holds no key and no write access to it.
   `init units` and `init settings` find the units and the managed settings unchanged
   ([below](#upgrading-from-022-to-030)). A seventh installs 0.3.0 and an eighth 0.4.0, each with
   the same refusal and its server's files coming through unchanged, then what that upgrade asks
-  for ([below](#upgrading-from-040-to-050)). `tests/package/README.md` lists every row.
+  for ([0.3.0 to 0.4.0](#upgrading-from-030-to-040),
+  [0.4.0 to 0.5.0](#upgrading-from-040-to-050)). `tests/package/README.md` lists every row.
 
 ## Releases
 
@@ -768,17 +769,22 @@ guard` alone, so `init settings` again), a stop file holding `session after <are
 
 ### Upgrading from 0.4.0 to 0.5.0
 
-The config's format stays 3 and the tool's 1. **No config, unit, settings or template change is
-needed.** With **no build running** ([stop every build](#upgrading-stop-every-build-first)):
+The config's format stays 3 and the tool's 1, and the tested Claude Code version is unchanged
+(2.1.330). **No config, unit, settings or template change is needed.** With **no build running**
+([stop every build](#upgrading-stop-every-build-first)):
 
 1. `sudo apt update && sudo apt install factoryctl`. apt brings two new dependencies, `acl` (`init
    checkouts` sets ACLs) and `curl` (`stage config` and `init checkouts` read GitHub's host keys).
 2. `sudo factoryctl doctor <build>`, for every installed build: every row passes. The `template`
    row now reads the template's files, as the root step does at each session; a file the driver
-   user cannot read fails it.
+   user cannot read fails it. An existing template whose `.gitconfig` still holds `<name>`,
+   `<email>` or `<signing key>` fails the row and the root step. The row's message names the fix:
+   `factoryctl stage config <build>`, edit the staged copy, then `factoryctl accept config
+   <build>`.
 
-The package test's `upgrade_from_0_4_0` checks that the server's files come through unchanged, that
-`acl` and `curl` are installed, and that `init settings` and `init units` find nothing to write.
+The package test checks that the server's files come through unchanged (`upgrade_from_0_4_0`), that
+`acl` and `curl` are installed (`acl_curl_after_upgrade`), and that `init settings` and `init units`
+find nothing to write (`units_and_settings_unchanged`).
 
 **An existing template is untouched.** Only a new build's `stage config`, one with no template yet,
 seeds the files ([04](04-commands.md), #144); a build that has one gets it copied as before. An
