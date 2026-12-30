@@ -21,9 +21,12 @@ jobs:
       - run: cargo clippy --all-targets --features panic-test -- -D warnings
       # A second tested Claude Code version, the stub 0.0.0-test, only with this feature (0.4.0).
       - run: cargo clippy --all-targets --features test-versions -- -D warnings
+      # GitHub's meta read from a file, for the container, only with this feature (0.5.0).
+      - run: cargo clippy --all-targets --features test-github -- -D warnings
       - run: cargo test
       - run: cargo test --features panic-test
       - run: cargo test --features test-versions
+      - run: cargo test --features test-github
       # Only a release build is held to the guard's 5-second deadline.
       - run: cargo test --release --test guard_run
       - run: cargo test --release --test guard_run --features test-versions

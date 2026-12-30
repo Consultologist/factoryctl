@@ -1,5 +1,7 @@
 //! `setup` as a process. Relies on no such build being installed on the machine.
 
+mod common;
+
 use std::process::Command;
 
 fn run(args: &[&str]) -> std::process::Output {
@@ -92,4 +94,22 @@ fn setup_prints_the_ruleset_commands() {
         .count();
     assert_eq!(posts, 3, "{text}");
     assert_eq!(text.lines().filter(|l| *l == "EOF").count(), 3, "{text}");
+}
+
+/// The deploy keys moved to the config (0.5.0): the same ones, in the same order.
+#[test]
+fn deploy_keys_order_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build_declared(tmp.path());
+    let values = factoryctl::setup::Values::from_config(&cfg);
+    assert_eq!(values.deploy_keys, factoryctl::config::deploy_keys(&cfg));
+    let aliases: Vec<&str> = values
+        .deploy_keys
+        .iter()
+        .map(|k| k.alias.as_str())
+        .collect();
+    assert_eq!(
+        aliases,
+        ["blazor", "agents", "package-format", "provenance"]
+    );
 }

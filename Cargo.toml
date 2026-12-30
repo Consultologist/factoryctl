@@ -30,6 +30,9 @@ panic-test = []
 # Test-only (0.4.0, choice 4): a second tested Claude Code version, the stub `0.0.0-test`, so two
 # builds on two versions can be tested. Never a default feature, never in a release build.
 test-versions = []
+# Test-only (0.5.0): GitHub's meta is read from the file `FACTORYCTL_TEST_GITHUB_META` names,
+# for the container. Never a default feature, never in a release build.
+test-github = []
 
 [profile.release]
 # The guard must never fail open: a panic is caught and turned into a refusal,

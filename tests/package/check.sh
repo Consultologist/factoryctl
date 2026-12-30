@@ -568,6 +568,16 @@ if has "$vout" "tested with Claude Code " && has "$vout" '"tested_claude_codes"'
     pass no_test_version
 else fail no_test_version "$vout"; fi
 
+# no_test_github: the .deb is built without `test-github`, so its binary does not know the
+# variable that names a file to read GitHub's meta from
+gbin=$(mktemp)
+if dpkg-deb --fsys-tarfile "$deb" | tar -xO ./usr/bin/factoryctl >"$gbin" && [ -s "$gbin" ]; then
+    hits=$(grep -c FACTORYCTL_TEST_GITHUB_META "$gbin")
+    if [ "$hits" = 0 ]; then pass no_test_github
+    else fail no_test_github "the binary holds FACTORYCTL_TEST_GITHUB_META (grep -c: $hits)"; fi
+else fail no_test_github "no binary could be read out of $deb"; fi
+rm -f "$gbin"
+
 # group
 gid=$(getent group factoryctl-drivers | cut -d: -f3)
 if [ -n "$gid" ] && [ "$gid" -lt 1000 ]; then pass group; else fail group "gid '${gid}'"; fi
