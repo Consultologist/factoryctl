@@ -106,12 +106,17 @@ It follows that no sudo rule is added for `doctor`: `<admin>`'s own sudo is used
 **Read access for the driver:** the driver reads `<builder>`'s checkouts and worktrees for the
 tamper check, and never writes them. A POSIX ACL, set on the folder and as a default for new files.
 Since 0.5.0 `sudo factoryctl init checkouts <build>` clones the repositories and sets these itself
-([04](04-commands.md#factoryctl-init-checkouts-build)); what it sets:
+([04](04-commands.md#factoryctl-init-checkouts-build)). What it sets, shown for checkouts in
+`/home/<builder>/Projects`: search only (`x`) on the home and each folder above a checkout, then
+read, and read by default for new files, on each checkout itself (`<checkout>`: the build's own, the
+worktrees folder and each content repository's):
 
 ```bash
-sudo setfacl -m u:<driver>:x /home/<builder>
-sudo setfacl -R -m u:<driver>:rX /home/<builder>/Projects
-sudo setfacl -R -d -m u:<driver>:rX /home/<builder>/Projects
+sudo -u <builder> setfacl -P -m u:<driver>:x /home/<builder>
+sudo -u <builder> setfacl -P -m u:<driver>:x /home/<builder>/Projects
+# for each <checkout>:
+sudo -u <builder> setfacl -P -R -m u:<driver>:rX <checkout>
+sudo -u <builder> setfacl -P -R -d -m u:<driver>:rX <checkout>
 ```
 
 **Only the checkouts, not `~/.claude/` (checked 2026-11-21).** A file created with mode `0600`, or

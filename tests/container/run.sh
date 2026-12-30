@@ -4928,7 +4928,7 @@ check "S2. doctor m41: ✓ credential files (the root half), ✓ credentials fol
 
 
 for row in checkout 'checkout paths' 'checkout branch' remote tamper; do
-    check "init_checkouts_clones. doctor m41: ✓ $row" grep -qE "^  ✓ $row([: ]|\$)|^✓ $row([: ]|\$)" "$WORK/doctor-m41.out"
+    check "init_checkouts_clones. doctor m41: ✓ $row" grep -qE "^(  )?✓ $row(:|\$)" "$WORK/doctor-m41.out"
 done
 
 # S3: the driver user's read access: the ACLs init checkouts set.
