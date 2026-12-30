@@ -4885,7 +4885,7 @@ cloned_ok() {
         [ -z "$(in_c sh -c 'ls -A /home/b4c/.ssh')" ]
 }
 check "init_checkouts_clones. exit 0: both cloned as b4c, the build's own on main, each origin its key's alias, the worktrees folder made, no key or known_hosts left in ~/.ssh" cloned_ok
-check "init_checkouts_clones. every setfacl is run by b4c, the owner of the folder" \
+check "init_checkouts_clones. the plan shows every setfacl run by b4c, the owner of the folder, none by root (S3 checks the ACLs set)" \
     sh -c 'tr -d "\r" < "$1" | grep -qF "as b4c: setfacl -P -m u:d4c:x /home/b4c" && ! grep -qF "as root: setfacl" "$1"' _ "$WORK/checkouts-clone.out"
 
 # init_checkouts_again_matches: a second run clones nothing and leaves both.
