@@ -578,6 +578,12 @@ if dpkg-deb --fsys-tarfile "$deb" | tar -xO ./usr/bin/factoryctl >"$gbin" && [ -
 else fail no_test_github "no binary could be read out of $deb"; fi
 rm -f "$gbin"
 
+# depends_acl_curl: init checkouts sets ACLs (acl) and stage config and init checkouts read
+# GitHub's host keys (curl) (0.5.0)
+deps=$(dpkg-deb -f "$deb" Depends)
+if grep -qE '(^|, )acl(,|$)' <<<"$deps" && grep -qE '(^|, )curl(,|$)' <<<"$deps"; then pass depends_acl_curl
+else fail depends_acl_curl "$deps"; fi
+
 # group
 gid=$(getent group factoryctl-drivers | cut -d: -f3)
 if [ -n "$gid" ] && [ "$gid" -lt 1000 ]; then pass group; else fail group "gid '${gid}'"; fi
