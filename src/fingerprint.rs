@@ -20,7 +20,9 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::service::root_step::{check_template_claude_file, template_entry_refused};
+use crate::service::root_step::{
+    check_template_claude_file, check_template_gitconfig, template_entry_refused,
+};
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, open, openat, readlinkat};
 use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
@@ -988,9 +990,13 @@ impl Walker {
                         )),
                         // A file where none may be (after the secret check, whose message
                         // wins); Claude Code's settings in the template: only reviewed keys.
-                        Some(path) => match template_entry_refused(path, true, false)
-                            .map_or_else(|| check_template_claude_file(path, &bytes), Err)
-                        {
+                        Some(path) => match template_entry_refused(path, true, false).map_or_else(
+                            || {
+                                check_template_claude_file(path, &bytes)
+                                    .and_then(|()| check_template_gitconfig(path, &bytes))
+                            },
+                            Err,
+                        ) {
                             Ok(()) => self.record(key, entry),
                             Err(why) => self.fail(why),
                         },

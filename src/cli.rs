@@ -303,7 +303,7 @@ pub enum GrantMode {
 
 #[derive(Subcommand)]
 pub enum StageMode {
-    /// Copy the template of the build user's configuration into the state folder's home-next for editing; nothing is accepted until `accept config` (run as the driver user)
+    /// Copy the template of the build user's configuration into the state folder's home-next for editing (with no template yet, write the files of the build's config there, with placeholders to fill); nothing is accepted until `accept config` (run as the driver user)
     Config(BuildArg),
 }
 

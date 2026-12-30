@@ -388,41 +388,15 @@ pub fn template(v: &Values) -> Step {
     let mut lines = vec![
         text(&format!("As {d} (machinectl shell {d}@):", d = v.driver)),
         cmd(format!("factoryctl stage config {n}")),
-        text("That stages an empty copy when there is no template yet."),
+        text(
+            "With no template yet, that stages the files the template needs, written from this build's config: .gitconfig, .ssh/config, .ssh/known_hosts (GitHub's host keys from its API), .config/gh/config.yml, .claude.json (the checkout trusted) and .claude/settings.json.",
+        ),
         text(&format!(
-            "Fill the staged copy at {}, with no secret:",
-            v.staged
+            "Fill the staged copy at {}, with no secret: <name>, <email> and <signing key> in .gitconfig, and <model> in .claude/settings.json (the model alone; the root step refuses any other key and any env name; {}, \"The template and its checks\"). Each placeholder is refused until filled.",
+            v.staged,
+            doc("06-safety.md")
         )),
     ];
-    let mut rewrites = Vec::new();
-    for k in &v.deploy_keys {
-        let r = &k.repository;
-        rewrites.push(format!(
-            "url.\"git@{}:{r}\".insteadOf for https://github.com/{r}, git@github.com:{r} and ssh://git@github.com/{r}",
-            k.alias
-        ));
-    }
-    lines.push(text(&format!(
-        ".gitconfig: user.name, user.email, commit.gpgsign true, user.signingkey, and {}.",
-        rewrites.join("; ")
-    )));
-    let hosts: Vec<String> = v
-        .deploy_keys
-        .iter()
-        .map(|k| {
-            format!(
-                "Host {a}, HostName github.com, IdentityFile ~/.ssh/{a}, IdentitiesOnly yes",
-                a = k.alias
-            )
-        })
-        .collect();
-    lines.push(text(&format!(".ssh/config: {}.", hosts.join("; "))));
-    lines.push(text(".ssh/known_hosts: from gh api meta, as in step 9."));
-    lines.push(text(".config/gh/config.yml: git_protocol: ssh."));
-    lines.push(text(&format!(
-        ".claude/settings.json: the model alone (\"model\"); the root step refuses any other key and any env name ({}, \"The template and its checks\").",
-        doc("06-safety.md")
-    )));
     if !v.plugins.is_empty() {
         lines.push(text(&format!(
             "The plugins named by [guard] plugins, installed: {}.",
@@ -436,13 +410,6 @@ pub fn template(v: &Values) -> Step {
         "Playwright's browsers, if the build needs them: never in the template's env. A root-owned folder outside the home (for example /opt/ms-playwright, nothing in it writable by group or others), named by home.playwright_browsers_path in the build's config; the session's unit sets it as PLAYWRIGHT_BROWSERS_PATH, and doctor's playwright browsers row checks it. If the server can't download them, see {} (\"Playwright's browsers when the server cannot download them\").",
         doc("07-build-server.md")
     )));
-    // Sessions start in the area's worktree under <worktrees> since 0.4.0 (#121). The server test
-    // (fctest area 21, 2026-12-27, Claude Code 2.1.330) ran a -p session in a worktree that no
-    // entry trusted, so the worktrees folder needs none; the entry stays allowed
-    // (reference/claude-code-notes.md).
-    lines.push(text(
-        ".claude.json: with the checkout trusted, and nothing but hasCompletedOnboarding, projects.<checkout>.hasTrustDialogAccepted and, if you want it, projects.<worktrees>.hasTrustDialogAccepted (the root step refuses any other key). The area's worktree, where each session starts, needs no entry: a -p session ran there with none.",
-    ));
     lines.push(text("Then, still as the driver user:"));
     lines.push(cmd(format!("factoryctl accept config {n}")));
     lines.push(text(
@@ -710,16 +677,36 @@ mod tests {
         );
     }
 
+    /// The template step says what `stage config` writes and lists only what the owner fills
+    /// (#144).
+    #[test]
+    fn template_lists_only_what_the_owner_fills() {
+        let mut v = fixture_values();
+        v.plugins = Vec::new();
+        let s = template(&v);
+        assert!(has(&s, "stages the files the template needs"));
+        for part in ["<name>", "<email>", "<signing key>", "<model>"] {
+            assert!(has(&s, part), "{part}");
+        }
+        for part in [
+            "insteadOf",
+            "gh api meta",
+            "IdentityFile",
+            "git_protocol",
+            "plugin",
+        ] {
+            assert!(!has(&s, part), "{part}");
+        }
+        v.plugins = vec!["p@m".to_string()];
+        assert!(has(&template(&v), "installed: p@m."));
+    }
+
     #[test]
     fn template_names_staged_path_and_accept() {
         let v = fixture_values();
         let s = template(&v);
         assert!(has(&s, "factoryctl stage config m39"));
         assert!(has(&s, &v.staged));
-        assert!(has(
-            &s,
-            "url.\"git@blazor:Consultologist/Consultologist-Blazor\".insteadOf"
-        ));
         assert!(has(&s, "factoryctl accept config m39"));
     }
 

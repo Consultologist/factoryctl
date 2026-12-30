@@ -211,7 +211,12 @@ fn main() -> ExitCode {
         Some(Command::Stage {
             mode: StageMode::Config(b),
         }) => with_env(&b.build, |env| {
-            stage::config(env, &env.cfg.template_dir(), &mut std::io::stdout())
+            stage::config(
+                env,
+                &env.cfg.template_dir(),
+                &factoryctl::github::meta::fetch_meta,
+                &mut std::io::stdout(),
+            )
         }),
         Some(Command::Accept {
             mode: AcceptMode::ClaudeVersion(b),

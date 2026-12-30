@@ -2875,3 +2875,22 @@ fn raw_hashes_of_git_dir_configs() {
     .into();
     assert_eq!(raw, want);
 }
+
+/// `stage config`'s `.gitconfig` placeholders (#144): refused until filled.
+#[test]
+fn gitconfig_placeholders_refused_until_filled() {
+    let f = Fixture::new();
+    let gitconfig = f.template().join(".gitconfig");
+    fs::write(&gitconfig, "[user]\n\tname = <name>\n\temail = <email>\n").unwrap();
+    let e = joined(&f.errors());
+    assert!(
+        e.contains("~/.gitconfig") && e.contains("<name>") && e.contains("<email>"),
+        "{e}"
+    );
+    fs::write(
+        &gitconfig,
+        "[user]\n\tname = n\n\temail = e@example.invalid\n",
+    )
+    .unwrap();
+    f.collect();
+}

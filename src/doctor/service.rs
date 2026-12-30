@@ -8,7 +8,9 @@ use super::report::Report;
 use super::sys::Sys;
 use crate::claude_version;
 use crate::config::{BuildConfig, CREDENTIALS_MODE, DRIVERS_GROUP};
+use crate::fingerprint::collect_tree;
 use crate::service::home::{SYSTEM_TOOLS, check_tool_owned_by};
+use crate::service::root_step::named as listed;
 use crate::service::root_step::{check_browsers_folder, check_read_only_source};
 use crate::session_settings::{
     SETTINGS_ROOT, check_folders, other_entries, other_entries_message, read_file,
@@ -333,7 +335,22 @@ fn template(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         format!("the template {shown}{rest}")
     };
     match check_read_only_source(&real, sys.owner, sys.root) {
-        Ok(()) => r.pass("template", ""),
+        // The files too, by the checks the root step makes of them (a placeholder left in,
+        // #144, among them).
+        Ok(()) => match collect_tree(&real) {
+            Ok(_) => r.pass("template", ""),
+            Err(errors) => {
+                let b = &cfg.name;
+                r.fail(
+                    "template",
+                    &format!(
+                        "the template {shown}: {}. Correct it: factoryctl stage config {b}, edit \
+                         the staged copy, then factoryctl accept config {b}.",
+                        listed(&errors, "; ")
+                    ),
+                );
+            }
+        },
         Err(e) if e.ends_with("does not exist") => {
             let advice = missing_template_advice(sys, cfg);
             r.fail("template", &format!("{}. {advice}", named(e)))

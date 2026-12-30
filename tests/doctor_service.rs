@@ -1769,6 +1769,42 @@ fn builds_apart_row() {
     );
 }
 
+/// The `template` row checks what the root step checks of the template's files: a placeholder
+/// of `stage config`'s (#144, #57) fails it, naming it; filled, it passes.
+#[test]
+fn template_placeholders_fail_the_row() {
+    let gitconfig = "/etc/factoryctl/templates/m39/.gitconfig";
+    for placeholder in ["<name>", "<email>", "<signing key>"] {
+        let w = World::new();
+        w.file(
+            gitconfig,
+            &format!("[user]\n\tname = {placeholder}\n"),
+            0o644,
+        );
+        let (out, failed) = w.rows();
+        assert!(failed);
+        assert_fail(
+            &out,
+            "template",
+            &["~/.gitconfig", placeholder, "stage config m39"],
+        );
+    }
+    let w = World::new();
+    w.dir("/etc/factoryctl/templates/m39/.claude", 0o755);
+    w.file(
+        "/etc/factoryctl/templates/m39/.claude/settings.json",
+        "{\"model\":\"<model>\"}",
+        0o644,
+    );
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "template", &["still a placeholder"]);
+    let w = World::new();
+    w.file(gitconfig, "[user]\n\tname = n\n", 0o644);
+    let (out, _) = w.rows();
+    assert_pass(&out, "template");
+}
+
 #[test]
 fn template_missing_advice() {
     let state = |w: &World, f: &str| w.at(&format!("{}/m39/{f}", w.cfg.state.display()));

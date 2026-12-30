@@ -3,6 +3,7 @@
 mod common;
 
 use factoryctl::commands::accept::{self, Confirm, Staging};
+use factoryctl::commands::seed::seed;
 use factoryctl::commands::{Env, stage};
 use factoryctl::config::BuildConfig;
 use factoryctl::driver::ConfigMeta;
@@ -20,6 +21,13 @@ use time::format_description::well_known::Rfc3339;
 const DRIVER_UID: u32 = 1001;
 /// The bytes of the private key `accept_refuses_secret` stages: never printed, never logged.
 const KEY_BYTES: &str = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2g";
+
+/// GitHub's `meta`, with made-up keys of the real types.
+const META: &str =
+    r#"{"ssh_keys":["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5","ssh-rsa AAAAB3NzaC1yc2E="]}"#;
+/// What `known_hosts` makes of [`META`].
+const KNOWN_HOSTS: &str = "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\n\
+                           github.com ssh-rsa AAAAB3NzaC1yc2E=\n";
 
 struct Meta {
     current: u32,
@@ -105,8 +113,24 @@ impl Fx {
     /// `stage config`: its output, or its error.
     fn stage(&self) -> Result<String, String> {
         let mut out = Vec::new();
-        stage::config(&self.env(), &self.template(), &mut out)
-            .map(|()| String::from_utf8(out).unwrap())
+        stage::config(
+            &self.env(),
+            &self.template(),
+            &|| Ok(META.to_string()),
+            &mut out,
+        )
+        .map(|()| String::from_utf8(out).unwrap())
+    }
+    /// The staged files of a build with no template, filled in as the owner would.
+    fn fill(&self) {
+        let s = self.staged();
+        let git = fs::read_to_string(s.join(".gitconfig")).unwrap();
+        let git = git
+            .replace("<name>", "Example Builder")
+            .replace("<email>", "builder@example.invalid")
+            .replace("<signing key>", "0123456789ABCDEF");
+        fs::write(s.join(".gitconfig"), git).unwrap();
+        fs::write(s.join(".claude/settings.json"), "{\"model\":\"opus\"}\n").unwrap();
     }
     /// `accept config` answering `confirm`: the result, stdout and stderr.
     fn accept(&self, confirm: Confirm) -> (Result<(), String>, String, String) {
@@ -202,15 +226,244 @@ fn stage_refuses_existing_copy() {
     assert!(!fx.staged().join(".claude.json").exists());
 }
 
+/// fctest2's shape: one repository, no content repository.
+const ONE_REPO: &str = "Consultologist/fctest2-sandbox";
+
+/// The fixture with one repository (`one`: its content repositories dropped), loaded under `tmp`.
+fn seed_config(tmp: &Path, one: bool) -> BuildConfig {
+    let mut text = common::fixture_text(tmp);
+    if one {
+        let a = text.find("[content_repositories]").unwrap();
+        let b = text.find("[notify]").unwrap();
+        text.replace_range(a..b, "[content_repositories]\n\n");
+        text = text
+            .replace("Consultologist/Consultologist-Blazor", ONE_REPO)
+            .replace("deploy_key = \"blazor\"", "deploy_key = \"fctest2\"");
+    }
+    let dir = tmp.join("seed-etc");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("m39.toml"), text).unwrap();
+    factoryctl::config::load_build(&dir, "m39").unwrap()
+}
+
+fn texts(files: &[(PathBuf, String)]) -> Vec<(&str, &str)> {
+    files
+        .iter()
+        .map(|(p, t)| (p.to_str().unwrap(), t.as_str()))
+        .collect()
+}
+
 #[test]
-fn stage_without_template_creates_empty() {
+fn seed_files_exact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = seed_config(tmp.path(), true);
+    let files = seed(&cfg, KNOWN_HOSTS);
+    let claude_json = format!(
+        "{{\"hasCompletedOnboarding\":true,\"projects\":{{\"{}\":{{\"hasTrustDialogAccepted\":true}}}}}}\n",
+        cfg.checkout.display()
+    );
+    assert_eq!(
+        texts(&files),
+        [
+            (
+                ".gitconfig",
+                "[user]\n\tname = <name>\n\temail = <email>\n\tsigningkey = <signing key>\n\
+                 [commit]\n\tgpgsign = true\n\
+                 [url \"git@fctest2:Consultologist/fctest2-sandbox\"]\n\
+                 \tinsteadOf = https://github.com/Consultologist/fctest2-sandbox\n\
+                 \tinsteadOf = git@github.com:Consultologist/fctest2-sandbox\n\
+                 \tinsteadOf = ssh://git@github.com/Consultologist/fctest2-sandbox\n"
+            ),
+            (
+                ".ssh/config",
+                "Host fctest2\n\tHostName github.com\n\tIdentityFile ~/.ssh/fctest2\n\
+                 \tIdentitiesOnly yes\n"
+            ),
+            (".ssh/known_hosts", KNOWN_HOSTS),
+            (".config/gh/config.yml", "git_protocol: ssh\n"),
+            (".claude.json", claude_json.as_str()),
+            (".claude/settings.json", "{\"model\":\"<model>\"}\n"),
+        ]
+    );
+}
+
+#[test]
+fn seed_two_repositories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = seed_config(tmp.path(), false);
+    let files = seed(&cfg, KNOWN_HOSTS);
+    let files = texts(&files);
+    let text = |p: &str| files.iter().find(|(q, _)| *q == p).unwrap().1;
+    let git = text(".gitconfig");
+    let first = git
+        .find("[url \"git@blazor:Consultologist/Consultologist-Blazor\"]")
+        .unwrap();
+    let second = git
+        .find(
+            "[url \"git@agents:Consultologist/consultologist-agents\"]\n\
+             \tinsteadOf = https://github.com/Consultologist/consultologist-agents\n\
+             \tinsteadOf = git@github.com:Consultologist/consultologist-agents\n\
+             \tinsteadOf = ssh://git@github.com/Consultologist/consultologist-agents\n",
+        )
+        .unwrap();
+    assert!(first < second);
+    assert!(text(".ssh/config").contains(
+        "Host agents\n\tHostName github.com\n\tIdentityFile ~/.ssh/agents\n\tIdentitiesOnly yes\n"
+    ));
+}
+
+/// The fixture's build with no template, and without its plugins.
+fn without_template() -> Fx {
+    let mut fx = Fx::new();
+    fx.cfg.plugins.clear();
+    fs::remove_dir_all(fx.template()).unwrap();
+    fx
+}
+
+#[test]
+fn stage_seeds_when_no_template() {
+    let fx = without_template();
+    let out = fx.stage().unwrap();
+    let s = fx.staged();
+    for part in [
+        s.to_str().unwrap(),
+        "no template",
+        "<name>",
+        "<email>",
+        "<signing key>",
+        "<model>",
+        "factoryctl accept config m39",
+    ] {
+        assert!(out.contains(part), "{part:?}: {out}");
+    }
+    assert!(!out.contains("plugin"), "{out}");
+    assert_eq!(mode(&s), 0o700);
+    for dir in [".ssh", ".config", ".config/gh", ".claude"] {
+        assert_eq!(mode(&s.join(dir)), 0o755, "{dir}");
+    }
+    for (file, text) in seed(&fx.cfg, KNOWN_HOSTS) {
+        assert_eq!(mode(&s.join(&file)), 0o644, "{file:?}");
+        assert_eq!(fs::read_to_string(s.join(&file)).unwrap(), text, "{file:?}");
+    }
+    let mut names: Vec<_> = fs::read_dir(&fx.paths.dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["home-next", "logs"]);
+}
+
+#[test]
+fn stage_with_plugins_says_install_them() {
     let fx = Fx::new();
     fs::remove_dir_all(fx.template()).unwrap();
     let out = fx.stage().unwrap();
-    assert!(out.contains("no template"), "{out}");
-    assert!(out.contains("empty"), "{out}");
-    assert_eq!(mode(&fx.staged()), 0o700);
-    assert_eq!(fs::read_dir(fx.staged()).unwrap().count(), 0);
+    assert!(
+        out.contains("install the plugins superpowers@claude-plugins-official"),
+        "{out}"
+    );
+    assert!(out.contains("enabledPlugins"), "{out}");
+}
+
+#[test]
+fn stage_copies_existing_template_unchanged() {
+    let fx = Fx::new();
+    let called = std::cell::Cell::new(false);
+    let mut out = Vec::new();
+    stage::config(
+        &fx.env(),
+        &fx.template(),
+        &|| {
+            called.set(true);
+            Err("not to be read".to_string())
+        },
+        &mut out,
+    )
+    .unwrap();
+    assert!(!called.get());
+    assert!(!fx.staged().join(".ssh").exists());
+    assert_eq!(
+        content_hash(&normalised(&collect_tree(&fx.staged()).unwrap())),
+        content_hash(&normalised(&collect_tree(&fx.template()).unwrap()))
+    );
+}
+
+#[test]
+fn stage_meta_failure_stages_nothing() {
+    let fx = without_template();
+    let rows: [(&str, Result<&str, &str>); 2] = [
+        (
+            "unread",
+            Err("reading GitHub's host keys from its meta failed: no network"),
+        ),
+        ("odd", Ok("{}")),
+    ];
+    for (name, answer) in rows {
+        let mut out = Vec::new();
+        let e = stage::config(
+            &fx.env(),
+            &fx.template(),
+            &|| answer.map(str::to_string).map_err(str::to_string),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(e.contains("meta"), "{name}: {e}");
+        assert!(out.is_empty(), "{name}");
+        let left: Vec<_> = fs::read_dir(&fx.paths.dir)
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .filter(|n| n.contains("home-next"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(left, Vec::<String>::new(), "{name}");
+    }
+}
+
+/// The seed holds nothing the checks refuse: filled, it passes the fingerprint walk (secret
+/// check, git allow list) with the root step's template checks, and `accept config`.
+#[test]
+fn seeded_then_filled_passes_template_checks() {
+    let fx = without_template();
+    fx.stage().unwrap();
+    fx.fill();
+    collect_tree(&fx.staged()).unwrap();
+    let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
+    r.unwrap();
+    assert!(fx.request().unwrap().staged.is_some());
+}
+
+#[test]
+fn gitconfig_placeholder_refused() {
+    for placeholder in ["<name>", "<email>", "<signing key>"] {
+        let fx = without_template();
+        fx.stage().unwrap();
+        fx.fill();
+        fs::write(
+            fx.staged().join(".gitconfig"),
+            format!("[user]\n\tname = {placeholder}\n"),
+        )
+        .unwrap();
+        let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
+        let e = r.unwrap_err();
+        assert!(
+            e.contains("~/.gitconfig") && e.contains(placeholder),
+            "{placeholder}: {e}"
+        );
+        assert_eq!(fx.request(), None);
+    }
+}
+
+#[test]
+fn model_placeholder_still_refused() {
+    let fx = without_template();
+    fx.stage().unwrap();
+    fx.fill();
+    let settings = seed(&fx.cfg, KNOWN_HOSTS).pop().unwrap().1;
+    fs::write(fx.staged().join(".claude/settings.json"), settings).unwrap();
+    let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
+    let e = r.unwrap_err();
+    assert!(e.contains("\"model\" is still a placeholder"), "{e}");
 }
 
 // ---- accept config with a staged copy ----
@@ -281,6 +534,7 @@ fn accept_with_no_template_shows_everything_added() {
     let fx = Fx::new();
     fs::remove_dir_all(fx.template()).unwrap();
     fx.stage().unwrap();
+    fx.fill();
     fs::write(fx.staged().join(".claude.json"), "{}\n").unwrap();
     let (r, out, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     r.unwrap();
