@@ -16,9 +16,10 @@ use crate::config::{BuildConfig, DeployKey, check_accounts, deploy_keys};
 use crate::doctor::drop::drop_to;
 use crate::doctor::local::{head_branch_in, origin_url_in, remote_matches};
 use crate::doctor::sys::{
-    GroupEnd, Ran, Runner, SpawnFail, UserInfo, Users, UsersHomes, drain, spawn_within, wait_group,
+    GroupEnd, Interrupts, Ran, Runner, SpawnFail, UserInfo, Users, UsersHomes, drain, spawn_within,
+    wait_group_until,
 };
-use crate::fingerprint::{open_canonical_dir, open_dir, read_regular_in, without_userinfo};
+use crate::fingerprint::{list, open_canonical_dir, open_dir, read_regular_in, without_userinfo};
 use crate::service::escape_controls;
 use crate::setup::shell::shell_quote;
 use nix::fcntl::{OFlag, openat};
@@ -48,6 +49,8 @@ const NO_GIT_CONFIG: [(&str, &str); 2] = [
 ];
 /// The temporary `known_hosts` the clones use, in the build user's `~/.ssh`.
 const KNOWN_HOSTS: &str = "known_hosts.factoryctl-init";
+/// The start of the name of a deploy key's temporary copy in the build user's `~/.ssh`.
+const KEY_PREFIX: &str = "factoryctl-init-";
 /// The most a deploy key's file may hold.
 const MAX_KEY: u64 = 64 * 1024;
 /// How much of a child's output is kept.
@@ -96,6 +99,21 @@ pub trait AsUser {
         env: &[(&str, &str)],
         argv: &[&str],
     ) -> Result<Ran, String>;
+
+    /// [`AsUser::run`], ended early when `stop` gives a reason (a signal to factoryctl): the
+    /// command's process group is killed and the result is an error holding the reason. By
+    /// default `stop` is not asked while the command runs (a scripted command ends at once).
+    fn run_until(
+        &self,
+        user: &UserInfo,
+        groups: &[u32],
+        env: &[(&str, &str)],
+        argv: &[&str],
+        stop: &dyn Fn() -> Option<String>,
+    ) -> Result<Ran, String> {
+        let _ = stop;
+        self.run(user, groups, env, argv)
+    }
 }
 
 /// The whole environment of a command run as `user`: `HOME`, `USER`, `PATH=/usr/bin:/bin`,
@@ -112,7 +130,8 @@ pub fn child_env(user: &UserInfo, env: &[(&str, &str)]) -> Vec<(String, String)>
 
 /// [`AsUser`] for real: the program by its absolute path, the environment cleared and set to
 /// [`child_env`], run from `/` with stdin `/dev/null`, root's privileges dropped by
-/// [`drop_to`] (its own session, so its group is killed at `timeout`).
+/// [`drop_to`] (its own session, so its group is killed at `timeout`, or as soon as `stop`
+/// gives a reason).
 pub struct SystemAsUser {
     pub timeout: Duration,
 }
@@ -124,6 +143,17 @@ impl AsUser for SystemAsUser {
         groups: &[u32],
         env: &[(&str, &str)],
         argv: &[&str],
+    ) -> Result<Ran, String> {
+        self.run_until(user, groups, env, argv, &|| None)
+    }
+
+    fn run_until(
+        &self,
+        user: &UserInfo,
+        groups: &[u32],
+        env: &[(&str, &str)],
+        argv: &[&str],
+        stop: &dyn Fn() -> Option<String>,
     ) -> Result<Ran, String> {
         let Some((&prog, args)) = argv.split_first() else {
             return Err("no command to run".to_string());
@@ -158,7 +188,7 @@ impl AsUser for SystemAsUser {
         .into_iter()
         .flatten()
         .collect();
-        match wait_group(&mut child, start, self.timeout, readers) {
+        match wait_group_until(&mut child, start, self.timeout, readers, stop) {
             Ok(GroupEnd::Done(status, texts)) => {
                 let mut texts = texts.into_iter();
                 Ok(Ran {
@@ -171,6 +201,9 @@ impl AsUser for SystemAsUser {
                 "{prog} did not finish in {} s",
                 self.timeout.as_secs()
             )),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                Err(format!("{prog} was ended, with its process group, on {e}"))
+            }
             Err(e) => Err(format!("{prog}: {e}")),
         }
     }
@@ -541,9 +574,47 @@ fn look(base: &Path, cfg: &BuildConfig) -> Vec<(PathBuf, Existing)> {
         .collect()
 }
 
-/// The files root made in the build user's `~/.ssh`, removed on every path: by [`remove`]
-/// whose failures are reported, and by `drop` (a panic) as a last resort, each failure
-/// printed.
+/// What an earlier run that did not end (killed with `SIGKILL`, or the machine stopped) left in
+/// the build user's `~/.ssh` (`home` read under `base`, without following a link): its
+/// `known_hosts.factoryctl-init` and each `factoryctl-init-*` copy of a deploy key, each named
+/// with how to remove it. Nothing is removed here: what is not this run's is the admin's to
+/// remove. A `~/.ssh` that cannot be opened or listed names nothing here: the clone step's own
+/// check refuses it.
+fn leftover_files(base: &Path, home: &Path) -> Vec<String> {
+    let ssh = home.join(".ssh");
+    let Ok(dir) = open_canonical_dir(&under(base, &ssh)) else {
+        return Vec::new();
+    };
+    let Ok(names) = list(&dir) else {
+        return Vec::new();
+    };
+    names
+        .iter()
+        .filter_map(|n| {
+            let n = n.to_string_lossy();
+            let what = if n == KNOWN_HOSTS {
+                "GitHub's host keys"
+            } else if n.starts_with(KEY_PREFIX) {
+                "a copy of a deploy key"
+            } else {
+                return None;
+            };
+            let p = ssh.join(n.as_ref());
+            Some(escape_controls(&format!(
+                "{}: left by an earlier init checkouts that did not end ({what}). It is never \
+                 removed for you: remove it (sudo rm {}), then run this again.",
+                p.display(),
+                shell_quote(&p.to_string_lossy())
+            )))
+        })
+        .collect()
+}
+
+/// The files root made in the build user's `~/.ssh`, removed on every path the process lives
+/// through (a return, a panic, or `SIGINT`, `SIGTERM` or `SIGHUP`, which [`Interrupts`] turns
+/// into a return): by [`remove`] whose failures are reported, and by `drop` (a panic) as a last
+/// resort, each failure printed. A `SIGKILL` leaves them; the next run names them
+/// ([`leftover_files`]).
 ///
 /// [`remove`]: Leftovers::remove
 struct Leftovers {
@@ -737,8 +808,10 @@ pub fn init_checkouts_installed(
 /// `init checkouts <build>`: refuse a clash; look at every checkout (one that differs stops
 /// everything); show the plan and ask once; then clone each missing repository as the build
 /// user with its deploy key, make the other missing folders, set the driver user's ACLs, and
-/// name `doctor`. The key and `known_hosts` files are removed on every path. Root only: the
-/// caller checks it ([`super::init_main`]).
+/// name `doctor`. While it acts, `SIGINT`, `SIGTERM` and `SIGHUP` end the step running (its
+/// process group killed) and the command, which then exits 1 naming the signal; the key and
+/// `known_hosts` files are removed on every path but a `SIGKILL`, and one left from an earlier
+/// run stops the look, named. Root only: the caller checks it ([`super::init_main`]).
 #[allow(clippy::too_many_arguments)]
 pub fn init_checkouts(
     t: &Target,
@@ -761,6 +834,7 @@ pub fn init_checkouts(
             _ => None,
         })
         .collect();
+    problems.extend(leftover_files(t.base, &cfg.build_home));
     let acl_list = match acls(t, cfg, b.uid) {
         Ok(list) => list,
         Err(refused) => {
@@ -816,10 +890,27 @@ pub fn init_checkouts(
         dir: None,
         names: Vec::new(),
     };
+    // From here SIGINT, SIGTERM and SIGHUP do not end the process: the step running is ended,
+    // with its process group, and the temporary files are removed before the command stops.
+    let interrupts = Interrupts::block()?;
+    let stop = || interrupts.arrived();
     let result = act(
-        t, cfg, &b, &groups, &found, &acl_list, meta, as_user, root, &mut left,
+        t, cfg, &b, &groups, &found, &acl_list, meta, as_user, root, &mut left, &stop,
     );
     let not_removed = left.remove();
+    let signal = interrupts.arrived();
+    drop(interrupts);
+    let result = match (result, signal) {
+        (r, None) => r,
+        (Ok(()), Some(sig)) => Err(format!(
+            "factoryctl was stopped by {sig} after its last step: every step was done."
+        )),
+        (Err(e), Some(sig)) => Err(format!(
+            "factoryctl was stopped by {sig}: the step running was ended with its process \
+             group, and the temporary key and known_hosts files removed (any that could not be \
+             is named below).\n{e}"
+        )),
+    };
     let result = match (result, not_removed.is_empty()) {
         (r, true) => r,
         (Ok(()), false) => Err(not_removed.join("\n")),
@@ -843,7 +934,13 @@ fn act(
     as_user: &dyn AsUser,
     root: &dyn Runner,
     left: &mut Leftovers,
+    stop: &dyn Fn() -> Option<String>,
 ) -> Result<(), String> {
+    // A signal seen between two steps: the next is not started.
+    let halt = |next: String| match stop() {
+        Some(_) => Err(next),
+        None => Ok(()),
+    };
     let clones: Vec<DeployKey> = found
         .iter()
         .filter(|(_, s)| *s == Existing::Missing)
@@ -861,8 +958,9 @@ fn act(
         }
         let ssh = b.home.join(".ssh");
         let ssh_s = ssh.to_string_lossy().into_owned();
+        halt("Nothing was done.".to_string())?;
         if let Some(why) =
-            failure(as_user.run(b, groups, &[], &[MKDIR, "-p", "-m", "0700", &ssh_s]))
+            failure(as_user.run_until(b, groups, &[], &[MKDIR, "-p", "-m", "0700", &ssh_s], stop))
         {
             return Err(format!("mkdir -p -m 0700 {ssh_s} as {} {why}.", b.name));
         }
@@ -870,7 +968,11 @@ fn act(
         write_private(left, KNOWN_HOSTS, known.as_bytes(), b)?;
         let known_path = ssh.join(KNOWN_HOSTS);
         for (k, key) in clones.iter().zip(&keys) {
-            let name = format!("factoryctl-init-{}-{}", k.alias, random_hex()?);
+            halt(format!(
+                "The clone of {} into {} was not started; nothing from it on was done.",
+                k.repository, k.checkout
+            ))?;
+            let name = format!("{KEY_PREFIX}{}-{}", k.alias, random_hex()?);
             write_private(left, &name, key, b)?;
             let ssh_command = format!(
                 "ssh -F /dev/null -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o \
@@ -886,7 +988,7 @@ fn act(
             argv.extend([url.as_str(), k.checkout.as_str()]);
             let mut env = vec![("GIT_SSH_COMMAND", ssh_command.as_str())];
             env.extend(NO_GIT_CONFIG);
-            let cloned = as_user.run(b, groups, &env, &argv);
+            let cloned = as_user.run_until(b, groups, &env, &argv, stop);
             // The key is removed as soon as its clone ends.
             let removed = left.remove_one(&name);
             if let Some(why) = failure(cloned) {
@@ -904,6 +1006,11 @@ fn act(
             }
             removed?;
             let origin = format!("git@{}:{}.git", k.alias, k.repository);
+            halt(format!(
+                "{} was cloned, but its origin was not set to {origin}: run git -C {} remote \
+                 set-url origin {origin} as {} yourself; nothing after it was done.",
+                k.checkout, k.checkout, b.name
+            ))?;
             let set = [
                 GIT,
                 "-C",
@@ -913,7 +1020,7 @@ fn act(
                 "origin",
                 origin.as_str(),
             ];
-            if let Some(why) = failure(as_user.run(b, groups, &NO_GIT_CONFIG, &set)) {
+            if let Some(why) = failure(as_user.run_until(b, groups, &NO_GIT_CONFIG, &set, stop)) {
                 return Err(format!(
                     "git -C {} remote set-url origin {origin} as {} {why}. Run it yourself as \
                      {}; nothing after it was done.",
@@ -928,11 +1035,18 @@ fn act(
         .filter(|(p, s)| *s == Existing::Missing && key_of(cfg, p).is_none())
     {
         let ps = p.to_string_lossy().into_owned();
-        if let Some(why) = failure(as_user.run(b, groups, &[], &[MKDIR, "-p", &ps])) {
+        halt(format!(
+            "mkdir -p {ps} was not run; nothing from it on was done."
+        ))?;
+        if let Some(why) = failure(as_user.run_until(b, groups, &[], &[MKDIR, "-p", &ps], stop)) {
             return Err(format!("mkdir -p {ps} as {} {why}.", b.name));
         }
     }
     for acl in acl_list {
+        halt(format!(
+            "{} was not run. The ACLs from it on were not set.",
+            shown_command(&acl.argv)
+        ))?;
         // Looked at again just before: still there, and still the same owner's to set.
         let recursive = acl.argv.iter().any(|w| w == "-R");
         let now = setter(t, b.uid, &acl.path, recursive).and_then(|by| {
@@ -950,7 +1064,7 @@ fn act(
         }
         let words: Vec<&str> = acl.argv.iter().map(String::as_str).collect();
         let ran = match acl.by {
-            Setter::BuildUser => as_user.run(b, groups, &[], &words),
+            Setter::BuildUser => as_user.run_until(b, groups, &[], &words, stop),
             Setter::Root => root.run(&words),
         };
         if let Some(why) = failure(ran) {

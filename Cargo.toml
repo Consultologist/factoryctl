@@ -42,6 +42,9 @@ panic = "unwind"
 [dev-dependencies]
 clap_complete = "4"
 clap_mangen = "0.3"
+# The same crate with `pthread` too, for the tests only: `pthread_kill` sends a signal to the
+# test's own thread (init checkouts' signals, 0.5.0). No other crate.
+nix = { version = "0.30", features = ["user", "fs", "dir", "signal", "poll", "process", "socket", "event", "pthread"] }
 
 [package.metadata.deb]
 maintainer = "Consultologist <noreply@consultologist.ai>"

@@ -12,6 +12,8 @@ use factoryctl::init::checkouts::{
     AsUser, Existing, Setter, acl_folders, acls, child_env, existing, init_checkouts, plan, setter,
 };
 use factoryctl::init::install::{Confirm, Target};
+use nix::sys::pthread::{pthread_kill, pthread_self};
+use nix::sys::signal::{SigSet, Signal};
 use std::cell::RefCell;
 use std::fs;
 use std::io::Cursor;
@@ -74,6 +76,9 @@ struct Call {
 struct FakeAs {
     base: PathBuf,
     clone_code: i32,
+    /// A signal this thread sends itself while the command whose words end with the given one
+    /// runs, as Ctrl-C would during it.
+    signal_at: Option<(&'static str, Signal)>,
     calls: RefCell<Vec<Call>>,
     keys: RefCell<Vec<(String, String, u32)>>,
     known: RefCell<Vec<String>>,
@@ -84,6 +89,7 @@ impl FakeAs {
         FakeAs {
             base: base.to_path_buf(),
             clone_code: 0,
+            signal_at: None,
             calls: RefCell::default(),
             keys: RefCell::default(),
             known: RefCell::default(),
@@ -114,6 +120,12 @@ impl AsUser for FakeAs {
                 .collect(),
             argv: argv.iter().map(|a| a.to_string()).collect(),
         });
+        if let Some((last, sig)) = self.signal_at
+            && argv.last() == Some(&last)
+        {
+            // To this thread only: init checkouts blocks it here, so it waits to be read.
+            pthread_kill(pthread_self(), sig).unwrap();
+        }
         let ok = |code: i32, stderr: &str| {
             Ok(Ran {
                 code: Some(code),
@@ -598,6 +610,75 @@ fn key_file_removed_on_failure() {
     assert!(root.calls.borrow().is_empty());
 }
 
+/// A signal while the clone runs: the step after it is not started, the key and known_hosts
+/// copies are removed, the error names the signal, and the mask is as before.
+#[test]
+fn signal_during_clone_stops_and_removes_the_key() {
+    let f = fx(true);
+    let mut a = FakeAs::new(&f.base);
+    a.signal_at = Some((CHECKOUT, Signal::SIGINT));
+    let root = FakeRoot::default();
+    let before = SigSet::thread_get_mask().unwrap();
+    let e = run_yes(&f, &a, &root).result.unwrap_err();
+    assert!(e.contains("stopped by SIGINT"), "{e}");
+    assert!(e.contains("origin was not set"), "{e}");
+    assert_eq!(a.keys.borrow().len(), 1);
+    assert!(ssh_entries(&f).is_empty(), "{:?}", ssh_entries(&f));
+    assert!(!a.argvs().iter().any(|c| c.contains("set-url")));
+    assert!(!a.argvs().iter().any(|c| c.ends_with(WORKTREES)));
+    assert!(!a.argvs().iter().any(|c| c.contains("setfacl")));
+    assert!(root.calls.borrow().is_empty());
+    assert_eq!(SigSet::thread_get_mask().unwrap(), before);
+}
+
+/// A signal while a folder is made (after the clone): no ACL is set, and the error names the
+/// signal and what was not run.
+#[test]
+fn signal_during_mkdir_sets_no_acl() {
+    let f = fx(true);
+    let mut a = FakeAs::new(&f.base);
+    a.signal_at = Some((WORKTREES, Signal::SIGTERM));
+    let root = FakeRoot::default();
+    let e = run_yes(&f, &a, &root).result.unwrap_err();
+    assert!(e.contains("stopped by SIGTERM"), "{e}");
+    assert!(e.contains("ACLs from it on were not set"), "{e}");
+    assert!(ssh_entries(&f).is_empty(), "{:?}", ssh_entries(&f));
+    assert!(a.argvs().iter().any(|c| c.contains("set-url")));
+    assert!(!a.argvs().iter().any(|c| c.contains("setfacl")));
+    assert!(root.calls.borrow().is_empty());
+}
+
+/// A key copy left by an earlier run that did not end (a SIGKILL) is named before the question
+/// and kept, and nothing is done.
+#[test]
+fn leftover_key_named_and_kept() {
+    let f = fx(true);
+    let ssh = under(&f.base, "/home/builder/.ssh");
+    fs::create_dir_all(&ssh).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let old = "factoryctl-init-fctest2-0123456789abcdef";
+    fs::write(ssh.join(old), "OLD KEY\n").unwrap();
+    let a = FakeAs::new(&f.base);
+    let root = FakeRoot::default();
+    let o = run_yes(&f, &a, &root);
+    let e = o.result.unwrap_err();
+    assert!(
+        e.contains(&format!(
+            "/home/builder/.ssh/{old}: left by an earlier init checkouts"
+        )),
+        "{e}"
+    );
+    assert!(e.contains("a copy of a deploy key"), "{e}");
+    assert!(
+        e.contains(&format!("sudo rm /home/builder/.ssh/{old}")),
+        "{e}"
+    );
+    assert!(!o.out.contains("Go ahead?"), "{}", o.out);
+    assert_eq!(o.meta_calls, 0);
+    assert_eq!(fs::read_to_string(ssh.join(old)).unwrap(), "OLD KEY\n");
+    assert!(a.calls().is_empty() && root.calls.borrow().is_empty());
+}
+
 #[test]
 fn existing_matching_checkout_skipped() {
     let f = fx(true);
@@ -878,6 +959,8 @@ fn leftover_known_hosts_refused_and_kept() {
     let root = FakeRoot::default();
     let e = run_yes(&f, &a, &root).result.unwrap_err();
     assert!(e.contains("known_hosts.factoryctl-init"), "{e}");
+    // Named by the look, before the question.
+    assert!(e.contains("left by an earlier init checkouts"), "{e}");
     // Not ours, so not removed.
     assert_eq!(
         fs::read_to_string(ssh.join("known_hosts.factoryctl-init")).unwrap(),

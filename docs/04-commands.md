@@ -1745,11 +1745,14 @@ terminal. It loads the installed config (refusing a clash, like the other subcom
    origin is the deploy key's alias, the build's own on `base_branch`) is left as it is. One that
    differs stops everything before anything is done, naming the `doctor` row (`remote`, `checkout
    branch`, `checkout paths`): a checkout is never replaced. So does a folder above a checkout that
-   belongs to anyone but root or the build user.
+   belongs to anyone but root or the build user. So does a file an earlier run left in the build
+   user's `~/.ssh` (`known_hosts.factoryctl-init`, or a `factoryctl-init-*` copy of a deploy key):
+   it is named with the `sudo rm` that removes it, and kept.
 2. **Shows the plan and asks once** (`Go ahead? [y/N]`): each clone, each folder it makes, and every
    `setfacl` with who runs it. It looks again after the answer; a change stops it.
 3. **Clones each missing repository as the build user** with its deploy key (copied to a `0600` file
-   in the build user's `~/.ssh`, removed on every path), over SSH with GitHub's host keys from its
+   in the build user's `~/.ssh`, removed after its clone, and with the temporary `known_hosts` on
+   every failure), over SSH with GitHub's host keys from its
    API (never trusted on first use; `StrictHostKeyChecking=yes`), the build's own with `--branch
    <base_branch>`, then `git remote set-url origin git@<alias>:<repo>.git`. No git config of the
    build user's or the system's is read, and root never runs git.
@@ -1760,6 +1763,12 @@ terminal. It loads the installed config (refusing a clash, like the other subcom
    nothing; root runs only `-m u:<driver>:x` on a folder whose whole path is root's.
 6. Ends with `Next: sudo factoryctl doctor <build>`. A clone or `setfacl` that fails stops there,
    naming what was not done; a clone that fails or is killed may leave a partial folder to remove.
+
+From the answer on, `SIGINT` (Ctrl-C), `SIGTERM` and `SIGHUP` do not end `factoryctl` at once: the
+step running is ended with its process group, no later step is started, the key and `known_hosts`
+files are removed, and the command exits 1 naming the signal and what was not done. Only a
+`SIGKILL` of `factoryctl` itself (or the machine stopping) leaves them; the next run names them
+in step 1.
 
 ## `factoryctl add area|plan|protected <build>`
 
