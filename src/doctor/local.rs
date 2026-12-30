@@ -643,7 +643,13 @@ pub(crate) fn origin_url(real: &Path, shown: &str) -> Result<String, String> {
         Errno::ENOENT => format!("{shown} does not exist."),
         e => format!("{shown} cannot be read: {e}."),
     })?;
-    let bytes = crate::fingerprint::read_regular_in(&dir, "config", MAX_GIT_CONFIG).map_err(|e| {
+    origin_url_in(&dir, shown)
+}
+
+/// [`origin_url`] of the `.git` folder already opened as `dir` (opened without following a
+/// link): its `config` read relative to it, so no swap of a path can redirect the read.
+pub(crate) fn origin_url_in(dir: &std::os::fd::OwnedFd, shown: &str) -> Result<String, String> {
+    let bytes = crate::fingerprint::read_regular_in(dir, "config", MAX_GIT_CONFIG).map_err(|e| {
         if e.contains("ENOENT") || e.contains("No such file") {
             format!("{shown} does not exist.")
         } else if e.contains("ELOOP") || e.contains("symbolic links") {
@@ -748,7 +754,16 @@ pub(crate) fn head_branch(real: &Path, shown: &str) -> Result<Result<String, Str
         Errno::ENOENT => format!("{shown} does not exist."),
         e => format!("{shown} cannot be read: {e}."),
     })?;
-    let bytes = crate::fingerprint::read_regular_in(&dir, "HEAD", 4096).map_err(|e| {
+    head_branch_in(&dir, shown)
+}
+
+/// [`head_branch`] of the `.git` folder already opened as `dir` (opened without following a
+/// link): its `HEAD` read relative to it.
+pub(crate) fn head_branch_in(
+    dir: &std::os::fd::OwnedFd,
+    shown: &str,
+) -> Result<Result<String, String>, String> {
+    let bytes = crate::fingerprint::read_regular_in(dir, "HEAD", 4096).map_err(|e| {
         if e.contains("ENOENT") || e.contains("No such file") {
             format!("{shown} does not exist.")
         } else if e.contains("ELOOP") || e.contains("symbolic links") {
