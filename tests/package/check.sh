@@ -92,7 +92,7 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
     oldver=$(dpkg-deb -f "$old" Version)
     newver=$(dpkg-deb -f "$deb" Version)
     # The version, the status and the installed binary's hash (the hash tells two builds of
-    # one version apart, as when this branch's version was still 0.1.0).
+    # one version apart).
     binsum() { dpkg-deb --fsys-tarfile "$1" | tar -xO ./usr/bin/factoryctl | sha256sum | cut -c1-64; }
     want_old="$oldver ii  $(binsum "$old")"
     want_new="$newver ii  $(binsum "$deb")"
@@ -133,7 +133,7 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0
     refused_naming() {
         local pid=$1 sub=$2 b=$3 adv out msg rc=0
         adv=$b; [ "$b" = '?' ] && adv='<build>'
-        out=$(apt-get install -y --reinstall "$deb" 2>&1) || rc=$?
+        out=$(apt-get install -y "$deb" 2>&1) || rc=$?
         [ "$rc" -ne 0 ] || { echo "the upgrade worked: $out"; return 1; }
         [ "$(installed)" = "$want_old" ] || { echo "installed: $(installed)"; return 1; }
         dpkg --verify factoryctl || { echo "0.1.0's files changed"; return 1; }
