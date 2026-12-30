@@ -343,7 +343,9 @@ pub fn render(v: &Values, steps: &[Step], out: &mut dyn Write) -> std::io::Resul
                         text.push('\n');
                         in_block = true;
                     }
-                    text.push_str(&format!("      {c}\n"));
+                    // A here-document's end is found only at the first column (#146).
+                    let indent = if c == "EOF" { "" } else { "      " };
+                    text.push_str(&format!("{indent}{c}\n"));
                 }
             }
         }
@@ -832,8 +834,9 @@ mod tests {
         }
         // A placeholder: every `<…>` in the placeholders' form; in a filled-in one, only the
         // ones the admin is told to replace (`<admin>`, `<your address>`, `<file>`).
+        // No `<` or quote inside, so that a here-document's `<<'EOF'` is left as it is.
         let re = regex::Regex::new(if placeholder {
-            "<[^>]*>"
+            "<[^<>'\\n]*>"
         } else {
             "<[A-Za-z][A-Za-z -]*>"
         })
@@ -894,6 +897,8 @@ mod tests {
                 let mut named = false;
                 let mut last_as: Option<&str> = None;
                 let mut last_text = "";
+                // A here-document's lines are a command's input, not commands.
+                let mut in_document = false;
                 for l in &step.lines {
                     match l {
                         Line::Text(t) => {
@@ -903,7 +908,9 @@ mod tests {
                                 last_as = Some(t);
                             }
                         }
+                        Line::Command(c) if in_document => in_document = c != "EOF",
                         Line::Command(c) => {
+                            in_document = c.ends_with("<<'EOF'");
                             assert!(
                                 named || PREFIXES.iter().any(|p| c.starts_with(p)),
                                 "{}: {c}",

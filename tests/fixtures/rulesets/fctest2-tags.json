@@ -1,0 +1,1 @@
+{"bypass_actors":[],"conditions":{"ref_name":{"exclude":[],"include":["~ALL"]}},"enforcement":"active","name":"fctest2: tags, no bypass","rules":[{"type":"creation"},{"type":"update"},{"type":"deletion"}],"target":"tag"}

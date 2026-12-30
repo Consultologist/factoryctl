@@ -77,3 +77,19 @@ fn setup_without_build_lists_all_titles() {
         assert!(lines.any(|l| l == want), "{want}");
     }
 }
+
+/// The rulesets are printed as commands, each here-document ended at the first column so that a
+/// pasted block ends (#146).
+#[test]
+fn setup_prints_the_ruleset_commands() {
+    let out = run(&[]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let posts = text
+        .lines()
+        .filter(|l| {
+            l.trim_start() == "gh api -X POST repos/<owner>/<repo>/rulesets --input - <<'EOF'"
+        })
+        .count();
+    assert_eq!(posts, 3, "{text}");
+    assert_eq!(text.lines().filter(|l| *l == "EOF").count(), 3, "{text}");
+}

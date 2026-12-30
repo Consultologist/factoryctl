@@ -1,5 +1,7 @@
 //! Steps 15 to 18: GitHub per repository, notifications, the runbook, the full check.
 
+use serde_json::{Value, json};
+
 use super::{Check, Line, Notice, Step, Values};
 
 fn text(t: &str) -> Line {
@@ -28,16 +30,12 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
         text(
             "Interaction limits expire, so renew them before they end; a private repository refuses them, which is fine.",
         ),
+    ]);
+    lines.extend(ruleset_step_lines(v, repo, i == 0));
+    lines.extend([
         text(&format!(
-            "In the settings at https://github.com/{repo}/settings/rules, which no command here can set, so a session cannot write to the base or integration branch or to a tag:"
+            "Set these in the settings at https://github.com/{repo}/settings, which no command here does:"
         )),
-        text(&format!(
-            "- rulesets on {} and {}: a pull request, the required checks {}, force pushes and deletion blocked, no required approving reviews;",
-            v.base,
-            v.integration,
-            v.required_checks.join(", ")
-        )),
-        text("- a tag ruleset on all tags blocking creation, update and deletion, with no one in its bypass list, not the repository admin role or the owner either, since a write deploy key counts as the admin role (doctor sees the bypass list only with an admin's token, so check it here);"),
         text(&format!(
             "- secrets only in environments whose deployment rules are each {}, a tag pattern (the tag ruleset above keeps sessions from making tags), or {} with {} as the environment's only required reviewer;",
             v.base, v.integration, v.owner
@@ -48,13 +46,6 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
         )),
     ]);
     if i == 0 {
-        lines.insert(
-            lines.len() - 2,
-            text(&format!(
-                "- a branch ruleset on {} ([areas] branch with {{area}} as *), enforcement active, with no one in its bypass list, not the repository admin role or the owner either, since a write deploy key counts as the admin role (doctor sees the bypass list only with an admin's token, so check it here), blocking force pushes and nothing else: no deletion rule, so GitHub can delete a merged area's branch, and no required pull request or checks, so sessions can push;",
-                area_branches_pattern(&v.area_branch)
-            )),
-        );
         lines.push(text(&format!(
             "\"Automatically delete head branches\" may be on: GitHub deletes each area branch after the gate merges it, and nothing needs it afterwards; the deletion rule of the ruleset on {i} keeps {i} when it is merged into {}.",
             v.base,
@@ -114,6 +105,126 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
         lines,
         check: Check::Rows(rows),
     }
+}
+
+/// The rulesets of `repo` (#146), each as its name and the body `POST repos/<repo>/rulesets`
+/// takes: the base and integration branches, then all tags, then, for the build's own repository
+/// (`first`), the area branches (#96). No one is in a bypass list (#117). The `pull_request` rule
+/// sets only what factoryctl chooses; GitHub fills in its other settings.
+pub fn rulesets(v: &Values, _repo: &str, first: bool) -> Vec<(String, Value)> {
+    let branch = |name: &str| format!("refs/heads/{name}");
+    let ruleset = |what: &str, target: &str, include: Vec<String>, rules: Value| {
+        let name = format!("{}: {what}", v.build);
+        let body = json!({
+            "name": name,
+            "target": target,
+            "enforcement": "active",
+            "bypass_actors": [],
+            "conditions": {"ref_name": {"exclude": [], "include": include}},
+            "rules": rules,
+        });
+        (name, body)
+    };
+    // 15368 is GitHub Actions' app, so no one else's status passes a required check.
+    let checks: Vec<Value> = v
+        .required_checks
+        .iter()
+        .map(|c| json!({"context": c, "integration_id": 15368}))
+        .collect();
+    let mut all = vec![
+        ruleset(
+            "main and integration branch",
+            "branch",
+            vec![branch(&v.base), branch(&v.integration)],
+            json!([
+                {"type": "pull_request", "parameters": {
+                    "allowed_merge_methods": ["merge", "squash", "rebase"],
+                    "dismiss_stale_reviews_on_push": false,
+                    "require_code_owner_review": false,
+                    "require_last_push_approval": false,
+                    "required_approving_review_count": 0,
+                    "required_review_thread_resolution": false,
+                }},
+                {"type": "required_status_checks", "parameters": {
+                    "do_not_enforce_on_create": false,
+                    "required_status_checks": checks,
+                    "strict_required_status_checks_policy": false,
+                }},
+                {"type": "non_fast_forward"},
+                {"type": "deletion"},
+            ]),
+        ),
+        ruleset(
+            "tags, no bypass",
+            "tag",
+            vec!["~ALL".to_string()],
+            json!([{"type": "creation"}, {"type": "update"}, {"type": "deletion"}]),
+        ),
+    ];
+    if first {
+        all.push(ruleset(
+            "area branches, no force push",
+            "branch",
+            vec![area_branches_pattern(&v.area_branch)],
+            json!([{"type": "non_fast_forward"}]),
+        ));
+    }
+    all
+}
+
+/// The command that creates one ruleset, the body on one line in a here-document whose quoted
+/// word keeps every character of it as it is. `render` prints the `EOF` at the first column.
+fn ruleset_lines(repo: &str, name: &str, body: &Value) -> Vec<Line> {
+    vec![
+        text(&format!("The ruleset \"{name}\":")),
+        cmd(format!(
+            "gh api -X POST repos/{repo}/rulesets --input - <<'EOF'"
+        )),
+        // A `Value` prints as compact JSON, on one line, and cannot fail.
+        cmd(body.to_string()),
+        cmd("EOF".to_string()),
+    ]
+}
+
+/// What a step says of `repo`'s rulesets, and the commands that create them.
+fn ruleset_step_lines(v: &Values, repo: &str, first: bool) -> Vec<Line> {
+    let settings = format!("https://github.com/{repo}/settings/rules");
+    let mut lines = vec![
+        text(
+            "So that no session can write to the base or integration branch or to a tag, create these rulesets:",
+        ),
+        text(&format!(
+            "- each command fails if a ruleset of that name exists, so look at {settings} first;"
+        )),
+        text("- a private repository on GitHub's Free plan refuses rulesets;"),
+        text(
+            "- integration_id 15368 is GitHub Actions; change it if a required check comes from another app;",
+        ),
+        text(
+            "- each has an empty bypass list, and no one belongs in it, not the repository admin role or the owner either, since a write deploy key counts as the admin role (doctor sees the bypass list only with an admin's token, so check it there);",
+        ),
+    ];
+    if first {
+        lines.push(text(
+            "- the ruleset on the area branches ([areas] branch with {area} as *) blocks force pushes and nothing else: no deletion rule, so GitHub can delete a merged area's branch, and no required pull request or checks, so sessions can push;",
+        ));
+        lines.push(text(
+            "- doctor's rulesets, tag ruleset, area branches and approving reviews rows check them.",
+        ));
+    } else {
+        lines.push(text(&format!(
+            "- doctor's rulesets, tag ruleset and approving reviews rows read the build's repository only, so check these at {settings}."
+        )));
+    }
+    if !v.filled {
+        lines.push(text(
+            "Fill in the <...> values in these commands before you run them.",
+        ));
+    }
+    for (name, body) in rulesets(v, repo, first) {
+        lines.extend(ruleset_lines(&v.q(repo), &name, &body));
+    }
+    lines
 }
 
 /// The ruleset pattern of the area branches (#96): `refs/heads/` and `[areas] branch` with each
@@ -295,17 +406,14 @@ mod tests {
             v.area_branch = branch.to_string();
             let all = steps(&v);
             assert!(
-                has(
-                    &all[0],
-                    &format!(
-                        "- a branch ruleset on {pattern} ([areas] branch with {{area}} as *), enforcement active, with no one in its bypass list, not the repository admin role or the owner either, since a write deploy key counts as the admin role (doctor sees the bypass list only with an admin's token, so check it here), blocking force pushes and nothing else:"
-                    )
-                ),
+                has(&all[0], &format!("\"include\":[\"{pattern}\"]")),
                 "{branch}"
             );
+            assert!(has(&all[0], "blocks force pushes and nothing else"));
             assert!(matches!(&all[0].check, Check::Rows(r) if r.contains(&"area branches")));
             for s in &all[1..4] {
-                assert!(!has(s, "refs/heads/"), "{}", s.title);
+                assert!(!has(s, pattern), "{}", s.title);
+                assert!(!has(s, "area branches, no force push"), "{}", s.title);
                 assert!(!matches!(&s.check, Check::Rows(r) if r.contains(&"area branches")));
             }
         }
@@ -314,15 +422,15 @@ mod tests {
         assert!(has(&p[0], "refs/heads/<area-branch>"), "{:?}", p[0].lines);
     }
 
-    /// #117: no one may bypass the tag ruleset; the owner checks it, since doctor may not see it.
+    /// #117: no one may bypass a ruleset; the owner checks it, since doctor may not see it.
     #[test]
     fn github_step_says_who_may_bypass_the_tag_ruleset() {
         for s in steps(&fixture_values()).iter().take(4) {
             assert!(has(
                 s,
-                "with no one in its bypass list, not the repository admin role or the owner either, \
-                 since a write deploy key counts as the admin role (doctor sees the bypass list \
-                 only with an admin's token, so check it here)"
+                "not the repository admin role or the owner either, since a write deploy key \
+                 counts as the admin role (doctor sees the bypass list only with an admin's \
+                 token, so check it there)"
             ));
         }
     }
@@ -518,5 +626,261 @@ mod tests {
             !regex::Regex::new(r"step \d").unwrap().is_match(&all),
             "{all}"
         );
+    }
+
+    fn fctest2_values() -> Values {
+        let mut v = fixture_values();
+        v.build = "fctest2".to_string();
+        v.base = "main".to_string();
+        v.integration = "fctest2-build".to_string();
+        v.area_branch = "fctest2-area-{area}".to_string();
+        v.required_checks = vec!["test".to_string()];
+        v
+    }
+
+    /// Every key and value of `body` is in `fixture`, arrays element for element. The path of
+    /// each key only the fixture has is put in `extra`.
+    fn contained(body: &Value, fixture: &Value, path: &str, extra: &mut Vec<String>) -> bool {
+        match (body, fixture) {
+            (Value::Object(b), Value::Object(f)) => {
+                extra.extend(
+                    f.keys()
+                        .filter(|k| !b.contains_key(*k))
+                        .map(|k| format!("{path}.{k}")),
+                );
+                b.iter().all(|(k, x)| {
+                    f.get(k)
+                        .is_some_and(|y| contained(x, y, &format!("{path}.{k}"), extra))
+                })
+            }
+            (Value::Array(b), Value::Array(f)) => {
+                b.len() == f.len()
+                    && b.iter()
+                        .zip(f)
+                        .enumerate()
+                        .all(|(i, (x, y))| contained(x, y, &format!("{path}[{i}]"), extra))
+            }
+            _ => body == fixture,
+        }
+    }
+
+    /// The bodies are the rulesets of `Consultologist/fctest2-sandbox` as GitHub answered them
+    /// (read 2026-12-29), less the settings factoryctl never chose: a new one in an answer
+    /// fails here.
+    #[test]
+    fn rulesets_match_fctest2() {
+        let fixtures = [
+            include_str!("../../tests/fixtures/rulesets/fctest2-main-and-integration.json"),
+            include_str!("../../tests/fixtures/rulesets/fctest2-tags.json"),
+            include_str!("../../tests/fixtures/rulesets/fctest2-area-branches.json"),
+        ];
+        let made = rulesets(&fctest2_values(), "Consultologist/fctest2-sandbox", true);
+        assert_eq!(made.len(), fixtures.len());
+        let mut extra = Vec::new();
+        for ((name, body), fixture) in made.iter().zip(fixtures) {
+            let fixture: Value = serde_json::from_str(fixture).unwrap();
+            assert_eq!(body["name"], Value::from(name.as_str()));
+            let found = extra.len();
+            assert!(
+                contained(body, &fixture, name, &mut extra),
+                "{name}: {body} is not in {fixture}"
+            );
+            if !name.ends_with("integration branch") {
+                assert_eq!(extra.len(), found, "{extra:?}");
+            }
+        }
+        let p = "fctest2: main and integration branch.rules[0].parameters";
+        assert_eq!(
+            extra,
+            [
+                format!("{p}.dismissal_restriction"),
+                format!("{p}.require_extra_approval_for_unattributed_changes"),
+                format!("{p}.required_reviewers"),
+            ]
+        );
+    }
+
+    #[test]
+    fn content_repository_gets_two() {
+        let v = fixture_values();
+        let names: Vec<String> = rulesets(&v, "o/r", false)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            names,
+            ["m39: main and integration branch", "m39: tags, no bypass"]
+        );
+        let all = steps(&v);
+        let posts = |s: &Step| {
+            s.lines
+                .iter()
+                .filter(|l| matches!(l, Line::Command(c) if c.starts_with("gh api -X POST ")))
+                .count()
+        };
+        assert_eq!(posts(&all[0]), 3);
+        for s in &all[1..4] {
+            assert_eq!(posts(s), 2, "{}", s.title);
+        }
+    }
+
+    /// The body lines of a step: what follows each `<<'EOF'` command.
+    fn bodies(s: &Step) -> Vec<&str> {
+        s.lines
+            .windows(2)
+            .filter_map(|w| match w {
+                [Line::Command(c), Line::Command(body)] if c.ends_with("<<'EOF'") => {
+                    Some(body.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_body_one_line() {
+        let all = steps(&fixture_values());
+        let found = bodies(&all[0]);
+        assert_eq!(found.len(), 3);
+        for body in found {
+            assert!(!body.contains('\n'), "{body}");
+            assert!(serde_json::from_str::<Value>(body).is_ok(), "{body}");
+        }
+    }
+
+    #[test]
+    fn no_line_is_eof() {
+        let mut v = fixture_values();
+        v.required_checks = vec!["EOF".to_string(), "a\nEOF\nb".to_string()];
+        for body in bodies(&steps(&v)[0]) {
+            assert!(body.lines().all(|l| l.trim() != "EOF"), "{body}");
+        }
+    }
+
+    /// Runs the ruleset commands of the step as `render` prints them, indentation and all,
+    /// through `/bin/sh` with a stub `gh` first on `PATH`, and checks what the stub was given.
+    fn round_trip(v: &Values) {
+        let step = repository_step(v, &v.repositories[0], 0, v.repositories.len());
+        let mut out = Vec::new();
+        super::super::render(v, std::slice::from_ref(&step), &mut out).unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        let mut script = String::new();
+        let mut inside = false;
+        for line in printed.lines() {
+            inside |= line.trim_start().starts_with("gh api -X POST ");
+            if inside {
+                script.push_str(line);
+                script.push('\n');
+                inside = line != "EOF";
+            }
+        }
+        assert!(!inside, "a here-document with no end: {script}");
+        let dir = tempfile::tempdir().unwrap();
+        // The shell writes the stub itself: a file this process wrote could still be open in
+        // another test's fork when it is run (ETXTBSY).
+        let setup = "set -e\nmkdir bin\ncat > bin/gh <<'STUB'\n#!/bin/sh\n\
+                     n=1\nwhile [ -e args$n ]; do n=$((n+1)); done\n\
+                     printf '%s\\n' \"$@\" > args$n\ncat > stdin$n\nSTUB\n\
+                     chmod 755 bin/gh\nPATH=\"$PWD/bin:$PATH\"\n";
+        let run = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{setup}{script}"))
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        assert!(run.stderr.is_empty(), "{run:?}");
+        let repo = &v.repositories[0];
+        let made = rulesets(v, repo, true);
+        for (i, (_, body)) in made.iter().enumerate() {
+            let read = |f: &str| {
+                std::fs::read_to_string(dir.path().join(format!("{f}{}", i + 1))).unwrap()
+            };
+            assert_eq!(
+                read("args"),
+                format!("api\n-X\nPOST\nrepos/{repo}/rulesets\n--input\n-\n")
+            );
+            assert_eq!(
+                &serde_json::from_str::<Value>(&read("stdin")).unwrap(),
+                body
+            );
+        }
+        assert!(!dir.path().join(format!("args{}", made.len() + 1)).exists());
+    }
+
+    #[test]
+    fn printed_block_round_trips() {
+        round_trip(&fixture_values());
+    }
+
+    #[test]
+    fn quote_in_check_name_round_trips() {
+        let mut v = fixture_values();
+        v.required_checks = vec!["it's".to_string(), "$(x) `y` \\ \"z\"".to_string()];
+        assert!(has(&steps(&v)[0], "\"context\":\"it's\""));
+        round_trip(&v);
+    }
+
+    #[test]
+    fn notes_present() {
+        let v = fixture_values();
+        let all = steps(&v);
+        for note in [
+            "fails if a ruleset of that name exists, so look at \
+             https://github.com/Consultologist/Consultologist-Blazor/settings/rules first",
+            "a private repository on GitHub's Free plan refuses rulesets",
+            "integration_id 15368 is GitHub Actions; change it if a required check comes from \
+             another app",
+            "doctor's rulesets, tag ruleset, area branches and approving reviews rows check them",
+        ] {
+            assert!(has(&all[0], note), "{note}: {:?}", all[0].lines);
+        }
+        for s in &all[1..4] {
+            assert!(
+                has(s, "rows read the build's repository only"),
+                "{}",
+                s.title
+            );
+        }
+    }
+
+    #[test]
+    fn environments_and_workflow_rules_stay_prose() {
+        let all = steps(&fixture_values());
+        for needle in [
+            "- secrets only in environments",
+            "- no workflow on main granting checks: write or write-all.",
+        ] {
+            assert!(
+                all[0]
+                    .lines
+                    .iter()
+                    .any(|l| matches!(l, Line::Text(t) if t.starts_with(needle))),
+                "{needle}"
+            );
+        }
+        for l in &all[0].lines {
+            if let Line::Command(c) = l {
+                assert!(!c.contains("/environments"), "{c}");
+            }
+        }
+    }
+
+    #[test]
+    fn placeholders_print_placeholders() {
+        let all = steps(&Values::placeholders());
+        for needle in [
+            "gh api -X POST repos/<owner>/<repo>/rulesets --input - <<'EOF'",
+            "\"name\":\"<build>: main and integration branch\"",
+            "\"refs/heads/<base>\",\"refs/heads/<integration>\"",
+            "\"context\":\"<check>\"",
+            "refs/heads/<area-branch>",
+            "Fill in the <...> values in these commands before you run them.",
+        ] {
+            assert!(has(&all[0], needle), "{needle}: {:?}", all[0].lines);
+        }
+        for s in steps(&fixture_values()) {
+            assert!(!has(&s, "Fill in the <...>"), "{}", s.title);
+        }
     }
 }
