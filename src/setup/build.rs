@@ -84,7 +84,7 @@ fn credentials_step(v: &Values) -> Step {
         .any(|k| v.credentials.contains(&format!("ssh-{}", k.alias)))
     {
         lines.push(text(&format!(
-            "The gh api blocks below, and step 9's gh api meta, run in the admin's shell on this server, with gh logged in as {} first (gh auth login); the last GitHub step ends that login.",
+            "The gh api blocks below run in the admin's shell on this server, with gh logged in as {} first (gh auth login); the last GitHub step ends that login.",
             v.owner
         )));
     }
