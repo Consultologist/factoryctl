@@ -76,8 +76,9 @@ as_builder() { docker exec -u builder -w /home/builder "$NAME" sh -c "$1"; }
 as_driver() { docker exec -u driver -w /home/driver "$NAME" sh -c "$1"; }
 
 # ---------------------------------------------------------------------------------------------
-say "== building the release binary (with test-versions: the second build runs the stub 0.0.0-test)"
-cargo build --release --quiet --features test-versions --manifest-path "$REPO/Cargo.toml"
+say "== building the release binary (with test-versions: the second build runs the stub 0.0.0-test;"
+say "   with test-github: GitHub's meta is read from a file, for init checkouts and stage config)"
+cargo build --release --quiet --features test-versions,test-github --manifest-path "$REPO/Cargo.toml"
 
 CTX=$WORK/ctx
 mkdir -p "$CTX"
@@ -2336,7 +2337,7 @@ check "M2. run foreground with the source missing: refused (exit not 0), naming 
 
 # M3: a stale unit (0.1.0's, without the mount) with a valid file in the server's /etc/claude-code
 # is refused by the session's same-file check, and claude never runs; doctor fails units and warns
-# of the server's file. After init units and daemon-reload, the session runs.
+# of the server's file. After init units (which reloads systemd itself), the session runs.
 UNIT="/etc/systemd/system/factoryctl-session-m39@.service"
 as_root "cp '$UNIT' /root/unit.saved
     grep -v -e /etc/claude-code -e 'missing source stops the session' -e 'own Claude Code managed settings' /root/unit.saved > '$UNIT'
@@ -2360,6 +2361,20 @@ session m3-fixed
 check "M3. after init units: the session runs (ready, claude ran once)" \
     sh -c '[ "$1" = "factoryctl: ready" ] && [ "$2" = "$(($3 + 1))" ]' _ "$(first m3-fixed)" "$(runs)" "$r0"
 as_root 'rm -f /root/unit.saved'
+
+# init_units_reloads (0.5.0, #145): the socket, which systemd holds loaded, is changed by hand
+# without a reload, so it needs one (the control). init units writes it back and reloads itself.
+SOCKET_UNIT=factoryctl-session-m39.socket
+as_root "printf '# changed by hand\n' >> /etc/systemd/system/$SOCKET_UNIT"
+need_before=$(in_c systemctl show -p NeedDaemonReload "$SOCKET_UNIT")
+INIT_RC=0
+docker exec -i -w / "$NAME" script -qec 'factoryctl init units m39' /dev/null <<<"y" >"$WORK/units-reload.out" 2>&1 || INIT_RC=$?
+need_after=$(in_c systemctl show -p NeedDaemonReload "$SOCKET_UNIT")
+say "   $SOCKET_UNIT: before init units, $need_before; after it, $need_after"
+tr -d '\r' <"$WORK/units-reload.out" | sed 's/^/   | /'
+check "init_units_reloads. a changed, loaded unit needs a reload, and after init units (exit 0, 'Reloaded systemd') it does not" \
+    sh -c '[ "$1" = NeedDaemonReload=yes ] && [ "$2" = 0 ] && [ "$3" = NeedDaemonReload=no ] && grep -qF "Reloaded systemd (systemctl daemon-reload)." "$4"' \
+    _ "$need_before" "$INIT_RC" "$need_after" "$WORK/units-reload.out"
 
 # M4: the file replaced by init settings (here for a plugin added to the config) is what the next
 # session sees.
@@ -4824,14 +4839,28 @@ init_run accounts-m41-shared root accounts m41
 shared_rc=$INIT_RC
 as_root 'groupdel shared4c'
 check "A4. b4c in a shared group stops init accounts, naming the group" sh -c '[ "$1" = 1 ] && grep -q shared4c "$2"' _ "$shared_rc" "$WORK/accounts-m41-shared.out"
-as_root 'setpriv --reuid b4c --regid "$(id -g b4c)" --init-groups env HOME=/home/b4c sh -c "mkdir -p ~/Projects/m39 ~/Projects/Repo.x ~/Projects/worktrees"'
+# GitHub's stand-in for init checkouts and stage config: its repositories are on the container's ssh
+# server, which answers as github.com by an /etc/hosts line (removed after), and its meta is a file
+# holding that server's host key.
+as_root 'cp /etc/hosts /root/hosts.before; echo "127.0.0.1 github.com" >> /etc/hosts
+    for r in "m39 m41" "Repo.x Repo41.x"; do set -- $r; runuser -u git -- git clone -q --bare /home/git/example/$1.git /home/git/example/$2.git; done
+    printf "{\"ssh_keys\":[\"%s\"]}\n" "$(cut -d" " -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)" > /tmp/meta.json; chmod 0644 /tmp/meta.json'
+META=FACTORYCTL_TEST_GITHUB_META=/tmp/meta.json
+# checkouts <name> <answer>: init checkouts m41 as root at a terminal; output in $WORK/<name>.out
+checkouts() {
+    INIT_RC=0
+    docker exec -i -e "$META" -w / "$NAME" script -qec 'factoryctl init checkouts m41' /dev/null \
+        <<<"$2" >"$WORK/$1.out" 2>&1 || INIT_RC=$?
+    say "   $1: init checkouts m41 (at a terminal, answered $2, exit $INIT_RC):"
+    tr -d '\r' <"$WORK/$1.out" | sed 's/^/   | /'
+}
+b4c_git() { as_root "setpriv --reuid b4c --regid \$(id -g b4c) --init-groups env HOME=/home/b4c git $1"; }
 
-# The filled form: steps 10 (the managed settings) and 11 (the units) whole, step 8's first line, step 9's setfacl lines.
+# The filled form: steps 10 (the managed settings) and 11 (the units) whole, step 8's first line, step 9's one command.
 SETUP_M_RC=0
 docker exec -u driver -w / "$NAME" factoryctl setup m41 </dev/null >"$WORK/setup-m41.out" 2>&1 || SETUP_M_RC=$?
 say "   setup m41 (exit $SETUP_M_RC): $(grep -c '^[0-9]*\. ' "$WORK/setup-m41.out") steps"
 run_lines "step 'The credentials' (first line)" "$(setup_step "$WORK/setup-m41.out" "The credentials: tokens and keys" | head -n 1)"
-run_lines "step 'The checkouts' (setfacl lines)" "$(setup_step "$WORK/setup-m41.out" "The checkouts, and the driver user's read access" | grep '^sudo setfacl ' || true)"
 run_lines "step 'The managed settings'" "$(setup_step "$WORK/setup-m41.out" "The managed settings")"
 # The user-namespace check (sysctl line) is not run: the laptop's kernel, which the container
 # shares, has no such key, and it is one setting for the whole server (S4 prints it as not run).
@@ -4840,12 +4869,51 @@ run_lines "step 'The session units'" "$(setup_step "$WORK/setup-m41.out" "The se
 # What step 8's other lines would place (tokens and keys, made elsewhere): m39's files, as in I6.
 as_root "cp -a $CREDS/. /etc/factoryctl/credentials/m41/"
 
+# init_checkouts_clones (0.5.0, #143): step 9 is that one command, run here.
+step9=$(setup_step "$WORK/setup-m41.out" "The checkouts, and the driver user's read access")
+check "init_checkouts_clones. step 9 of setup m41 is the one command, sudo factoryctl init checkouts m41" \
+    [ "$step9" = "sudo factoryctl init checkouts m41" ]
+checkouts checkouts-clone y
+C41=/home/b4c/Projects/m39
+R41=/home/b4c/Projects/Repo.x
+cloned_ok() {
+    [ "$INIT_RC" = 0 ] &&
+        [ "$(b4c_git "-C $C41 remote get-url origin")" = git@github-m39:example/m41.git ] &&
+        [ "$(b4c_git "-C $R41 remote get-url origin")" = git@github-Repo.x:example/Repo41.x.git ] &&
+        [ "$(b4c_git "-C $C41 branch --show-current")" = main ] &&
+        [ "$(in_c stat -c %U "$C41/.git" "$R41/.git" /home/b4c/Projects/worktrees | tr '\n' ' ')" = "b4c b4c b4c " ] &&
+        [ -z "$(in_c sh -c 'ls -A /home/b4c/.ssh')" ]
+}
+check "init_checkouts_clones. exit 0: both cloned as b4c, the build's own on main, each origin its key's alias, the worktrees folder made, no key or known_hosts left in ~/.ssh" cloned_ok
+check "init_checkouts_clones. every setfacl is run by b4c, the owner of the folder" \
+    sh -c 'tr -d "\r" < "$1" | grep -qF "as b4c: setfacl -P -m u:d4c:x /home/b4c" && ! grep -qF "as root: setfacl" "$1"' _ "$WORK/checkouts-clone.out"
+
+# init_checkouts_again_matches: a second run clones nothing and leaves both.
+head_before=$(b4c_git "-C $C41 rev-parse HEAD")
+checkouts checkouts-again y
+check "init_checkouts_again_matches. a second run: exit 0, both checkouts match and are left as they are, nothing cloned" \
+    sh -c '[ "$1" = 0 ] && [ "$(tr -d "\r" < "$2" | grep -c "already cloned, matches; it is left as it is")" = 2 ] && ! grep -q "  clone " "$2" && [ "$3" = "$4" ]' \
+    _ "$INIT_RC" "$WORK/checkouts-again.out" "$head_before" "$(b4c_git "-C $C41 rev-parse HEAD")"
+
+# init_checkouts_https_differs: an origin that is not the alias stops everything, before asking.
+b4c_git "-C $C41 remote set-url origin https://github.com/example/m41.git"
+config_before=$(in_c sha256sum $C41/.git/config)
+checkouts checkouts-https y
+check "init_checkouts_https_differs. an https origin: exit 1, names remote and the https URL, asks nothing, nothing done" \
+    sh -c '[ "$1" = 1 ] && tr -d "\r" < "$2" | grep -qF "remote: remote.origin.url" && grep -qF "https://github.com/example/m41.git" "$2" && ! grep -qF "[y/N]" "$2" && grep -qF "nothing was done" "$2" && [ "$3" = "$4" ]' \
+    _ "$INIT_RC" "$WORK/checkouts-https.out" "$config_before" "$(in_c sha256sum $C41/.git/config)"
+b4c_git "-C $C41 remote set-url origin git@github-m39:example/m41.git"
+
 check "S1. setup and setup m41 exit 0, and every step run exits 0" \
     sh -c '[ "$1" = 0 ] && [ "$2" = 0 ] && [ "$3" = 0 ] && [ -z "$4" ]' _ "$SETUP_RC" "$SETUP_M_RC" "$config_rc" "$SETUP_FAILED"
 [ -z "$SETUP_FAILED" ] || say "   failed:$SETUP_FAILED"
 
-# S2: doctor m41's rows for what the steps made (root's doctor).
+# S2: doctor m41's rows for what the steps made (root's doctor). The tamper row reads the base
+# branch from GitHub: the stand-in gh answers it from the bare repository (the P rows' switch).
+as_root 'cp -p /usr/bin/gh /root/gh.now && cp -p /usr/local/lib/fake-gh/gh /usr/bin/gh && install -d /usr/local/lib/fake-gh/git && touch /usr/local/lib/fake-gh/git/on
+    setfacl -m u:d4c:x /home/git /home/git/example && setfacl -R -m u:d4c:rX /home/git/example/m41.git'
 as_root 'factoryctl doctor m41 2>&1' >"$WORK/doctor-m41.out" || true
+as_root 'cp -p /root/gh.now /usr/bin/gh && rm -f /root/gh.now /usr/local/lib/fake-gh/git/on; setfacl -b /home/git /home/git/example'
 sed 's/^/   | /' "$WORK/doctor-m41.out"
 for row in users passwords groups lingering 'cron and at'; do
     check "A3. doctor m41: ✓ $row" grep -qE "^✓ $row([: ]|\$)" "$WORK/doctor-m41.out"
@@ -4859,7 +4927,11 @@ check "S2. doctor m41: ✓ credential files (the root half), ✓ credentials fol
     sh -c "grep -qE '^✓ credential files' '$WORK/doctor-m41.out' && grep -qE '^✓ credentials folder' '$WORK/doctor-m41.out' && grep -qE '^✓ credentials( |\$)' '$WORK/doctor-m41.out'"
 
 
-# S3: the driver user's read access: the ACL lines.
+for row in checkout 'checkout paths' 'checkout branch' remote tamper; do
+    check "init_checkouts_clones. doctor m41: ✓ $row" grep -qE "^  ✓ $row([: ]|\$)|^✓ $row([: ]|\$)" "$WORK/doctor-m41.out"
+done
+
+# S3: the driver user's read access: the ACLs init checkouts set.
 acl_ok() {
     local dir out
     for dir in /home/b4c/Projects/m39 /home/b4c/Projects/Repo.x; do
@@ -4871,17 +4943,50 @@ acl_ok() {
 }
 check "S3. getfacl: each checkout holds user:d4c:r-x and default:user:d4c:r-x; the home user:d4c:--x" acl_ok
 
+# stage_seeds_then_accept_refuses_until_filled (0.5.0, #144): m41 has no template.
+STATE41=/home/d4c/.local/state/factoryctl/m41
+STAGE_RC=0
+docker exec -u d4c -e "$META" -w / "$NAME" factoryctl stage config m41 </dev/null >"$WORK/stage-m41.out" 2>&1 || STAGE_RC=$?
+say "   stage config m41 (exit $STAGE_RC):"
+sed 's/^/   | /' "$WORK/stage-m41.out"
+accept41() { # accept41 <name>: accept config m41 as d4c at a terminal, answered y
+    ACC_RC=0
+    docker exec -i -u d4c -w /home/d4c "$NAME" script -qec 'factoryctl accept config m41' /dev/null \
+        <<<y >"$WORK/$1.out" 2>&1 || ACC_RC=$?
+    say "   $1: accept config m41 (exit $ACC_RC):"
+    tr -d '\r' <"$WORK/$1.out" | sed 's/^/   | /'
+}
+seeded_ok() {
+    local f
+    [ "$STAGE_RC" = 0 ] || return 1
+    for f in .gitconfig .ssh/config .ssh/known_hosts .config/gh/config.yml .claude.json .claude/settings.json; do
+        in_c test -f "$STATE41/home-next/$f" || return 1
+    done
+    in_c grep -qF '<signing key>' "$STATE41/home-next/.gitconfig" &&
+        in_c grep -qF "$(cut -d' ' -f2 <<<"$(in_c cat /etc/ssh/ssh_host_ed25519_key.pub)")" "$STATE41/home-next/.ssh/known_hosts"
+}
+check "stage_seeds_then_accept_refuses_until_filled. stage config with no template: exit 0, the six seed files, the placeholders in them and the meta's host key" seeded_ok
+accept41 accept-unfilled
+check "stage_seeds_then_accept_refuses_until_filled. accept config on the unfilled copy: exit 1, names the placeholders and the model, writes no request" \
+    sh -c '[ "$1" = 1 ] && for p in "<name>" "<email>" "<signing key>" "\"model\" is still a placeholder"; do grep -qF -- "$p" "$2" || exit 1; done && ! docker exec "$3" test -e "$4/accept-config"' \
+    _ "$ACC_RC" "$WORK/accept-unfilled.out" "$NAME" "$STATE41"
+docker exec -u d4c "$NAME" sh -c "sed -i 's/<name>/Builder/; s/<email>/builder@example.invalid/; s/<signing key>/0123456789ABCDEF/' $STATE41/home-next/.gitconfig && sed -i 's/<model>/container-test/' $STATE41/home-next/.claude/settings.json"
+accept41 accept-filled
+check "stage_seeds_then_accept_refuses_until_filled. with the values filled, accept config answered y: exit 0 and the request written" \
+    sh -c '[ "$1" = 0 ] && docker exec -u d4c "$2" grep -q "^staged " "$3/accept-config"' _ "$ACC_RC" "$NAME" "$STATE41"
+
 # S4: what was not run, so the record shows what was not tested. The list is printed from the
 # same data the row checks it with: every step `setup m41` prints is either one this script ran
 # (whole or in part), made another way (the config, the accounts), or on the not-run list, and
 # nothing on the not-run list is missing from the output.
 RAN_STEPS=("Git ignores bare repositories" "The credentials: tokens and keys (the first line only)"
-    "The checkouts, and the driver user's read access (the ACL lines only)" "The managed settings"
-    "The session units" "SSH (the new-server branch, for m39, in S6)")
+    "The checkouts, and the driver user's read access (init checkouts)" "The managed settings"
+    "The session units" "The template, and its first baseline (stage and accept config)"
+    "SSH (the new-server branch, for m39, in S6)")
 # factoryctl's own settings: init tool ran at a terminal at the journal rows (J), for the server.
 MADE_ELSEWHERE=("The build's config" "The accounts" "factoryctl's own settings, and its journal")
 NOT_RUN_STEPS=("factoryctl itself" "The admin's sudo" "Claude Code, from Anthropic's apt package" "Caches and toolchains, root-owned"
-    "The template, and its first baseline" "GitHub: *" "Notifications" "The runbook"
+    "GitHub: *" "Notifications" "The runbook"
     "The full check, then the first run")
 say "   not run here (S4):"
 for step in "${NOT_RUN_STEPS[@]}"; do say "     - $step"; done
@@ -4914,14 +5019,16 @@ check "S4. every step of setup m41 is run, made another way or on the not-run li
 
 # The cleanup.
 as_root 'systemctl disable --now factoryctl-session-m41.socket; rm -f /etc/systemd/system/factoryctl-session-m41.socket "/etc/systemd/system/factoryctl-session-m41@.service"; systemctl daemon-reload
-    rm -rf /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/factoryctl/claude-code/m41 /tmp/m41.toml
+    rm -rf /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/factoryctl/claude-code/m41 /tmp/m41.toml /etc/factoryctl/templates/m41
+    cat /root/hosts.before > /etc/hosts; rm -f /root/hosts.before /tmp/meta.json
+    rm -rf /home/git/example/m41.git /home/git/example/Repo41.x.git
     loginctl disable-linger d4c; for u in b4c d4c; do loginctl terminate-user "$u" 2>/dev/null; systemctl stop "user@$(id -u "$u").service" "user-runtime-dir@$(id -u "$u").service" 2>/dev/null; done
     gpasswd -d d4c factoryctl-drivers >/dev/null 2>&1; groupdel shared4c 2>/dev/null; userdel -r d4c; userdel -r b4c
     for f in cron.deny at.deny; do if [ -e /root/$f.before ]; then cp -a /root/$f.before /etc/$f && rm -f /root/$f.before; else rm -f /etc/$f; fi; done
     if [ -e /root/gitconfig.before ]; then cp /root/gitconfig.before /etc/gitconfig; else rm -f /etc/gitconfig; fi
     rm -f /root/gitconfig.before'
 [ "$had_claude_code" = yes ] || as_root 'rm -rf /etc/claude-code'
-leftover=$(in_c sh -c 'ls /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/factoryctl/claude-code/m41 /etc/systemd/system/factoryctl-session-m41* 2>/dev/null; getent passwd b4c d4c; getent group b4c d4c; getent group factoryctl-drivers | grep -w d4c; grep -s "^b4c\$" /etc/cron.deny /etc/at.deny; systemctl list-unit-files "factoryctl-session-m41*" --no-legend; true')
+leftover=$(in_c sh -c 'grep github.com /etc/hosts; ls -d /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/factoryctl/claude-code/m41 /etc/systemd/system/factoryctl-session-m41* 2>/dev/null; getent passwd b4c d4c; getent group b4c d4c; getent group factoryctl-drivers | grep -w d4c; grep -s "^b4c\$" /etc/cron.deny /etc/at.deny; systemctl list-unit-files "factoryctl-session-m41*" --no-legend; true')
 gitconfig_now=$(in_c sh -c 'cat /etc/gitconfig 2>/dev/null | sha256sum')
 M39_OK_AFTER=$(doctor_ok_lines)
 say "   left over: [$leftover]"
