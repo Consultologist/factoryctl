@@ -40,6 +40,7 @@ fn every_subcommand_has_a_page() {
     }
     assert!(names.contains(&"factoryctl-stop-abort.1".to_string()));
     assert!(names.contains(&"factoryctl-init-config.1".to_string()));
+    assert!(names.contains(&"factoryctl-init-checkouts.1".to_string()));
     for mode in ["area", "plan", "protected"] {
         assert!(
             names.contains(&format!("factoryctl-add-{mode}.1")),

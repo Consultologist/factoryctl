@@ -113,3 +113,38 @@ fn deploy_keys_order_unchanged() {
         ["blazor", "agents", "package-format", "provenance"]
     );
 }
+
+/// Step 9 is one command (0.5.0, #143): `init checkouts`, no clone, key or ACL line of its own.
+#[test]
+fn checkouts_step_is_one_command() {
+    let out = run(&[]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let step: Vec<&str> = text
+        .lines()
+        .skip_while(|l| *l != "9. The checkouts, and the driver user's read access")
+        .take_while(|l| !l.starts_with("10. "))
+        .collect();
+    assert!(!step.is_empty(), "{text}");
+    let commands: Vec<&str> = step
+        .iter()
+        .filter(|l| l.starts_with("      "))
+        .map(|l| l.trim())
+        .collect();
+    assert_eq!(
+        commands,
+        ["sudo factoryctl init checkouts <build>"],
+        "{step:?}"
+    );
+    let all = step.join("\n");
+    assert!(
+        all.contains("never trusts a host key on first use"),
+        "{all}"
+    );
+    assert!(
+        all.contains("checkout, checkout paths, checkout branch, remote, tamper."),
+        "{all}"
+    );
+    for gone in ["git clone", "setfacl", "known_hosts", "mktemp"] {
+        assert!(!all.contains(gone), "{gone}: {all}");
+    }
+}

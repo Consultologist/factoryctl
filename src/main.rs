@@ -139,6 +139,14 @@ fn main() -> ExitCode {
             );
         }
         Some(Command::Init {
+            cmd: InitCommand::Checkouts(a),
+        }) => {
+            return factoryctl::init::init_main(
+                factoryctl::init::InitCommand::Checkouts { build: a.build },
+                choice,
+            );
+        }
+        Some(Command::Init {
             cmd: InitCommand::Settings(a),
         }) => {
             return factoryctl::init::init_main(

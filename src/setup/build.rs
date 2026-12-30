@@ -1,12 +1,11 @@
 //! factoryctl's own steps of a build: the config (step 2), then steps 8 to 11 and the template.
 
-use super::{Check, DeployKey, Line, Step, Values, doc, shell_quote};
+use super::{Check, DeployKey, Line, Step, Values, doc};
 use crate::config::CREDENTIALS_ROOT;
 use crate::doctor::probe::socket_unit;
 use crate::init::credentials::source;
 use crate::session_settings::{SESSION_DIR, SETTINGS_FILE, SETTINGS_ROOT};
 use crate::units::credential_file;
-use std::path::Path;
 
 fn text(t: &str) -> Line {
     Line::Text(t.to_string())
@@ -190,125 +189,27 @@ fn credentials_step(v: &Values) -> Step {
     }
 }
 
-/// The folders `setfacl -m u:D:x` goes on: `home`, then every folder between it and each
-/// checkout's parent, each once, in path order. Placeholders give `home` alone.
-fn acl_folders(v: &Values) -> Vec<String> {
-    let mut folders = vec![v.home.clone()];
-    if !v.filled {
-        return folders;
-    }
-    let home = Path::new(&v.home);
-    for c in &v.checkouts {
-        let Some(parent) = Path::new(c).parent() else {
-            continue;
-        };
-        let mut cur = if parent.starts_with(home) {
-            home.to_path_buf()
-        } else {
-            Path::new("/").to_path_buf()
-        };
-        let rest = parent.strip_prefix(&cur).unwrap_or(parent).to_path_buf();
-        for comp in rest.components() {
-            cur.push(comp);
-            let f = cur.to_string_lossy().into_owned();
-            if !folders.contains(&f) {
-                folders.push(f);
-            }
-        }
-    }
-    folders
-}
-
+/// Step 9 is one command (0.5.0, #143): `init checkouts` clones, makes the folders and sets the
+/// ACLs this step printed in 0.4.0.
 fn checkouts_step(v: &Values) -> Step {
-    let b = v.q(&v.builder);
-    let known = format!("{}/.ssh/known_hosts.setup", v.home);
-    let known_q = v.q(&known);
-    let ssh_dir = v.q(&format!("{}/.ssh", v.home));
-    let mut lines = vec![
-        text("As the admin, back in your own shell (exit the driver's shell first):"),
-        text(
-            "GitHub's host keys come from GitHub's API, never trusted on first use; make the .ssh folder first if it is missing.",
-        ),
-        text("gh api meta needs gh logged in as the owner, as in step 8."),
-        cmd(format!("sudo -u {b} mkdir -p -m 0700 {ssh_dir}")),
-        cmd(format!(
-            "{{ gh api meta --jq '.ssh_keys[] | \"github.com \" + .' || {{ echo \"gh api meta failed: log gh in as the owner first\" >&2; false; }}; }} | sudo -u {b} tee {known_q} >/dev/null"
-        )),
-        cmd(format!("sudo -u {b} test -s {known_q}")),
-        text(
-            "Each checkout is cloned as the build user with its own deploy key, copied to a temporary file and removed; its origin is then set to the key's alias, as doctor's remote row expects.",
-        ),
-    ];
-    // A path with a quote or a space needs its own quoting inside the command string git runs.
-    let plain = !v.filled || shell_quote(&known) == known;
-    for k in &v.deploy_keys {
-        lines.push(cmd(format!("key=$(sudo -u {b} mktemp)")));
-        lines.push(cmd(format!(
-            "sudo cat {} | sudo -u {b} tee \"$key\" >/dev/null",
-            cred_path(v, &format!("ssh-{}", k.alias))
-        )));
-        let ssh_cmd = if plain {
-            format!(
-                "GIT_SSH_COMMAND=\"ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={known}\""
-            )
-        } else {
-            format!(
-                "GIT_SSH_COMMAND='ssh -i '\"$key\"' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='{}",
-                shell_quote(&known_q)
-            )
-        };
-        // The build's own checkout is cloned on the base branch, whatever the remote's default is.
-        let branch = if v.repositories.first() == Some(&k.repository) {
-            format!("--branch {} ", v.q(&v.base))
-        } else {
-            String::new()
-        };
-        lines.push(cmd(format!(
-            "sudo -u {b} env {ssh_cmd} git clone {branch}git@github.com:{}.git {}",
-            v.q(&k.repository),
-            v.q(&k.checkout)
-        )));
-        lines.push(cmd(format!(
-            "sudo -u {b} git -C {} remote set-url origin {}",
-            v.q(&k.checkout),
-            v.q(&format!("git@{}:{}.git", k.alias, k.repository))
-        )));
-        lines.push(cmd(format!("sudo -u {b} rm \"$key\"")));
-    }
-    lines.push(cmd(format!("sudo -u {b} rm {known_q}")));
-    let mkdirs: Vec<&String> = v
-        .checkouts
-        .iter()
-        .filter(|c| !v.deploy_keys.iter().any(|k| &k.checkout == *c))
-        .collect();
-    if !mkdirs.is_empty() {
-        lines.push(text(
-            "No deploy key clones these folders, so make them first.",
-        ));
-        for c in mkdirs {
-            lines.push(cmd(format!("sudo -u {b} mkdir -p {}", v.q(c))));
-        }
-    }
-    lines.push(text(
-        "The driver user reads the checkouts to check them: search on each folder above them, read on the checkouts.",
-    ));
-    let acl = v.q(&format!("u:{}:x", v.driver));
-    for f in acl_folders(v) {
-        lines.push(cmd(format!("sudo setfacl -m {acl} {}", v.q(&f))));
-    }
-    let rx = v.q(&format!("u:{}:rX", v.driver));
-    for c in &v.checkouts {
-        let c = v.q(c);
-        lines.push(cmd(format!("sudo setfacl -R -m {rx} {c}")));
-        lines.push(cmd(format!("sudo setfacl -R -d -m {rx} {c}")));
-    }
+    let n = v.q(&v.build);
     Step {
         title: "The checkouts, and the driver user's read access".to_string(),
-        lines,
+        lines: vec![
+            text("As the admin, back in your own shell (exit the driver's shell first):"),
+            text(
+                "It clones each repository as the build user with its deploy key, sets its origin to the key's host alias, makes the folders no key clones, and gives the driver user read access to the checkouts. A checkout already there is left as it is when it matches; one that differs stops it before any change.",
+            ),
+            text(
+                "It reads GitHub's host keys from GitHub's API (https://api.github.com/meta), and never trusts a host key on first use.",
+            ),
+            cmd(format!("sudo factoryctl init checkouts {n}")),
+        ],
         check: Check::Rows(vec![
             "checkout",
             "checkout paths",
             "checkout branch",
+            "remote",
             "tamper",
         ]),
     }
@@ -534,15 +435,6 @@ mod tests {
     }
 
     #[test]
-    fn clone_per_deploy_key() {
-        let s = step9(&fixture_values());
-        assert!(has(
-            &s,
-            "git clone git@github.com:Consultologist/consultologist-agents.git /home/builder/Projects/consultologist-agents"
-        ));
-    }
-
-    #[test]
     fn units_step_checks_user_namespaces() {
         for v in [fixture_values(), Values::placeholders()] {
             let s = before_caches(&v).remove(3);
@@ -608,73 +500,12 @@ mod tests {
     }
 
     #[test]
-    fn acl_for_each_checkout() {
-        let v = fixture_values();
-        let s = step9(&v);
-        let cmds = commands(&s);
-        for c in &v.checkouts {
-            assert!(cmds.contains(&format!("sudo setfacl -R -m u:driver:rX {c}").as_str()));
-            assert!(cmds.contains(&format!("sudo setfacl -R -d -m u:driver:rX {c}").as_str()));
-        }
-        // The fixture has five checkouts (the build's, its worktrees, three content
-        // repositories): five recursive lines and five default lines, none more, none fewer.
-        assert_eq!(v.checkouts.len(), 5, "{:?}", v.checkouts);
-        let with = |p: &str| cmds.iter().filter(|c| c.starts_with(p)).count();
-        assert_eq!(with("sudo setfacl -R -m "), 5, "{cmds:?}");
-        assert_eq!(with("sudo setfacl -R -d -m "), 5, "{cmds:?}");
-        let once = |l: &str| cmds.iter().filter(|c| **c == l).count();
-        assert_eq!(once("sudo setfacl -m u:driver:x /home/builder"), 1);
-        assert_eq!(once("sudo setfacl -m u:driver:x /home/builder/Projects"), 1);
-    }
-
-    #[test]
-    fn mkdir_for_uncloned_checkouts_only() {
-        let v = fixture_values();
-        let s = step9(&v);
-        let cmds = commands(&s);
-        let pos = |l: &str| cmds.iter().position(|c| *c == l).unwrap();
-        let mk = pos("sudo -u builder mkdir -p /home/builder/Projects/worktrees");
-        assert!(mk < pos("sudo setfacl -R -m u:driver:rX /home/builder/Projects/worktrees"));
-        let mkdirs: Vec<&&str> = cmds
-            .iter()
-            .filter(|c| c.contains("mkdir -p") && !c.contains(".ssh"))
-            .collect();
-        assert_eq!(mkdirs.len(), 1, "{mkdirs:?}");
-    }
-
-    #[test]
     fn gh_login_precondition_named() {
         let v = fixture_values();
         assert!(has(
             &step8(&v),
             "with gh logged in as owner first (gh auth login); the last GitHub step ends that login"
         ));
-        assert!(has(&step9(&v), "gh api meta needs gh logged in"));
-    }
-
-    #[test]
-    fn acl_quotes_a_space() {
-        let mut v = fixture_values();
-        v.checkouts.push("/home/builder/My Projects/x".to_string());
-        let s = step9(&v);
-        let cmds = commands(&s);
-        assert!(cmds.contains(&"sudo setfacl -R -m u:driver:rX '/home/builder/My Projects/x'"));
-        assert!(cmds.contains(&"sudo setfacl -m u:driver:x '/home/builder/My Projects'"));
-    }
-
-    #[test]
-    fn acl_outside_home_walks_from_root() {
-        let mut v = fixture_values();
-        v.checkouts = vec!["/srv/build/x".to_string()];
-        let cmds: Vec<String> = commands(&step9(&v)).iter().map(|c| c.to_string()).collect();
-        let pos = |l: &str| cmds.iter().position(|c| c == l).unwrap();
-        assert!(
-            pos("sudo setfacl -m u:driver:x /home/builder")
-                < pos("sudo setfacl -m u:driver:x /srv")
-        );
-        assert!(
-            pos("sudo setfacl -m u:driver:x /srv") < pos("sudo setfacl -m u:driver:x /srv/build")
-        );
     }
 
     /// The template step says what `stage config` writes and lists only what the owner fills
@@ -722,24 +553,6 @@ mod tests {
         assert!(line.contains("Playwright's browsers when the server cannot download them"));
     }
 
-    #[test]
-    fn placeholders_use_one_key_and_home_only() {
-        let v = Values::placeholders();
-        let s = step9(&v);
-        let cmds = commands(&s);
-        assert!(cmds.contains(&"sudo setfacl -m u:<driver>:x <home>"));
-        assert_eq!(
-            cmds.iter()
-                .filter(|c| c.starts_with("sudo setfacl -m "))
-                .count(),
-            1
-        );
-        assert!(has(
-            &s,
-            "git clone --branch <base> git@github.com:<owner>/<repo>.git <checkout>"
-        ));
-    }
-
     /// Each token's how-to comes before its paste line, and the admin's shell is named again after
     /// a block run as the owner, before the next credential.
     #[test]
@@ -769,155 +582,6 @@ mod tests {
             .filter(|l| matches!(l, Line::Text(t) if t == "As the admin, back in your own shell:"))
             .count();
         assert_eq!(admin_lines, 1);
-    }
-
-    #[test]
-    fn clone_never_trusts_on_first_use() {
-        let s = step9(&fixture_values());
-        let cmds = commands(&s);
-        let clones: Vec<&&str> = cmds.iter().filter(|c| c.contains("git clone")).collect();
-        assert_eq!(clones.len(), 4);
-        for c in clones {
-            assert!(c.contains("-o StrictHostKeyChecking=yes"), "{c}");
-        }
-        let meta = cmds
-            .iter()
-            .position(|c| c.starts_with("{ gh api meta"))
-            .unwrap();
-        assert!(
-            cmds[meta].contains(
-                "|| { echo \"gh api meta failed: log gh in as the owner first\" >&2; false; }"
-            ),
-            "{}",
-            cmds[meta]
-        );
-        assert_eq!(
-            cmds[meta + 1],
-            "sudo -u builder test -s /home/builder/.ssh/known_hosts.setup"
-        );
-    }
-
-    #[test]
-    fn clone_ssh_command_round_trips_for_an_odd_home() {
-        let mut v = fixture_values();
-        v.home = "/home/a b'c".to_string();
-        let s = step9(&v);
-        let clone = commands(&s)
-            .into_iter()
-            .find(|c| c.contains("git clone"))
-            .unwrap()
-            .to_string();
-        let assign = clone
-            .strip_prefix("sudo -u builder env ")
-            .unwrap()
-            .split(" git clone ")
-            .next()
-            .unwrap()
-            .to_string();
-        assert!(
-            !assign.contains("\"ssh"),
-            "must take the quoted branch: {assign}"
-        );
-        // What git does with GIT_SSH_COMMAND: a shell word list, here printed one per line.
-        let script = format!(
-            "key=/tmp/k; env {assign} sh -c 'eval \"set -- $GIT_SSH_COMMAND\"; printf \"%s\\n\" \"$@\"'"
-        );
-        let out = std::process::Command::new("/usr/bin/sh")
-            .args(["-c", &script])
-            .output()
-            .unwrap();
-        let got = String::from_utf8(out.stdout).unwrap();
-        let want = "ssh\n-i\n/tmp/k\n-o\nIdentitiesOnly=yes\n-o\nStrictHostKeyChecking=yes\n-o\nUserKnownHostsFile=/home/a b'c/.ssh/known_hosts.setup\n";
-        assert_eq!(got, want, "{script}");
-    }
-
-    #[test]
-    fn main_clone_names_base_branch() {
-        let v = fixture_values();
-        let s = step9(&v);
-        let clones: Vec<String> = commands(&s)
-            .into_iter()
-            .filter(|c| c.contains("git clone"))
-            .map(|c| c.to_string())
-            .collect();
-        let own = format!("git clone --branch {} git@github.com:", v.q(&v.base));
-        let with: Vec<&String> = clones.iter().filter(|c| c.contains("--branch")).collect();
-        assert_eq!(with.len(), 1, "{clones:?}");
-        assert!(with[0].contains(&own), "{}", with[0]);
-        assert!(with[0].contains(&v.q(&v.repositories[0])), "{}", with[0]);
-        assert!(clones.len() > 1);
-    }
-
-    #[test]
-    fn clone_branch_round_trips_through_sh() {
-        let mut v = fixture_values();
-        v.base = "release/2027".to_string();
-        let s = step9(&v);
-        let clone = commands(&s)
-            .into_iter()
-            .find(|c| c.contains("--branch"))
-            .unwrap()
-            .to_string();
-        let rest = clone.split(" git clone ").nth(1).unwrap().to_string();
-        let script = format!("set -- {rest}; printf '%s\\n' \"$@\"");
-        let out = std::process::Command::new("/usr/bin/sh")
-            .args(["-c", &script])
-            .output()
-            .unwrap();
-        let got = String::from_utf8(out.stdout).unwrap();
-        let lines: Vec<&str> = got.lines().collect();
-        assert_eq!(&lines[..2], ["--branch", "release/2027"], "{script}");
-    }
-
-    #[test]
-    fn clone_sets_remote_to_alias() {
-        let v = fixture_values();
-        let s = step9(&v);
-        let cmds = commands(&s);
-        assert!(!v.deploy_keys.is_empty());
-        let mut n = 0;
-        for k in &v.deploy_keys {
-            let i = cmds
-                .iter()
-                .position(|c| c.contains("git clone") && c.ends_with(&v.q(&k.checkout)))
-                .unwrap();
-            assert_eq!(
-                cmds[i + 1],
-                format!(
-                    "sudo -u builder git -C {} remote set-url origin {}",
-                    v.q(&k.checkout),
-                    v.q(&format!("git@{}:{}.git", k.alias, k.repository))
-                )
-            );
-            assert_eq!(cmds[i + 2], "sudo -u builder rm \"$key\"");
-            n += 1;
-        }
-        assert_eq!(n, v.deploy_keys.len());
-    }
-
-    #[test]
-    fn set_url_round_trips_through_sh() {
-        let mut v = fixture_values();
-        v.deploy_keys[0].checkout = "/home/a b'c/x".to_string();
-        v.deploy_keys[0].alias = "blazor".to_string();
-        let repo = v.deploy_keys[0].repository.clone();
-        let s = step9(&v);
-        let line = commands(&s)
-            .into_iter()
-            .find(|c| c.contains("remote set-url") && c.contains("a b"))
-            .unwrap()
-            .strip_prefix("sudo -u builder ")
-            .unwrap()
-            .to_string();
-        let script = format!("git() {{ printf '%s\\n' git \"$@\"; }}; {line}");
-        let out = std::process::Command::new("/usr/bin/sh")
-            .args(["-c", &script])
-            .output()
-            .unwrap();
-        let got = String::from_utf8(out.stdout).unwrap();
-        let want =
-            format!("git\n-C\n/home/a b'c/x\nremote\nset-url\norigin\ngit@blazor:{repo}.git\n");
-        assert_eq!(got, want, "{script}");
     }
 
     fn key_lines(s: &Step) -> Vec<&str> {
@@ -1050,6 +714,30 @@ mod tests {
         assert!(!has(&s, "The plugins named by"));
         assert!(!has(&s, "installed: ."));
         assert!(has(&template(&fixture_values()), "The plugins named by"));
+    }
+
+    /// Step 9 is `init checkouts` alone (0.5.0, #143), with the rows that check what it does.
+    #[test]
+    fn step_9_is_init_checkouts() {
+        for v in [fixture_values(), Values::placeholders()] {
+            let s = step9(&v);
+            assert_eq!(
+                commands(&s),
+                [format!("sudo factoryctl init checkouts {}", v.q(&v.build))]
+            );
+            assert!(has(&s, "never trusts a host key on first use"));
+            assert!(has(&s, "https://api.github.com/meta"));
+            assert_eq!(
+                s.check,
+                Check::Rows(vec![
+                    "checkout",
+                    "checkout paths",
+                    "checkout branch",
+                    "remote",
+                    "tamper"
+                ])
+            );
+        }
     }
 
     #[test]

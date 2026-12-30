@@ -3,6 +3,7 @@
 
 pub mod accounts;
 pub mod ask;
+pub mod checkouts;
 pub mod credentials;
 pub mod install;
 pub mod journal;
@@ -26,6 +27,7 @@ pub enum InitCommand {
     Units { build: String },
     Accounts { build: String },
     Credentials { build: String },
+    Checkouts { build: String },
     Settings { build: String },
     // `init tool` (0.3.0, #94): the tool's own config and its journal's settings; no build.
     Tool,
@@ -177,6 +179,9 @@ fn writes(cmd: &InitCommand) -> String {
         InitCommand::Credentials { build } => {
             format!("{}/{build}", crate::config::CREDENTIALS_ROOT)
         }
+        InitCommand::Checkouts { .. } => {
+            "the checkouts (cloned as the build user) and their ACLs".to_string()
+        }
         InitCommand::Settings { build } => format!(
             "{}/{build}/{}",
             crate::session_settings::SETTINGS_ROOT,
@@ -211,6 +216,7 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         | InitCommand::Units { build }
         | InitCommand::Accounts { build }
         | InitCommand::Credentials { build }
+        | InitCommand::Checkouts { build }
         | InitCommand::Settings { build } => Some(build.clone()),
         InitCommand::Tool => None,
     };
@@ -294,6 +300,22 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
                 Confirm::NoTerminal
             };
             return match init_accounts_installed(&t, &build, &mut confirm, &mut std::io::stdout()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(e),
+            };
+        }
+        InitCommand::Checkouts { build } => {
+            let mut confirm = if is_terminal {
+                Confirm::Ask(&mut input)
+            } else {
+                Confirm::NoTerminal
+            };
+            return match checkouts::init_checkouts_installed(
+                &t,
+                &build,
+                &mut confirm,
+                &mut std::io::stdout(),
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
             };

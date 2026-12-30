@@ -17,6 +17,8 @@ fn completions_name_every_command() {
     assert!(expected.contains(&"runbook".to_string()));
     // `init tool` (0.3.0, #94).
     assert!(expected.contains(&"tool".to_string()));
+    // `init checkouts` (0.5.0, #143).
+    assert!(expected.contains(&"checkouts".to_string()));
     // `delete logs unlisted|unneeded` (0.3.0, #94).
     for mode in ["delete", "logs", "unlisted", "unneeded"] {
         assert!(expected.contains(&mode.to_string()), "{mode}");
