@@ -175,14 +175,15 @@ placeholders (`<admin>`, `<builder>`, `<driver>`, `<host>`) as the design does; 
 
 ### Rust conventions (in use since plan 1)
 
-- **Before every commit, and in CI** (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy
-  --all-targets -- -D warnings` with no feature, with `--features panic-test`, with `--features
-  test-versions` and with `--features test-github`, `cargo test`, `cargo test --features panic-test` (the feature only lets a test make
-  the guard panic, to prove it still refuses) and `cargo test --features test-versions` (it lists a
-  second Claude Code version, the stub `0.0.0-test`, never in the shipped list; 0.4.0), `cargo test
-  --features test-github` (reads GitHub's meta from a file, for the container; never shipped), and `cargo
-  test --release --test guard_run`, without and with `--features test-versions` (only a release
-  build is held to the guard's 5-second deadline).
+- **Before every commit, and in CI** (`.github/workflows/ci.yml`): `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings` with no feature, with `--features panic-test`, with
+  `--features test-versions` and with `--features test-github`, `cargo test`,
+  `cargo test --features panic-test` (the feature only lets a test make the guard panic, to prove it
+  still refuses) and `cargo test --features test-versions` (it lists a second Claude Code version,
+  the stub `0.0.0-test`, never in the shipped list; 0.4.0), `cargo test --features test-github`
+  (reads GitHub's meta from a file, for the container; never shipped), and
+  `cargo test --release --test guard_run`, without and with `--features test-versions` (only a
+  release build is held to the guard's 5-second deadline).
 - **Crates:** `clap` for subcommands; `serde` + `toml` for config, unknown keys refused; `serde_json`;
   `regex`; `thiserror` for errors; `nix` for users and file system calls; `sha1` for git blob hashes;
   `time` for GitHub's timestamps; `tempfile` in tests.

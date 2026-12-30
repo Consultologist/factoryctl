@@ -7,6 +7,24 @@ use std::process::Command;
 
 const META_URL: &str = "https://api.github.com/meta";
 
+/// `curl`'s arguments. `--disable` must stay first, the only place it works: without it `curl`
+/// reads `~/.curlrc` (it finds the home without `HOME`, so `env_clear` does not stop it), and
+/// a line there (`insecure`, `proxy`, `connect-to`, `url`) could change where the keys come from.
+const CURL_ARGS: [&str; 12] = [
+    "--disable",
+    "--proto",
+    "=https",
+    "--tlsv1.2",
+    "--fail",
+    "--silent",
+    "--show-error",
+    "--max-time",
+    "30",
+    "--max-filesize",
+    "1048576",
+    META_URL,
+];
+
 /// The key types GitHub publishes; any other is refused.
 const KEY_TYPES: [&str; 3] = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa"];
 
@@ -78,9 +96,7 @@ pub fn fetch_meta() -> Result<String, String> {
             .map_err(|e| failed(&format!("{}: {e}", file.to_string_lossy())));
     }
     let out = Command::new("curl")
-        .args(["--proto", "=https", "--tlsv1.2", "--fail", "--silent"])
-        .args(["--show-error", "--max-time", "30"])
-        .args(["--max-filesize", "1048576", META_URL])
+        .args(CURL_ARGS)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .output()
@@ -89,4 +105,16 @@ pub fn fetch_meta() -> Result<String, String> {
         return Err(failed(String::from_utf8_lossy(&out.stderr).trim_end()));
     }
     String::from_utf8(out.stdout).map_err(|_| failed("the answer is not UTF-8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curl_reads_no_curlrc() {
+        // Only as the first argument does `--disable` take effect.
+        assert_eq!(CURL_ARGS.first(), Some(&"--disable"));
+        assert_eq!(CURL_ARGS.last(), Some(&META_URL));
+    }
 }

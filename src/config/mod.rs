@@ -169,7 +169,7 @@ pub struct DeployKey {
 }
 
 /// The build's deploy keys, each with its repository's checkout: `[build] repository` first,
-/// then the content repositories in the config's order.
+/// then the content repositories by name.
 pub fn deploy_keys(cfg: &BuildConfig) -> Vec<DeployKey> {
     let checkout_of = |repo: &str| -> String {
         let path = if repo == cfg.repository {
