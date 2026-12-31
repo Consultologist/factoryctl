@@ -4943,6 +4943,21 @@ acl_ok() {
 }
 check "S3. getfacl: each checkout holds user:d4c:r-x and default:user:d4c:r-x; the home user:d4c:--x" acl_ok
 
+# init_checkouts_names_stale_worktree (0.5.0, #153): as on the server, a worktree left from a
+# checkout that was moved and cloned again, its .git naming a git dir the new clone lacks.
+# init checkouts names it (and leaves it); doctor's checkout row fails naming it.
+STALE41=/home/b4c/Projects/worktrees/m41-area-09
+as_root "install -d -o b4c -g b4c $STALE41 && printf 'gitdir: %s\n' $C41/.git/worktrees/m41-area-09 >$STALE41/.git && chown b4c:b4c $STALE41/.git"
+checkouts checkouts-stale y
+check "init_checkouts_names_stale_worktree. exit 0; the worktrees folder's line names $STALE41, its missing git dir and the sudo mv; the worktree is left" \
+    sh -c '[ "$1" = 0 ] && tr -d "\r" < "$2" | grep -qF "holds a worktree the next session would be refused for:" && tr -d "\r" < "$2" | grep -qF "$3: a worktree whose git dir is not in the checkout" && tr -d "\r" < "$2" | grep -qF "(sudo mv $3 /root/)" && [ "$4" = left ]' \
+    _ "$INIT_RC" "$WORK/checkouts-stale.out" "$STALE41" "$(in_c test -f $STALE41/.git && echo left)"
+as_root 'factoryctl doctor m41 2>&1' >"$WORK/doctor-m41-stale.out" || true
+check "init_checkouts_names_stale_worktree. doctor m41: ✗ checkout, naming $STALE41 and the sudo mv" \
+    sh -c 'grep -E "^(  )?✗ checkout:" "$1" | grep -qF "$2" && grep -E "^(  )?✗ checkout:" "$1" | grep -qF "sudo mv"' \
+    _ "$WORK/doctor-m41-stale.out" "$STALE41"
+as_root "rm -r $STALE41"
+
 # stage_seeds_then_accept_refuses_until_filled (0.5.0, #144): m41 has no template.
 STATE41=/home/d4c/.local/state/factoryctl/m41
 STAGE_RC=0

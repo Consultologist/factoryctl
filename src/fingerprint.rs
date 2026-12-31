@@ -905,6 +905,13 @@ impl Walker {
         }
         match open_canonical_dir(&admin) {
             Ok(fd) => Ok(Folder { fd, path: admin }),
+            // A worktree left from a checkout that was moved or cloned again (#153).
+            Err(Errno::ENOENT) => Err(format!(
+                "cannot open {} without following a link: ENOENT: No such file or directory \
+                 (a worktree left from a checkout that was moved or cloned again? `factoryctl \
+                 doctor` names it, and how to move it away)",
+                admin.display()
+            )),
             Err(e) => Err(format!(
                 "cannot open {} without following a link: {e}",
                 admin.display()
@@ -2044,6 +2051,153 @@ pub fn worktree_git_file(main_git: &Path, name: &str) -> Vec<u8> {
     line
 }
 
+/// Opens the folder at the clean absolute `path` never following a link, needing only search
+/// permission on the folders above it: each is opened `O_PATH` (with `O_DIRECTORY` and
+/// `O_NOFOLLOW`, so a link anywhere is refused). The folder itself is opened for reading when
+/// `read` (to list it), else `O_PATH` too (to show it is there).
+fn open_searched_dir(path: &Path, read: bool) -> Result<OwnedFd, Errno> {
+    let parts: Vec<&OsStr> = path
+        .components()
+        .map(|c| match c {
+            Component::RootDir => Ok(None),
+            Component::Normal(name) => Ok(Some(name)),
+            _ => Err(Errno::EINVAL),
+        })
+        .filter_map(Result::transpose)
+        .collect::<Result<_, _>>()?;
+    let search = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut fd = open(
+        Path::new("/"),
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let Some((last, above)) = parts.split_last() else {
+        return if read {
+            open_source(Path::new("/"))
+        } else {
+            Ok(fd)
+        };
+    };
+    for name in above {
+        fd = openat(fd.as_fd(), Path::new(name), search, Mode::empty())?;
+    }
+    if read {
+        open_dir(&fd, *last)
+    } else {
+        openat(fd.as_fd(), Path::new(last), search, Mode::empty())
+    }
+}
+
+/// A worktree in the worktrees folder whose git dir is not in the checkout (#153): the root
+/// step's walk refuses it, so the next session would not start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleWorktree {
+    /// The worktree's folder, as configured (the worktrees folder joined with its name).
+    pub path: PathBuf,
+    /// What was found, in words: the text read from its `.git` is not in it, so a caller that
+    /// prints it need escape only the path.
+    pub why: String,
+}
+
+/// The worktrees in the worktrees folder `worktrees` whose git dir is not in `checkout` (both
+/// as configured, each read under `base`: `/`, or a test's folder), as the root step's walk
+/// would find them: a folder whose `.git` is a file that is not exactly the line `git worktree
+/// add` writes ([`worktree_git_file`], naming `<checkout>/.git/worktrees/<name>`), or whose git
+/// dir cannot be opened without following a link; and an entry that is a link, which the root
+/// step refuses too. Everything is opened by fd without following a link and read as data;
+/// nothing is changed. Only what is found is named: an entry the reader may not read
+/// (`EACCES`, `EPERM`; `run` and `doctor` read as the driver user) is left to the root step. A folder with no `.git`, or whose `.git` is a
+/// folder (a full repository), and anything that is not a folder are not worktrees here. A
+/// worktrees folder that is missing or cannot be opened or listed names none: `checkout paths`
+/// and the root step name that.
+pub fn stale_worktrees(base: &Path, checkout: &Path, worktrees: &Path) -> Vec<StaleWorktree> {
+    let under = |p: &Path| base.join(p.strip_prefix("/").unwrap_or(p));
+    // The driver user may only search the folders above (`--x` on the build user's home).
+    let Ok(folder) = open_searched_dir(&under(worktrees), true) else {
+        return Vec::new();
+    };
+    let Ok(names) = list(&folder) else {
+        return Vec::new();
+    };
+    let main_git = checkout.join(".git");
+    let mut stale = Vec::new();
+    for name in names {
+        let path = worktrees.join(&name);
+        let mut found = |why: String| {
+            stale.push(StaleWorktree {
+                path: path.clone(),
+                why,
+            })
+        };
+        match kind(&folder, &name) {
+            Ok(Kind::Dir(_)) => {}
+            // The root step's `find_worktrees` refuses a link in the worktrees folder.
+            Ok(Kind::Link) => {
+                found("it is a link, and a link in the worktrees folder is never followed".into());
+                continue;
+            }
+            _ => continue,
+        }
+        let Ok(wt) = open_dir(&folder, &name) else {
+            continue;
+        };
+        // Only what is found is named: what the reader (the driver user, for `run` and
+        // `doctor`) may not read is left to the root step, which reads as root.
+        match kind(&wt, ".git") {
+            Ok(Kind::Missing) | Ok(Kind::Dir(_)) => continue,
+            Ok(Kind::File) => {}
+            Ok(Kind::Link) => {
+                found("its .git is a link, never followed".to_string());
+                continue;
+            }
+            Ok(Kind::Other(what)) => {
+                found(format!("its .git is {what}"));
+                continue;
+            }
+            Err(_) => continue,
+        }
+        match openat(
+            wt.as_fd(),
+            Path::new(".git"),
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(_) => {}
+            Err(Errno::EACCES | Errno::EPERM) => continue,
+            Err(e) => {
+                found(format!("its .git cannot be opened: {e}"));
+                continue;
+            }
+        }
+        let Some(text) = name.to_str() else {
+            found("its name is not UTF-8".to_string());
+            continue;
+        };
+        let admin = main_git.join("worktrees").join(text);
+        match read_small_stat(&wt, ".git") {
+            Err(e) => found(format!("its .git: {e}")),
+            Ok((content, _)) if content != worktree_git_file(&main_git, text) => found(format!(
+                "its .git does not hold the line `gitdir: {}` that names the checkout's git dir \
+                 for it",
+                admin.display()
+            )),
+            Ok(_) => match open_searched_dir(&under(&admin), false) {
+                Ok(_) => {}
+                Err(Errno::ENOENT) => found(format!(
+                    "its git dir {} is not there (was the checkout moved or cloned again?)",
+                    admin.display()
+                )),
+                Err(Errno::EACCES | Errno::EPERM) => {}
+                Err(e) => found(format!(
+                    "its git dir {} cannot be opened without following a link: {e}",
+                    admin.display()
+                )),
+            },
+        }
+    }
+    stale
+}
+
 /// The hex SHA-256 of `bytes`, as a file's entry records it.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
@@ -2077,5 +2231,180 @@ mod tests {
         let second = list(&fd).unwrap();
         assert_eq!(first, vec!["a", "b", "c"]);
         assert_eq!(second, first);
+    }
+
+    /// A base folder holding the checkout `/c` (with `.git/worktrees/`) and the worktrees
+    /// folder `/w`, as configured paths read under the base.
+    fn stale_fixture() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("c/.git/worktrees")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("w")).unwrap();
+        tmp
+    }
+
+    fn worktree(base: &Path, name: &str, git: &[u8], admin: bool) {
+        let wt = base.join("w").join(name);
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), git).unwrap();
+        if admin {
+            std::fs::create_dir_all(base.join("c/.git/worktrees").join(name)).unwrap();
+        }
+    }
+
+    fn stale_in(base: &Path) -> Vec<(String, String)> {
+        stale_worktrees(base, Path::new("/c"), Path::new("/w"))
+            .into_iter()
+            .map(|s| (s.path.display().to_string(), s.why))
+            .collect()
+    }
+
+    #[test]
+    fn stale_worktrees_passes_a_worktree_of_the_checkout() {
+        let tmp = stale_fixture();
+        worktree(
+            tmp.path(),
+            "a-01",
+            b"gitdir: /c/.git/worktrees/a-01\n",
+            true,
+        );
+        assert_eq!(stale_in(tmp.path()), vec![]);
+    }
+
+    #[test]
+    fn stale_worktrees_names_one_whose_git_dir_is_gone() {
+        // The server's case (#153): the checkout was moved and cloned again, its
+        // .git/worktrees/<name> went with the old one.
+        let tmp = stale_fixture();
+        worktree(
+            tmp.path(),
+            "a-01",
+            b"gitdir: /c/.git/worktrees/a-01\n",
+            false,
+        );
+        let found = stale_in(tmp.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "/w/a-01");
+        assert!(
+            found[0]
+                .1
+                .contains("its git dir /c/.git/worktrees/a-01 is not there"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn stale_worktrees_names_one_that_names_another_checkout() {
+        let tmp = stale_fixture();
+        worktree(
+            tmp.path(),
+            "a-01",
+            b"gitdir: /old/.git/worktrees/a-01\n",
+            true,
+        );
+        let found = stale_in(tmp.path());
+        assert_eq!(found.len(), 1);
+        assert!(
+            found[0]
+                .1
+                .contains("does not hold the line `gitdir: /c/.git/worktrees/a-01`"),
+            "{found:?}"
+        );
+        // What the file held is not repeated: the caller prints the reason unescaped.
+        assert!(!found[0].1.contains("/old"), "{found:?}");
+    }
+
+    #[test]
+    fn stale_worktrees_names_a_git_link_and_a_large_git_file() {
+        let tmp = stale_fixture();
+        let wt = tmp.path().join("w/a-01");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::os::unix::fs::symlink("/c/.git", wt.join(".git")).unwrap();
+        worktree(
+            tmp.path(),
+            "a-02",
+            &vec![b'x'; MAX_GITDIR_FILE as usize + 1],
+            true,
+        );
+        let found = stale_in(tmp.path());
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].1.contains("a link, never followed"), "{found:?}");
+        assert!(found[1].1.contains("larger than"), "{found:?}");
+    }
+
+    #[test]
+    fn stale_worktrees_leaves_what_is_not_a_worktree() {
+        let tmp = stale_fixture();
+        // A full repository, a folder with no .git, a file.
+        std::fs::create_dir_all(tmp.path().join("w/repo/.git")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("w/empty")).unwrap();
+        std::fs::write(tmp.path().join("w/notes"), "").unwrap();
+        assert_eq!(stale_in(tmp.path()), vec![]);
+    }
+
+    #[test]
+    fn stale_worktrees_names_a_link_in_the_worktrees_folder() {
+        // The root step's find_worktrees refuses it, whatever it points at.
+        let tmp = stale_fixture();
+        std::fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), tmp.path().join("w/a-01"))
+            .unwrap();
+        let found = stale_in(tmp.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].1.contains("a link"), "{found:?}");
+    }
+
+    #[test]
+    fn stale_worktrees_leaves_what_it_may_not_read() {
+        // run and doctor read as the driver user: a .git it may not open is the root step's
+        // to judge, never called stale.
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return; // root opens it anyway
+        }
+        let tmp = stale_fixture();
+        worktree(
+            tmp.path(),
+            "a-01",
+            b"gitdir: /old/.git/worktrees/a-01\n",
+            true,
+        );
+        let git = tmp.path().join("w/a-01/.git");
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(stale_in(tmp.path()), vec![]);
+    }
+
+    #[test]
+    fn stale_worktrees_reads_past_a_folder_it_may_only_search() {
+        // The driver user has only `--x` on the build user's home: the check must still see
+        // the worktrees folder (rX) and the checkout's git dirs below it.
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("h");
+        std::fs::create_dir_all(home.join("c/.git/worktrees/a-02")).unwrap();
+        for name in ["a-01", "a-02"] {
+            let wt = home.join("w").join(name);
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::write(
+                wt.join(".git"),
+                format!("gitdir: /h/c/.git/worktrees/{name}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let found = stale_worktrees(tmp.path(), Path::new("/h/c"), Path::new("/h/w"));
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let names: Vec<String> = found.iter().map(|w| w.path.display().to_string()).collect();
+        assert_eq!(names, vec!["/h/w/a-01"], "{found:?}");
+        assert!(found[0].why.contains("is not there"), "{found:?}");
+    }
+
+    #[test]
+    fn stale_worktrees_names_none_without_a_worktrees_folder() {
+        let tmp = stale_fixture();
+        std::fs::remove_dir(tmp.path().join("w")).unwrap();
+        assert_eq!(stale_in(tmp.path()), vec![]);
     }
 }

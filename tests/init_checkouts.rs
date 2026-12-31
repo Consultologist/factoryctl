@@ -406,7 +406,7 @@ fn plan_lists_clones_mkdirs_acls() {
     };
     let list = acls(&t, &f.cfg, me().0).unwrap();
     assert!(list.iter().all(|a| a.by == Setter::BuildUser), "{list:?}");
-    let lines = plan(&f.cfg, &found, &list);
+    let lines = plan(&f.cfg, &found, &[], &list);
     let text = lines.join("\n");
     let clones: Vec<&String> = lines.iter().filter(|l| l.contains("clone ")).collect();
     assert_eq!(clones.len(), 1, "{text}");
@@ -677,6 +677,81 @@ fn leftover_key_named_and_kept() {
     assert_eq!(o.meta_calls, 0);
     assert_eq!(fs::read_to_string(ssh.join(old)).unwrap(), "OLD KEY\n");
     assert!(a.calls().is_empty() && root.calls.borrow().is_empty());
+}
+
+#[test]
+fn stale_worktree_named_before_the_clone() {
+    // fctest2 on the server (#153): the old checkout moved away, its worktree left in the
+    // worktrees folder, its .git naming a git dir the new clone will not have.
+    let f = fx(true);
+    let wt = under(&f.base, &format!("{WORKTREES}/fctest2-area-01"));
+    fs::create_dir_all(&wt).unwrap();
+    fs::write(
+        wt.join(".git"),
+        format!("gitdir: {CHECKOUT}/.git/worktrees/fctest2-area-01\n"),
+    )
+    .unwrap();
+    let a = FakeAs::new(&f.base);
+    let root = FakeRoot::default();
+    let o = run_yes(&f, &a, &root);
+    o.result.unwrap();
+    assert!(
+        o.out.contains(&format!(
+            "{WORKTREES} holds a worktree the next session would be refused for:"
+        )),
+        "{}",
+        o.out
+    );
+    assert!(
+        o.out.contains(&format!(
+            "{WORKTREES}/fctest2-area-01: a worktree whose git dir is not in the checkout (its \
+             git dir {CHECKOUT}/.git/worktrees/fctest2-area-01 is not there"
+        )),
+        "{}",
+        o.out
+    );
+    assert!(
+        o.out
+            .contains(&format!("(sudo mv {WORKTREES}/fctest2-area-01 /root/)")),
+        "{}",
+        o.out
+    );
+    // Named only: the worktree is left where it is.
+    assert!(wt.join(".git").exists());
+}
+
+#[test]
+fn worktree_of_the_checkout_not_named() {
+    let f = fx(true);
+    make_checkout(
+        &f.base,
+        CHECKOUT,
+        &format!("git@fctest2:{FCTEST2}.git"),
+        "main",
+    );
+    fs::create_dir_all(under(
+        &f.base,
+        &format!("{CHECKOUT}/.git/worktrees/fctest2-area-02"),
+    ))
+    .unwrap();
+    let wt = under(&f.base, &format!("{WORKTREES}/fctest2-area-02"));
+    fs::create_dir_all(&wt).unwrap();
+    fs::write(
+        wt.join(".git"),
+        format!("gitdir: {CHECKOUT}/.git/worktrees/fctest2-area-02\n"),
+    )
+    .unwrap();
+    let a = FakeAs::new(&f.base);
+    let root = FakeRoot::default();
+    let o = run_yes(&f, &a, &root);
+    o.result.unwrap();
+    assert!(
+        o.out
+            .contains(&format!("{WORKTREES}: already there; it is left as it is")),
+        "{}",
+        o.out
+    );
+    assert!(!o.out.contains("would be refused"), "{}", o.out);
 }
 
 #[test]
