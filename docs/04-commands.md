@@ -1747,7 +1747,16 @@ terminal. It loads the installed config (refusing a clash, like the other subcom
    branch`, `checkout paths`): a checkout is never replaced. So does a folder above a checkout that
    belongs to anyone but root or the build user. So does a file an earlier run left in the build
    user's `~/.ssh` (`known_hosts.factoryctl-init`, or a `factoryctl-init-*` copy of a deploy key):
-   it is named with the `sudo rm` that removes it, and kept.
+   it is named with the `sudo rm` that removes it, and kept. A **worktree in the worktrees folder
+   whose git dir is not in the checkout** (its `.git` not the line `git worktree add` writes for
+   `<checkout>/.git/worktrees/<name>`, or that git dir missing, as after a checkout was moved or
+   cloned again) is named under the worktrees folder's line, with how to move it away **as the
+   build user** (`sudo -u <builder> mv -T -- <worktree> <a new path>`, the new path the admin's to
+   choose outside the worktrees and persistent folders; a link is removed with `sudo -u <builder>
+   rm --`), and left: the entry's name is the build user's to choose, so no command as root is
+   shown, when nothing above stops the command first: it stops nothing here, but the root step
+   would refuse the next session for it (0.5.0, #153). A `.git` the driver user may not read is not
+   named (`run` and `doctor` read as the driver user); the root step still judges it.
 2. **Shows the plan and asks once** (`Go ahead? [y/N]`): each clone, each folder it makes, and every
    `setfacl` with who runs it. It looks again after the answer; a change stops it.
 3. **Clones each missing repository as the build user** with its deploy key (copied to a `0600` file
@@ -2051,6 +2060,10 @@ only there, **Decided** by the owner, 2026-11-25); `gh`'s `git_protocol ssh`; th
 user's multiplexer sockets ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)); that the
 session token can write issues and pull requests (with R6's rows, on the build user's side); that
 `run`'s `checkout` row only reads the folder (the `automatic reboot` and `remote` rows are `doctor`'s).
+Since 0.5.0 (#153) it also fails for each worktree in the worktrees folder whose git dir is not in the
+checkout, named with the same move, as the build user, that `init checkouts` shows: `run` stops
+before the session, and before an accept request is spent, and `doctor` shows it while one is
+pending.
 
 ## `factoryctl runbook <build>`
 

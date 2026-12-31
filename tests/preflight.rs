@@ -994,6 +994,53 @@ fn runbook_missing() {
 }
 
 #[test]
+fn stale_worktree_refused_before_the_session() {
+    // #153: a worktree left from a checkout that was moved and cloned again. The root step
+    // would refuse the session for it; run names it first, with the move to make.
+    let w = World::new();
+    let wt = w.cfg.worktrees.join("m39-area-01");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::write(
+        wt.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            w.cfg.checkout.join(".git/worktrees/m39-area-01").display()
+        ),
+    )
+    .unwrap();
+    let (errs, _) = w.refused();
+    named(
+        &errs,
+        &[
+            &wt.display().to_string(),
+            "a worktree whose git dir is not in the checkout",
+            "is not there",
+            &format!("sudo -u {} mv -T --", w.cfg.build_user),
+        ],
+    );
+}
+
+#[test]
+fn worktree_of_the_checkout_passes() {
+    let w = World::new();
+    let wt = w.cfg.worktrees.join("m39-area-01");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::create_dir_all(w.cfg.checkout.join(".git/worktrees/m39-area-01")).unwrap();
+    std::fs::write(
+        wt.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            w.cfg.checkout.join(".git/worktrees/m39-area-01").display()
+        ),
+    )
+    .unwrap();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    if let Err(e) = w.run(&gh, &no_env, &FakeMeta::good()) {
+        panic!("refused: {e:#?}");
+    }
+}
+
+#[test]
 fn checkout_missing() {
     let w = World::new();
     std::fs::remove_dir_all(&w.cfg.checkout).unwrap();

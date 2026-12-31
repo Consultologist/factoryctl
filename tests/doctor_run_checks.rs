@@ -365,6 +365,42 @@ fn tool_config_missing_fails_its_row() {
     assert!(out.contains("✓ session counts\n"), "{out}");
 }
 
+/// A worktree whose git dir is not in the checkout (#153) fails the `checkout` row, naming the
+/// worktree and the move to make. Check 4 is a read of files only, so doctor makes it while an
+/// accept request is pending too.
+#[test]
+fn stale_worktree_fails_the_checkout_row() {
+    let w = World::new();
+    let wt = w.cfg.worktrees.join("m39-area-01");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::write(
+        wt.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            w.cfg.checkout.join(".git/worktrees/m39-area-01").display()
+        ),
+    )
+    .unwrap();
+    let gh = good_gh(&w.cfg);
+    let mut buf = Vec::new();
+    let mut r = Report::new(&mut buf, plain());
+    let p = w.preflight(&gh);
+    run_rows(&p, &no_env, &GOOD_META, &mut r);
+    assert!(r.failed());
+    let out = String::from_utf8(buf).unwrap();
+    let row: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("✗ checkout:"))
+        .collect();
+    assert_eq!(row.len(), 1, "{out}");
+    assert!(row[0].contains(&wt.display().to_string()), "{out}");
+    assert!(
+        row[0].contains(&format!("sudo -u {} mv -T --", w.cfg.build_user)),
+        "{out}"
+    );
+    assert!(out.contains("✓ session counts\n"), "{out}");
+}
+
 /// A checkout that is only behind is a warning: `!`, never `✗` nor `✓`, and doctor passes.
 #[test]
 fn tamper_behind_is_a_warning() {

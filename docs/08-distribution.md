@@ -789,6 +789,9 @@ find nothing to write (`units_and_settings_unchanged`).
 **An existing template is untouched.** Only a new build's `stage config`, one with no template yet,
 seeds the files ([04](04-commands.md), #144); a build that has one gets it copied as before. An
 installed build's checkouts are left as they are: `init checkouts` (#143) is for installing a build.
+A checkout that is moved away and cloned again takes its worktrees' git dirs with it: move the
+worktrees folder's worktrees away too. `init checkouts`, `run` and `doctor`'s `checkout` row name
+any that are left (#153).
 
 #### What changes, nothing to do
 

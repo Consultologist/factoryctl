@@ -19,7 +19,10 @@ use crate::doctor::sys::{
     GroupEnd, Interrupts, Ran, Runner, SpawnFail, UserInfo, Users, UsersHomes, drain, spawn_within,
     wait_group_until,
 };
-use crate::fingerprint::{list, open_canonical_dir, open_dir, read_regular_in, without_userinfo};
+use crate::fingerprint::{
+    StaleWorktree, list, open_canonical_dir, open_dir, read_regular_in, stale_worktrees,
+    without_userinfo,
+};
 use crate::service::escape_controls;
 use crate::setup::shell::shell_quote;
 use nix::fcntl::{OFlag, openat};
@@ -497,9 +500,39 @@ fn shown_command(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// The lines shown before asking: what is done with each checkout, then each ACL command
-/// with who runs it.
-pub fn plan(cfg: &BuildConfig, found: &[(PathBuf, Existing)], acls: &[Acl]) -> Vec<String> {
+/// How a worktree whose git dir is not in the checkout is named (#153), with how to move it
+/// away: the same words in `init checkouts` and in `run`'s and `doctor`'s `checkout` check.
+/// Nothing is moved for the admin. The entry's name is the build user's to choose (a session
+/// can make one), so the command shown runs **as the build user**, never as root, and names no
+/// destination: `<a new path>` is the admin's to fill, outside the worktrees folder and the
+/// build's persistent folders. A link is removed (`rm` takes the link, not what it names).
+/// Control characters are escaped.
+pub fn stale_worktree_advice(w: &StaleWorktree, build_user: &str) -> String {
+    let q = shell_quote(&w.path.to_string_lossy());
+    let how = if w.link {
+        format!("remove the link, as the build user (sudo -u {build_user} rm -- {q})")
+    } else {
+        format!(
+            "move it, as the build user, out of the worktrees folder and the persistent folders \
+             (sudo -u {build_user} mv -T -- {q} <a new path>)"
+        )
+    };
+    escape_controls(&format!(
+        "{}: a worktree whose git dir is not in the checkout ({}), so the root step refuses the \
+         next session. It is never moved for you: {how}.",
+        w.path.display(),
+        w.why,
+    ))
+}
+
+/// The lines shown before asking: what is done with each checkout (with the worktrees folder,
+/// each worktree in `stale` named), then each ACL command with who runs it.
+pub fn plan(
+    cfg: &BuildConfig,
+    found: &[(PathBuf, Existing)],
+    stale: &[StaleWorktree],
+    acls: &[Acl],
+) -> Vec<String> {
     let b = &cfg.build_user;
     let mut lines = vec![format!("init checkouts {} will:", cfg.name)];
     let clones = found
@@ -535,6 +568,21 @@ pub fn plan(cfg: &BuildConfig, found: &[(PathBuf, Existing)], acls: &[Acl]) -> V
             (Existing::Matches, None) => format!("  {p}: already there; it is left as it is"),
             (Existing::Differs(why), _) => format!("  {p}: differs ({why}); nothing is done"),
         });
+        if *path == cfg.worktrees && !stale.is_empty() {
+            lines.push(format!(
+                "  {p} holds {} the next session would be refused for:",
+                if stale.len() == 1 {
+                    "a worktree"
+                } else {
+                    "worktrees"
+                }
+            ));
+            lines.extend(
+                stale
+                    .iter()
+                    .map(|w| format!("    {}", stale_worktree_advice(w, b))),
+            );
+        }
     }
     lines.push(format!(
         "  give {} search access to the folders above the checkouts, and read access to the \
@@ -854,7 +902,8 @@ pub fn init_checkouts(
             problems.join("\n")
         ));
     }
-    for l in plan(cfg, &found, &acl_list) {
+    let stale = stale_worktrees(t.base, &cfg.checkout, &cfg.worktrees);
+    for l in plan(cfg, &found, &stale, &acl_list) {
         writeln!(out, "{l}").map_err(werr)?;
     }
     match confirm {

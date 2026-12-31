@@ -943,6 +943,14 @@ fn checkout(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut
             cfg.runbook, cfg.base_branch
         )),
     }
+    // A worktree left from a checkout that was moved or cloned again (#153): the root step
+    // would refuse the session for it, after spending an accept request.
+    for w in crate::fingerprint::stale_worktrees(Path::new("/"), &cfg.checkout, &cfg.worktrees) {
+        problems.push(crate::init::checkouts::stale_worktree_advice(
+            &w,
+            &cfg.build_user,
+        ));
+    }
 }
 
 /// Check 5, its first half: the session socket answers and the build user's side of `doctor`
