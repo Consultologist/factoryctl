@@ -14,7 +14,10 @@ factoryctl (0.5.0-1) unstable; urgency=medium
   * init checkouts (#143): root clones a build's repositories as its build user,
     over SSH with GitHub's host keys from its API, and gives the driver user
     read access with ACLs; it shows its plan and asks once, and never replaces a
-    checkout. setup's clone and ACL commands become this one command.
+    checkout. setup's clone and ACL commands become this one command. A
+    worktree left in the worktrees folder whose git dir is not in the checkout
+    is named, with the sudo mv that moves it away; run and doctor's checkout
+    row name it too, before a session is refused for it (#153).
   * stage config (#144): with no template, a new build's is seeded from its
     config; <name>, <email>, <signing key> and <model> are refused until filled.
     An existing template is copied as before. doctor's template row now reads
