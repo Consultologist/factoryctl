@@ -394,7 +394,10 @@ fn stale_worktree_fails_the_checkout_row() {
         .collect();
     assert_eq!(row.len(), 1, "{out}");
     assert!(row[0].contains(&wt.display().to_string()), "{out}");
-    assert!(row[0].contains("sudo mv"), "{out}");
+    assert!(
+        row[0].contains(&format!("sudo -u {} mv -T --", w.cfg.build_user)),
+        "{out}"
+    );
     assert!(out.contains("✓ session counts\n"), "{out}");
 }
 

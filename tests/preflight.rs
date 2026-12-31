@@ -1015,7 +1015,7 @@ fn stale_worktree_refused_before_the_session() {
             &wt.display().to_string(),
             "a worktree whose git dir is not in the checkout",
             "is not there",
-            "sudo mv",
+            &format!("sudo -u {} mv -T --", w.cfg.build_user),
         ],
     );
 }

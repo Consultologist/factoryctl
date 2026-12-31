@@ -500,17 +500,28 @@ fn shown_command(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// How a worktree whose git dir is not in the checkout is named (#153), with the command that
-/// moves it away: the same words in `init checkouts` and in `run`'s and `doctor`'s `checkout`
-/// check. Nothing is moved for the admin. Control characters are escaped.
-pub fn stale_worktree_advice(w: &StaleWorktree) -> String {
+/// How a worktree whose git dir is not in the checkout is named (#153), with how to move it
+/// away: the same words in `init checkouts` and in `run`'s and `doctor`'s `checkout` check.
+/// Nothing is moved for the admin. The entry's name is the build user's to choose (a session
+/// can make one), so the command shown runs **as the build user**, never as root, and names no
+/// destination: `<a new path>` is the admin's to fill, outside the worktrees folder and the
+/// build's persistent folders. A link is removed (`rm` takes the link, not what it names).
+/// Control characters are escaped.
+pub fn stale_worktree_advice(w: &StaleWorktree, build_user: &str) -> String {
+    let q = shell_quote(&w.path.to_string_lossy());
+    let how = if w.link {
+        format!("remove the link, as the build user (sudo -u {build_user} rm -- {q})")
+    } else {
+        format!(
+            "move it, as the build user, out of the worktrees folder and the persistent folders \
+             (sudo -u {build_user} mv -T -- {q} <a new path>)"
+        )
+    };
     escape_controls(&format!(
         "{}: a worktree whose git dir is not in the checkout ({}), so the root step refuses the \
-         next session. It is never moved for you: move it out of the worktrees folder (sudo mv \
-         {} /root/).",
+         next session. It is never moved for you: {how}.",
         w.path.display(),
         w.why,
-        shell_quote(&w.path.to_string_lossy())
     ))
 }
 
@@ -569,7 +580,7 @@ pub fn plan(
             lines.extend(
                 stale
                     .iter()
-                    .map(|w| format!("    {}", stale_worktree_advice(w))),
+                    .map(|w| format!("    {}", stale_worktree_advice(w, b))),
             );
         }
     }

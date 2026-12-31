@@ -4949,12 +4949,12 @@ check "S3. getfacl: each checkout holds user:d4c:r-x and default:user:d4c:r-x; t
 STALE41=/home/b4c/Projects/worktrees/m41-area-09
 as_root "install -d -o b4c -g b4c $STALE41 && printf 'gitdir: %s\n' $C41/.git/worktrees/m41-area-09 >$STALE41/.git && chown b4c:b4c $STALE41/.git"
 checkouts checkouts-stale y
-check "init_checkouts_names_stale_worktree. exit 0; the worktrees folder's line names $STALE41, its missing git dir and the sudo mv; the worktree is left" \
-    sh -c '[ "$1" = 0 ] && tr -d "\r" < "$2" | grep -qF "holds a worktree the next session would be refused for:" && tr -d "\r" < "$2" | grep -qF "$3: a worktree whose git dir is not in the checkout" && tr -d "\r" < "$2" | grep -qF "(sudo mv $3 /root/)" && [ "$4" = left ]' \
+check "init_checkouts_names_stale_worktree. exit 0; the worktrees folder's line names $STALE41, its missing git dir and the move as b4c; the worktree is left" \
+    sh -c '[ "$1" = 0 ] && tr -d "\r" < "$2" | grep -qF "holds a worktree the next session would be refused for:" && tr -d "\r" < "$2" | grep -qF "$3: a worktree whose git dir is not in the checkout" && tr -d "\r" < "$2" | grep -qF "(sudo -u b4c mv -T -- $3 <a new path>)" && [ "$4" = left ]' \
     _ "$INIT_RC" "$WORK/checkouts-stale.out" "$STALE41" "$(in_c test -f $STALE41/.git && echo left)"
 as_root 'factoryctl doctor m41 2>&1' >"$WORK/doctor-m41-stale.out" || true
-check "init_checkouts_names_stale_worktree. doctor m41: ✗ checkout, naming $STALE41 and the sudo mv" \
-    sh -c 'grep -E "^(  )?✗ checkout:" "$1" | grep -qF "$2" && grep -E "^(  )?✗ checkout:" "$1" | grep -qF "sudo mv"' \
+check "init_checkouts_names_stale_worktree. doctor m41: ✗ checkout, naming $STALE41 and the move as b4c" \
+    sh -c 'grep -E "^(  )?✗ checkout:" "$1" | grep -qF "$2" && grep -E "^(  )?✗ checkout:" "$1" | grep -qF "sudo -u b4c mv -T --"' \
     _ "$WORK/doctor-m41-stale.out" "$STALE41"
 as_root "rm -r $STALE41"
 

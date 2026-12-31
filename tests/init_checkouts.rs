@@ -711,13 +711,51 @@ fn stale_worktree_named_before_the_clone() {
         o.out
     );
     assert!(
-        o.out
-            .contains(&format!("(sudo mv {WORKTREES}/fctest2-area-01 /root/)")),
+        o.out.contains(&format!(
+            "(sudo -u builder mv -T -- {WORKTREES}/fctest2-area-01 <a new path>)"
+        )),
         "{}",
         o.out
     );
     // Named only: the worktree is left where it is.
     assert!(wt.join(".git").exists());
+    // The command shown is the build user's: a name is the build user's to choose.
+    assert!(!o.out.contains("/root"), "{}", o.out);
+}
+
+#[test]
+fn stale_entry_never_gets_a_root_command() {
+    // A session can name an entry `.ssh`, or make a link: the move shown runs as the build
+    // user and names no destination, and a link is only removed.
+    let f = fx(true);
+    let wt = under(&f.base, &format!("{WORKTREES}/.ssh"));
+    fs::create_dir_all(&wt).unwrap();
+    fs::write(wt.join(".git"), "gitdir: /elsewhere\n").unwrap();
+    std::os::unix::fs::symlink(
+        "/etc",
+        under(&f.base, &format!("{WORKTREES}/.bash_profile")),
+    )
+    .unwrap();
+    let a = FakeAs::new(&f.base);
+    let root = FakeRoot::default();
+    let o = run_yes(&f, &a, &root);
+    o.result.unwrap();
+    assert!(
+        o.out.contains(&format!(
+            "(sudo -u builder mv -T -- {WORKTREES}/.ssh <a new path>)"
+        )),
+        "{}",
+        o.out
+    );
+    assert!(
+        o.out.contains(&format!(
+            "(sudo -u builder rm -- {WORKTREES}/.bash_profile)"
+        )),
+        "{}",
+        o.out
+    );
+    assert!(!o.out.contains("sudo mv"), "{}", o.out);
+    assert!(!o.out.contains("/root"), "{}", o.out);
 }
 
 #[test]

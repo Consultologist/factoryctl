@@ -2097,6 +2097,8 @@ pub struct StaleWorktree {
     /// What was found, in words: the text read from its `.git` is not in it, so a caller that
     /// prints it need escape only the path.
     pub why: String,
+    /// It is a link in the worktrees folder, not a folder: removed, never moved.
+    pub link: bool,
 }
 
 /// The worktrees in the worktrees folder `worktrees` whose git dir is not in `checkout` (both
@@ -2127,13 +2129,19 @@ pub fn stale_worktrees(base: &Path, checkout: &Path, worktrees: &Path) -> Vec<St
             stale.push(StaleWorktree {
                 path: path.clone(),
                 why,
+                link: false,
             })
         };
         match kind(&folder, &name) {
             Ok(Kind::Dir(_)) => {}
             // The root step's `find_worktrees` refuses a link in the worktrees folder.
             Ok(Kind::Link) => {
-                found("it is a link, and a link in the worktrees folder is never followed".into());
+                stale.push(StaleWorktree {
+                    path: path.clone(),
+                    why: "it is a link, and a link in the worktrees folder is never followed"
+                        .into(),
+                    link: true,
+                });
                 continue;
             }
             _ => continue,
