@@ -118,10 +118,17 @@ worktrees folder and each content repository's):
 ```bash
 sudo -u <builder> setfacl -P -m u:<driver>:x /home/<builder>
 sudo -u <builder> setfacl -P -m u:<driver>:x /home/<builder>/Projects
-# for each <checkout>:
+# for each <checkout> it clones or makes:
 sudo -u <builder> setfacl -P -R -m u:<driver>:rX <checkout>
 sudo -u <builder> setfacl -P -R -d -m u:<driver>:rX <checkout>
+# for each <checkout> already there, the same with -n: setfacl -P -n -R …
 ```
+
+On a checkout already there the two are `-n` (0.5.0, #156): `setfacl` keeps each mask, and the
+mask is the group bits of a file's mode, so no mode changes and the root step's baseline (which
+records the modes in each `.git`) holds. A recalculated mask changed the mode of a file git had
+rewritten under the default ACL. A checkout just cloned or made has no baseline yet, and keeps the
+recalculated mask, as do the search-only commands on the folders above.
 
 **Only the checkouts, not `~/.claude/` (checked 2026-11-21).** A file created with mode `0600`, or
 changed to it, cancels an ACL entry: the ACL's mask follows the file's group bits (`acl(5)`, and

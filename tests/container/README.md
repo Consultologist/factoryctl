@@ -28,7 +28,8 @@ to PL4, IM and BC, and plan 3's, J1 to J6, PN1 to PN4, E11 to E13, SK, US, LG an
 plan 2's, J7, WT and NS, or 0.4.0 plan 3's, SL1 to SL4, CV1 to CV5, and the two builds' O1 and B0
 to B5, or 0.4.0 plan 4's, SL5, the server lock's modes, or 0.5.0's, `gate_3001_files_merges`,
 `gate_3001_files_one_protected_stops`, `init_checkouts_clones`, `init_checkouts_again_matches`,
-`init_checkouts_https_differs`, `init_units_reloads` and
+`init_checkouts_https_differs`, `init_checkouts_again_keeps_modes`,
+`init_checkouts_names_stale_worktree`, `init_units_reloads` and
 `stage_seeds_then_accept_refuses_until_filled`), and every
 connection prints the raw lines it received (indented, after `|`).
 
@@ -336,6 +337,12 @@ back after.
   nothing and exits 0.
 - **init_checkouts_https_differs** with the checkout's origin set to `https://github.com/…`, it
   exits 1 naming `remote`, asks nothing and changes nothing.
+- **init_checkouts_again_keeps_modes** (#156) after the build user rewrites `.git/config` with
+  `git config` (under the default ACL), a run again gives the checkout's recursive `setfacl` `-n` and changes no mode of
+  `.git/config`, `HEAD`, `.git` or `hooks`.
+- **init_checkouts_names_stale_worktree** (#153) a worktree whose `.git` names a git dir the
+  checkout lacks: `init checkouts` names it with the move as the build user and leaves it;
+  `doctor`'s `checkout` row is ✗ naming it.
 - **S3** `getfacl -p` on each checkout holds `user:d4c:r-x` and `default:user:d4c:r-x`; the home
   holds `user:d4c:--x`. No row reaches `init checkouts`'s `setfacl` run by root: a valid config keeps
   every checkout inside `home.binds`, folders directly in the build user's home, so no folder above

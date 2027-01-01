@@ -376,8 +376,17 @@ fn branch_of<'a>(cfg: &'a BuildConfig, k: &DeployKey) -> Option<&'a str> {
 /// checkout, now and for new files; with `true` for a checkout's (recursive) ones. `-P` keeps
 /// `setfacl` from following a link that is the argument itself, or one met inside the walk;
 /// it does nothing for a link in a folder above, which is why who runs each one matters
-/// ([`setter`]).
-fn acl_words(cfg: &BuildConfig) -> Vec<(PathBuf, bool, Vec<String>)> {
+/// ([`setter`]). On a checkout already there (`found` says it matches), the recursive ones are
+/// `-n` (#156): `setfacl` then keeps each mask, which is the group bits of a file's mode, so no
+/// mode changes, and the root step's baseline (which records the modes in each `.git`) holds; a
+/// recalculated mask changed the mode of a file git had rewritten under the default ACL. A
+/// checkout made by this run (cloned, or a folder made) has no baseline yet and keeps the
+/// recalculated mask, as do the search-only commands on the folders above (none of them in a
+/// baseline): a `0700` home or a clone under a `077` umask still gives the driver its access.
+fn acl_words(
+    cfg: &BuildConfig,
+    found: &[(PathBuf, Existing)],
+) -> Vec<(PathBuf, bool, Vec<String>)> {
     let all = checkouts(cfg);
     let x = format!("u:{}:x", cfg.driver_user);
     let rx = format!("u:{}:rX", cfg.driver_user);
@@ -392,8 +401,15 @@ fn acl_words(cfg: &BuildConfig) -> Vec<(PathBuf, bool, Vec<String>)> {
     }
     for c in all {
         let p = c.to_string_lossy().into_owned();
+        let there = found
+            .iter()
+            .any(|(path, state)| *path == c && *state == Existing::Matches);
         for extra in [&[][..], &["-d"][..]] {
-            let mut argv: Vec<String> = vec![SETFACL.into(), "-P".into(), "-R".into()];
+            let mut argv: Vec<String> = vec![SETFACL.into(), "-P".into()];
+            if there {
+                argv.push("-n".into());
+            }
+            argv.push("-R".into());
             argv.extend(extra.iter().map(|w| w.to_string()));
             argv.extend(["-m".to_string(), rx.clone(), p.clone()]);
             cmds.push((c.clone(), true, argv));
@@ -458,10 +474,15 @@ pub fn setter(
 
 /// Every `setfacl` with who runs it, as the look finds them; a folder not there yet is the
 /// build user's to make and to set. `Err` lists every folder refused.
-pub fn acls(t: &Target, cfg: &BuildConfig, builder: u32) -> Result<Vec<Acl>, Vec<String>> {
+pub fn acls(
+    t: &Target,
+    cfg: &BuildConfig,
+    builder: u32,
+    checkouts: &[(PathBuf, Existing)],
+) -> Result<Vec<Acl>, Vec<String>> {
     let mut found = Vec::new();
     let mut refused = Vec::new();
-    for (path, recursive, argv) in acl_words(cfg) {
+    for (path, recursive, argv) in acl_words(cfg, checkouts) {
         match setter(t, builder, &path, recursive) {
             Ok(by) => found.push(Acl {
                 path,
@@ -883,7 +904,7 @@ pub fn init_checkouts(
         })
         .collect();
     problems.extend(leftover_files(t.base, &cfg.build_home));
-    let acl_list = match acls(t, cfg, b.uid) {
+    let acl_list = match acls(t, cfg, b.uid, &found) {
         Ok(list) => list,
         Err(refused) => {
             for r in refused {
@@ -929,7 +950,7 @@ pub fn init_checkouts(
         }
     }
     // The question may have waited for hours: the checkouts must still be as shown.
-    if look(t.base, cfg) != found || acls(t, cfg, b.uid).ok() != Some(acl_list.clone()) {
+    if look(t.base, cfg) != found || acls(t, cfg, b.uid, &found).ok() != Some(acl_list.clone()) {
         return Err(
             "a checkout changed while the question waited: run this again; nothing was done."
                 .to_string(),

@@ -404,7 +404,7 @@ fn plan_lists_clones_mkdirs_acls() {
         base: &f.base,
         owner: me().0,
     };
-    let list = acls(&t, &f.cfg, me().0).unwrap();
+    let list = acls(&t, &f.cfg, me().0, &found).unwrap();
     assert!(list.iter().all(|a| a.by == Setter::BuildUser), "{list:?}");
     let lines = plan(&f.cfg, &found, &[], &list);
     let text = lines.join("\n");
@@ -818,19 +818,39 @@ fn existing_matching_checkout_skipped() {
     );
     // No clone, so neither the meta nor a key is needed.
     assert_eq!(o.meta_calls, 0);
-    // The checkout is the build user's, so the build user sets its ACLs.
+    // The checkout is the build user's, so the build user sets its ACLs; it is already there,
+    // so they keep each mask (-n, #156): a run again changes no mode of its .git.
     assert!(root.calls.borrow().is_empty());
     let calls = a.argvs();
     assert!(
-        calls.contains(&format!("/usr/bin/setfacl -P -R -m u:driver:rX {CHECKOUT}")),
+        calls.contains(&format!(
+            "/usr/bin/setfacl -P -n -R -m u:driver:rX {CHECKOUT}"
+        )),
         "{calls:?}"
     );
     assert!(
         calls.contains(&format!(
-            "/usr/bin/setfacl -P -R -d -m u:driver:rX {CHECKOUT}"
+            "/usr/bin/setfacl -P -n -R -d -m u:driver:rX {CHECKOUT}"
         )),
         "{calls:?}"
     );
+}
+
+/// A checkout this run clones, and the search-only folders above, keep the recalculated mask: a
+/// `0700` home or a clone under a `077` umask still gives the driver its access (#156's review).
+#[test]
+fn fresh_clone_keeps_the_recalculated_mask() {
+    let f = fx(true);
+    let a = FakeAs::new(&f.base);
+    let root = FakeRoot::default();
+    run_yes(&f, &a, &root).result.unwrap();
+    let set: Vec<String> = a
+        .argvs()
+        .into_iter()
+        .filter(|c| c.starts_with("/usr/bin/setfacl"))
+        .collect();
+    assert_eq!(set.len(), 6, "{set:?}");
+    assert!(set.iter().all(|c| !c.contains(" -n ")), "{set:?}");
 }
 
 #[test]

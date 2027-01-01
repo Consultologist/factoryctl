@@ -4904,6 +4904,17 @@ check "init_checkouts_https_differs. an https origin: exit 1, names remote and t
     _ "$INIT_RC" "$WORK/checkouts-https.out" "$config_before" "$(in_c sha256sum $C41/.git/config)"
 b4c_git "-C $C41 remote set-url origin git@github-m39:example/m41.git"
 
+# init_checkouts_again_keeps_modes (0.5.0, #156): as on the server, git rewrites .git/config
+# under the default ACL (the driver's entry r-x, masked to r--), then init checkouts runs again:
+# no mode changes, so the root step's baseline holds.
+b4c_git "-C $C41 config factoryctl.test 156"
+modes_before=$(in_c stat -c '%n %a' $C41/.git/config $C41/.git/HEAD $C41/.git $C41/.git/hooks)
+checkouts checkouts-again-modes y
+check "init_checkouts_again_keeps_modes. a run again after git rewrote .git/config: exit 0, the checkout's recursive setfacl with -n, and no mode of .git/config, HEAD, .git or hooks changed" \
+    sh -c '[ "$1" = 0 ] && tr -d "\r" < "$2" | grep -qF "setfacl -P -n -R -m u:d4c:rX" && [ "$3" = "$4" ]' \
+    _ "$INIT_RC" "$WORK/checkouts-again-modes.out" "$modes_before" "$(in_c stat -c '%n %a' $C41/.git/config $C41/.git/HEAD $C41/.git $C41/.git/hooks)"
+b4c_git "-C $C41 config --unset factoryctl.test"
+
 check "S1. setup and setup m41 exit 0, and every step run exits 0" \
     sh -c '[ "$1" = 0 ] && [ "$2" = 0 ] && [ "$3" = 0 ] && [ -z "$4" ]' _ "$SETUP_RC" "$SETUP_M_RC" "$config_rc" "$SETUP_FAILED"
 [ -z "$SETUP_FAILED" ] || say "   failed:$SETUP_FAILED"

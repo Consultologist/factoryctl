@@ -17,7 +17,9 @@ factoryctl (0.5.0-1) unstable; urgency=medium
     checkout. setup's clone and ACL commands become this one command. A
     worktree left in the worktrees folder whose git dir is not in the checkout
     is named, with how to move it away as the build user; run and doctor's
-    checkout row name it too, before a session is refused for it (#153).
+    checkout row name it too, before a session is refused for it (#153). On a
+    checkout already there its setfacl commands keep the ACL mask (setfacl -n),
+    so a run again changes no mode and no baseline (#156).
   * stage config (#144): with no template, a new build's is seeded from its
     config; <name>, <email>, <signing key> and <model> are refused until filled.
     An existing template is copied as before. doctor's template row now reads

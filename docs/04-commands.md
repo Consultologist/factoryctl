@@ -1766,10 +1766,17 @@ terminal. It loads the installed config (refusing a clash, like the other subcom
    <base_branch>`, then `git remote set-url origin git@<alias>:<repo>.git`. No git config of the
    build user's or the system's is read, and root never runs git.
 4. **Makes the folders no key clones** (the worktrees), as the build user.
-5. **Gives the driver user read access:** `setfacl -P -m u:<driver>:x` on the folders above the
-   checkouts, and `setfacl -P -R -m` and `-R -d -m u:<driver>:rX` on each checkout. Every `setfacl`
+5. **Gives the driver user read access:** `setfacl -P -n -m u:<driver>:x` on the folders above the
+   checkouts, and `setfacl -P -n -R -m` and `-R -d -m u:<driver>:rX` on each checkout. Every `setfacl`
    on a folder of the build user's runs **as the build user**, so a link swapped in gains it
-   nothing; root runs only `-m u:<driver>:x` on a folder whose whole path is root's.
+   nothing; root runs only `-m u:<driver>:x` on a folder whose whole path is root's. On a checkout
+   already there the recursive ones are `-n`, so the mask is kept and **no mode in it changes**:
+   a run again leaves the root step's baseline as it was (0.5.0, #156: without `-n` a run again
+   raised the mask of a file git had rewritten under the default ACL, changing its mode, and the
+   root step refused the next session). So a run again no longer opens a file or folder of an
+   existing checkout that has no group read (`0600`, `0700`) to the driver: the tamper check then
+   fails, safe, and names it. A checkout this run clones or makes, and the folders above, keep the
+   recalculated mask, as before.
 6. Ends with `Next: sudo factoryctl doctor <build>`. A clone or `setfacl` that fails stops there,
    naming what was not done; a clone that fails or is killed may leave a partial folder to remove.
 
